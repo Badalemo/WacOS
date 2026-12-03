@@ -8,7 +8,7 @@
 //! e embutido (MacDialogo.dll) do C++ ficaram com a barra nativa, abandonada (não entram no build).
 //!
 //!   WacOSFinder.exe [pasta|arquivo] [--lista|--colunas|--galeria] [--grupos] [--opcoes] [--info] [--aba <pasta>]
-//!                   [--ql <arquivo>] [--buscar <texto>] [--buscar-aqui <texto>] [--spotlight] [--etiqueta <n>]
+//!                   [--new-instance] [--ql <arquivo>] [--buscar <texto>] [--buscar-aqui <texto>] [--spotlight] [--etiqueta <n>]
 //!                   [--escolher abrir|salvar|pasta --tipos "Texto|*.txt||Todos|*.*" --nome x --resultado arq --pai hwnd]
 //!                   [--marcar <arquivo> <cor>] [--padrao on|off|status [--quieto]] [--info-admin <caminho> x y]
 //!   foto (sem abrir janela e sem gravar nada da pessoa):
@@ -2299,6 +2299,7 @@ fn forward_to_reserve() -> Option<i32> {
 // mesmo pedido acabou de ser atendido (DEDUP_MS) e, se sim, só traz aquela janela para a frente e sai.
 const COPY_REPETIDO: usize = 0x4152_5144; // 'ARQD'
 const DEDUP_MS: u32 = 1500;
+static STANDALONE: AtomicBool = AtomicBool::new(false);
 /// o último pedido que esta janela atendeu: (argumentos normalizados, hora)
 static ULTIMO: Global<(String, u32)> = Global::new((String::new(), 0));
 /// o mutex "abrindo" deste processo, enquanto ele o tem
@@ -2314,7 +2315,7 @@ fn marcar_pedido(args: &[String]) {
 unsafe fn pedido_repetido(cmd: &str) -> bool {
     let h = s().hwnd;
     let (k, t) = ULTIMO.get().clone();
-    if em_reserva() || s().pick.on || h.0.is_null() || t == 0 || GetTickCount().wrapping_sub(t) > DEDUP_MS || !IsWindowVisible(h).as_bool() {
+    if STANDALONE.load(Ordering::Relaxed) || em_reserva() || s().pick.on || h.0.is_null() || t == 0 || GetTickCount().wrapping_sub(t) > DEDUP_MS || !IsWindowVisible(h).as_bool() {
         return false;
     }
     if chave_pedido(&args_da_linha(cmd)) != k {
@@ -2477,6 +2478,9 @@ fn resolve_start(l: &mut Launch) -> bool {
     let p = std::path::PathBuf::from(&*st);
     if p.is_file() {
         if l.abrir && !modo_foto() {
+            if acoes::is_archive(st) && acoes::launch_archive("--open", std::slice::from_ref(st)) {
+                return false;
+            }
             // "abrir" um arquivo que o Windows trata como pasta (.zip, .cab, .iso...): o Explorador abre
             shell_open("explorer.exe", Some(&format!("\"{st}\"")));
             return false;
@@ -2685,10 +2689,14 @@ unsafe fn foto_gfx(out: &str, fw: f32, fh: f32) -> Result<()> {
     app2d::salvar_png(&bmp, out)
 }
 fn main() {
-    if let Some(code) = forward_to_reserve() {
-        std::process::exit(code); // a reserva assumiu
-    }
     let args: Vec<String> = std::env::args().skip(1).collect();
+    let standalone = args.iter().any(|arg| arg == "--new-instance");
+    STANDALONE.store(standalone, Ordering::Relaxed);
+    if !standalone {
+        if let Some(code) = forward_to_reserve() {
+            std::process::exit(code); // a reserva assumiu
+        }
+    }
     let val = |k: &str| args.iter().find_map(|x| x.strip_prefix(k).map(|v| v.to_string()));
     let tem = |k: &str| args.iter().any(|x| x == k);
     RESERVA.store(tem("--reserva"), Ordering::Relaxed);

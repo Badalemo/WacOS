@@ -410,8 +410,8 @@ struct AppInfo {
     name: &'static str,
     on: bool,
 }
-const OUR_PROCS: [&str; 20] = [
-    "WacOSFinder.exe", "WacOSSettings.exe", "WacOSActivityMonitor.exe", "WacOSTerminal.exe", "WacOSCalculator.exe", "WacOSNotes.exe", "WacOSScreenshot.exe", "WacOSWindow32Host.exe", "WacOSPreview.exe", "WacOSReminders.exe", "WacOSCalendar.exe", "WacOSTextEdit.exe", "WacOSClock.exe",
+const OUR_PROCS: [&str; 21] = [
+    "WacOSFinder.exe", "WacOSSettings.exe", "WacOSActivityMonitor.exe", "WacOSTerminal.exe", "WacOSCalculator.exe", "WacOSNotes.exe", "WacOSScreenshot.exe", "WacOSWindow32Host.exe", "WacOSPreview.exe", "WacOSArchiveUtility.exe", "WacOSReminders.exe", "WacOSCalendar.exe", "WacOSTextEdit.exe", "WacOSClock.exe",
     "WacOSWeather.exe", "WacOSContacts.exe", "WacOSPhotos.exe", "WacOSTimeMachine.exe", "WacOSMusic.exe", "WacOSQuickTime.exe", "WacOSForceQuit.exe",
 ];
 #[derive(Clone, Copy, PartialEq)]
@@ -2436,6 +2436,7 @@ fn main() {
             ("WacOSNotes", "Notes"),
             ("WacOSScreenshot", "Screenshot"),
             ("WacOSPreview", "Preview"),
+            ("WacOSArchiveUtility", "Archive Utility"),
             ("WacOSReminders", "Reminders"),
             ("WacOSCalendar", "Calendar"),
             ("WacOSTextEdit", "TextEdit"),
