@@ -198,18 +198,26 @@ enum Theme {
 // medidas em pt
 const WMAX0: f32 = 470.0;
 const HMAX0: f32 = 210.0;
-/// o painel do assistente (a ilha aberta "grande", do tamanho do app do vídeo): desenhado em 660 x 400 pt e ampliado 1,35x
-const PANEL_Z: f32 = 1.35;
+/// o painel do assistente (a ilha aberta "médio" em 1,0x ou "grande" em 1,35x, sobre a base 660 x 400 pt)
+const PANEL_Z_MEDIO: f32 = 1.0;
+const PANEL_Z_GRANDE: f32 = 1.35;
 const PANEL_W0: f32 = 660.0;
 const PANEL_H0: f32 = 400.0;
-const PANEL_W: f32 = PANEL_W0 * PANEL_Z;
-const PANEL_H: f32 = PANEL_H0 * PANEL_Z + 6.0;
-/// a janela: o maior tamanho (aberta) com folga para a mola e a sombra; com a ilha grande (ilha_tamanho), cresce para o painel
+fn panel_z() -> f32 {
+    if ia().panel_z > 0.0 { ia().panel_z } else { PANEL_Z_GRANDE }
+}
+fn panel_w() -> f32 {
+    PANEL_W0 * panel_z()
+}
+fn panel_h() -> f32 {
+    PANEL_H0 * panel_z() + 6.0
+}
+/// a janela: o maior tamanho (aberta) com folga para a mola e a sombra; com a ilha média/grande (ilha_tamanho), cresce para o painel
 fn wmax() -> f32 {
-    if ia().grande { WMAX0.max(PANEL_W + 38.0 + 40.0) } else { WMAX0 }
+    if ia().grande { WMAX0.max(panel_w() + 38.0 + 40.0) } else { WMAX0 }
 }
 fn hmax() -> f32 {
-    if ia().grande { HMAX0.max(s().bar_pt + 40.0 + PANEL_H + 30.0) } else { HMAX0 }
+    if ia().grande { HMAX0.max(s().bar_pt + 40.0 + panel_h() + 30.0) } else { HMAX0 }
 }
 const PILL_H: f32 = 22.0;
 const OPEN_W: f32 = 300.0;
@@ -1756,13 +1764,14 @@ fn size_of(m: Mode) -> Size {
     let pv = if st.priv_ != 0 { 16.0 } else { 0.0 };
     if m == Mode::Open && ia().grande {
         // o painel do assistente
+        let (pw, ph) = (panel_w(), panel_h());
         return if !notch() {
             let r = if liquid::golden() { 30.0 } else if liquid::leopard() { 12.0 } else { 24.0 };
-            sz(PANEL_W, 28.0 + PANEL_H, r, r)
+            sz(pw, 28.0 + ph, r, r)
         } else if liquid::leopard() {
-            sz(PANEL_W, st.bar_pt + PANEL_H, 0.0, 10.0)
+            sz(pw, st.bar_pt + ph, 0.0, 10.0)
         } else {
-            sz(PANEL_W + 38.0, st.bar_pt + PANEL_H, 19.0, 24.0)
+            sz(pw + 38.0, st.bar_pt + ph, 19.0, 24.0)
         };
     }
     if m == Mode::Ia {
@@ -2140,8 +2149,9 @@ struct Ia {
     linhas: usize,
     /// o humor extra da resposta (rindo de uma piada, carinho com um obrigado, bravo com xingamento)
     emocao: Option<Humor>,
-    /// ilha_tamanho=grande: a ilha aberta vira o painel do assistente
+    /// ilha_tamanho=medio/grande: a ilha aberta vira o painel do assistente
     grande: bool,
+    panel_z: f32,
     /// a conversa começou no painel (escrevendo ou no microfone dele): fica nele, sem a barra da IA
     no_painel: bool,
     /// o campo de escrever do painel tem o teclado
@@ -6418,8 +6428,9 @@ unsafe fn draw_painel(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, b: Rec
         dc.PopLayer();
     }
     let top0 = b.top + head_h() + if notch() { 4.0 } else { 6.0 };
-    let d = rf(0.0, 0.0, (b.right - b.left) / PANEL_Z, (b.bottom - top0) / PANEL_Z);
-    escalado(dc, PANEL_Z, b.left, top0, || draw_painel_corpo(dc, br, d, t));
+    let z = panel_z();
+    let d = rf(0.0, 0.0, (b.right - b.left) / z, (b.bottom - top0) / z);
+    escalado(dc, z, b.left, top0, || draw_painel_corpo(dc, br, d, t));
 }
 unsafe fn draw_content(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, m: Mode, t: f64) {
     let st = s();
@@ -8294,8 +8305,10 @@ pub fn reload() {
         a.m_olhos = indice("ilha_mascote_olhos", &MASC_OLHOS);
         a.m_acess = indice("ilha_mascote_acessorio", &MASC_ACESS);
         a.m_tipo = indice("ilha_mascote_tipo", &MASC_TIPO);
-        // o tamanho da ilha aberta: a de sempre ou o painel do assistente (a janela cresce junto, no place() abaixo)
-        a.grande = shell::setting("ilha_tamanho", "normal") == "grande";
+        // o tamanho da ilha aberta: normal, painel médio (1,0x) ou painel grande (1,35x)
+        let tam = shell::setting("ilha_tamanho", "normal");
+        a.grande = tam == "grande" || tam == "medio";
+        a.panel_z = if tam == "medio" { PANEL_Z_MEDIO } else { PANEL_Z_GRANDE };
         CAPA_BUSCA.store(shell::setting("ilha_capa_busca", "1") != "0", Ordering::Relaxed);
     }
     if st.foto.is_none() {
@@ -8691,7 +8704,7 @@ pub fn foto(tela_w: f32, estilo: &str, modo: &str) {
             st.m = musica();
             st.open_on = true;
             let a = ia();
-            (a.grande, a.on, a.mascote, a.nome) = (true, true, true, "Jarvis".into());
+            (a.grande, a.panel_z, a.on, a.mascote, a.nome) = (true, PANEL_Z_GRANDE, true, true, "Jarvis".into());
             if modo == "painel" {
                 st.tab = TAB_IA;
                 a.sub = SUB_INICIO;
