@@ -79,6 +79,9 @@ static REMAP_BLOCKED: AtomicBool = AtomicBool::new(false);
 static SWAPPED_ALT: AtomicBool = AtomicBool::new(false);
 static SWAPPED_CTRL: AtomicBool = AtomicBool::new(false);
 static REMAP_SPACE_HELD: AtomicBool = AtomicBool::new(false);
+static REMAP_CTRL_TAB: AtomicBool = AtomicBool::new(false);
+static REMAP_CMD_TAB_WIN: AtomicBool = AtomicBool::new(false);
+static ALT_TAB_CMD: AtomicBool = AtomicBool::new(false);
 static KEY_THREAD_ON: AtomicBool = AtomicBool::new(false);
 /// Alt+Tab do Mac mesmo com a tecla Windows deixada para o Windows (tecla_windows_launchpad=0); fora do modo só Dock
 static ALT_TAB_SEMPRE: AtomicBool = AtomicBool::new(true);
@@ -182,6 +185,38 @@ fn remap_mac_keyboard(k: &KBDLLHOOKSTRUCT, down: bool) -> bool {
         }
         return true;
     }
+    if k.vkCode == VK_TAB.0 as u32 {
+        if !down {
+            if REMAP_CTRL_TAB.load(Ordering::Relaxed) || REMAP_CMD_TAB_WIN.load(Ordering::Relaxed) {
+                inject(VK_TAB.0 as u32, true);
+                return true;
+            }
+            return false;
+        }
+        if !active || down_now(VK_RMENU) || down_now(VK_RCONTROL) || down_now(VK_LWIN) || down_now(VK_RWIN) {
+            return false;
+        }
+        let (sa, sc) = (SWAPPED_ALT.load(Ordering::Relaxed), SWAPPED_CTRL.load(Ordering::Relaxed));
+        if sc && !sa {
+            if !REMAP_CTRL_TAB.swap(true, Ordering::Relaxed) {
+                inject(0xE8, false);
+                inject(0xE8, true);
+                inject(VK_LMENU.0 as u32, true);
+                inject(VK_LCONTROL.0 as u32, false);
+            }
+            inject(VK_TAB.0 as u32, false);
+            return true;
+        }
+        if sa && !sc && (!SELETOR_MAC.load(Ordering::Relaxed) || (!ALT_TAB.load(Ordering::Relaxed) && crate::jogo::na_frente())) {
+            if !REMAP_CMD_TAB_WIN.swap(true, Ordering::Relaxed) {
+                inject(VK_LCONTROL.0 as u32, true);
+                inject(VK_LMENU.0 as u32, false);
+            }
+            inject(VK_TAB.0 as u32, false);
+            return true;
+        }
+        return false;
+    }
     if k.vkCode != VK_LMENU.0 as u32 && k.vkCode != VK_LCONTROL.0 as u32 {
         return false;
     }
@@ -189,6 +224,22 @@ fn remap_mac_keyboard(k: &KBDLLHOOKSTRUCT, down: bool) -> bool {
     let swapped = if is_alt { &SWAPPED_ALT } else { &SWAPPED_CTRL };
     if !swapped.load(Ordering::Relaxed) && (!down || !active || !SWAP_LEFT_MODS.load(Ordering::Relaxed)) {
         return false;
+    }
+    if !down {
+        if is_alt {
+            if ALT_TAB_CMD.swap(false, Ordering::Relaxed) && ALT_TAB.swap(false, Ordering::Relaxed) {
+                post(WM_APP_SWITCH_END, 0, 0);
+            }
+            if REMAP_CMD_TAB_WIN.swap(false, Ordering::Relaxed) {
+                inject(VK_LMENU.0 as u32, true);
+                swapped.store(false, Ordering::Relaxed);
+                return true;
+            }
+        } else if REMAP_CTRL_TAB.swap(false, Ordering::Relaxed) {
+            inject(VK_LCONTROL.0 as u32, true);
+            swapped.store(false, Ordering::Relaxed);
+            return true;
+        }
     }
     inject(if is_alt { VK_LCONTROL.0 as u32 } else { VK_LMENU.0 as u32 }, !down);
     swapped.store(down, Ordering::Relaxed);
@@ -342,8 +393,14 @@ unsafe extern "system" fn key_hook(code: i32, w: WPARAM, l: LPARAM) -> LRESULT {
         st.cap_key = 0;
         st.mac_key_vk = 0;
     }
-    if ALT_TAB.load(Ordering::Relaxed) && !is(VK_LMENU) && !is(VK_RMENU) && !is(VK_MENU) && !down_now(VK_MENU) {
+    let alt_tab_held = if ALT_TAB_CMD.load(Ordering::Relaxed) {
+        SWAPPED_ALT.load(Ordering::Relaxed) && down_now(VK_LCONTROL)
+    } else {
+        down_now(VK_MENU)
+    };
+    if ALT_TAB.load(Ordering::Relaxed) && !is(VK_LMENU) && !is(VK_RMENU) && !is(VK_MENU) && !alt_tab_held {
         ALT_TAB.store(false, Ordering::Relaxed);
+        ALT_TAB_CMD.store(false, Ordering::Relaxed);
         post(WM_APP_SWITCH_END, 0, 0);
     }
     let mods = || down_now(VK_CONTROL) || down_now(VK_SHIFT) || down_now(VK_MENU);
@@ -446,25 +503,29 @@ unsafe extern "system" fn key_hook(code: i32, w: WPARAM, l: LPARAM) -> LRESULT {
         }
         return next();
     }
-    if SELETOR_MAC.load(Ordering::Relaxed) && is(VK_TAB) && down && !st.win_down && alt && !ctrl && (ALT_TAB.load(Ordering::Relaxed) || !crate::jogo::na_frente()) {
+    let cmd_tab = SWAPPED_ALT.load(Ordering::Relaxed) && !SWAPPED_CTRL.load(Ordering::Relaxed) && !down_now(VK_RMENU) && !down_now(VK_RCONTROL);
+    if SELETOR_MAC.load(Ordering::Relaxed) && is(VK_TAB) && down && !st.win_down && ((alt && !ctrl) || cmd_tab) && (ALT_TAB.load(Ordering::Relaxed) || !crate::jogo::na_frente()) {
         // Alt+Tab: o seletor de apps do Mac. A tecla muda evita que o app da frente veja um Alt sozinho ao soltar
-        if !ALT_TAB.load(Ordering::Relaxed) {
+        if !ALT_TAB.load(Ordering::Relaxed) && !cmd_tab {
             inject(0xE8, false);
             inject(0xE8, true);
         }
         ALT_TAB.store(true, Ordering::Relaxed);
+        ALT_TAB_CMD.store(cmd_tab, Ordering::Relaxed);
         post(WM_APP_SWITCH, if shift { usize::MAX } else { 1 }, 0);
         return LRESULT(1);
     }
     if ALT_TAB.load(Ordering::Relaxed) && down && ['Q' as u32, 'H' as u32, VK_ESCAPE.0 as u32, VK_LEFT.0 as u32, VK_RIGHT.0 as u32].contains(&vk) {
         if is(VK_ESCAPE) {
             ALT_TAB.store(false, Ordering::Relaxed);
+            ALT_TAB_CMD.store(false, Ordering::Relaxed);
         }
         post(WM_APP_SWITCH_KEY, vk as usize, 0);
         return LRESULT(1);
     }
     if ALT_TAB.load(Ordering::Relaxed) && !down && (is(VK_LMENU) || is(VK_RMENU) || is(VK_MENU)) {
         ALT_TAB.store(false, Ordering::Relaxed);
+        ALT_TAB_CMD.store(false, Ordering::Relaxed);
         post(WM_APP_SWITCH_END, 0, 0); // o Alt solto segue para o Windows normalmente
         return next();
     }
