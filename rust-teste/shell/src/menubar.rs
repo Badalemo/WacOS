@@ -922,20 +922,22 @@ fn locale_name(lcid: u32) -> String {
 }
 /// "ar-SA" -> "AR", "en-US" -> "EN", "fil-PH" -> "FIL": o código do idioma, em maiúsculas
 fn badge_idioma(locale: &str) -> String {
-    let l = locale.split('-').next().unwrap_or("").to_uppercase();
-    if l.is_empty() {
-        "?".into()
-    } else {
-        l
+    match locale.split('-').next() {
+        Some(l) if !l.is_empty() => l.to_uppercase(),
+        _ => "?".into(),
     }
 }
-/// "A" para o teclado americano (o "ABC" do Mac), senão a sigla do país do layout (BR, PT, ES…).
-/// barra_sigla_teclado=idioma: o código do idioma (EN, AR, PT…); o país do layout engana no árabe (ar-SA no layout, ar-EG no idioma)
 fn input_badge(hkl: isize) -> String {
+    sigla_teclado(hkl, shell::setting("barra_sigla_teclado", "pais") == "idioma", locale_name)
+}
+/// "A" para o teclado americano (o "ABC" do Mac), senão a sigla do país do layout (BR, PT, ES…).
+/// por_idioma (barra_sigla_teclado=idioma): o código do idioma (EN, AR, PT…); o país do layout engana no árabe (ar-SA no layout, ar-EG no idioma).
+/// `nome` traz o nome de locale de um LCID; vem de fora para o teste não depender do Windows
+fn sigla_teclado(hkl: isize, por_idioma: bool, nome: impl Fn(u32) -> String) -> String {
     let mut layout = ((hkl as usize >> 16) & 0xFFFF) as u32;
     let lang = (hkl as usize & 0xFFFF) as u32;
-    if shell::setting("barra_sigla_teclado", "pais") == "idioma" {
-        return badge_idioma(&locale_name(lang));
+    if por_idioma {
+        return badge_idioma(&nome(lang));
     }
     if layout & 0xF000 == 0xF000 {
         layout = lang; // layout alternativo: usa o idioma
@@ -943,9 +945,9 @@ fn input_badge(hkl: isize) -> String {
     if layout == 0x0409 {
         return "A".into();
     }
-    let mut n = locale_name(layout);
+    let mut n = nome(layout);
     if n.is_empty() {
-        n = locale_name(lang);
+        n = nome(lang);
     }
     if n.is_empty() {
         return "?".into();
@@ -1156,7 +1158,11 @@ fn bar_glass(bar: HWND) {
 }
 /// Ajustes > Central de Controle > "Cor da barra de menus": branco ou preto fixo (true = texto branco); None = automático
 fn barra_cor_fixa() -> Option<bool> {
-    match shell::setting("barra_cor", "auto").as_str() {
+    cor_fixa(&shell::setting("barra_cor", "auto"))
+}
+/// "branco" e "preto" são os textos que o Ajustes grava; qualquer outro valor (inclusive um arquivo editado à mão) cai no automático
+fn cor_fixa(valor: &str) -> Option<bool> {
+    match valor {
         "branco" => Some(true),
         "preto" => Some(false),
         _ => None,
@@ -3364,7 +3370,56 @@ fn encerra_bandeja(t: &tray::TrayIcon) {
 
 #[cfg(test)]
 mod testes_sigla {
-    use super::badge_idioma;
+    use super::{badge_idioma, cor_fixa, sigla_teclado};
+
+    /// o que o Windows responderia para estes LCIDs; um LCID que não conhece volta vazio, como o LCIDToLocaleName
+    fn nome(lcid: u32) -> String {
+        match lcid {
+            0x0401 => "ar-SA",
+            0x0C01 => "ar-EG",
+            0x0409 => "en-US",
+            0x0416 => "pt-BR",
+            _ => "",
+        }
+        .into()
+    }
+    fn hkl(layout: u32, lang: u32) -> isize {
+        ((layout << 16) | lang) as isize
+    }
+
+    #[test]
+    fn teclado_americano_e_a_no_modo_pais_e_en_no_modo_idioma() {
+        assert_eq!(sigla_teclado(hkl(0x0409, 0x0409), false, nome), "A");
+        assert_eq!(sigla_teclado(hkl(0x0409, 0x0409), true, nome), "EN");
+    }
+
+    #[test]
+    fn teclado_arabe_o_pais_do_layout_engana_e_o_idioma_nao() {
+        // layout ar-SA, idioma ar-EG: o caso que motivou a opção
+        assert_eq!(sigla_teclado(hkl(0x0401, 0x0C01), false, nome), "SA");
+        assert_eq!(sigla_teclado(hkl(0x0401, 0x0C01), true, nome), "AR");
+    }
+
+    #[test]
+    fn layout_alternativo_usa_o_idioma_no_modo_pais() {
+        assert_eq!(sigla_teclado(hkl(0xF0A0, 0x0416), false, nome), "BR");
+    }
+
+    #[test]
+    fn locale_desconhecido_vira_interrogacao_nos_dois_modos() {
+        assert_eq!(sigla_teclado(hkl(0x0999, 0x0999), false, nome), "?");
+        assert_eq!(sigla_teclado(hkl(0x0999, 0x0999), true, nome), "?");
+    }
+
+    #[test]
+    fn cor_fixa_so_aceita_os_textos_que_o_ajustes_grava() {
+        assert_eq!(cor_fixa("branco"), Some(true));
+        assert_eq!(cor_fixa("preto"), Some(false));
+        assert_eq!(cor_fixa("auto"), None);
+        assert_eq!(cor_fixa(""), None);
+        assert_eq!(cor_fixa("Branco"), None);
+        assert_eq!(cor_fixa("white"), None);
+    }
 
     #[test]
     fn sigla_pelo_idioma_e_nao_pelo_pais() {
