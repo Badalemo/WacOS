@@ -506,6 +506,11 @@ pub fn gpu_end_sujo(s: &mut GpuSurface, sujo: Option<RECT>) {
     }
 }
 /// EndDraw + Present (sem esperar a tela: o ritmo vem do FrameClock)
+/// Dispositivo gráfico caído (D2DERR_RECREATE_TARGET 8899000C, dispositivo removido 887A0005, reiniciado 887A0007):
+/// sem tratamento, TODO EndDraw falha para sempre e a UI fica branca até reiniciar o Shell na mão. Aqui: depois de
+/// 30 quadros seguidos em erro, o Shell sai com o código de abort; o vigia da mesa vê a queda e abre ele de novo
+/// com o dispositivo novo (o mesmo caminho de um pânico). Um erro isolado só é anotado.
+static GPU_FALHAS: AtomicU32 = AtomicU32::new(0);
 pub fn gpu_end(s: &mut GpuSurface) {
     unsafe {
         if let Some(f) = foto() {
@@ -513,15 +518,36 @@ pub fn gpu_end(s: &mut GpuSurface) {
             return;
         }
         let Some(g) = GPU.get().as_ref() else { return };
+        let mut caiu = false;
         if let Err(e) = g.dc.EndDraw(None, None) {
-            log!("erro: EndDraw {:08X}", e.code().0 as u32);
+            let codigo = e.code().0 as u32;
+            let n = GPU_FALHAS.fetch_add(1, Ordering::Relaxed) + 1;
+            if n == 1 {
+                log!("erro: EndDraw {:08X}", codigo);
+            }
+            caiu = n >= 30;
+        } else {
+            GPU_FALHAS.store(0, Ordering::Relaxed);
         }
         if let Some(sw) = &s.swap {
-            let _ = sw.Present(0, DXGI_PRESENT(0));
+            let hr = sw.Present(0, DXGI_PRESENT(0));
+            if hr.is_err() {
+                let codigo = hr.0 as u32;
+                if codigo == 0x887A_0005 || codigo == 0x887A_0007 {
+                    // DEVICE_REMOVED / DEVICE_RESET: o EndDraw seguinte falha; só o registro vale aqui
+                    log!("erro: Present {:08X} (dispositivo gráfico)", codigo);
+                }
+            }
         }
         g.dc.SetTarget(None);
         ULTIMO_DESENHO.store(GetTickCount() | 1, Ordering::Relaxed);
         diag::quadro_termina(s.hwnd);
+        if caiu {
+            let n = GPU_FALHAS.load(Ordering::Relaxed);
+            log!("erro: {n} quadros seguidos sem desenhar: o dispositivo gráfico caiu; o vigia abre o Shell de novo");
+            crate::shell::log_descarrega();
+            std::process::abort(); // código 3: o vigia da mesa reinicia o Shell sozinho
+        }
     }
 }
 pub fn gpu_free(s: &mut GpuSurface) {
