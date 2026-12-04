@@ -290,7 +290,13 @@ fn livre() -> bool {
     shell::setting("mesa_grade", "0") != "1"
 }
 fn icones_on() -> bool {
-    shell::setting("mesa_icones", "1") != "0"
+    if shell::setting("mesa_icones", "1") == "0" {
+        return false;
+    }
+    if crate::palco::on() && shell::setting("palco_mesa_icones", "1") == "0" && !crate::revelar::active() {
+        return false;
+    }
+    true
 }
 fn lower(t: &str) -> String {
     t.to_lowercase()

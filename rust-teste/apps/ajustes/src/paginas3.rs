@@ -147,6 +147,19 @@ pub fn personalizar_dock() -> Page {
     }))])));
     p
 }
+pub fn personalizar_palco() -> Page {
+    let mut p = Page::default();
+    p.groups.push(g(vec![
+        flag(&tr_pick("Mostrar apps recentes", "Show Recent Applications"), "palco_recentes", "1", &tr_pick("Desligado: a faixa oculta automaticamente e desliza ao encostar na borda da tela.", "Off: auto-hides the strip and slides it in when your pointer hits the screen edge.")),
+        flag(&tr_pick("Mostrar itens na Mesa", "Show Desktop Items"), "palco_mesa_icones", "1", &tr_pick("Desligado: oculta os ícones da mesa enquanto o Organizador Visual está ativo (reaparecem ao clicar no papel de parede).", "Off: hides desktop icons while Stage Manager is active (they reappear when clicking the wallpaper).")),
+    ], &tr_pick("Faixa e Área de Trabalho", "Strip & Desktop"), ""));
+    p.groups.push(g(vec![
+        popup_v(&tr_pick("Mostrar janelas de um aplicativo", "Show windows from an application"), vec![tr_pick("Todas de Uma Vez", "All at Once"), tr_pick("Uma de Cada Vez", "One at a Time")], || if setting("palco_janelas", "todas") == "uma" { 1 } else { 0 }, |i| set_setting("palco_janelas", if i == 1 { "uma" } else { "todas" })),
+        popup_v(&tr_pick("Visual e animações", "Visuals & animations"), vec![tr_pick("macOS 3D e voo (GPU)", "macOS 3D & Fly (GPU)"), tr_pick("Clássico 2D (DWM)", "Classic 2D (DWM)")], || if setting("palco_visual", "macos") == "classico" { 1 } else { 0 }, |i| set_setting("palco_visual", if i == 1 { "classico" } else { "macos" })),
+        note(&tr_pick("Arraste um cartão para o palco (ou use Shift+Clique) para agrupar apps; clique com o botão direito num cartão para separar grupos.", "Drag a card onto the stage (or Shift+Click) to group apps; right-click any card to split groups.")),
+    ], &tr_pick("Janelas e Visual", "Windows & Visuals"), ""));
+    p
+}
 pub fn personalizar_mesa() -> Page {
     let mut p = Page::default();
     let tam = def(slider("Tamanho dos ícones", 16.0, 128.0, || num_setting("mesa_icone_tamanho", 64.0), set_num("mesa_icone_tamanho"), "Pequeno", "Grande"), 64.0);
@@ -340,7 +353,10 @@ pub fn mesa_dock() -> Page {
         uri("Navegador padrão", "ms-settings:defaultapps", 0, 0),
     ], "Janelas", ""));
     // Organizador Visual (Stage Manager)
-    p.groups.push(g(vec![flag1("Organizador Visual", "organizador", "0")], "", "Os outros apps ficam numa faixa à esquerda; clique numa miniatura para trazer o app."));
+    p.groups.push(g(vec![
+        flag1("Organizador Visual", "organizador", "0"),
+        link(&tr_pick("Personalizar Organizador Visual…", "Customize Stage Manager…"), || push_page(&tr_pick("Organizador Visual", "Stage Manager"), personalizar_palco), 0, 0),
+    ], "Organizador Visual", "Os outros apps ficam numa faixa lateral; clique ou arraste uma miniatura para trazer ou agrupar apps."));
     // Cantos Ativos (como no Mac): uma ação por canto da tela; o Shell lê canto_se/sd/ie/id
     const VALS: [&str; 11] = ["nada", "mission", "janelas", "mesa", "launchpad", "notificacoes", "central", "spotlight", "bloquear", "tela", "nota"];
     const NAMES: [&str; 11] = ["Nada", "Mission Control", "Janelas do Aplicativo", "Mesa", "Launchpad", "Central de Notificações", "Central de Controle", "Spotlight", "Bloquear Tela", "Descansar a Tela", "Nota Rápida"];
