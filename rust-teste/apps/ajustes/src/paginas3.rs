@@ -1237,7 +1237,31 @@ pub fn trackpad() -> Page {
     // pedido do Discord: três dedos trocam de app direto, sem a tela do Alt+Tab (shell/src/gestos.rs); desligado por padrão
     let mut tres = flag1("Três dedos como no Mac", "gesto_tres_dedos", "0");
     tres.detail = "Deslizar três dedos para os lados troca de app sem abrir a tela do Windows; para cima abre o Mission Control e para baixo o Exposé do app. Enquanto estiver ligado, o gesto de três dedos do Windows fica desligado (volta ao desligar).".into();
-    p.groups.push(g(vec![tres], "Gestos", ""));
+    p.groups.push(g(vec![
+        tres,
+        toggle(
+            &tr_pick("Gestos 1:1 no trackpad para o Mission Control", "1:1 touchpad gestures for Mission Control"),
+            || setting("gestos_trackpad", "0") == "1",
+            |on| set_setting("gestos_trackpad", if on { "1" } else { "0" }),
+            &tr_pick("Deslizar para cima acompanha os dedos; funciona apenas em trackpads de precisão.", "Swipe up follows your fingers; works on Windows Precision Touchpads."),
+        ),
+        popup_v(
+            &tr_pick("Dedos para deslizar", "Swipe fingers"),
+            vec![tr_pick("3 dedos", "3 fingers"), tr_pick("4 dedos", "4 fingers")],
+            || (setting("gestos_dedos", "3") == "4") as i32,
+            |i| set_setting("gestos_dedos", if i == 1 { "4" } else { "3" }),
+        ),
+        popup_v(
+            &tr_pick("Deslizar para baixo", "Swipe down action"),
+            vec![tr_pick("Exposé do App", "App Exposé"), tr_pick("Mostrar a Mesa", "Show Desktop"), tr_pick("Nada", "Off")],
+            || match setting("gestos_baixo", "janelas").as_str() {
+                "mesa" => 1,
+                "nada" => 2,
+                _ => 0,
+            },
+            |i| set_setting("gestos_baixo", ["janelas", "mesa", "nada"][i.clamp(0, 2) as usize]),
+        ),
+    ], "Gestos", ""));
     p
 }
 pub fn impressoras() -> Page {

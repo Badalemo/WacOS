@@ -136,6 +136,12 @@ struct S {
     live: Option<fotojanela::Live>,
     /// modo foto: a escala vem da foto
     foto_k: f32,
+    scrub_active: bool,
+    scrub_raw: f32,
+    scrub_p: f32,
+    scrub_vel: f32,
+    scrub_settle_target: Option<f32>,
+    scrub_last_ms: f64,
 }
 static SS: Global<Option<S>> = Global::new(None);
 fn s() -> &'static mut S {
@@ -165,7 +171,21 @@ fn curve(sec: f32) -> f32 {
     anim::spring(sec, RESPONSE, DAMPING)
 }
 fn progress() -> f32 {
-    curve(((anim::now() - s().anim_at) / 1000.0) as f32).min(1.0)
+    let st = s();
+    if st.scrub_active || st.scrub_settle_target.is_some() {
+        return st.scrub_p;
+    }
+    curve(((anim::now() - st.anim_at) / 1000.0) as f32).min(1.0)
+}
+pub fn rubber_band(p: f32) -> f32 {
+    if p <= 1.0 {
+        p.max(0.0)
+    } else {
+        1.0 + 0.14 * (1.0 - (-(p - 1.0) * 3.0).exp())
+    }
+}
+pub fn settle_should_open(p: f32, vel: f32) -> bool {
+    (p + vel * 0.14) >= 0.45
 }
 fn ww() -> f32 {
     (s().mon.right - s().mon.left) as f32
@@ -187,7 +207,8 @@ fn current(w: &Win) -> RectF {
 }
 fn bar_now() -> f32 {
     let st = s();
-    st.bar_from + (st.bar_to - st.bar_from) * progress()
+    let p = progress().clamp(0.0, 1.0);
+    st.bar_from + (st.bar_to - st.bar_from) * p
 }
 fn frame_f(w: &Win) -> RectF {
     let m = s().mon;
@@ -1204,6 +1225,11 @@ fn finish() {
     st.drop_desk = -1;
     st.open = false;
     st.closing = false;
+    st.scrub_active = false;
+    st.scrub_settle_target = None;
+    st.scrub_raw = 0.0;
+    st.scrub_p = 0.0;
+    st.scrub_vel = 0.0;
     unsafe {
         let _ = ShowWindow(st.wnd, SW_HIDE);
         if !st.x_wnd.0.is_null() {
@@ -1416,6 +1442,32 @@ unsafe extern "system" fn proc_(h: HWND, m: u32, w_: WPARAM, l: LPARAM) -> LRESU
         }
         WM_MC_FRAME => {
             ui::frame_ack(h, WM_MC_FRAME);
+            if let Some(target) = st.scrub_settle_target {
+                let now = anim::now();
+                let dt = ((now - st.scrub_last_ms) / 1000.0).clamp(0.001, 0.05) as f32;
+                st.scrub_last_ms = now;
+                let omega = 22.0f32;
+                let dist = st.scrub_p - target;
+                let c = st.scrub_vel + omega * dist;
+                let dec = (-omega * dt).exp();
+                let next = (dist + c * dt) * dec;
+                st.scrub_vel = (c - omega * (dist + c * dt)) * dec;
+                st.scrub_p = target + next;
+                paint();
+                if next.abs() < 0.002 && st.scrub_vel.abs() < 0.02 {
+                    st.scrub_settle_target = None;
+                    st.scrub_p = target;
+                    st.scrub_vel = 0.0;
+                    ui::frame_clock(h, WM_MC_FRAME, false);
+                    if target < 0.5 {
+                        finish();
+                    } else {
+                        st.anim_at = anim::now() - st.dur_ms as f64 - 100.0;
+                        paint();
+                    }
+                }
+                return LRESULT(0);
+            }
             let done = anim::now() - st.anim_at >= st.dur_ms as f64 + 20.0 && st.fly.is_empty();
             if st.closing && done {
                 paint();
@@ -1745,6 +1797,116 @@ pub fn create(hi: HINSTANCE) -> bool {
 }
 pub fn is_open() -> bool {
     s().open && !s().closing
+}
+pub fn toggle_front_app() {
+    unsafe {
+        let fg = GetForegroundWindow();
+        let root = if fg.0.is_null() { HWND::default() } else { GetAncestor(fg, GA_ROOTOWNER) };
+        if apps::refresh() {
+            dock::update();
+        }
+        if !root.0.is_null() && !apps::is_shell_window(root) {
+            if let Some(ap) = apps::of_window(root) {
+                toggle_app(&apps::expose_id_of(&ap.id, &ap.exe), &ap.name.clone());
+            }
+        }
+    }
+}
+pub fn scrub_begin(app_expose: bool) {
+    let st = s();
+    if st.open {
+        if st.closing {
+            finish();
+        } else {
+            comp_stop();
+            st.comp = false;
+            if st.wall.is_none() {
+                st.wall = load_wall_bitmap(&wallpaper_path());
+            }
+            st.scrub_active = true;
+            st.scrub_raw = 1.0;
+            st.scrub_p = 1.0;
+            st.scrub_vel = 0.0;
+            st.scrub_settle_target = None;
+            paint();
+            return;
+        }
+    }
+    if app_expose {
+        unsafe {
+            let fg = GetForegroundWindow();
+            let root = if fg.0.is_null() { HWND::default() } else { GetAncestor(fg, GA_ROOTOWNER) };
+            if !root.0.is_null() && !apps::is_shell_window(root) {
+                if let Some(ap) = apps::of_window(root) {
+                    st.app_id = apps::expose_id_of(&ap.id, &ap.exe);
+                    st.app_name = ap.name.clone();
+                } else {
+                    return;
+                }
+            } else {
+                return;
+            }
+        }
+    } else {
+        st.app_id.clear();
+    }
+    st.app_next = false;
+    st.mon = primary_mon();
+    let path = wallpaper_path();
+    st.wall = load_wall_bitmap(&path);
+    load_desk_wall(&path);
+    load_desks();
+    unsafe {
+        let _ = SetWindowPos(st.wnd, HWND_TOPMOST, st.mon.left, st.mon.top, ww() as i32, hh() as i32, SWP_NOACTIVATE);
+    }
+    collect();
+    for i in 0..st.wins.len() {
+        st.wins[i].from = frame_f(&st.wins[i]);
+    }
+    st.bar_from = 0.0;
+    st.bar_to = 0.0;
+    layout(0.0);
+    st.comp = false;
+    st.open = true;
+    st.closing = false;
+    st.hover = -1;
+    L_DOWN.store(false, std::sync::atomic::Ordering::Relaxed);
+    st.pick = HWND::default();
+    st.hover_desk = -1;
+    st.hover_x = false;
+    st.scrub_active = true;
+    st.scrub_raw = 0.0;
+    st.scrub_p = 0.0;
+    st.scrub_vel = 0.0;
+    st.scrub_settle_target = None;
+    paint();
+    unsafe {
+        let _ = ShowWindow(st.wnd, SW_SHOW);
+        let _ = SetForegroundWindow(st.wnd);
+        let _ = SetFocus(st.wnd);
+    }
+    dock::raise();
+}
+pub fn scrub_update(delta_norm: f32) {
+    let st = s();
+    if !st.scrub_active || !st.open {
+        return;
+    }
+    st.scrub_raw = (st.scrub_raw + delta_norm).clamp(0.0, 2.2);
+    st.scrub_p = rubber_band(st.scrub_raw);
+    paint();
+}
+pub fn scrub_end(vel_norm_per_sec: f32) {
+    let st = s();
+    if !st.scrub_active || !st.open {
+        return;
+    }
+    st.scrub_active = false;
+    let target = if settle_should_open(st.scrub_p, vel_norm_per_sec) { 1.0 } else { 0.0 };
+    st.scrub_vel = vel_norm_per_sec.clamp(-8.0, 8.0);
+    st.scrub_settle_target = Some(target);
+    st.scrub_last_ms = anim::now();
+    ui::frame_clock(st.wnd, WM_MC_FRAME, true);
 }
 pub fn toggle_app(app_id: &str, app_name: &str) {
     let st = s();

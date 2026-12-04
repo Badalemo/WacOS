@@ -22,6 +22,7 @@
 
 use std::collections::HashMap;
 use std::ffi::c_void;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use comum::windows::core::*;
 use comum::windows::Win32::Foundation::*;
@@ -29,7 +30,62 @@ use comum::windows::Win32::System::Registry::*;
 use comum::windows::Win32::System::SystemInformation::GetTickCount;
 use comum::windows::Win32::UI::WindowsAndMessaging::*;
 
-use crate::{apps, launchpad, log, missioncontrol, shell};
+use crate::{anim, apps, jogo, launchpad, log, mesa, missioncontrol, shell};
+
+const T_SCRUB_END: usize = 0x4754;
+static PAUSED: AtomicBool = AtomicBool::new(false);
+
+#[derive(Default)]
+pub struct CentroidTracker {
+    pub active: bool,
+    pub scrubbing: bool,
+    pub start_y: f32,
+    pub last_y: f32,
+    pub last_ms: f64,
+    pub vel_y: f32,
+}
+
+impl CentroidTracker {
+    pub fn reset(&mut self) {
+        *self = Self::default();
+    }
+
+    /// Feeds normalized Y in [0, 1] (0 = top, 1 = bottom) and returns `(start_scrub, dy_up, ended)`.
+    pub fn update(&mut self, contacts: usize, mean_y: f32, target_fingers: usize, now_ms: f64) -> (bool, f32, bool) {
+        if contacts < target_fingers {
+            let was_scrub = self.scrubbing;
+            self.active = false;
+            self.scrubbing = false;
+            return (false, 0.0, was_scrub);
+        }
+        if !self.active {
+            self.active = true;
+            self.scrubbing = false;
+            self.start_y = mean_y;
+            self.last_y = mean_y;
+            self.last_ms = now_ms;
+            self.vel_y = 0.0;
+            return (false, 0.0, false);
+        }
+        let dy_total = self.start_y - mean_y;
+        let dy_step = self.last_y - mean_y;
+        let dt = ((now_ms - self.last_ms) / 1000.0).max(0.004) as f32;
+        if dy_step.abs() > 1e-5 {
+            let inst_v = (dy_step * 2.6) / dt;
+            self.vel_y = self.vel_y * 0.45 + inst_v * 0.55;
+        }
+        self.last_y = mean_y;
+        self.last_ms = now_ms;
+        if !self.scrubbing {
+            if dy_total.abs() >= 0.025 {
+                self.scrubbing = true;
+                return (true, dy_total * 2.6, false);
+            }
+            return (false, 0.0, false);
+        }
+        (false, dy_step * 2.6, false)
+    }
+}
 
 // ---- Raw Input e HidP (user32 / hid.dll)
 #[repr(C)]
@@ -138,6 +194,7 @@ struct S {
     ordem: Vec<String>,                 // ordem dos apps congelada durante uma sequência de gestos
     pos: usize,
     ult_gesto: u32,
+    tracker: CentroidTracker,
 }
 static S_: comum::Global<Option<S>> = comum::Global::new(None);
 fn s() -> &'static mut S {
@@ -146,6 +203,15 @@ fn s() -> &'static mut S {
 
 fn ligado() -> bool {
     shell::setting("gesto_tres_dedos", "0") == "1" && !shell::so_dock()
+}
+fn scrub_ligado() -> bool {
+    shell::setting("gestos_trackpad", "0") == "1" && !shell::so_dock()
+}
+fn dedos_alvo() -> usize {
+    if shell::setting("gestos_dedos", "3") == "4" { 4 } else { 3 }
+}
+pub fn pausar(on: bool) {
+    PAUSED.store(on, Ordering::Relaxed);
 }
 
 /// há um touchpad de precisão no PC? (sem ele, o ajuste não faz nada nem mexe no registro)
@@ -225,11 +291,20 @@ fn devolve_gesto_do_windows() {
 /// liga/desliga conforme o ajuste (na abertura do Shell e a cada ShellAjustesMudaram); thread da interface
 pub fn sync() {
     let st = s();
-    let quer = ligado() && tem_touchpad();
+    let quer_3_horiz = ligado();
+    let quer_scrub = scrub_ligado();
+    let need_3_ptp_suppress = quer_3_horiz || (quer_scrub && dedos_alvo() == 3);
+    let quer = (quer_3_horiz || quer_scrub) && tem_touchpad();
     let tem = !st.wnd.0.is_null();
     if quer == tem {
-        if !quer && !ligado() {
-            devolve_gesto_do_windows(); // desligado com o touchpad fora: ainda devolve o que guardou
+        if tem {
+            if need_3_ptp_suppress {
+                desliga_gesto_do_windows();
+            } else {
+                devolve_gesto_do_windows();
+            }
+        } else if !need_3_ptp_suppress {
+            devolve_gesto_do_windows();
         }
         return;
     }
@@ -248,17 +323,21 @@ pub fn sync() {
                 st.wnd = HWND::default();
                 return;
             }
-            desliga_gesto_do_windows();
-            log!("gestos: três dedos ligados");
+            if need_3_ptp_suppress {
+                desliga_gesto_do_windows();
+            }
+            log!("gestos: touchpad ligado (3-dedos={}, scrub={})", quer_3_horiz, quer_scrub);
         } else {
             let d = RawInputDevice { usage_page: PAG_DIGITALIZADOR, usage: USO_TOUCHPAD, flags: RIDEV_REMOVE, target: HWND::default() };
             let _ = RegisterRawInputDevices(&d, 1, std::mem::size_of::<RawInputDevice>() as u32);
+            let _ = KillTimer(st.wnd, T_SCRUB_END);
             let _ = DestroyWindow(st.wnd);
             st.wnd = HWND::default();
             st.devs.clear();
             st.contatos.clear();
+            st.tracker.reset();
             devolve_gesto_do_windows();
-            log!("gestos: três dedos desligados");
+            log!("gestos: touchpad desligado");
         }
     }
 }
@@ -310,6 +389,9 @@ fn dev_de(h: HANDLE) -> Option<&'static Dev> {
 
 /// um relatório do touchpad: atualiza os dedos encostados e vê se virou gesto
 unsafe fn relatorio(d: &Dev, rep: &[u8]) {
+    if PAUSED.load(Ordering::Relaxed) || jogo::ativo() || jogo::na_frente() {
+        return;
+    }
     let st = s();
     let pp = d.pp.as_ptr() as *const c_void;
     let agora = GetTickCount();
@@ -338,6 +420,71 @@ unsafe fn relatorio(d: &Dev, rep: &[u8]) {
         st.contatos.insert(id, (fx, fy));
     }
     let n = st.contatos.len();
+    let quer_3_horiz = ligado();
+    let quer_scrub = scrub_ligado();
+
+    if quer_scrub {
+        let target_fingers = dedos_alvo();
+        let (sx, sy) = st.contatos.values().fold((0.0, 0.0), |a, p| (a.0 + p.0, a.1 + p.1));
+        let c = if n > 0 { (sx / n as f32, sy / n as f32) } else { (0.0, 0.0) };
+
+        if quer_3_horiz && n == 3 && !st.tracker.scrubbing && !st.feito {
+            if let Some(ini) = st.ini {
+                let (dx, dy) = (c.0 - ini.0, c.1 - ini.1);
+                if dx.abs() > 0.15 && dx.abs() > dy.abs() * 1.5 {
+                    st.feito = true;
+                    st.tracker.reset();
+                    let dir = if dx < 0.0 { 1 } else { -1 };
+                    shell::na_interface(Box::new(move || troca(dir)));
+                    return;
+                }
+            } else {
+                st.ini = Some(c);
+            }
+        } else if n != 3 {
+            st.ini = None;
+            if n == 0 {
+                st.feito = false;
+            }
+        }
+
+        if !st.feito || st.tracker.scrubbing {
+            let (start_scrub, dy, ended) = st.tracker.update(n, c.1, target_fingers, anim::now());
+            if n >= target_fingers && !st.wnd.0.is_null() {
+                let _ = SetTimer(st.wnd, T_SCRUB_END, 120, None);
+            }
+            if start_scrub {
+                st.feito = true;
+                if dy > 0.0 || missioncontrol::is_open() {
+                    shell::na_interface(Box::new(move || {
+                        missioncontrol::scrub_begin(false);
+                        missioncontrol::scrub_update(dy);
+                    }));
+                } else {
+                    let baixo = shell::setting("gestos_baixo", "janelas");
+                    match baixo.as_str() {
+                        "janelas" => shell::na_interface(Box::new(|| missioncontrol::toggle_front_app())),
+                        "mesa" => shell::na_interface(Box::new(|| mesa::win_key('D' as u16))),
+                        _ => {}
+                    }
+                }
+            } else if st.tracker.scrubbing && dy.abs() > 1e-5 {
+                shell::na_interface(Box::new(move || missioncontrol::scrub_update(dy)));
+            }
+            if ended {
+                if !st.wnd.0.is_null() {
+                    let _ = KillTimer(st.wnd, T_SCRUB_END);
+                }
+                let vel = st.tracker.vel_y;
+                shell::na_interface(Box::new(move || missioncontrol::scrub_end(vel)));
+            }
+        }
+        return;
+    }
+
+    if !quer_3_horiz {
+        return;
+    }
     if n != 3 {
         if n == 0 {
             st.feito = false; // soltou todos: o próximo toque pode gestuar de novo
@@ -475,8 +622,55 @@ unsafe extern "system" fn proc_(h: HWND, m: u32, w_: WPARAM, l: LPARAM) -> LRESU
         }
         return DefWindowProcW(h, m, w_, l); // o WM_INPUT precisa do DefWindowProc para o sistema limpar
     }
+    if m == WM_TIMER && w_.0 == T_SCRUB_END {
+        let _ = KillTimer(h, T_SCRUB_END);
+        let st = s();
+        if st.tracker.scrubbing {
+            let vel = st.tracker.vel_y;
+            st.tracker.reset();
+            shell::na_interface(Box::new(move || missioncontrol::scrub_end(vel)));
+        } else {
+            st.tracker.reset();
+        }
+        return LRESULT(0);
+    }
     if m == WM_INPUT_DEVICE_CHANGE {
         s().devs.clear();
     }
     DefWindowProcW(h, m, w_, l)
+}
+
+#[cfg(test)]
+mod gestos_tests {
+    use super::*;
+
+    #[test]
+    fn rubber_band_monotonic_and_bounded() {
+        assert_eq!(missioncontrol::rubber_band(-0.2), 0.0);
+        assert!((missioncontrol::rubber_band(0.6) - 0.6).abs() < 1e-6);
+        let a = missioncontrol::rubber_band(1.2);
+        let b = missioncontrol::rubber_band(1.8);
+        assert!(a > 1.0 && b > a && b < 1.15);
+    }
+
+    #[test]
+    fn settle_decision_combines_position_and_velocity() {
+        assert!(missioncontrol::settle_should_open(0.6, 0.0));
+        assert!(!missioncontrol::settle_should_open(0.2, 0.0));
+        assert!(missioncontrol::settle_should_open(0.3, 1.5));
+        assert!(!missioncontrol::settle_should_open(0.6, -2.0));
+    }
+
+    #[test]
+    fn centroid_tracker_computes_vertical_delta_and_velocity() {
+        let mut tr = CentroidTracker::default();
+        assert_eq!(tr.update(3, 0.60, 3, 100.0), (false, 0.0, false));
+        let (start, dy, ended) = tr.update(3, 0.55, 3, 120.0);
+        assert!(start);
+        assert!(dy > 0.1);
+        assert!(!ended);
+        assert!(tr.vel_y > 0.0);
+        let (_, _, ended2) = tr.update(0, 0.0, 3, 140.0);
+        assert!(ended2);
+    }
 }
