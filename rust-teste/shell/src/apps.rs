@@ -806,7 +806,7 @@ pub fn refresh() -> bool {
         save();
     }
     if chrome_mudou {
-        crate::dock::icons_changed();
+        crate::dock::clear_icons();
     }
     chrome_mudou || before != assinatura()
 }

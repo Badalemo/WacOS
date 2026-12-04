@@ -844,8 +844,19 @@ fn build_items() {
     pedir_lixeira();
     fit_tile();
 }
+/// a lista de apps mudou desde o último build_items (um apps::refresh() sem dock::update(), como o do HSHELL_FLASH ou
+/// o do Win+W): os índices `it.app` apontam para a lista antiga. Um app que saiu do fim da lista derrubava o Shell com
+/// "index out of bounds" no próximo quadro da animação
+fn itens_velhos() -> bool {
+    let l = apps::list();
+    let p = &d().prev_apps;
+    l.len() != p.len() || l.iter().zip(p).any(|(a, q)| a.id != q.0)
+}
 /// posições e tamanhos (com ampliação), centralizado na tela
 fn layout() {
+    if itens_velhos() {
+        build_items();
+    }
     let st = d();
     let w = axis_len();
     let slot = slot();
@@ -1495,12 +1506,19 @@ fn animating() -> bool {
 }
 fn label(it: &It) -> String {
     let l = apps::list();
+    let app_label = || {
+        usize::try_from(it.app)
+            .ok()
+            .and_then(|idx| l.get(idx))
+            .map(|a| apps::nome_visivel(&icon_name(a), &icon_exe(a)))
+            .unwrap_or_default()
+    };
     match it.kind {
-        Kind::App => apps::nome_visivel(&icon_name(&l[it.app as usize]), &icon_exe(&l[it.app as usize])),
+        Kind::App => app_label(),
         Kind::MinWin => {
             let t = shell::window_text(it.win);
             if t.is_empty() {
-                apps::nome_visivel(&icon_name(&l[it.app as usize]), &icon_exe(&l[it.app as usize]))
+                app_label()
             } else {
                 t
             }
@@ -2135,7 +2153,7 @@ unsafe fn paint_on(rt: &ID2D1RenderTarget, k: f32, lbox: Option<LabelBox>) {
                 continue;
             }
             let tr_ = min_thumb_rect(&it, baseline);
-            let a = &mut l[it.app as usize];
+            let Some(a) = usize::try_from(it.app).ok().and_then(|idx| l.get_mut(idx)) else { continue };
             let bs = it.size * 0.40;
             let br2 = rf(tr_.right - bs * 0.78, tr_.bottom - bs * 0.78, tr_.right + bs * 0.22, tr_.bottom + bs * 0.22);
             rt.SetTransform(&base);
@@ -2162,6 +2180,9 @@ unsafe fn paint_on(rt: &ID2D1RenderTarget, k: f32, lbox: Option<LabelBox>) {
                 rt.DrawBitmap(b, Some(&up(ir)), 1.0, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, None);
             }
             rt.SetTransform(&dock_t);
+            continue;
+        }
+        if it.kind == Kind::App && (it.app < 0 || (it.app as usize) >= l.len()) {
             continue;
         }
         let dy = if it.kind == Kind::App { bounce_offset(&l[it.app as usize]) } else { 0.0 };
@@ -2351,28 +2372,29 @@ unsafe fn paint_on(rt: &ID2D1RenderTarget, k: f32, lbox: Option<LabelBox>) {
         }
     }
     // ícone sendo arrastado
-    if st.dragging && st.press >= 0 && st.items[st.press as usize].kind == Kind::App {
-        let strip = strip();
-        let a = &mut l[st.items[st.press as usize].app as usize];
-        let mut c = POINT::default();
-        let _ = GetCursorPos(&mut c);
-        let (mx, my) = ((c.x - strip.left) as f32 / k, (c.y - strip.top) as f32 / k);
-        let art = tile * if a.mac { art_pack() } else { art_win() };
-        let ir = rf(mx - art / 2.0, my - art / 2.0, mx + art / 2.0, my + art / 2.0);
-        if a.finder {
-            ui::draw_folder(rt, ir, 0xE8B7);
-        } else if let Some(b) = icon_bitmap(rt, a) {
-            rt.DrawBitmap(&b, Some(&ir), if st.drag_out { 0.5 } else { 1.0 }, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, None);
-        }
-        if st.drag_out && !a.finder {
-            if let Some(tfl) = &tfl {
-                let t = tr("Remover");
-                let tw = ui::text_width(tfl, &t) + 22.0;
-                let r = rf(mx - tw / 2.0, ir.top - 34.0, mx + tw / 2.0, ir.top - 10.0);
-                br.SetColor(&col(0.17, 0.17, 0.18, 0.92));
-                rt.FillRoundedRectangle(&comum::rr(r, 6.0, 6.0), &br);
-                br.SetColor(&col(1.0, 1.0, 1.0, 0.92));
-                rt.DrawText(&w_(&t), tfl, &r, &br, D2D1_DRAW_TEXT_OPTIONS_NONE, DWRITE_MEASURING_MODE_NATURAL);
+    if st.dragging && st.press >= 0 && (st.press as usize) < st.items.len() && st.items[st.press as usize].kind == Kind::App {
+        if let Some(a) = usize::try_from(st.items[st.press as usize].app).ok().and_then(|idx| l.get_mut(idx)) {
+            let strip = strip();
+            let mut c = POINT::default();
+            let _ = GetCursorPos(&mut c);
+            let (mx, my) = ((c.x - strip.left) as f32 / k, (c.y - strip.top) as f32 / k);
+            let art = tile * if a.mac { art_pack() } else { art_win() };
+            let ir = rf(mx - art / 2.0, my - art / 2.0, mx + art / 2.0, my + art / 2.0);
+            if a.finder {
+                ui::draw_folder(rt, ir, 0xE8B7);
+            } else if let Some(b) = icon_bitmap(rt, a) {
+                rt.DrawBitmap(&b, Some(&ir), if st.drag_out { 0.5 } else { 1.0 }, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, None);
+            }
+            if st.drag_out && !a.finder {
+                if let Some(tfl) = &tfl {
+                    let t = tr("Remover");
+                    let tw = ui::text_width(tfl, &t) + 22.0;
+                    let r = rf(mx - tw / 2.0, ir.top - 34.0, mx + tw / 2.0, ir.top - 10.0);
+                    br.SetColor(&col(0.17, 0.17, 0.18, 0.92));
+                    rt.FillRoundedRectangle(&comum::rr(r, 6.0, 6.0), &br);
+                    br.SetColor(&col(1.0, 1.0, 1.0, 0.92));
+                    rt.DrawText(&w_(&t), tfl, &r, &br, D2D1_DRAW_TEXT_OPTIONS_NONE, DWRITE_MEASURING_MODE_NATURAL);
+                }
             }
         }
     }
@@ -2385,6 +2407,9 @@ fn hit_sep(x: f32, y: f32) -> bool {
     st.items.iter().any(|it| it.kind == Kind::Sep && (x - it.cx).abs() < sep_w() / 2.0)
 }
 fn hit_test(x: f32, y: f32) -> i32 {
+    if itens_velhos() {
+        layout(); // refaz os itens e as posições antes de dizer qual está sob o mouse
+    }
     let st = d();
     if y < st.bg.top - if st.magnify { st.large - st.tile } else { 0.0 } || y > st.bg.bottom + margin() {
         return -1;
@@ -3478,12 +3503,22 @@ fn badges_changed_v() {
         paint();
     }
 }
+/// limpa o cache de ícones em todos os Docks sem redesenhar (usado por apps::refresh antes do dock::update)
+pub fn clear_icons() {
+    each(|| {
+        d().bmps.clear();
+        d().custom_icon.clear();
+    });
+}
 pub fn icons_changed() {
     each(icons_changed_v); // PR #355: em todos os Docks
 }
 fn icons_changed_v() {
     d().bmps.clear();
     d().custom_icon.clear();
+    if itens_velhos() {
+        build_items();
+    }
     if !d().icons.0.is_null() {
         paint();
     }
