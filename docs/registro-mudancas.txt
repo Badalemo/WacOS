@@ -2379,3 +2379,22 @@ Compilado (tudo), instalado, Shell e reserva do Finder reiniciados às 23:07 sem
   - dialogs.rs: Cancelar como clique no botão; se a original não fecha, WM_CLOSE e depois volta à tela (bipes no Adobe).
   Compila (cargo check; o erro do icone_clima no menubar.rs é de outra sessão, não commitado). Não testado na tela.
   DESFAZER: git revert 3b356c9 (ramo do Rust).
+
+[2026-12-04 06:30] Sugestões do canal feature-requests do Discord no Rust (ff19574, depois do 3b356c9)
+  - Finder vistas.rs: renomear (e desfazer) para um nome que já existe mostra o alerta do Mac em vez de apagar o
+    outro arquivo (MoveFileExW sem REPLACE_EXISTING). Correção de bug, sempre ligada.
+  - Finder: visão lembrada por pasta (finder_vista_por_pasta=0; %APPDATA%\Arquivos\vistas-pastas.txt).
+  - Dock: Alterar Ícone / Restaurar da pasta Downloads (icones-dock\Downloads.png).
+  - Ajustes > Experimental > Janelas: editor dos apps sem os botões do Mac (janelas-excluidas.txt, aplicado na hora)
+    e semáforos à direita (semaforos_direita=0).
+  - Ilha: distância do topo (ilha_desvio_y=0) e aparecer com a barra oculta (ilha_no_topo=0).
+  - HUD de brilho do Mac (brilho_mac=0), clima na barra (barra_clima=0), widget Relógio Digital (widget.digital.on=0).
+  - Papel de parede por monitor (Ajustes > Papel de Parede > Aplicar em; %APPDATA%\Shell\papel-monitores.txt;
+    "Todos os monitores" apaga o arquivo e volta ao de antes).
+  - Stage Manager: cartões entram e trocam de lugar com animação (sem chave nova).
+  - Launchpad: pastas (launchpad_pastas=0; launchpad-pastas.txt) e Fixar no Início (launchpad-fixados.txt).
+  - Três dedos no touchpad trocam de app (gesto_tres_dedos=0). Ligado, guarda HKCU\...\PrecisionTouchPad\
+    ThreeFingerSlideEnabled em %APPDATA%\Shell\gesto-tres-dedos-antes.txt e põe 0; desligar devolve o valor.
+  - Traduções nas 12 línguas. Entrou na build-67 (compilada e instalada no PC pela sessão principal, versao.txt
+    build-67 / ff19574). Não testado na tela; o PC não tem touchpad nem notebook (gesto e brilho sem teste).
+  DESFAZER: git revert ff19574 (ramo do Rust) e reinstalar; desligar as chaves acima nos Ajustes.
