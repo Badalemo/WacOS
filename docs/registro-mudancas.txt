@@ -2412,3 +2412,17 @@ Compilado (tudo), instalado, Shell e reserva do Finder reiniciados às 23:07 sem
     depois (c697c33): privada 404 -> ~450 MB no aquecimento e plana até o 20º ciclo; terminou em 428 MB.
   - Instalado no PC (versao.txt rust-c697c33). Não publicado.
   DESFAZER: git revert c697c33 df1852f (ramo do Rust) e reinstalar; ou gpu_soltar=0 no ajustes.txt só para a soltura.
+
+[2026-12-04 16:30] Bugs do Discord, 3ª rodada (Rust 9b388a8; vai na próxima build, ~06/12)
+  - comum tahoe.rs Gfx::resize: Flush antes e, se o ResizeBuffers falhar, swap chain nova (o Notas não redimensionava:
+    o desenho ficava do tamanho antigo e o acrílico preenchia o resto; madenci, ILYAS).
+  - comum tahoe.rs Shadow: o buraco da sombra segue o squircle da janela (faixa clara "menos redonda" nos cantos dos
+    Ajustes/Finder/Monitor no Tahoe; ILYAS, Nile).
+  - shell genio.rs: a foto do gênio dos apps do WacOS no Tahoe/Golden Gate é recortada no squircle de 26/16 pt (cantos
+    quadrados e escuros ao minimizar/restaurar; Mahdi, Ren, Giloca).
+  - comum ctxmenu.rs: menus mais altos que a tela rolam (roda, setas, ponteiro parado na borda; Azeil).
+  - preview: GIF animado toca (quadros compostos com posição e descarte; Luv).
+  - shell apps.rs: apps do Chrome/Edge/Brave têm ícone e nome próprios cada um (ILYAS).
+  - Ajustes + 12 idiomas: os textos da atualização dizem GitLab (Austin).
+  Compilado do HEAD numa worktree limpa e instalado no PC. Não testado na tela.
+  DESFAZER: git revert 9b388a8 (ramo do Rust) e reinstalar o backup.
