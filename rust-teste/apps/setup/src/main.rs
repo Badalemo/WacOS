@@ -1360,8 +1360,11 @@ mod tests {
         assert!(package_matches(&GOOD.to_uppercase(), GOOD));
     }
     #[test]
-    fn refuses_a_release_with_no_digest() {
+    fn refuses_when_either_side_is_empty() {
+        // no digest published (the old unchecked install), or hashing the download failed
         assert!(!package_matches("", GOOD));
+        assert!(!package_matches(GOOD, ""));
+        assert!(!package_matches("", ""));
     }
     #[test]
     fn refuses_a_malformed_digest() {
@@ -1372,11 +1375,6 @@ mod tests {
     #[test]
     fn refuses_a_different_digest() {
         assert!(!package_matches(GOOD, &"0".repeat(64)));
-    }
-    #[test]
-    fn refuses_when_hashing_the_download_failed() {
-        assert!(!package_matches(GOOD, ""));
-        assert!(!package_matches("", ""));
     }
 }
 fn split_url(u: &str) -> (String, String) {
