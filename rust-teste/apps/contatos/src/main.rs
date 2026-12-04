@@ -558,7 +558,9 @@ fn export_vcf(only: i32) {
         opt("NOTE:", &c.f[F_NOTES], "");
         out.push("END:VCARD".into());
     }
-    write_lines(std::path::Path::new(&path), &out);
+    if !write_lines(std::path::Path::new(&path), &out) {
+        message_box(&tr("Não foi possível salvar o documento."), &tr("Contatos"), MB_OK | MB_ICONERROR);
+    }
 }
 fn apagar_sel() {
     let id = a().sel;
