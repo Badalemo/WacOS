@@ -675,14 +675,14 @@ fn set_due(id: i32, opt: i32) {
                 r.due = now + 60;
             }
         }
-        3 => r.due = today + 24 * 60 + 9 * 60,
+        3 => r.due = to_min(&SYSTEMTIME { wHour: 9, ..local_days(today, 1) }),
         4 | 5 => {
             let alvo = if opt == 4 { 6 } else { 1 };
             let mut add = (alvo - st.wDayOfWeek as i64 + 7) % 7;
             if add == 0 {
                 add = 7;
             }
-            r.due = today + add * 24 * 60 + 9 * 60;
+            r.due = to_min(&SYSTEMTIME { wHour: 9, ..local_days(today, add) });
         }
         _ => r.due = 0,
     }
