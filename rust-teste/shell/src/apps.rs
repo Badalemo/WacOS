@@ -1738,7 +1738,12 @@ fn launch_now(mut a: App, args: &str) {
         }
     }
     for c in [&a.launch, &a.exe] {
-        let aumid = packaged_aumid(c);
+        // o AUMID já guardado em launch vale mais que o deduzido do caminho do exe: depois de uma atualização da Loja a
+        // pasta antiga some, o AppxManifest não abre e packaged_aumid cai no "!App" (0x80270254 no ativador)
+        let aumid = match c.strip_prefix("shell:AppsFolder\\") {
+            Some(id) if id.contains('!') => id.to_string(),
+            _ => packaged_aumid(c),
+        };
         if aumid.is_empty() {
             continue;
         }
