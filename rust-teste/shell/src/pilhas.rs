@@ -891,9 +891,11 @@ fn show_list(anchor: POINT) {
     }
 }
 /// botão direito em Downloads (como no Mac): ordenar, como ver o conteúdo e abrir a pasta
-pub fn menu(anchor: POINT) {
+/// o menu da pasta Downloads no Dock; devolve 1 (Alterar Ícone…) ou 2 (Restaurar Ícone Original) para o Dock
+/// cuidar, 0 no resto
+pub fn menu(anchor: POINT) -> i32 {
     if !ready() {
-        return;
+        return 0;
     }
     let ord = shell::setting("pilha_ordem", "adicao");
     let ver = shell::setting("pilha_ver", "auto");
@@ -906,7 +908,12 @@ pub fn menu(anchor: POINT) {
     let view = MItem::new(tr("Ver conteúdo como"), 0).sub((0..4).map(|i| MItem::new(tr(ver_n[i]), 200 + i as i32).checked(ver == ver_k[i])).collect());
     // Exibir como: Pasta (o ícone da pasta) ou Pilha (os arquivos mais novos empilhados, o padrão do Mac)
     let show = MItem::new(tr("Exibir como"), 0).sub(vec![MItem::new(tr("Pasta"), 400).checked(ex == "pasta"), MItem::new(tr("Pilha"), 401).checked(ex != "pasta")]);
-    let m = vec![sort_by, show, view, MItem::sep(), MItem::new(tr("Abrir \u{201C}Downloads\u{201D}"), 300)];
+    // Opções > Alterar Ícone… (pedido no Discord, como o do Launchpad); vale no ícone de Pasta
+    let mut opts = MItem::new(tr("Opções"), 0).sub(vec![MItem::new(tr("Alterar Ícone…"), 500)]);
+    if !crate::apps::custom_icon("Downloads", "").is_empty() {
+        opts.sub.push(MItem::new(tr("Restaurar Ícone Original"), 501));
+    }
+    let m = vec![sort_by, show, view, MItem::sep(), opts, MItem::sep(), MItem::new(tr("Abrir \u{201C}Downloads\u{201D}"), 300)];
     ctxmenu::plain_next();
     unsafe {
         let _ = SetForegroundWindow(s().wnd);
@@ -918,8 +925,11 @@ pub fn menu(anchor: POINT) {
         200..=203 => shell::set_setting("pilha_ver", ver_k[(id - 200) as usize]),
         300 => open_in_finder(),
         400 | 401 => shell::set_setting("pilha_exibir", if id == 400 { "pasta" } else { "pilha" }),
+        500 => return 1,
+        501 => return 2,
         _ => {}
     }
+    0
 }
 /// os primeiros arquivos de Downloads na ordem escolhida (a pilha no Dock)
 pub fn recentes(max: usize) -> Vec<String> {

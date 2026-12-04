@@ -742,7 +742,126 @@ pub fn wallpaper() -> String {
         r.unwrap_or_default()
     }
 }
+// ---- papel de parede por monitor (pedido no Discord, 04/12/2026)
+// Com mais de um monitor, a página Papel de Parede tem "Aplicar em": Todos os monitores (o de sempre) ou um monitor só.
+// Um monitor só: o Windows recebe pelo IDesktopWallpaper::SetWallpaper(id do monitor) e a mesa do Shell (que desenha o
+// papel ela mesma) lê %APPDATA%\Shell\papel-monitores.txt, uma linha por monitor: "\\.\DISPLAYn|l,t,r,b|caminho".
+// O arquivo leva TODOS os monitores (os outros com o papel que tinham), porque o registro (WallPaper) passa a ter o
+// último escolhido e não serve mais de papel "geral". "Todos os monitores" apaga o arquivo e volta ao de antes.
+#[derive(Clone)]
+pub struct MonPapel {
+    pub device: String, // \\.\DISPLAYn
+    pub nome: String,   // nome do monitor (DeviceString)
+    pub r: RECT,
+    pub primary: bool,
+}
+/// 0 = todos os monitores; n = o n-ésimo de wall_monitors() (1 em diante)
+pub static WALL_ALVO: AtomicI32 = AtomicI32::new(0);
+pub fn wall_monitors() -> Vec<MonPapel> {
+    unsafe extern "system" fn cb(hm: HMONITOR, _: HDC, _: *mut RECT, l: LPARAM) -> BOOL {
+        let v = &mut *(l.0 as *mut Vec<MonPapel>);
+        let mut mi = MONITORINFOEXW::default();
+        mi.monitorInfo.cbSize = std::mem::size_of::<MONITORINFOEXW>() as u32;
+        if GetMonitorInfoW(hm, &mut mi as *mut _ as *mut MONITORINFO).as_bool() {
+            let device = from_w(&mi.szDevice);
+            let mut dd = DISPLAY_DEVICEW { cb: std::mem::size_of::<DISPLAY_DEVICEW>() as u32, ..Default::default() };
+            let nome = if EnumDisplayDevicesW(PCWSTR(mi.szDevice.as_ptr()), 0, &mut dd, 0).as_bool() && dd.DeviceString[0] != 0 { from_w(&dd.DeviceString) } else { String::new() };
+            v.push(MonPapel { device, nome, r: mi.monitorInfo.rcMonitor, primary: mi.monitorInfo.dwFlags & MONITORINFOF_PRIMARY != 0 });
+        }
+        TRUE
+    }
+    let mut v: Vec<MonPapel> = Vec::new();
+    unsafe {
+        let _ = EnumDisplayMonitors(None, None, Some(cb), LPARAM(&mut v as *mut _ as isize));
+    }
+    // o principal primeiro, depois da esquerda para a direita (a ordem que o usuário vê em Telas)
+    v.sort_by_key(|m| (!m.primary, m.r.left, m.r.top));
+    v
+}
+fn papel_mon_file() -> std::path::PathBuf {
+    comum::data_path("papel-monitores.txt")
+}
+/// as linhas do papel-monitores.txt: (device, rect, caminho)
+pub fn papel_monitores() -> Vec<(String, RECT, String)> {
+    let Ok(t) = std::fs::read_to_string(papel_mon_file()) else { return Vec::new() };
+    t.lines()
+        .filter_map(|l| {
+            let mut it = l.trim_start_matches('\u{feff}').splitn(3, '|');
+            let (d, r, p) = (it.next()?, it.next()?, it.next()?);
+            let n: Vec<i32> = r.split(',').filter_map(|x| x.trim().parse().ok()).collect();
+            (n.len() == 4 && !p.is_empty()).then(|| (d.to_string(), RECT { left: n[0], top: n[1], right: n[2], bottom: n[3] }, p.to_string()))
+        })
+        .collect()
+}
+fn papel_de(m: &MonPapel, lista: &[(String, RECT, String)]) -> Option<String> {
+    lista.iter().find(|(d, _, _)| d.eq_ignore_ascii_case(&m.device)).or_else(|| lista.iter().find(|(_, r, _)| *r == m.r)).map(|x| x.2.clone())
+}
+/// o id do IDesktopWallpaper do monitor com este retângulo
+fn dw_monitor_id(dw: &IDesktopWallpaper, r: &RECT) -> Option<Vec<u16>> {
+    unsafe {
+        let n = dw.GetMonitorDevicePathCount().ok()?;
+        for i in 0..n {
+            let Ok(id) = dw.GetMonitorDevicePathAt(i) else { continue };
+            let s: Vec<u16> = id.as_wide().iter().copied().chain(std::iter::once(0)).collect();
+            CoTaskMemFree(Some(id.0 as *const c_void));
+            if dw.GetMonitorRECT(PCWSTR(s.as_ptr())).is_ok_and(|mr| mr == *r) {
+                return Some(s);
+            }
+        }
+    }
+    None
+}
+/// o papel de parede que o alvo escolhido mostra (todos = o geral de sempre)
+pub fn wallpaper_alvo() -> String {
+    let alvo = WALL_ALVO.load(Ordering::Relaxed);
+    if alvo > 0 {
+        let mons = wall_monitors();
+        if let Some(m) = mons.get(alvo as usize - 1) {
+            if let Some(p) = papel_de(m, &papel_monitores()) {
+                return p;
+            }
+        }
+    }
+    wallpaper()
+}
+fn set_wallpaper_monitor(p: &str, idx: usize) -> bool {
+    let mons = wall_monitors();
+    let Some(alvo) = mons.get(idx) else { return false };
+    let lista = papel_monitores();
+    let geral = wallpaper();
+    let mut out = String::new();
+    for m in &mons {
+        let cam = if m.device == alvo.device { p.to_string() } else { papel_de(m, &lista).unwrap_or_else(|| geral.clone()) };
+        out += &format!("{}|{},{},{},{}|{}\r\n", m.device, m.r.left, m.r.top, m.r.right, m.r.bottom, cam);
+    }
+    let _ = std::fs::write(papel_mon_file(), out);
+    let pw = wz(p);
+    unsafe {
+        let ok = match desktop_wallpaper() {
+            Some(dw) => match dw_monitor_id(&dw, &alvo.r) {
+                Some(id) => dw.SetWallpaper(PCWSTR(id.as_ptr()), pc(&pw)).is_ok(),
+                None => false,
+            },
+            None => true, // sem o Explorador só a mesa do Shell mostra o papel: o arquivo basta
+        };
+        // avisa o Shell: ele relê o arquivo (o 'PAPL' com o papel geral só força a recarga, os monitores do arquivo
+        // têm o papel deles)
+        if let Some(sh) = find_window("ShellMensagens") {
+            let gw = wz(&geral);
+            let cd = comum::windows::Win32::System::DataExchange::COPYDATASTRUCT { dwData: 0x4C504150, cbData: (gw.len() * 2) as u32, lpData: gw.as_ptr() as *mut c_void };
+            let mut r = 0usize;
+            SendMessageTimeoutW(sh, WM_COPYDATA, WPARAM(0), LPARAM(&cd as *const _ as isize), SMTO_ABORTIFHUNG, 300, Some(&mut r));
+        }
+        ok
+    }
+}
 pub fn set_wallpaper(p: &str) -> bool {
+    let alvo = WALL_ALVO.load(Ordering::Relaxed);
+    if alvo > 0 && wall_monitors().len() > 1 {
+        return set_wallpaper_monitor(p, alvo as usize - 1);
+    }
+    // todos os monitores: o papel por monitor deixa de valer
+    let _ = std::fs::remove_file(papel_mon_file());
     // avisa o Shell primeiro: a área de trabalho dele mostra o novo na hora (o Explorador demora para gravar)
     let pw = wz(p);
     unsafe {

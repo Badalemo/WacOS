@@ -450,6 +450,8 @@ pub fn central_controle() -> Page {
     // issue #44: uso do sistema na barra (como o Stats e o iStat Menus no Mac)
     let uso = |rotulo: &str, chave: &'static str, icone: u16| with_icon(toggle(rotulo, is1(chave, "0"), flag_set(chave), ""), icone, C_GRAY);
     p.groups.push(g(vec![uso("CPU", "barra_cpu", 0xE950), uso("GPU", "barra_gpu", 0xE7F4), uso("Memória", "barra_memoria", 0xE964), uso("Disco", "barra_disco", 0xEDA2)], "Uso do Sistema", "Mostra o uso em porcentagem na barra de menus, atualizado a cada segundo. O disco é o espaço ocupado no disco do Windows. Clique para abrir o Monitor de Atividade."));
+    // o tempo na barra de menus (pedido do Discord; desligado por padrão), com os dados do widget Tempo
+    p.groups.push(g(vec![with_icon(toggle("Tempo", is1("barra_clima", "0"), flag_set("barra_clima"), ""), 0xE753, C_BLUE)], "Tempo na Barra de Menus", "Mostra o tempo e a temperatura de agora na barra de menus, no local do app Tempo. Clique para abrir o Tempo."));
     let clock = with_icon(popup("Relógio", &["Dia, data e hora", "Só a hora"], || (setting("relogio_curto", "0") == "1") as i32, |i| set_setting("relogio_curto", if i == 1 { "1" } else { "0" })), 0xE787, C_GRAY);
     // issue #43: 24 horas ou 12 horas (AM/PM); Automático segue o formato de hora do Windows
     let formato = with_icon(popup("Formato da hora", &["Automático", "24 horas", "12 horas (AM/PM)"], || match setting("relogio_formato", "auto").as_str() {
@@ -530,6 +532,12 @@ pub fn ilha_dinamica() -> Page {
             set_setting("ilha_tamanho", if i == 1 { "grande" } else { "normal" })
         }));
         ilha.push(toggle("Abrir ao passar o ponteiro", is1("ilha_passar", "1"), flag_set_rb("ilha_passar"), ""));
+        // Discord (Grizzly, 04/12/2026): a ilha ficava escondida atrás da barra do monitor; desce a ilha (0 = no topo)
+        ilha.push(slider("Distância do topo", 0.0, 120.0, || num("ilha_desvio_y", "0"), |v| set_setting("ilha_desvio_y", &format!("{}", v.round() as i32)), "No topo", "Mais abaixo"));
+        // Discord (Hades, 04/12/2026): no estilo "Só quando houver algo" com a barra de menus oculta, aparece com a barra
+        if setting("ilha_estilo", "notch") == "notificacao" {
+            ilha.push(toggle("Mostrar com a barra de menus oculta", is1("ilha_no_topo", "0"), flag_set_rb("ilha_no_topo"), "Com a barra de menus oculta (em Central de Controle), leve o ponteiro ao topo da tela: a ilha aparece junto com a barra, e some quando ela some."));
+        }
         // issue #468: o fundo de vidro (já existia no WacOS em C++)
         ilha.push(toggle("Fundo de vidro", is1("ilha_vidro", "0"), flag_set_rb("ilha_vidro"), "O fundo da ilha fica translúcido, com o desfoque do que está atrás, em vez de preto."));
         ilha.push(toggle("Mostrar notificações na ilha", is1("ilha_notificacoes", "1"), flag_set_rb("ilha_notificacoes"), ""));

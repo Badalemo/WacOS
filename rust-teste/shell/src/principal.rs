@@ -31,7 +31,7 @@ use crate::revelar;
 use crate::ponteiro;
 use crate::jogo;
 use crate::seletor;
-use crate::{abrir, alertas, atalhos, barras, bloqueio, missioncontrol, quicklook, widgets, atualizacao, boot, brilho, cantos, dashboard, dialogs, encaixe, espacos, genio, indice, instalados, janelas, palco, limites, menus, migrar, notarapida, pastas, progresso, siri, som, sombras, memoria, tempo};
+use crate::{abrir, alertas, atalhos, barras, bloqueio, missioncontrol, quicklook, widgets, atualizacao, boot, brilho, cantos, dashboard, dialogs, encaixe, espacos, genio, gestos, indice, instalados, janelas, palco, limites, menus, migrar, notarapida, pastas, progresso, siri, som, sombras, memoria, tempo};
 use crate::{anim, apps, backdrop, central, dock, ilha, launchpad, leve, liquid, log, menubar, mesa, notificacoes, sentinela, shell, spotlight, tray, ui};
 
 const KEY_MARK: usize = 0x5348_4C4C; // teclas que nós mesmos injetamos
@@ -1177,6 +1177,7 @@ pub fn quit(why: &str) {
     }
     if why != "reiniciar" {
         sai_por_inteiro();
+        gestos::sair(); // o touchpad volta a ter o gesto do Windows
     }
     pastas::stop();
     limites::stop();
@@ -1564,6 +1565,7 @@ fn ajustes_mudaram() {
     widgets::settings_changed();
     jogo::reload();
     palco::sync();
+    gestos::sync();
     if !shell::so_dock() && !jogo::ativo() {
         revelar::start();
     }
@@ -1692,6 +1694,11 @@ unsafe extern "system" fn msg_proc(h: HWND, m: u32, w_: WPARAM, l: LPARAM) -> LR
         // o Finder fixou pastas no Dock (issue #469): relê o dock-pastas.txt
         dock::reload_settings();
         log!("dock: pastas fixadas pelo Finder");
+        return LRESULT(0);
+    }
+    if m == reg_msg("ShellJanelasExcluidas") {
+        // Ajustes mudou a lista dos programas sem a barra do Mac (janelas-excluidas.txt)
+        crate::janelas::lista_mudou();
         return LRESULT(0);
     }
     if m == reg_msg("ShellIconeMudou") {
@@ -2160,6 +2167,7 @@ pub fn rodar(args: &[String]) -> i32 {
         jogo::start();
         leve::start();
         brilho::start();
+        gestos::sync();
         boot::progress(0.7);
         tray::start(Box::new(menubar::update));
         mesa::start(hi, g_msg);

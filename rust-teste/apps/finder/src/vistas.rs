@@ -320,6 +320,27 @@ pub fn push_undo(op: UndoOp) {
         s().undo.remove(0);
     }
 }
+/// Renomeia SEM substituir: o std::fs::rename do Rust no Windows é MoveFileExW com MOVEFILE_REPLACE_EXISTING, e
+/// renomear para o nome de outro arquivo da pasta apagava o outro sem aviso (relato no Discord, 04/12). Sem o
+/// REPLACE, o Windows recusa com ERROR_ALREADY_EXISTS/ERROR_FILE_EXISTS; trocar só maiúsculas/minúsculas do mesmo
+/// arquivo continua valendo (é o mesmo item). Err(true) = o nome já existe; Err(false) = outro erro (código no log).
+fn rename_no_replace(de: &str, para: &str) -> std::result::Result<(), (bool, u32)> {
+    use comum::windows::Win32::Storage::FileSystem::{MoveFileExW, MOVE_FILE_FLAGS};
+    let a = HSTRING::from(de);
+    let b = HSTRING::from(para);
+    match unsafe { MoveFileExW(&a, &b, MOVE_FILE_FLAGS(0)) } {
+        Ok(_) => Ok(()),
+        Err(e) => {
+            let code = (e.code().0 as u32) & 0xFFFF;
+            Err((code == ERROR_ALREADY_EXISTS.0 || code == ERROR_FILE_EXISTS.0, code))
+        }
+    }
+}
+/// o alerta do Finder do Mac para nome repetido
+fn name_taken(nome: &str) {
+    let q = format!("{}“{nome}”{}", tr("O nome "), tr(" já está sendo usado. Escolha outro nome."));
+    app2d::message_box(&q, "Finder", MB_OK | MB_ICONWARNING);
+}
 pub fn end_rename(commit: bool) {
     if s().rename_idx < 0 {
         return;
@@ -336,13 +357,24 @@ pub fn end_rename(commit: bool) {
             flash(&tr("Um nome não pode conter \\ / : * ? \" < > |"));
         } else {
             let novo = join(&parent(&e.path), &nn);
-            match std::fs::rename(&e.path, &novo) {
+            match rename_no_replace(&e.path, &novo) {
                 Ok(_) => {
                     push_undo(UndoOp::Rename(novo, e.path.clone()));
                     s().select_after_reload = nn;
                     reload();
                 }
-                Err(er) => flash(&format!("{}{})", tr("Não foi possível renomear (erro "), er.raw_os_error().unwrap_or(0))),
+                Err((true, _)) => {
+                    // como no Mac: avisa e volta para o campo com o que foi digitado, para corrigir
+                    let digitado = s().rename.string().trim().to_string();
+                    name_taken(&nn);
+                    if i < s().items.len() && s().items[i].path == e.path {
+                        start_rename(i as i32);
+                        s().rename.set_text(&digitado, false);
+                        let n = digitado.encode_utf16().count() as i32;
+                        s().rename.select(0, n);
+                    }
+                }
+                Err((false, code)) => flash(&format!("{}{})", tr("Não foi possível renomear (erro "), code)),
             }
         }
     }
@@ -445,9 +477,13 @@ pub fn undo() {
     };
     match op {
         UndoOp::Rename(now, before) => {
-            if std::fs::rename(&now, &before).is_ok() {
+            // sem substituir: se outro arquivo já ocupou o nome antigo, desfazer não pode apagá-lo
+            let r = rename_no_replace(&now, &before);
+            if r.is_ok() {
                 s().select_after_reload = file_name(&before);
                 reload();
+            } else if let Err((true, _)) = r {
+                name_taken(&file_name(&before));
             } else {
                 flash(&tr("Não foi possível desfazer o novo nome"));
             }

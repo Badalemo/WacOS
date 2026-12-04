@@ -653,7 +653,7 @@ fn upd_check() {
             // bin\versao.txt e a mais nova direto do GitHub
             let versao = std::fs::read_to_string(format!("{}\\versao.txt", bin_dir())).unwrap_or_default();
             u.atual = versao.trim_start_matches('\u{feff}').lines().next().unwrap_or("").trim().to_string();
-            match comum::rede::get("api.github.com", "/repos/renzyxx/WacOS/releases/latest", "WacOS", 4 << 20) {
+            match comum::rede::get("gitlab.com", "/renzyx/WacOS/-/raw/main/atualizacao.json", "WacOS", 4 << 20) {
                 Some(b) => {
                     let j = String::from_utf8_lossy(&b).to_string();
                     u.novo = comum::rede::json_field(&j, "tag_name");
@@ -734,7 +734,7 @@ pub fn atualizacao() -> Page {
             let setup = format!("{}\\WacOSSetup.exe", upd_root());
             if !std::path::Path::new(&upd_script()).exists() {
                 // issue #326: sem a instalação normal, a página da versão nova (o WacOS-Rust.zip está nela)
-                shell_open("https://github.com/renzyxx/WacOS/releases/latest", None);
+                shell_open("https://gitlab.com/renzyx/WacOS", None);
                 return;
             }
             if std::path::Path::new(&setup).exists() {
@@ -1005,6 +1005,8 @@ pub fn geral() -> Page {
             // numa thread: o Finder grava no Registro e o Ajustes esperava até 15 s parado
             std::thread::spawn(move || run_hidden(&format!("\"{}\\WacOSFinder.exe\" --quieto --padrao {}", bin_dir(), if on { "on" } else { "off" }), 15000));
         }, "Downloads do navegador, \"Mostrar na pasta\" e o Win+E também"),
+        // pedido no Discord (04/12): cada pasta abre na visão em que foi deixada (o Finder lê na hora)
+        toggle("Lembrar a visão de cada pasta no Finder", || setting("finder_vista_por_pasta", "0") == "1", |on| set_setting("finder_vista_por_pasta", if on { "1" } else { "0" }), "Ícones, lista, colunas ou galeria, por pasta. As pastas sem escolha abrem na visão padrão."),
         // Só o Dock e a barra de menus (modo=dock): o resto fica com o Windows. Reinicia o Shell.
         popup("Modo do WacOS", &["Completo", "Só o Dock e a barra de menus"], || (setting("modo", "completo") == "dock") as i32, |i| {
             let dock = i == 1;

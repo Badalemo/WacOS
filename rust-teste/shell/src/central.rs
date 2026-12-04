@@ -1571,6 +1571,8 @@ unsafe fn paint_sequoia(dc: &ID2D1DeviceContext, _wpx: i32) {
     hit(HitId::Edit, ed);
     dc.PopLayer();
 }
+/// o monitor em que a Central abriu (0: o principal)
+static CC_MON: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
 fn place() {
     let cs = c();
     if cs.wnd.0.is_null() {
@@ -1580,17 +1582,20 @@ fn place() {
     let (wpx, hpx) = ((panel_w() * k).round() as i32, (panel_h() * k).round() as i32);
     unsafe {
         let mut mi = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
-        let prim = MonitorFromPoint(POINT::default(), MONITOR_DEFAULTTOPRIMARY);
+        // Discord (build-66): aberta pela barra de outro monitor, abre lá (abria sempre no principal)
+        let prim = HMONITOR(CC_MON.load(Ordering::Relaxed) as *mut c_void);
+        let prim = if prim.0.is_null() || !GetMonitorInfoW(prim, &mut mi).as_bool() { MonitorFromPoint(POINT::default(), MONITOR_DEFAULTTOPRIMARY) } else { prim };
         let _ = GetMonitorInfoW(prim, &mut mi);
+        let barra = if mi.dwFlags & MONITORINFOF_PRIMARY != 0 { menubar::height() } else { menubar::reserved_on(prim) };
         let mut x = mi.rcMonitor.right - wpx - (8.0 * k).round() as i32;
-        let mut y = mi.rcMonitor.top + menubar::height() + (6.0 * k).round() as i32;
+        let mut y = mi.rcMonitor.top + barra + (6.0 * k).round() as i32;
         // Tahoe (seção 40): os módulos começam 12 abaixo da barra e terminam a 14 da borda direita
         if tahoe() {
             x = mi.rcMonitor.right - wpx - ((14.0 - T_M) * k).round() as i32;
-            y = mi.rcMonitor.top + menubar::height() + ((12.0 - T_M) * k).round() as i32;
+            y = mi.rcMonitor.top + barra + ((12.0 - T_M) * k).round() as i32;
         }
         if liquid::leopard() {
-            y = mi.rcMonitor.top + menubar::height();
+            y = mi.rcMonitor.top + barra;
         }
         let baixo = menubar::reserved_bottom(prim);
         if baixo > 0 {
@@ -3626,6 +3631,15 @@ pub fn toggle() {
             let _ = PostMessageW(HWND(w as *mut c_void), WM_CC_UPDATE, WPARAM(0), LPARAM(0));
         }
     });
+    // o monitor do ponteiro (o clique na barra dele); só um com barra de menus, senão o principal
+    unsafe {
+        let mut pt = POINT::default();
+        let _ = GetCursorPos(&mut pt);
+        let m = MonitorFromPoint(pt, MONITOR_DEFAULTTOPRIMARY);
+        let mut mi = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
+        let ok = GetMonitorInfoW(m, &mut mi).as_bool() && (mi.dwFlags & MONITORINFOF_PRIMARY != 0 || menubar::reserved_on(m) > 0);
+        CC_MON.store(if ok { m.0 as isize } else { 0 }, Ordering::Relaxed);
+    }
     cs.open = true;
     menubar::sound_changed(false);
     cs.closing = false;

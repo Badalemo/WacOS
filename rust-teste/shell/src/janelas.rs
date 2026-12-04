@@ -51,6 +51,8 @@ struct Permissao {
     chromium: bool,
     nasc: u64,
     exe: String,
+    /// o caminho inteiro em minúsculas (a lista do usuário aceita parte do caminho)
+    full: String,
 }
 #[derive(Default)]
 struct S {
@@ -342,7 +344,7 @@ fn allowed(h: HWND, pid: u32, is32: &mut bool) -> Permissao {
         let _ = CloseHandle(ph);
         let full = path.to_lowercase();
         let exe = full.rsplit('\\').next().unwrap_or("").to_string();
-        let mut r = Permissao { nasc, exe: exe.clone(), ok: !full.is_empty() && !container, chromium: false };
+        let mut r = Permissao { nasc, exe: exe.clone(), ok: !full.is_empty() && !container, chromium: false, full: full.clone() };
         let mut por = "";
         // Xbox/jogos da Loja continuam fora (anti-cheat)
         if full.contains("\\windowsapps\\") && (full.contains("microsoft.gaming") || full.contains("xbox")) {
@@ -715,6 +717,51 @@ pub fn start() {
         }
         st.ev = SetWinEventHook(EVENT_OBJECT_SHOW, EVENT_OBJECT_SHOW, None, Some(on_event), 0, 0, WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS);
         st.ev_create = SetWinEventHook(EVENT_OBJECT_CREATE, EVENT_OBJECT_CREATE, None, Some(on_create), 0, 0, WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS);
+        let _ = EnumWindows(Some(consider_cb), LPARAM(0));
+    }
+}
+/// Ajustes > "Sem os botões do Mac" mudou o janelas-excluidas.txt (mensagem ShellJanelasExcluidas): relê a lista.
+/// Programa que entrou nela perde a barra já (MacJanelaDesfazer nas janelas dele; a DLL para de pegar janelas novas
+/// naquele processo); programa que saiu volta a ser avaliado, mas a barra só aparece nas janelas que ele abrir
+/// depois (reabrir o programa garante: a DLL que se desfez não volta sozinha)
+pub fn lista_mudou() {
+    let st = s();
+    let velha = st.extra.clone();
+    load_extra();
+    if st.proc_.is_none() {
+        return;
+    }
+    let na = |l: &[String], p: &Permissao| l.iter().any(|e| p.exe == *e || p.full.contains(e.as_str()));
+    let nova = st.extra.clone();
+    let mut tirar: Vec<u32> = Vec::new();
+    st.proc_ok.retain(|pid, p| {
+        if p.ok && na(&nova, p) {
+            log!("janelas: {} fora (lista do usuário, agora)", p.exe);
+            tirar.push(*pid);
+            p.ok = false;
+            return true;
+        }
+        // saiu da lista: esquece a decisão, a próxima janela dele é avaliada de novo
+        !(!p.ok && na(&velha, p) && !na(&nova, p))
+    });
+    if tirar.is_empty() {
+        unsafe {
+            let _ = EnumWindows(Some(consider_cb), LPARAM(0));
+        }
+        return;
+    }
+    unsafe extern "system" fn tirar_cb(h: HWND, l: LPARAM) -> BOOL {
+        let (pids, undo) = &*(l.0 as *const (Vec<u32>, u32));
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(h, Some(&mut pid));
+        if pids.contains(&pid) {
+            let _ = undo_cb(h, LPARAM(*undo as isize));
+        }
+        TRUE
+    }
+    unsafe {
+        let par = (tirar, RegisterWindowMessageW(w!("MacJanelaDesfazer")));
+        let _ = EnumWindows(Some(tirar_cb), LPARAM(&par as *const _ as isize));
         let _ = EnumWindows(Some(consider_cb), LPARAM(0));
     }
 }

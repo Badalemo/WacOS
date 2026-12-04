@@ -1,12 +1,12 @@
 //! brilho.cpp: o brilho da tela do notebook na Ilha (issue #39). As teclas de brilho não chegam como teclas (o firmware
 //! muda direto); uma thread espera o evento do WMI (root\WMI, WmiMonitorBrightnessEvent) e manda o valor para a Ilha.
-//! Num PC de mesa a consulta falha e a thread sai.
+//! Num PC de mesa a consulta falha e a thread sai. Com brilho_mac=1 o valor vai para o aviso do Mac (som.rs).
 
 use comum::windows::core::*;
 use comum::windows::Win32::System::Com::*;
 use comum::windows::Win32::System::Wmi::*;
 
-use crate::{ilha, log, shell};
+use crate::{ilha, log, shell, som};
 
 pub fn start() {
     if shell::foto() {
@@ -46,7 +46,13 @@ pub fn start() {
             if obj.Get(w!("Brightness"), 0, &mut v, None, None).is_ok() {
                 // o valor vem como byte (VT_UI1); a conversão do VARIANT para i32 trata os tipos inteiros
                 if let Ok(i) = i32::try_from(&v) {
-                    ilha::brilho(i.clamp(0, 100));
+                    // brilho_mac (desligado por padrão): o aviso de brilho do Mac, igual ao de volume; ele mesmo passa
+                    // o valor para a Ilha quando ela mostra volume/brilho (nunca os dois). Desligado: só a Ilha.
+                    if shell::setting("brilho_mac", "0") == "1" {
+                        som::brilho_aviso(i.clamp(0, 100));
+                    } else {
+                        ilha::brilho(i.clamp(0, 100));
+                    }
                 }
             }
         }

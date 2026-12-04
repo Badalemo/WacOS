@@ -7,7 +7,7 @@
 #![allow(dead_code)]
 
 use std::collections::{HashMap, VecDeque};
-use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicIsize, Ordering};
 use std::sync::{Condvar, Mutex};
 
 use comum::windows::core::*;
@@ -1606,7 +1606,7 @@ fn want() -> Mode {
         Mode::Media
     } else if st.t_run {
         Mode::Timer
-    } else if st.style == Style::Aviso && st.priv_ == 0 && !ia().mascote {
+    } else if st.style == Style::Aviso && st.priv_ == 0 && !ia().mascote && !topo_revela() {
         Mode::Hidden
     } else {
         Mode::Idle
@@ -1748,8 +1748,33 @@ fn place() {
         st.bar_pt = (menubar::height_on(mon) as f32 / k).max(18.0);
         let (w, h) = ((wmax() * k).round() as i32, (hmax() * k).round() as i32);
         let x = mi.rcMonitor.left + (mi.rcMonitor.right - mi.rcMonitor.left - w) / 2;
-        let _ = SetWindowPos(st.wnd, HWND_TOPMOST, x, mi.rcMonitor.top, w, h, SWP_NOACTIVATE | if st.shown { SET_WINDOW_POS_FLAGS(0) } else { SWP_NOREDRAW });
+        // Discord (Grizzly, 04/12/2026): a ilha ficava atrás da barra do monitor dele; ilha_desvio_y desce a ilha (em pt;
+        // 0 = grudada no topo, como sempre foi)
+        let y = mi.rcMonitor.top + (DESVIO_Y.load(Ordering::Relaxed) as f32 * k).round() as i32;
+        let _ = SetWindowPos(st.wnd, HWND_TOPMOST, x, y, w, h, SWP_NOACTIVATE | if st.shown { SET_WINDOW_POS_FLAGS(0) } else { SWP_NOREDRAW });
     }
+}
+/// ilha_desvio_y em pt (0-200), lido no reload(): o place() roda a cada vez que ela aparece, sem reler o ajuste
+static DESVIO_Y: AtomicI32 = AtomicI32::new(0);
+/// Discord (Hades, 04/12/2026): no estilo "Só quando houver algo" com a barra de menus oculta, a ilha some de vez e não
+/// dá para usar a Estante, o timer etc. Com ilha_no_topo=1 (desligado por padrão), ela aparece parada junto com a barra
+/// quando o ponteiro encosta no topo e some quando a barra some
+static NO_TOPO: AtomicBool = AtomicBool::new(false);
+/// a barra de menus oculta está à mostra agora (avisado pelo menubar::revela)
+static BARRA_REVELADA: AtomicBool = AtomicBool::new(false);
+fn topo_revela() -> bool {
+    NO_TOPO.load(Ordering::Relaxed) && BARRA_REVELADA.load(Ordering::Relaxed)
+}
+/// a barra de menus oculta (barra_ocultar=1) apareceu ou sumiu; só muda algo com ilha_no_topo ligado
+pub fn barra_revelada(on: bool) {
+    if BARRA_REVELADA.swap(on, Ordering::Relaxed) == on || !NO_TOPO.load(Ordering::Relaxed) {
+        return;
+    }
+    let st = s();
+    if st.wnd.0.is_null() || st.foto.is_some() || !st.on {
+        return;
+    }
+    update();
 }
 fn start_frames() {
     let st = s();
@@ -7333,6 +7358,23 @@ unsafe extern "system" fn proc_(h: HWND, m: u32, wp: WPARAM, l: LPARAM) -> LRESU
                 TM_LEAVE => {
                     let _ = KillTimer(h, TM_LEAVE);
                     let passagem = DE_PASSAGEM.load(Ordering::Relaxed) && !ia().digitando && !px().liga && !st.drag_in;
+                    // Discord (Ether, build-66): a ilha grande aberta desce para baixo da barra de menus; o ponteiro que a
+                    // abriu (lá no alto) ficava fora do painel, ela fechava, subia de novo sob o ponteiro e reabria (piscava
+                    // sem parar). Com o ponteiro na faixa logo acima do painel, ela espera
+                    if passagem && st.open_on && ia().grande && st.mode == Mode::Open && st.foto.is_none() {
+                        let mut c = POINT::default();
+                        let mut wr = RECT::default();
+                        let _ = GetCursorPos(&mut c);
+                        let _ = GetWindowRect(h, &mut wr);
+                        let k = sc();
+                        let b = box_of(Mode::Open);
+                        let (l_, r_) = (wr.left + (b.left * k) as i32, wr.left + (b.right * k) as i32);
+                        let topo = wr.top + (b.top * k) as i32 + 4;
+                        if c.x >= l_ && c.x < r_ && c.y < topo && c.y >= wr.top - 2 {
+                            SetTimer(h, TM_LEAVE, 250, None);
+                            return LRESULT(0);
+                        }
+                    }
                     if st.open_on && st.foto.is_none() && !passagem && (aba_chat() || ia().digitando || px().liga || st.drag_in) {
                         // o Chat: não fecha porque o ponteiro saiu; espera um clique fora (TM_FORA)
                         fora_vigia();
@@ -8068,6 +8110,10 @@ pub fn reload() {
     st.vol_on = shell::setting("ilha_volume", "1") != "0";
     st.copy_on = shell::setting("ilha_copiado", "1") != "0";
     st.hover_open = shell::setting("ilha_passar", "1") != "0";
+    // a posição e o "aparecer com a barra oculta" (Discord, 04/12/2026); ver DESVIO_Y e NO_TOPO
+    NO_TOPO.store(shell::setting("ilha_no_topo", "0") == "1" && shell::setting("barra_ocultar", "0") == "1", Ordering::Relaxed);
+    let dy = shell::setting("ilha_desvio_y", "0").trim().parse::<f32>().unwrap_or(0.0).clamp(0.0, 200.0).round() as i32;
+    DESVIO_Y.store(dy, Ordering::Relaxed);
     let th = theme_now();
     if th != st.theme || st.fonts.is_none() {
         st.theme = th;

@@ -8,6 +8,7 @@
 //!   WacOSSettings.exe [--pagina=<id>|ms-settings:...] [--foto <pasta> [--tema=sequoia|tahoe|golden|leopard] [--escuro]]
 #![windows_subsystem = "windows"]
 
+mod excluidas;
 mod modelo;
 mod paginas;
 mod paginas2;

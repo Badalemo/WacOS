@@ -21,6 +21,7 @@ mod espacos;
 mod foto;
 mod fotojanela;
 mod genio;
+mod gestos; // três dedos no touchpad (pedido do Discord), gesto_tres_dedos
 mod ilha;
 mod espectro; // o espectro da música para o visualizador da Ilha
 mod spotify; // o volume do próprio Spotify pelo painel da Ilha (UI Automation)

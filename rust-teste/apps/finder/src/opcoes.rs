@@ -31,6 +31,56 @@ pub const OPT_REL_DATES: i32 = 13;
 pub const OPT_COLS_ICONS: i32 = 14;
 pub const OPT_COLS_PREVIEW: i32 = 15;
 pub const OPT_DEFAULT_VIEW: i32 = 16;
+pub const OPT_PER_FOLDER: i32 = 17;
+
+// ---- visão lembrada por pasta (pedido no Discord, 04/12). Ajuste finder_vista_por_pasta, desligado por padrão
+// (funcionalidade nova). Ligado: a visão escolhida numa pasta fica em %APPDATA%\Arquivos\vistas-pastas.txt
+// ("caminho em minúsculas<TAB>número da visão") e volta ao abrir a pasta; pasta sem registro abre na visão padrão.
+pub fn per_folder_on() -> bool {
+    comum::ajustes::setting("finder_vista_por_pasta", "0") == "1"
+}
+fn set_per_folder(on: bool) {
+    // o Finder grava direto no ajustes.txt (o mesmo arquivo dos Ajustes do Sistema)
+    if let Some(c) = comum::ajustes::caminho_padrao() {
+        let mut m = comum::ajustes::ler(&c).unwrap_or_default();
+        m.insert("finder_vista_por_pasta".into(), if on { "1" } else { "0" }.into());
+        let _ = comum::ajustes::gravar(&c, &m);
+    }
+}
+fn folder_views_file() -> std::path::PathBuf {
+    options_file().with_file_name("vistas-pastas.txt")
+}
+fn folder_key(p: &str) -> String {
+    p.trim_end_matches('\\').to_lowercase()
+}
+fn folder_view_saved(p: &str) -> Option<View> {
+    let k = folder_key(p);
+    app2d::read_lines(&folder_views_file()).iter().find_map(|l| {
+        let (a, b) = l.rsplit_once('\t')?;
+        let n = b.trim().parse::<i32>().ok()?;
+        (a == k).then(|| view_from(n.clamp(0, 3)))
+    })
+}
+fn remember_folder_view(p: &str, v: View) {
+    if p.is_empty() || crate::modo_foto() {
+        return;
+    }
+    let k = folder_key(p);
+    let mut l: Vec<String> = app2d::read_lines(&folder_views_file()).into_iter().filter(|l| l.rsplit_once('\t').map(|(a, _)| a != k).unwrap_or(false)).collect();
+    l.push(format!("{k}\t{}", view_num(v)));
+    if l.len() > 2000 {
+        l.drain(..l.len() - 2000); // as mais antigas saem
+    }
+    app2d::write_lines(&folder_views_file(), &l);
+}
+/// ao entrar numa pasta (pasta::navigate): com o ajuste ligado, usa a visão guardada dela ou a padrão
+pub fn apply_folder_view() {
+    if s().pick.on || !per_folder_on() || s().folder.is_empty() {
+        return;
+    }
+    let v = folder_view_saved(&s().folder).unwrap_or(s().default_view);
+    set_view_ex(v, false);
+}
 
 fn options_file() -> std::path::PathBuf {
     let dir = std::path::PathBuf::from(known_folder(&FOLDERID_RoamingAppData)).join("Arquivos");
@@ -273,7 +323,14 @@ pub fn resort() {
     crate::invalidate();
     save_options();
 }
-pub fn set_view(mut v: View) {
+pub fn set_view(v: View) {
+    set_view_ex(v, true);
+}
+/// pessoa: true = escolhida pela pessoa (vira a padrão / a da pasta); false = aplicada ao abrir uma pasta
+fn set_view_ex(mut v: View, pessoa: bool) {
+    if pessoa && !s().pick.on && per_folder_on() {
+        remember_folder_view(&s().folder.clone(), v);
+    }
     if !s().tahoe && crate::leopard_theme() {
         // Leopard: a 4ª visão é o Cover Flow (lista + capas em cima)
         let cf = v == View::Gallery;
@@ -295,9 +352,11 @@ pub fn set_view(mut v: View) {
         crate::vistas::end_rename(true);
     }
     s().view = v;
-    if s().pick.on {
+    if !pessoa {
+        // visão da pasta: não mexe na padrão
+    } else if s().pick.on {
         s().pick_view = view_num(v); // Abrir/Salvar lembra a visão dele
-    } else {
+    } else if !per_folder_on() {
         s().default_view = v; // a próxima janela abre nesta visão
     }
     save_options();
@@ -324,6 +383,8 @@ fn slider_track() -> RectF {
 }
 pub unsafe fn draw_view_options(rt: &ID2D1RenderTarget, pal: &Palette, b: &ID2D1SolidColorBrush) {
     let mut rows = 4; // título, agrupar, ordenar, texto
+    let per_folder = !s().pick.on;
+    rows += per_folder as i32; // "Lembrar a visão de cada pasta"
     rows += match s().view {
         View::Icons => 2,
         View::List => 7,
@@ -447,6 +508,9 @@ pub unsafe fn draw_view_options(rt: &ID2D1RenderTarget, pal: &Palette, b: &ID2D1
         }
         View::Gallery => checkbox(OPT_THUMBS, &tr("Mostrar prévia do ícone"), s().show_thumbs, 0.0, &mut y, &mut ctls),
     }
+    if per_folder {
+        checkbox(OPT_PER_FOLDER, &tr("Lembrar a visão de cada pasta"), per_folder_on(), 0.0, &mut y, &mut ctls);
+    }
     // botão "Usar como Padrão": a visão atual passa a ser a de abertura
     let cx = (r.left + r.right) / 2.0;
     let def = rf(cx - 70.0, r.bottom - 38.0, cx + 70.0, r.bottom - 12.0);
@@ -533,6 +597,14 @@ pub fn view_opts_click(p: Ponto) -> bool {
         OPT_DEFAULT_VIEW => {
             s().default_view = s().view;
             flash(&tr("Novas janelas vão abrir nesta visão"));
+        }
+        OPT_PER_FOLDER => {
+            let on = !per_folder_on();
+            set_per_folder(on);
+            if on {
+                // a pasta aberta já fica com a visão de agora
+                remember_folder_view(&s().folder.clone(), s().view);
+            }
         }
         _ => {}
     }

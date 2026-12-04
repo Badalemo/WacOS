@@ -110,6 +110,7 @@ enum Kind {
     Input,
     Siri,
     Stats,
+    Clima,
 }
 #[derive(Clone, Copy)]
 struct Hit {
@@ -1725,6 +1726,21 @@ unsafe fn render_on(rt: &ID2D1RenderTarget, bar: HWND, wd: f32, hd: f32, sc: f32
             }
         }
     }
+    // Clima na barra (pedido do Discord; barra_clima, desligado por padrão): o símbolo do tempo e a temperatura de agora,
+    // como o item do Tempo no macOS. Os dados são os do widget Tempo (Open-Meteo, já buscados a cada 15 min); sem
+    // dados ainda, o item não aparece
+    if shell::setting("barra_clima", "0") == "1" {
+        if let Some((temp, code, day, _, _, _)) = crate::widgets::clima_agora() {
+            let t = format!("{temp:.0}°");
+            let tw = ui::text_width(&tf_n, &t);
+            let bx = slot(17.0 + 3.0 + tw, Kind::Clima, 0, &mut r);
+            if let Ok(dc) = rt.cast::<ID2D1DeviceContext>() {
+                crate::widgets::icone_clima(&dc, &br, code, day, bx.left + 8.5, hh / 2.0, 17.0, fg_or_lit());
+            }
+            br.SetColor(&fg_or_lit());
+            txt(rt, &t, &tf_n, rf(bx.left + 20.0, 0.0, bx.right + 2.0, hh), &br);
+        }
+    }
     let px = (17.0 * sc).round() as u32;
     let icons = tray::icons();
     let vis_tray = crate::barraicones::ordered_visible(&icons); // PR #358: a ordem do Ctrl + arrastar
@@ -2331,6 +2347,13 @@ fn click(p: Ponto, right: bool) {
         Kind::Spot => spotlight::toggle(),
         Kind::Siri => siri::abrir(false),
         Kind::Stats => shell::open_monitor(), // issue #44
+        Kind::Clima => {
+            // como o item do Tempo no Mac: abre o app Tempo
+            let app = format!("{}\\{}", shell::dir(), comum::nomes::EXE_WEATHER);
+            if std::path::Path::new(&app).exists() {
+                shell::abrir(Some("open"), &app, "", &shell::dir(), SW_SHOWNORMAL);
+            }
+        }
         Kind::Net => {
             let st = s().st.clone();
             let ssid = if st.ssid.is_empty() { tr("Conectado") } else { st.ssid };
@@ -2895,6 +2918,7 @@ fn revela(on: bool) {
         return;
     }
     s().revelada = on;
+    crate::ilha::barra_revelada(on); // ilha_no_topo: a ilha aparece e some junto com a barra oculta
     let alheias = shell::alheias_no_topo();
     unsafe {
         for b in todas() {

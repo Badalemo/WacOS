@@ -21,6 +21,13 @@ pub unsafe extern "system" fn overlay_proc(h: HWND, m: u32, w_: WPARAM, l: LPARA
                     }
                     return LRESULT(HTTRANSPARENT as isize);
                 }
+                // semaforos_direita: a faixa dos botões é a da direita (os botões do Windows por baixo não levam o clique)
+                if lights_right(i) {
+                    if (r.right - r.left - p.x) as f32 / sc < 72.0 + win_app_inset(i) {
+                        return LRESULT(HTCLIENT as isize);
+                    }
+                    return LRESULT(HTTRANSPARENT as isize);
+                }
                 if (p.x as f32 / sc) < (if unified_bar(i.owner) > 40 { 84.0 } else { 72.0 }) + win_app_inset(i) {
                     return LRESULT(HTCLIENT as isize);
                 }

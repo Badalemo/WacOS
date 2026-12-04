@@ -336,7 +336,7 @@ fn vigia() -> i32 {
 fn instalar() -> i32 {
     log("=== instalar: começo");
     let r = ps(r#"if (@(Procs $Rust).Count) { 'aberta'; return }
-$api = 'https://api.github.com/repos/renzyxx/WacOS/releases/latest'
+$api = 'https://gitlab.com/renzyx/WacOS/-/raw/main/atualizacao.json'
 $tmp = Join-Path $env:TEMP ('wacos-rust-' + [guid]::NewGuid().ToString('N')); New-Item -ItemType Directory -Force $tmp | Out-Null
 try {
   $j = & curl.exe -sL -H 'User-Agent: WacOS' $api | ConvertFrom-Json

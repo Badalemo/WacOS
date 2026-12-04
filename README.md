@@ -6,15 +6,13 @@
 
 **macOS on top of Windows 11: menu bar, Dock, Finder, Spotlight, Control Center and Liquid Glass, in native Rust.**
 
-[![Stars](https://img.shields.io/github/stars/renzyxx/WacOS?style=flat&logo=github&label=Stars)](https://github.com/renzyxx/WacOS/stargazers)
-[![Forks](https://img.shields.io/github/forks/renzyxx/WacOS?style=flat&logo=github&label=Forks)](https://github.com/renzyxx/WacOS/network/members)
-[![Downloads](https://img.shields.io/github/downloads/renzyxx/WacOS/total?style=flat&label=Downloads&color=brightgreen)](https://github.com/renzyxx/WacOS/releases)
-[![Latest release](https://img.shields.io/github/v/release/renzyxx/WacOS?style=flat&label=Release)](https://github.com/renzyxx/WacOS/releases/latest)
-[![Build](https://img.shields.io/github/actions/workflow/status/renzyxx/WacOS/build.yml?branch=main&style=flat&label=Build)](https://github.com/renzyxx/WacOS/actions/workflows/build.yml)
+[![Stars](https://img.shields.io/gitlab/stars/renzyx%2FWacOS?style=flat&logo=gitlab&label=Stars)](https://gitlab.com/renzyx/WacOS/-/starrers)
+[![Forks](https://img.shields.io/gitlab/forks/renzyx%2FWacOS?style=flat&logo=gitlab&label=Forks)](https://gitlab.com/renzyx/WacOS/-/forks)
+[![Latest build](https://img.shields.io/badge/dynamic/json?url=https%3A%2F%2Fgitlab.com%2Frenzyx%2FWacOS%2F-%2Fraw%2Fmain%2Fatualizacao.json&query=%24.tag_name&style=flat&label=Build)](https://gitlab.com/renzyx/WacOS/-/tree/downloads)
 ![Windows 11](https://img.shields.io/badge/Windows-11-0078D4?style=flat&logo=windows11&logoColor=white)
 ![Rust](https://img.shields.io/badge/Rust-native-B7410E?style=flat&logo=rust&logoColor=white)
 
-[![Download WacOS](https://img.shields.io/badge/DOWNLOAD-WacOS_for_Windows_11-0A84FF?style=for-the-badge&logo=windows11&logoColor=white)](https://github.com/renzyxx/WacOS/releases/latest)
+[![Download WacOS](https://img.shields.io/badge/DOWNLOAD-WacOS_for_Windows_11-0A84FF?style=for-the-badge&logo=windows11&logoColor=white)](https://gitlab.com/renzyx/WacOS/-/tree/downloads)
 [![Join the WacOS Discord](https://img.shields.io/badge/DISCORD-Join_us-5865F2?style=for-the-badge&logo=discord&logoColor=white)](https://discord.gg/bDVydgSKPv)
 [![Buy me a coffee](https://img.shields.io/badge/BUY_ME_A_COFFEE-renzyx-FFDD00?style=for-the-badge&logo=buymeacoffee&logoColor=black)](https://buymeacoffee.com/renzyx)
 
@@ -181,7 +179,7 @@ Gemini and Groq have free plans that are enough to get started.
 
 ## Install
 
-1. Download the `WacOS-<date>.zip` from the [latest release](https://github.com/renzyxx/WacOS/releases/latest).
+1. Download the `WacOS-<date>.zip` from the [latest release](https://gitlab.com/renzyx/WacOS/-/tree/downloads).
 2. Extract it anywhere and open **`WacOSSetup.exe`**: one app that installs, updates, changes and uninstalls WacOS,
    in the style of the macOS Installer.
 
@@ -228,10 +226,11 @@ rounded corners) should no longer leave a square frame around them.
 ## Updates
 
 New versions are published as numbered releases (`build-N`). In **System Settings > General > Software Update**,
-WacOS checks GitHub on its own, shows the installed version, the latest one and the commits you don't have yet, and
-**Update Now** opens `WacOSSetup.exe`, which downloads the new package, checks its SHA-256 against the one GitHub
-publishes and installs it (only programs, icons and sounds are replaced; your settings stay).
-GitHub Actions checks that every commit to `main` builds.
+WacOS checks GitLab on its own, shows the installed version, the latest one and the commits you don't have yet, and
+**Update Now** opens `WacOSSetup.exe`, which downloads the new package, checks its SHA-256 against the one published
+in `atualizacao.json` and installs it (only programs, icons and sounds are replaced; your settings stay).
+Since 2026-12-04 the project lives on GitLab (gitlab.com/renzyx/WacOS); the builds are on the
+[`downloads` branch](https://gitlab.com/renzyx/WacOS/-/tree/downloads).
 
 ## Is it safe?
 
@@ -248,10 +247,10 @@ Fair question for anything that replaces your taskbar. You don't have to trust t
     and the country code from your Windows region.
   - `suggestqueries.google.com`: Spotlight suggestions. Receives what you type in Spotlight and your language, as
     you type. On by default; `spotlight_google=0` in `%APPDATA%\Shell\ajustes.txt` turns it off.
-  - `api.github.com`, with `github.com` as the fallback: updates. The shell checks 90 seconds after it starts and every
+  - `gitlab.com` (`atualizacao.json` on `main`): updates. The shell checks 90 seconds after it starts and every
     6 hours (turning off the update notification doesn't stop the check), and so do the Software Update page and
     `WacOSSetup.exe` when you update. The check also sends the installed commit's ID, to list what changed.
-  - `github.com` and `release-assets.githubusercontent.com`: the package download, when you choose to update.
+  - `gitlab.com` (the `downloads` branch): the package download, when you choose to update.
   - Only in the old `instalar.cmd`, for files missing from the package and only if you say yes:
     `devimages-cdn.apple.com` (fonts), `raw.githubusercontent.com` (sounds) and `winget`, which uses its own hosts
     (7-Zip, to unpack the fonts).
@@ -268,8 +267,8 @@ Fair question for anything that replaces your taskbar. You don't have to trust t
   mouse hooks for shortcuts like the Win key and hot corners, and load its title bar DLL into other apps. The
   build-12 package shows [1/66 on VirusTotal](https://www.virustotal.com/gui/file/310ab4f16824500a8d77225fef66a62e499c32d6d5484a8752b119b7f24e67f3),
   a single AI-based heuristic. The install scripts are plain PowerShell you can read: no inline C#, no hidden
-  windows, and the updater checks the package's SHA-256 against the one GitHub publishes. If Microsoft Defender flags it on your PC, it's a false positive that has been
-  reported to Microsoft; please [open an issue](https://github.com/renzyxx/WacOS/issues) with the threat name.
+  windows, and the updater checks the package's SHA-256 against the published one. If Microsoft Defender flags it on your PC, it's a false positive that has been
+  reported to Microsoft; please [open an issue](https://gitlab.com/renzyx/WacOS/-/issues) with the threat name.
 
 ## Testing and stability
 
@@ -291,7 +290,7 @@ records what was changed, how it was checked and what wasn't. Some of the checks
   and the shell and the title bar DLL never wait for the disk, the Registry or another process on a window's
   thread. On a busy disk this took freezes of several seconds in the shell and in apps like Discord and Chrome
   down to a few milliseconds.
-- **Reported bugs** from Reddit, GitHub and Discord are reproduced when possible (videos help a lot!).
+- **Reported bugs** from Reddit, GitLab and Discord are reproduced when possible (videos help a lot!).
 
 Known limits: apps running as administrator can't get the Mac title bar from a shell that isn't elevated, and the
 first install of build-18 or later needs one sign-out so the new title bar loader takes over.
@@ -300,7 +299,7 @@ first install of build-18 or later needs one sign-out so the new title bar loade
 
 - **Dynamic Island**: more activities (inspired by [Atoll](https://github.com/Ebullioscopic/Atoll); no code copied).
 - **Signed releases**, so antivirus heuristics stop flagging the installer scripts.
-- Your idea? [Open an issue](https://github.com/renzyxx/WacOS/issues).
+- Your idea? [Open an issue](https://gitlab.com/renzyx/WacOS/-/issues).
 
 ## Support the project
 

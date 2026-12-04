@@ -803,7 +803,9 @@ pub unsafe fn detach(h: HWND, ip: *mut Info) {
         }
         let _ = RemoveWindowSubclass(h, Some(owner_proc), SUBCLASS_ID);
         drop(Box::from_raw(ip));
-        if G_LP_SLOT.load(Ordering::SeqCst) != 0 {
+        // Discord (Chrome com vários perfis): o seletor de perfis fechando tirava o gancho das abas do processo todo,
+        // logo depois de a janela nova do navegador ter posto o dela. Só sai quando nenhuma outra janela do processo usa
+        if G_LP_SLOT.load(Ordering::SeqCst) != 0 && !outra_com_abas(h) {
             gancho_abas(false);
         }
         if G_LP_ORIG.load(Ordering::SeqCst) != 0 {
@@ -1111,4 +1113,25 @@ pub unsafe extern "system" fn enum_proc(h: HWND, _: LPARAM) -> BOOL {
         attach_leve(h); // barra própria: o modo leve também; nas outras não faz nada
         TRUE
     })
+}
+/// outra janela deste processo (além de `h`) ainda tem as abas afastadas pelo gancho (MacJanelaAbas)
+unsafe fn outra_com_abas(h: HWND) -> bool {
+    struct B {
+        h: HWND,
+        pid: u32,
+        achou: bool,
+    }
+    unsafe extern "system" fn cb(w: HWND, l: LPARAM) -> BOOL {
+        let b = &mut *(l.0 as *mut B);
+        let mut pid = 0u32;
+        let _ = GetWindowThreadProcessId(w, Some(&mut pid));
+        if w != b.h && pid == b.pid && !GetPropW(w, w!("MacJanelaAbas")).0.is_null() {
+            b.achou = true;
+            return FALSE;
+        }
+        TRUE
+    }
+    let mut b = B { h, pid: GetCurrentProcessId(), achou: false };
+    let _ = EnumWindows(Some(cb), LPARAM(&mut b as *mut B as isize));
+    b.achou
 }

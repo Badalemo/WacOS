@@ -6,15 +6,13 @@
 
 **macOS sobre o Windows 11: barra de menus, Dock, Finder, Spotlight, Central de Controle e Liquid Glass, em Rust nativo.**
 
-[![Stars](https://img.shields.io/github/stars/renzyxx/WacOS?style=flat&logo=github&label=Stars)](https://github.com/renzyxx/WacOS/stargazers)
-[![Forks](https://img.shields.io/github/forks/renzyxx/WacOS?style=flat&logo=github&label=Forks)](https://github.com/renzyxx/WacOS/network/members)
-[![Downloads](https://img.shields.io/github/downloads/renzyxx/WacOS/total?style=flat&label=Downloads&color=brightgreen)](https://github.com/renzyxx/WacOS/releases)
-[![Latest release](https://img.shields.io/github/v/release/renzyxx/WacOS?style=flat&label=Release)](https://github.com/renzyxx/WacOS/releases/latest)
-[![Build](https://img.shields.io/github/actions/workflow/status/renzyxx/WacOS/build.yml?branch=main&style=flat&label=Build)](https://github.com/renzyxx/WacOS/actions/workflows/build.yml)
+[![Stars](https://img.shields.io/gitlab/stars/renzyx%2FWacOS?style=flat&logo=gitlab&label=Stars)](https://gitlab.com/renzyx/WacOS/-/starrers)
+[![Forks](https://img.shields.io/gitlab/forks/renzyx%2FWacOS?style=flat&logo=gitlab&label=Forks)](https://gitlab.com/renzyx/WacOS/-/forks)
+[![Latest build](https://img.shields.io/badge/dynamic/json?url=https%3A%2F%2Fgitlab.com%2Frenzyx%2FWacOS%2F-%2Fraw%2Fmain%2Fatualizacao.json&query=%24.tag_name&style=flat&label=Build)](https://gitlab.com/renzyx/WacOS/-/tree/downloads)
 ![Windows 11](https://img.shields.io/badge/Windows-11-0078D4?style=flat&logo=windows11&logoColor=white)
 ![Rust](https://img.shields.io/badge/Rust-native-B7410E?style=flat&logo=rust&logoColor=white)
 
-[![Download WacOS](https://img.shields.io/badge/DOWNLOAD-WacOS_for_Windows_11-0A84FF?style=for-the-badge&logo=windows11&logoColor=white)](https://github.com/renzyxx/WacOS/releases/latest)
+[![Download WacOS](https://img.shields.io/badge/DOWNLOAD-WacOS_for_Windows_11-0A84FF?style=for-the-badge&logo=windows11&logoColor=white)](https://gitlab.com/renzyx/WacOS/-/tree/downloads)
 [![Join the WacOS Discord](https://img.shields.io/badge/DISCORD-Join_us-5865F2?style=for-the-badge&logo=discord&logoColor=white)](https://discord.gg/bDVydgSKPv)
 [![Buy me a coffee](https://img.shields.io/badge/BUY_ME_A_COFFEE-renzyx-FFDD00?style=for-the-badge&logo=buymeacoffee&logoColor=black)](https://buymeacoffee.com/renzyx)
 
@@ -141,7 +139,7 @@ Ative em **Ajustes do Sistema > Apple Intelligence e Siri**: escolha um serviço
 
 ## Instalação
 
-1. Baixe o arquivo `WacOS-<date>.zip` na [versão mais recente](https://github.com/renzyxx/WacOS/releases/latest).
+1. Baixe o arquivo `WacOS-<date>.zip` na [versão mais recente](https://gitlab.com/renzyx/WacOS/-/tree/downloads).
 2. Extraia-o em qualquer local e abra **`WacOSSetup.exe`**: um único aplicativo que instala, atualiza, modifica e desinstala o WacOS, no estilo do Instalador do macOS.
 
 O arquivo ZIP da versão inclui estas fontes, sons e cursores (eles não estão no repositório, e o `WacOSSetup.exe` não os baixa). Eles pertencem aos seus respectivos proprietários e não estão cobertos pela licença do WacOS (consulte [Licença](#licença)):
@@ -174,9 +172,9 @@ Os aplicativos integrados mantêm os cantos das janelas desenhados pelo Windows,
 
 ## Atualizações
 
-Novas versões são publicadas como lançamentos numerados (`build-N`). Em **Ajustes do Sistema > Geral > Atualização de Software**, o WacOS verifica o GitHub automaticamente, mostra a versão instalada, a versão mais recente e os commits que ainda não estão presentes na sua instalação. A opção **Atualizar Agora** abre o `WacOSSetup.exe`, que baixa o novo pacote, verifica seu SHA-256 com o valor publicado pelo GitHub e o instala (somente programas, ícones e sons são substituídos; suas configurações são mantidas).
+Novas versões são publicadas como lançamentos numerados (`build-N`). Em **Ajustes do Sistema > Geral > Atualização de Software**, o WacOS verifica o GitLab automaticamente, mostra a versão instalada, a versão mais recente e os commits que ainda não estão presentes na sua instalação. A opção **Atualizar Agora** abre o `WacOSSetup.exe`, que baixa o novo pacote, verifica seu SHA-256 com o valor publicado no `atualizacao.json` e o instala (somente programas, ícones e sons são substituídos; suas configurações são mantidas).
 
-O GitHub Actions verifica se cada commit enviado para `main` é compilado corretamente.
+Desde 04/12/2026 o projeto fica no GitLab (gitlab.com/renzyx/WacOS); as builds ficam no [branch `downloads`](https://gitlab.com/renzyx/WacOS/-/tree/downloads).
 
 ## É seguro?
 
@@ -188,14 +186,14 @@ Uma pergunta justa para qualquer programa que substitui sua barra de tarefas. Vo
   - `geocoding-api.open-meteo.com`: pesquisa de cidades no Clima e no Relógio. Recebe o nome pesquisado e seu idioma.
   - `date.nager.at`: feriados nacionais no Calendário (ativado por padrão; desmarque esse calendário para interromper as consultas). Recebe o ano e o código do país definidos pela região do Windows.
   - `suggestqueries.google.com`: sugestões do Spotlight. Recebe o que você digita no Spotlight e seu idioma, conforme você digita. Ativado por padrão; `spotlight_google=0` em `%APPDATA%\Shell\ajustes.txt` desativa esse recurso.
-  - `api.github.com`, com `github.com` como alternativa: atualizações. O shell verifica 90 segundos após sua inicialização e a cada 6 horas (desativar a notificação de atualização não interrompe a verificação). A página Atualização de Software e o `WacOSSetup.exe` também realizam verificações durante a atualização. A verificação também envia o ID do commit instalado para listar as alterações.
-  - `github.com` e `release-assets.githubusercontent.com`: download do pacote quando você escolhe atualizar.
+  - `gitlab.com` (`atualizacao.json` no `main`): atualizações. O shell verifica 90 segundos após sua inicialização e a cada 6 horas (desativar a notificação de atualização não interrompe a verificação). A página Atualização de Software e o `WacOSSetup.exe` também realizam verificações durante a atualização. A verificação também envia o ID do commit instalado para listar as alterações.
+  - `gitlab.com` (branch `downloads`): download do pacote quando você escolhe atualizar.
   - Somente no antigo `instalar.cmd`, para arquivos ausentes do pacote e apenas se você autorizar: `devimages-cdn.apple.com` (fontes), `raw.githubusercontent.com` (sons) e `winget`, que utiliza seus próprios endereços (7-Zip, para extrair as fontes).
 
   Links, pesquisas na Web e a página do cursor no DeviantArt são abertos no seu navegador. Execute o WacOS com um firewall, como simplewall ou GlassWire, e monitore as conexões por conta própria (a verificação de atualização aparece como `powershell.exe`).
 - **O que ele instala.** Uma tarefa agendada para iniciar junto com o login, com permissões normais de usuário. Nenhum serviço, driver ou privilégio de administrador. A desinstalação (Aplicativos instalados > WacOS) remove tudo.
 - **Os jogos são preservados.** A DLL da barra de título nunca é carregada em jogos, inicializadores ou programas com sistemas antitrapaça: ela verifica a pasta do programa, os arquivos do mecanismo e do sistema antitrapaça próximos a ele, as classes das janelas do mecanismo e a tela cheia exclusiva. Mesmo que seja carregada, ela se recusa a iniciar dentro de um jogo. Adicione suas próprias exceções em `%APPDATA%\Shell\janelas-excluidas.txt`.
-- **Antivírus.** Um shell precisa realizar operações que podem parecer suspeitas para sistemas heurísticos: iniciar junto com o login, utilizar hooks de teclado e mouse para atalhos como a tecla Win e os Cantos Ativos e carregar sua DLL de barra de título em outros aplicativos. O pacote `build-12` apresenta [1/66 no VirusTotal](https://www.virustotal.com/gui/file/310ab4f16824500a8d77225fef66a62e499c32d6d5484a8752b119b7f24e67f3), uma única detecção heurística baseada em IA. Os scripts de instalação são PowerShell puro e podem ser lidos: sem C# embutido, sem janelas ocultas, e o atualizador verifica o SHA-256 do pacote com o valor publicado pelo GitHub. Se o Microsoft Defender sinalizar o programa no seu PC, trata-se de um falso positivo que já foi reportado à Microsoft; por favor, [abra uma issue](https://github.com/renzyxx/WacOS/issues) informando o nome da ameaça.
+- **Antivírus.** Um shell precisa realizar operações que podem parecer suspeitas para sistemas heurísticos: iniciar junto com o login, utilizar hooks de teclado e mouse para atalhos como a tecla Win e os Cantos Ativos e carregar sua DLL de barra de título em outros aplicativos. O pacote `build-12` apresenta [1/66 no VirusTotal](https://www.virustotal.com/gui/file/310ab4f16824500a8d77225fef66a62e499c32d6d5484a8752b119b7f24e67f3), uma única detecção heurística baseada em IA. Os scripts de instalação são PowerShell puro e podem ser lidos: sem C# embutido, sem janelas ocultas, e o atualizador verifica o SHA-256 do pacote com o valor publicado. Se o Microsoft Defender sinalizar o programa no seu PC, trata-se de um falso positivo que já foi reportado à Microsoft; por favor, [abra uma issue](https://gitlab.com/renzyx/WacOS/-/issues) informando o nome da ameaça.
 
 ## Testes e estabilidade
 
@@ -206,7 +204,7 @@ O WacOS é testado no PC do autor após cada alteração, e o [registro de alter
 - **Animações quadro a quadro:** a animação Genie e outras animações do compositor são gravadas com Desktop Duplication (uma captura de tela comum não consegue registrá-las) e verificadas quadro a quadro. Foi assim que a animação Genie "pixelada" foi rastreada até as fatias em degraus e corrigida com fatias trapezoidais.
 - **Barras de título entre atualizações:** as barras de título são carregadas por meio de um pequeno carregador fixo (`WacOSGancho.dll`), portanto atualizar ou reiniciar o WacOS não consome mais os slots limitados de hooks do Windows; testado substituindo a DLL da barra de título três vezes durante uma única sessão de login.
 - **Investigação de travamentos:** uma thread de monitoramento grava a pilha de qualquer bloqueio da interface de 1 segundo ou mais em `shell.log`, e o shell e a DLL da barra de título nunca aguardam o disco, o Registro ou outro processo na thread de uma janela. Em um disco ocupado, isso reduziu congelamentos de vários segundos no shell e em aplicativos como Discord e Chrome para apenas alguns milissegundos.
-- **Bugs reportados** no Reddit, GitHub e Discord são reproduzidos sempre que possível (vídeos ajudam bastante!).
+- **Bugs reportados** no Reddit, GitLab e Discord são reproduzidos sempre que possível (vídeos ajudam bastante!).
 
 Limitações conhecidas: aplicativos executados como administrador não conseguem receber a barra de título do Mac a partir de um shell que não esteja elevado, e a primeira instalação da `build-18` ou posterior exige sair da sessão uma vez para que o novo carregador da barra de título assuma o controle.
 
@@ -214,7 +212,7 @@ Limitações conhecidas: aplicativos executados como administrador não consegue
 
 - **Dynamic Island**: mais atividades (inspiradas no [Atoll](https://github.com/Ebullioscopic/Atoll); nenhum código foi copiado).
 - **Versões assinadas**, para que as heurísticas de antivírus deixem de sinalizar os scripts do instalador.
-- Tem alguma ideia? [Abra uma issue](https://github.com/renzyxx/WacOS/issues).
+- Tem alguma ideia? [Abra uma issue](https://gitlab.com/renzyx/WacOS/-/issues).
 
 ## Apoie o projeto
 

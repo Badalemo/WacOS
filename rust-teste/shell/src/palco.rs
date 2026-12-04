@@ -6,6 +6,9 @@
 //! andam junto com a dona; a que o app trouxe de volta sozinho é estacionada de novo; a que não chega em casa é mandada
 //! de novo e, por fim, encaixada na tela. O modelo (palco, grupos da faixa, de onde o app veio, recentes) segue o
 //! stage.go dele. Só o monitor principal; sem as animações de voo, o arrastar de cartões e a visão geral.
+//! Animação da faixa (pedido no Discord, 04/12/2026: "aparece do lado de forma seca"): cartão novo entra deslizando da
+//! esquerda com fade, os cartões que mudam de lugar andam até o novo com mola, e a faixa trazida pela borda esquerda
+//! (por cima das janelas) desliza para dentro. Tudo no ritmo da tela (ui::frame_clock); Reduzir Movimento corta seco.
 #![allow(dead_code)]
 
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -23,7 +26,16 @@ use comum::windows::Win32::UI::Input::KeyboardAndMouse::*;
 use comum::windows::Win32::UI::WindowsAndMessaging::*;
 use comum::*;
 
-use crate::{apps, log, mesa, shell, ui};
+use crate::{anim, apps, log, mesa, shell, ui};
+
+/// quadro da animação da faixa (ui::frame_clock)
+const WM_PALCO_FRAME: u32 = WM_APP + 61;
+/// quanto o cartão novo vem de fora, e a faixa trazida pela borda (pt)
+const ENTRA_DX: f32 = 46.0;
+const SOBE_DX: f32 = 120.0;
+/// duração da entrada (fade + deslize) e da subida da faixa pela borda
+const ENTRA_MS: f64 = 320.0;
+const SOBE_MS: f64 = 260.0;
 
 const T_FRENTE: usize = 1;
 const T_REFRESH: usize = 2;
@@ -738,6 +750,11 @@ struct S {
     hover: Option<usize>,
     raised: bool,
     icons: HashMap<String, ID2D1Bitmap>,
+    /// animação de cada cartão, pela janela dele: (y de onde sai, y para onde vai, início em ms, é novo)
+    mov: HashMap<isize, (f32, f32, f64, bool)>,
+    /// início da subida da faixa pela borda esquerda (0 = parada)
+    sobe_t0: f64,
+    animando: bool,
 }
 static SS: Global<Option<S>> = Global::new(None);
 fn s() -> &'static mut S {
@@ -766,6 +783,9 @@ fn s() -> &'static mut S {
         hover: None,
         raised: false,
         icons: HashMap::new(),
+        mov: HashMap::new(),
+        sobe_t0: 0.0,
+        animando: false,
     })
 }
 /// estacionada: pelo monitor da casa
@@ -1063,9 +1083,60 @@ fn pinta() {
         t.icon = rf(LEFT, y + THUMB_H - ICON + 8.0, LEFT + ICON, y + THUMB_H + 8.0);
         y += THUMB_H + GAP;
     }
+    // animação: cada cartão desenhado deslocado (dx, dy) e com opacidade `a`; o lugar final (t.thumb) fica para o clique
+    let agora_ms = anim::now();
+    let reduz = anim::reduce_motion();
+    let mut mov: HashMap<isize, (f32, f32, f64, bool)> = HashMap::new();
+    let mut desl: Vec<(f32, f32, f32)> = Vec::with_capacity(st.tiles.len());
+    let mut vivo = false;
+    // a faixa trazida pela borda esquerda entra deslizando
+    let sobe = if st.sobe_t0 > 0.0 && !reduz {
+        let p = ((agora_ms - st.sobe_t0) / SOBE_MS).clamp(0.0, 1.0) as f32;
+        if p >= 1.0 {
+            st.sobe_t0 = 0.0;
+        } else {
+            vivo = true;
+        }
+        anim::ease_out(p)
+    } else {
+        1.0
+    };
+    for t in st.tiles.iter() {
+        let alvo = t.thumb.top;
+        let rec = match st.mov.get(&hk(t.win)) {
+            None => (alvo, alvo, agora_ms, true), // cartão novo: entra deslizando da esquerda
+            Some(&(de, para, t0, nova)) if (para - alvo).abs() > 0.5 => {
+                // mudou de lugar no meio do caminho: parte de onde está agora
+                let p = anim::spring(((agora_ms - t0) / 1000.0) as f32, 0.42, 0.9).min(1.0);
+                (de + (para - de) * p, alvo, agora_ms, nova && agora_ms - t0 < ENTRA_MS)
+            }
+            Some(&r) => r,
+        };
+        let el = (agora_ms - rec.2).max(0.0);
+        let (dx, dy, a) = if reduz {
+            (0.0, 0.0, 1.0)
+        } else {
+            let p = anim::spring((el / 1000.0) as f32, 0.42, 0.9).min(1.0);
+            let pe = anim::ease_out((el / ENTRA_MS).min(1.0) as f32);
+            let dy = (rec.0 - rec.1) * (1.0 - p);
+            let (dx, a) = if rec.3 { (-ENTRA_DX * (1.0 - pe), pe) } else { (0.0, 1.0) };
+            if p < 0.999 || (rec.3 && el < ENTRA_MS) {
+                vivo = true;
+            }
+            (dx, dy, a)
+        };
+        desl.push((dx - SOBE_DX * (1.0 - sobe), dy, a * sobe));
+        mov.insert(hk(t.win), rec);
+    }
+    st.mov = mov;
+    if vivo != st.animando {
+        st.animando = vivo;
+        ui::frame_clock(st.strip, WM_PALCO_FRAME, vivo);
+    }
     // miniaturas ao vivo (a janela estacionada continua viva fora da tela; o DWM desenha por cima da faixa)
     let mut keep: HashMap<isize, isize> = HashMap::new();
     for (i, t) in st.tiles.iter().enumerate() {
+        let (odx, ody, oa) = desl[i];
         let th = match st.thumbs.remove(&hk(t.win)) {
             Some(x) => x,
             None => match unsafe { DwmRegisterThumbnail(st.strip, t.win) } {
@@ -1078,12 +1149,12 @@ fn pinta() {
         let kk = if src.cx > 0 && src.cy > 0 { (bw / src.cx as f32).min(bh / src.cy as f32) } else { 1.0 };
         let grow = if st.hover == Some(i) { 1.06 } else { 1.0 };
         let (w_, h_) = ((if src.cx > 0 { src.cx as f32 * kk } else { bw }) * grow, (if src.cy > 0 { src.cy as f32 * kk } else { bh }) * grow);
-        let (cx, cy) = (t.thumb.left + bw / 2.0, t.thumb.top + bh / 2.0);
+        let (cx, cy) = (t.thumb.left + bw / 2.0 + odx, t.thumb.top + bh / 2.0 + ody);
         let tp = DWM_THUMBNAIL_PROPERTIES {
             dwFlags: DWM_TNP_RECTDESTINATION | DWM_TNP_VISIBLE | DWM_TNP_OPACITY | DWM_TNP_SOURCECLIENTAREAONLY,
             rcDestination: RECT { left: ((cx - w_ / 2.0) * k).round() as i32, top: ((cy - h_ / 2.0) * k).round() as i32, right: ((cx + w_ / 2.0) * k).round() as i32, bottom: ((cy + h_ / 2.0) * k).round() as i32 },
             fVisible: true.into(),
-            opacity: 255,
+            opacity: (oa.clamp(0.0, 1.0) * 255.0).round() as u8,
             fSourceClientAreaOnly: false.into(),
             ..Default::default()
         };
@@ -1096,9 +1167,10 @@ fn pinta() {
     st.thumbs = keep;
     let Some(dc) = ui::gpu_begin(&mut st.s, wpx, hpx, k) else { return };
     let rt: ID2D1RenderTarget = dc.cast().unwrap();
-    for t in &st.tiles {
+    for (ti, t) in st.tiles.iter().enumerate() {
         // os ícones dos apps do cartão, um ao lado do outro no canto de baixo
-        let mut dx = 0.0;
+        let (odx, ody, oa) = desl[ti];
+        let mut dx = odx;
         for id in &t.apps {
             if !st.icons.contains_key(id) {
                 if let Some(a) = apps::list().iter_mut().find(|a| a.id == *id) {
@@ -1109,7 +1181,7 @@ fn pinta() {
                 }
             }
             if let Some(b) = st.icons.get(id) {
-                unsafe { dc.DrawBitmap(b, Some(&rf(t.icon.left + dx, t.icon.top, t.icon.right + dx, t.icon.bottom)), 1.0, D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC, None, None) };
+                unsafe { dc.DrawBitmap(b, Some(&rf(t.icon.left + dx, t.icon.top + ody, t.icon.right + dx, t.icon.bottom + ody)), oa.clamp(0.0, 1.0), D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC, None, None) };
             }
             dx += ICON * 0.7;
         }
@@ -1126,6 +1198,11 @@ unsafe extern "system" fn proc_(h: HWND, m: u32, w_: WPARAM, l: LPARAM) -> LRESU
     let st = s();
     let k = sc();
     match m {
+        WM_PALCO_FRAME => {
+            ui::frame_ack(h, WM_PALCO_FRAME);
+            pinta(); // desliga o relógio sozinho quando nada mais anda
+            LRESULT(0)
+        }
         WM_TIMER => {
             match w_.0 {
                 T_FRENTE => {
@@ -1156,6 +1233,9 @@ unsafe extern "system" fn proc_(h: HWND, m: u32, w_: WPARAM, l: LPARAM) -> LRESU
                     let dentro = c.x >= sr.left && c.x < sr.right && c.y >= sr.top && c.y < sr.bottom;
                     if !st.raised && edge && !st.tiles.is_empty() {
                         st.raised = true;
+                        // a faixa desliza para dentro (antes ela só pulava para a frente)
+                        st.sobe_t0 = anim::now();
+                        pinta();
                         let _ = SetWindowPos(h, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
                     } else if st.raised && !dentro {
                         st.raised = false;
@@ -1274,6 +1354,12 @@ fn turn_off() {
     }
     clear_thumbs();
     st.icons.clear();
+    if st.animando {
+        ui::frame_clock(st.strip, WM_PALCO_FRAME, false);
+    }
+    st.animando = false;
+    st.mov.clear();
+    st.sobe_t0 = 0.0;
     ui::gpu_free(&mut st.s);
     if !st.strip.0.is_null() {
         let sp = st.strip;

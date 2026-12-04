@@ -57,6 +57,8 @@ enum Kind {
     Clock,
     Calendar,
     Sun,
+    /// relógio digital (pedido do Discord): a hora grande em números, com o dia embaixo
+    Digital,
 }
 struct Widget {
     kind: Kind,
@@ -534,10 +536,21 @@ unsafe fn poly(pts: &[Ponto]) -> Option<ID2D1PathGeometry> {
 }
 /// símbolos do tempo no estilo multicolorido do SF Symbols (mono: tudo branco, para o vidro do modo escuro)
 unsafe fn draw_icon(dc: &Dc, br: &Br, ic: Icon, cx: f32, cy: f32, s_: f32, mono: bool) {
+    draw_icon_ink(dc, br, ic, cx, cy, s_, mono, WHITE);
+}
+/// o tempo na barra de menus (barra_clima): o mesmo desenho, monocromático na cor do texto da barra
+pub unsafe fn icone_clima(dc: &Dc, br: &Br, code: i32, day: bool, cx: f32, cy: f32, s_: f32, ink: Cor) {
+    let antes = br.GetColor();
+    draw_icon_ink(dc, br, icon_of(code, day), cx, cy, s_, true, ink);
+    br.SetColor(&antes);
+}
+/// `ink`: a cor do que é branco no desenho (branco nos widgets; a cor do texto na barra de menus, com `mono`)
+#[allow(clippy::too_many_arguments)]
+unsafe fn draw_icon_ink(dc: &Dc, br: &Br, ic: Icon, cx: f32, cy: f32, s_: f32, mono: bool, ink: Cor) {
     let st = round_caps();
     let st = st.as_ref();
-    let yellow = if mono { WHITE } else { c(1.0, 0.84, 0.04, 1.0) };
-    let drop = if mono { WHITE } else { c(0.39, 0.78, 1.0, 1.0) };
+    let yellow = if mono { ink } else { c(1.0, 0.84, 0.04, 1.0) };
+    let drop = if mono { ink } else { c(0.39, 0.78, 1.0, 1.0) };
     let fill = |g: Option<ID2D1Geometry>, cl: Cor| {
         if let Some(g) = g {
             br.SetColor(&cl);
@@ -547,25 +560,25 @@ unsafe fn draw_icon(dc: &Dc, br: &Br, ic: Icon, cx: f32, cy: f32, s_: f32, mono:
     let ccy = cy - 0.12 * s_; // nuvem mais alta quando tem algo caindo embaixo
     match ic {
         Icon::Sun => sun(dc, br, st, cx, cy, s_, yellow),
-        Icon::Moon => fill(moon(cx, cy, s_), WHITE),
+        Icon::Moon => fill(moon(cx, cy, s_), ink),
         Icon::Partly => {
             sun(dc, br, st, cx - 0.14 * s_, cy - 0.14 * s_, 0.78 * s_, yellow);
-            fill(cloud(cx + 0.08 * s_, cy + 0.06 * s_, 0.82 * s_), WHITE);
+            fill(cloud(cx + 0.08 * s_, cy + 0.06 * s_, 0.82 * s_), ink);
         }
         Icon::PartlyNight => {
-            fill(moon(cx - 0.14 * s_, cy - 0.16 * s_, 0.72 * s_), WHITE);
-            fill(cloud(cx + 0.08 * s_, cy + 0.06 * s_, 0.82 * s_), WHITE);
+            fill(moon(cx - 0.14 * s_, cy - 0.16 * s_, 0.72 * s_), ink);
+            fill(cloud(cx + 0.08 * s_, cy + 0.06 * s_, 0.82 * s_), ink);
         }
-        Icon::Cloud => fill(cloud(cx, cy, s_), WHITE),
+        Icon::Cloud => fill(cloud(cx, cy, s_), ink),
         Icon::Fog => {
-            fill(cloud(cx, cy - 0.1 * s_, 0.88 * s_), WHITE);
-            br.SetColor(&c(1.0, 1.0, 1.0, if mono { 1.0 } else { 0.85 }));
+            fill(cloud(cx, cy - 0.1 * s_, 0.88 * s_), ink);
+            br.SetColor(&if mono { ink } else { c(1.0, 1.0, 1.0, 0.85) });
             dc.DrawLine(pt(cx - 0.36 * s_, cy + 0.28 * s_), pt(cx + 0.36 * s_, cy + 0.28 * s_), br, 0.07 * s_, st);
             dc.DrawLine(pt(cx - 0.26 * s_, cy + 0.40 * s_), pt(cx + 0.30 * s_, cy + 0.40 * s_), br, 0.07 * s_, st);
         }
         Icon::Drizzle | Icon::Rain | Icon::Snow | Icon::Thunder => {
-            fill(cloud(cx, ccy, 0.92 * s_), WHITE);
-            br.SetColor(&if ic == Icon::Snow { WHITE } else { drop });
+            fill(cloud(cx, ccy, 0.92 * s_), ink);
+            br.SetColor(&if ic == Icon::Snow { ink } else { drop });
             if ic == Icon::Thunder {
                 let pts = [pt(cx + 0.02 * s_, cy + 0.12 * s_), pt(cx - 0.12 * s_, cy + 0.33 * s_), pt(cx - 0.01 * s_, cy + 0.33 * s_), pt(cx - 0.06 * s_, cy + 0.50 * s_), pt(cx + 0.12 * s_, cy + 0.26 * s_), pt(cx + 0.01 * s_, cy + 0.26 * s_)];
                 if let Some(p) = poly(&pts) {
@@ -849,6 +862,41 @@ unsafe fn paint_clock(dc: &Dc, br: &Br, st: Option<&ID2D1StrokeStyle>, w_: f32, 
     txt(dc, br, &idioma::cap(&idioma::day_name(t.wDayOfWeek as i32, 0)), 14.0, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_LEADING, rf(h + 6.0, 98.0, w_ - 12.0, 116.0), sub, false);
     txt(dc, br, &idioma::date(&t, 1), 13.0, DWRITE_FONT_WEIGHT_MEDIUM, DWRITE_TEXT_ALIGNMENT_LEADING, rf(h + 6.0, 116.0, w_ - 12.0, 134.0), sub, false);
 }
+// ---------------------------------------------------------------- relógio digital
+/// a hora em números grandes (formato da barra de menus: relogio_formato), o dia da semana e a data embaixo; no
+/// pequeno tudo centralizado, no médio a hora à esquerda e o dia à direita, no grande a hora bem maior
+unsafe fn paint_digital(dc: &Dc, br: &Br, w_: f32, h: f32, dark: bool) {
+    let t = GetLocalTime();
+    let (ink, sub) = if dark { (WHITE, c(1.0, 1.0, 1.0, 0.6)) } else { (c(0.0, 0.0, 0.0, 0.88), c(0.0, 0.0, 0.0, 0.5)) };
+    let hm = shell::hora(&t, false, false);
+    let ampm = if shell::hora12() { shell::hora(&t, false, true).trim_start_matches(&hm).trim().to_string() } else { String::new() };
+    let dia = idioma::cap(&idioma::day_name(t.wDayOfWeek as i32, 0));
+    let data = idioma::date(&t, 1);
+    let center = DWRITE_TEXT_ALIGNMENT_CENTER;
+    if h > SMALL + 1.0 {
+        txt(dc, br, &hm, 120.0, DWRITE_FONT_WEIGHT_SEMI_BOLD, center, rf(0.0, h / 2.0 - 100.0, w_, h / 2.0 + 40.0), ink, true);
+        if !ampm.is_empty() {
+            txt(dc, br, &ampm, 26.0, DWRITE_FONT_WEIGHT_SEMI_BOLD, center, rf(0.0, h / 2.0 + 34.0, w_, h / 2.0 + 66.0), sub, false);
+        }
+        txt(dc, br, &dia, 22.0, DWRITE_FONT_WEIGHT_SEMI_BOLD, center, rf(0.0, h - 98.0, w_, h - 70.0), sub, false);
+        txt(dc, br, &data, 20.0, DWRITE_FONT_WEIGHT_MEDIUM, center, rf(0.0, h - 70.0, w_, h - 44.0), sub, false);
+        return;
+    }
+    if w_ > SMALL + 1.0 {
+        let left = DWRITE_TEXT_ALIGNMENT_LEADING;
+        txt(dc, br, &hm, 76.0, DWRITE_FONT_WEIGHT_SEMI_BOLD, left, rf(22.0, 22.0, w_ - 12.0, 120.0), ink, true);
+        let linha = if ampm.is_empty() { format!("{dia}, {data}") } else { format!("{ampm} · {dia}, {data}") };
+        txt(dc, br, &linha, 15.0, DWRITE_FONT_WEIGHT_SEMI_BOLD, left, rf(26.0, 122.0, w_ - 16.0, 144.0), sub, false);
+        return;
+    }
+    let size = if hm.chars().count() > 5 { 44.0 } else { 52.0 };
+    txt(dc, br, &hm, size, DWRITE_FONT_WEIGHT_SEMI_BOLD, center, rf(4.0, 34.0, w_ - 4.0, 100.0), ink, true);
+    if !ampm.is_empty() {
+        txt(dc, br, &ampm, 13.0, DWRITE_FONT_WEIGHT_SEMI_BOLD, center, rf(0.0, 96.0, w_, 112.0), sub, false);
+    }
+    txt(dc, br, &dia, 14.0, DWRITE_FONT_WEIGHT_SEMI_BOLD, center, rf(8.0, 114.0, w_ - 8.0, 132.0), sub, false);
+    txt(dc, br, &data, 13.0, DWRITE_FONT_WEIGHT_MEDIUM, center, rf(8.0, 132.0, w_ - 8.0, 150.0), sub, false);
+}
 // ---------------------------------------------------------------- calendário
 unsafe fn paint_calendar(dc: &Dc, br: &Br, w_: f32, h: f32, dark: bool) {
     if !dark {
@@ -993,6 +1041,7 @@ unsafe fn draw_widget(dc: &Dc, kind: Kind, w_: f32, h: f32, glass: bool) -> (boo
         Kind::World => paint_world(dc, &br, caps, w_, h, dark),
         Kind::Weather => paint_weather(dc, &br, w_, h, dark),
         Kind::Clock => paint_clock(dc, &br, caps, w_, h, dark),
+        Kind::Digital => paint_digital(dc, &br, w_, h, dark),
         Kind::Calendar => paint_calendar(dc, &br, w_, h, dark),
         Kind::Sun => paint_sun(dc, &br, caps, w_, h, dark),
     }
@@ -1005,7 +1054,7 @@ unsafe fn draw_widget(dc: &Dc, kind: Kind, w_: f32, h: f32, glass: bool) -> (boo
     }
     let mut tint = if dark {
         c(0.10, 0.10, 0.11, 0.38)
-    } else if kind == Kind::Clock {
+    } else if kind == Kind::Clock || kind == Kind::Digital {
         c(0.96, 0.95, 1.0, 0.30)
     } else {
         c(1.0, 1.0, 1.0, 0.0)
@@ -1073,7 +1122,10 @@ fn place_at_desktop(i: usize) {
             above = GetWindow(above, GW_HWNDPREV).unwrap_or_default(); // acima dos outros widgets também
         }
         st.placing = true;
-        let _ = SetWindowPos(st.w[i].wnd, if above.0.is_null() { HWND_TOP } else { above }, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+        // Discord (build-66): sem a janela da mesa visível (ainda não achada, ou escondida) os widgets iam para o TOPO e
+        // cobriam os apps; aí ficam no fundo da pilha
+        let depois = if desk.0.is_null() { HWND_BOTTOM } else if above.0.is_null() { HWND_TOP } else { above };
+        let _ = SetWindowPos(st.w[i].wnd, depois, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
         let _ = SetWindowPos(st.w[i].back, st.w[i].wnd, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
         st.placing = false;
     }
@@ -1194,6 +1246,7 @@ fn default_cell(k: Kind) -> (i32, i32) {
         Kind::Clock => (1, 1),
         Kind::Calendar => (0, 1),
         Kind::Sun => (2, 1),
+        Kind::Digital => (3, 1),
     }
 }
 fn move_win(i: usize, x: i32, y: i32) {
@@ -1386,7 +1439,7 @@ fn click(i: usize) {
             }
             format!("https://www.google.com/search?q=tempo+{}", city()).replace(' ', "+")
         }
-        Kind::Clock | Kind::World => "ms-clock:".into(),
+        Kind::Clock | Kind::World | Kind::Digital => "ms-clock:".into(),
         Kind::Calendar => {
             // o app Calendário do WacOS (o "outlookcal:" dá erro sem o Outlook; PR #262)
             let app = format!("{}\\{}", shell::dir(), comum::nomes::EXE_CALENDAR);
@@ -1624,6 +1677,9 @@ unsafe extern "system" fn timer_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) ->
                     paint(i);
                 }
             }
+            if shell::setting("barra_clima", "0") == "1" {
+                crate::menubar::render_all(); // o tempo da barra de menus
+            }
             LRESULT(0)
         }
         WM_TIMER if wp.0 == 1 => {
@@ -1649,6 +1705,7 @@ unsafe extern "system" fn timer_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) ->
                 if below {
                     place_at_desktop(i);
                 }
+                // o digital sem segundos só muda na virada do minuto (all)
                 if all || st.w[i].kind == Kind::Clock || st.w[i].kind == Kind::World {
                     paint(i);
                 }
@@ -1702,10 +1759,18 @@ pub fn settings_changed() {
         if st.w[i].wnd.0.is_null() {
             continue;
         }
-        let want = shell::setting(&format!("widget.{}.on", st.w[i].id), "1") != "0";
+        let want = shell::setting(&format!("widget.{}.on", st.w[i].id), padrao_on(st.w[i].kind)) != "0";
         if want != st.w[i].on {
             show(i, want);
         }
+    }
+}
+/// widget.<id>.on quando a pessoa nunca escolheu: os do Mac ligados; o relógio digital (novo) desligado
+fn padrao_on(k: Kind) -> &'static str {
+    if k == Kind::Digital {
+        "0"
+    } else {
+        "1"
     }
 }
 fn lista() -> Vec<Widget> {
@@ -1715,6 +1780,7 @@ fn lista() -> Vec<Widget> {
         Widget::new(Kind::Calendar, "calendario", "Calendário", SMALL, SMALL),
         Widget::new(Kind::World, "mundial", "Relógio Mundial", MEDIUM, SMALL),
         Widget::new(Kind::Sun, "sol", "Nascer do Sol", SMALL, SMALL),
+        Widget::new(Kind::Digital, "digital", "Relógio Digital", SMALL, SMALL),
     ]
 }
 pub fn create(hi: HINSTANCE) -> bool {
@@ -1772,7 +1838,7 @@ pub fn create(hi: HINSTANCE) -> bool {
         if let Some(ch) = t.chars().next() {
             aplica_tamanho(i, ch);
         }
-        show(i, shell::setting(&format!("widget.{}.on", st.w[i].id), "1") != "0");
+        show(i, shell::setting(&format!("widget.{}.on", st.w[i].id), padrao_on(st.w[i].kind)) != "0");
     }
     unsafe {
         SetTimer(st.timer, 1, 1000, None);
@@ -1830,7 +1896,7 @@ pub fn foto(tela_w: f32, tela_h: f32, barra_h: f32, dock_h: f32, todos: bool) {
             // o vidro de trás (no Shell é o desfoque do DWM): um véu na tinta dele
             let est = ui::icon_style();
             let vidro = (est == "transparente" || est == "tingido") && !backdrop::current().reduce;
-            let veu = if st.dark || vidro { c(0.12, 0.12, 0.13, 0.55) } else if kind == Kind::Clock { c(0.96, 0.95, 1.0, 0.55) } else { c(1.0, 1.0, 1.0, 0.0) };
+            let veu = if st.dark || vidro { c(0.12, 0.12, 0.13, 0.55) } else if kind == Kind::Clock || kind == Kind::Digital { c(0.96, 0.95, 1.0, 0.55) } else { c(1.0, 1.0, 1.0, 0.0) };
             if let Ok(br) = dc.CreateSolidColorBrush(&veu, None) {
                 dc.FillRoundedRectangle(&rr(rf(0.0, 0.0, ww_, hh_), widget_radius(), widget_radius()), &br);
             }

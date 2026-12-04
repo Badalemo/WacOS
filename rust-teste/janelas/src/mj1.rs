@@ -812,6 +812,25 @@ pub fn lights_layout(i: &Info) -> (f32, f32, f32) {
     }
     (lx0 + win_app_inset(i), lpitch, lr)
 }
+/// pedido no Discord (Tymari, 28/11/2026): quem vem do Windows tem na memória os botões à direita. Com
+/// semaforos_direita=1 os três ficam no canto direito na ordem do Windows (minimizar, ampliar, fechar: amarelo, verde,
+/// vermelho), o fechar na ponta como lá. Só na barra padrão: a barra própria (Chrome e afins), a unificada do macOS 27
+/// e as que já levaram um grupo do app para a direita (setas do Discord) têm conteúdo do app desse lado e ficam como
+/// estão
+pub fn lights_right(i: &Info) -> bool {
+    tema_tahoe();
+    G_DIREITA.load(Ordering::SeqCst) && !i.custom && i.gr_w == 0 && i.seta_w == 0 && unified_bar(i.owner) == 0
+}
+/// centro (pt) do botão k (0 vermelho, 1 amarelo, 2 verde) numa barra de ww pt; o desenho e o clique usam esta
+pub fn light_x(i: &Info, k: usize, ww: f32) -> f32 {
+    let (lx0, lpitch, _) = lights_layout(i);
+    if lights_right(i) {
+        // distância da borda direita em passos: vermelho 0, verde 1, amarelo 2
+        let s = [0.0, 2.0, 1.0][k.min(2)];
+        return ww - lx0 - s * lpitch;
+    }
+    lx0 + k as f32 * lpitch
+}
 /// largura (pt) da faixa da esquerda na barra própria: só até 6 pt depois do verde
 pub fn patch_l(i: &Info) -> f32 {
     let (lx0, lp, lr) = lights_layout(i);
@@ -1323,9 +1342,9 @@ unsafe fn paint_conteudo(i: &mut Info, rt: &ID2D1RenderTarget, b: &ID2D1SolidCol
     let on = semaforo::pick([col(1.0, 0.373, 0.341, 1.0), col(0.996, 0.737, 0.18, 1.0), col(0.157, 0.784, 0.251, 1.0)], semaforo::Kind::Fill);
     let st = i.style as u32;
     let can = [true, st & WS_MINIMIZEBOX.0 != 0, st & WS_MAXIMIZEBOX.0 != 0];
-    let (lx0, lpitch, lr) = lights_layout(i);
+    let (_, _, lr) = lights_layout(i);
     for k in 0..3 {
-        let c = pt(lx0 + k as f32 * lpitch, lights_y(i, hh));
+        let c = pt(light_x(i, k, ww), lights_y(i, hh));
         let lit = (i.active || i.hover_lights) && can[k];
         b.SetColor(&if lit {
             on[k]
@@ -1396,8 +1415,8 @@ pub fn hit_light(i: &mut Info, client_pt: POINT) -> i32 {
     let r = bar_rect(i);
     let hh = (r.bottom - r.top) as f32 / sc;
     let (x, y) = (client_pt.x as f32 / sc, client_pt.y as f32 / sc);
-    let (lx0, lpitch, _) = lights_layout(i); // mesmas posições do desenho
-    (0..3).find(|&k| (x - (lx0 + k as f32 * lpitch)).abs() <= 9.0 && (y - lights_y(i, hh)).abs() <= 8.0).unwrap_or(-1)
+    let ww = (r.right - r.left) as f32 / sc;
+    (0..3).find(|&k| (x - light_x(i, k as usize, ww)).abs() <= 9.0 && (y - lights_y(i, hh)).abs() <= 8.0).unwrap_or(-1)
 }
 /// bordas invisíveis de redimensionar (fora da parte visível da janela), em px da janela: (l, t, r, b)
 pub fn frame_insets(h: HWND) -> (i32, i32, i32, i32) {
@@ -1554,6 +1573,8 @@ static G_GOLDEN: AtomicBool = AtomicBool::new(false);
 /// experimental (22/11/2026): só com barra_mac_propria=1
 static G_PROPRIA: AtomicBool = AtomicBool::new(false);
 static G_TAHOE: AtomicBool = AtomicBool::new(false);
+/// semaforos_direita=1 (lights_right)
+static G_DIREITA: AtomicBool = AtomicBool::new(false);
 static LENDO_TEMA: AtomicBool = AtomicBool::new(false);
 static TEMA_AT: AtomicU32 = AtomicU32::new(0);
 /// o Chrome de teste conta como ligado: as provas continuam
@@ -1576,6 +1597,7 @@ fn ler_tema() {
     G_TAHOE.store(s.contains("liquid_glass=1"), Ordering::SeqCst);
     G_GOLDEN.store(s.contains("golden_gate=1"), Ordering::SeqCst);
     G_PROPRIA.store(s.contains("barra_mac_propria=1"), Ordering::SeqCst);
+    G_DIREITA.store(s.contains("semaforos_direita=1"), Ordering::SeqCst);
     // o tema dos botões (semaforo.h com SEMAFORO_SEM_ESPERA): lido aqui, fora da thread da janela
     semaforo::definir_externo(semaforo::ler_do_arquivo());
 }

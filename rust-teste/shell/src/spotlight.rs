@@ -2473,6 +2473,15 @@ pub fn paint() {
             pcs.push(g);
         } else {
             pcs.push(backdrop::Piece { r: rf(0.0, 0.0, cw * k, h * k), radius: spot_r(h).min(h / 2.0) * k, ..Default::default() });
+            // Discord (3mk, Tahoe): parados, os quatro círculos não tinham vidro nem fundo (o liquid::tile só sai sem o
+            // vidro real) e sumiam sobre um fundo branco; agora cada um é uma peça de vidro como a cápsula
+            if st.reveal && ca > 0.04 {
+                for i in 0..4 {
+                    let c = circle_now(i, cdx);
+                    let cr = (c.bottom - c.top) / 2.0;
+                    pcs.push(backdrop::Piece { r: rf(c.left * k, c.top * k, c.right * k, c.bottom * k), radius: cr * k, ..Default::default() });
+                }
+            }
         }
         backdrop::set_pieces(st.back, st.w * k, h * k, &pcs, tint, 10.0);
     } else if liquid::golden() && real {

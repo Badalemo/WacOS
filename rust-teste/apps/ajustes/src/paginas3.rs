@@ -108,6 +108,8 @@ pub fn personalizar_dock() -> Page {
         flag("Mostrar o Finder", "dock_finder", "1", "Desligado, o Finder só aparece no Dock com uma janela aberta."),
         flag("Mostrar o Launchpad", "dock_launchpad", "1", ""),
         lp,
+        // pedido no Discord (IggY): pastas no Launchpad, como no Mac; desligado, nada muda
+        flag("Pastas no Launchpad", "launchpad_pastas", "0", "Segure um ícone do Launchpad e arraste-o sobre outro para criar uma pasta."),
         flag("Mostrar a divisória", "dock_separador", "1", ""),
         flag("Separar os apps abertos que não estão no Dock", "dock_separar_abertos", "1", ""),
         flag("Pôr os ícones fora do formato num quadrado cinza (Tahoe e Golden Gate)", "dock_icones_cinza", "1", ""),
@@ -159,6 +161,7 @@ pub fn personalizar_mesa() -> Page {
         flag("Calendário", "widget.calendario.on", "1", ""),
         flag("Relógio Mundial", "widget.mundial.on", "1", ""),
         flag("Nascer do Sol", "widget.sol.on", "1", ""),
+        flag("Relógio Digital", "widget.digital.on", "0", ""), // novo: desligado por padrão
     ], "Widgets na Mesa", ""));
     p.groups.push(plain(buttons(vec![("Restaurar o Padrão", f0(|| {
         for k in ["mesa_icone_tamanho", "mesa_espaco", "mesa_texto"] {
@@ -417,7 +420,12 @@ pub fn telas() -> Page {
     }, ""));
     p.groups.push(rg);
     if sys::brightness() >= 0.0 {
-        p.groups.push(g0(vec![slider("Brilho", 0.0, 1.0, || sys::brightness().max(0.0), sys::set_brightness, &g1(0xE706), &g1(0xE706))]));
+        // brilho_mac (pedido do Discord, desligado por padrão): o aviso de brilho do Mac nas teclas de brilho, como o de
+        // volume; com a Ilha mostrando o volume, o brilho continua indo para ela
+        p.groups.push(g0(vec![
+            slider("Brilho", 0.0, 1.0, || sys::brightness().max(0.0), sys::set_brightness, &g1(0xE706), &g1(0xE706)),
+            toggle("Mostrar o aviso de brilho do Mac", || setting("brilho_mac", "0") == "1", |on| set_setting("brilho_mac", if on { "1" } else { "0" }), "Aparece ao mudar o brilho pelas teclas, como o aviso de volume. Com a Ilha Dinâmica mostrando o volume, o brilho aparece nela."),
+        ]));
     }
     let rates = sys::refresh_rates();
     if rates.len() > 1 {
@@ -620,7 +628,12 @@ fn fundo_layout(rr: RectF) -> (RectF, RectF, RectF, RectF) {
 }
 pub fn fundo() -> Page {
     let mut p = Page::default();
-    let cur = sys::wallpaper();
+    // papel de parede por monitor: com 2+ monitores, "Aplicar em" escolhe todos ou um só (sys::WALL_ALVO)
+    let mons = sys::wall_monitors();
+    if sys::WALL_ALVO.load(std::sync::atomic::Ordering::Relaxed) as usize > mons.len() || mons.len() < 2 {
+        sys::WALL_ALVO.store(0, std::sync::atomic::Ordering::Relaxed);
+    }
+    let cur = sys::wallpaper_alvo();
     // o ajuste (Preencher, Ajustar...) lido aqui, ao montar a página: no desenho ele era uma chamada COM ao Explorador
     // (IDesktopWallpaper) a cada quadro, que processa mensagens enquanto espera e deixava outro desenho começar no meio
     // deste: a página Papel de Parede piscava (02/12/2026)
@@ -660,6 +673,18 @@ pub fn fundo() -> Page {
         }
     });
     p.groups.push(plain(head));
+    if mons.len() > 1 {
+        let mut opts = vec![tr("Todos os monitores")];
+        for (i, m) in mons.iter().enumerate() {
+            let n = if m.nome.is_empty() { String::new() } else { format!(" ({})", m.nome) };
+            opts.push(format!("{} {}{}{}", tr("Monitor"), i + 1, n, if m.primary { format!(" · {}", tr("Principal")) } else { String::new() }));
+        }
+        let alvo = popup_v("Aplicar em", opts, || sys::WALL_ALVO.load(std::sync::atomic::Ordering::Relaxed), |i| {
+            sys::WALL_ALVO.store(i.max(0), std::sync::atomic::Ordering::Relaxed);
+            rebuild();
+        });
+        p.groups.push(g(vec![alvo], "", "Escolha um monitor para ele ter um papel de parede só dele. \"Todos os monitores\" volta a usar o mesmo em todos."));
+    }
     // seções como no Ajustes do macOS 26: Papéis de Parede Dinâmicos, Suas Fotos, os Aerials por categoria e Mac
     let now = unsafe { GetTickCount() };
     let fresh = matches!(SECS.get(), Some((_, at)) if now.wrapping_sub(*at) <= 30000);
@@ -1181,6 +1206,10 @@ pub fn mouse() -> Page {
 pub fn trackpad() -> Page {
     let mut p = Page::default();
     p.groups.push(g0(vec![uri("Toque e Gestos", "ms-settings:devices-touchpad", 0xEFA5, C_GRAY)]));
+    // pedido do Discord: três dedos trocam de app direto, sem a tela do Alt+Tab (shell/src/gestos.rs); desligado por padrão
+    let mut tres = flag1("Três dedos como no Mac", "gesto_tres_dedos", "0");
+    tres.detail = "Deslizar três dedos para os lados troca de app sem abrir a tela do Windows; para cima abre o Mission Control e para baixo o Exposé do app. Enquanto estiver ligado, o gesto de três dedos do Windows fica desligado (volta ao desligar).".into();
+    p.groups.push(g(vec![tres], "Gestos", ""));
     p
 }
 pub fn impressoras() -> Page {
@@ -1223,7 +1252,11 @@ pub fn experimental() -> Page {
     let propria = flag1("Botões do Mac nos apps com barra própria", "barra_mac_propria", "0");
     let mut propria = propria;
     propria.detail = "Edge, Chrome, Figma, Discord, VS Code e outros apps que desenham a própria barra ganham os botões do Mac no lugar dos do Windows. Vale para as janelas abertas depois de mudar.".into();
-    p.groups.push(g(vec![tit, propria], "Janelas", ""));
+    // pedido no Discord (Tymari): os três botões no canto direito, na ordem do Windows. A DLL relê o ajustes.txt sozinha
+    let mut direita = flag1("Botões da janela à direita", "semaforos_direita", "0");
+    direita.detail = "Para quem vem do Windows: minimizar, ampliar e fechar ficam no canto direito da barra de título, com o fechar na ponta. Não vale nos apps com barra própria.".into();
+    // pedido no Discord (IggY): escolher os apps que ficam sem os botões do Mac (janelas-excluidas.txt)
+    p.groups.push(g(vec![tit, propria, direita, crate::excluidas::linha()], "Janelas", ""));
     let shell_win = toggle("Abrir no lugar da área de trabalho do Windows", crate::paginas::shell_do_windows, |on| {
         crate::paginas::set_shell_do_windows(on);
         rebuild();

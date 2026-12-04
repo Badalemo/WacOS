@@ -510,7 +510,24 @@ fn finish(r: &Request, paths: &[String], ty: i32) {
             return; // o programa já fechou a janela
         }
         if paths.is_empty() {
-            let _ = PostMessageW(dlg, WM_COMMAND, WPARAM(IDCANCEL_), LPARAM(0));
+            // Discord (PureGodw/mtpix, Adobe): o Cancelar ia sem o botão (lParam 0) e alguns programas o ignoram; a original
+            // ficava aberta fora da tela e invisível, modal, e cada clique no programa só dava o bipe. Agora vai como o
+            // clique no botão; se ela continua, WM_CLOSE; se nem assim, volta para a tela para o usuário fechar
+            let _ = PostMessageW(dlg, WM_COMMAND, WPARAM(IDCANCEL_), LPARAM(dlg_item(dlg, IDCANCEL_ as i32).0 as isize));
+            for passo in 0..30 {
+                std::thread::sleep(std::time::Duration::from_millis(100));
+                if !IsWindow(dlg).as_bool() {
+                    return;
+                }
+                if passo == 12 {
+                    log!("  o Cancelar não fechou a original; WM_CLOSE");
+                    let _ = PostMessageW(dlg, WM_CLOSE, WPARAM(0), LPARAM(0));
+                }
+            }
+            log!("  a original continua aberta; de volta à tela");
+            let _ = SetWindowPos(dlg, HWND_TOP, 100, 100, 0, 0, SWP_NOSIZE | SWP_SHOWWINDOW);
+            let _ = SetLayeredWindowAttributes(dlg, COLORREF(0), 255, LWA_ALPHA);
+            let _ = SetForegroundWindow(dlg);
             return;
         }
     }

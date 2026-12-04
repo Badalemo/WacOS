@@ -1277,23 +1277,31 @@ fn custom_icon_path(a: &App) -> String {
 }
 /// o ícone próprio do Launchpad no Dock (Launchpad.png na pasta dos ícones próprios)
 fn launchpad_proprio(rt: &ID2D1RenderTarget) -> Option<ID2D1Bitmap> {
+    fixo_proprio(rt, "Launchpad")
+}
+/// ícone próprio de um item fixo do Dock (Launchpad, Downloads: pedido no Discord), escolhido em Opções > Alterar
+/// Ícone…; o PNG fica na pasta dos ícones próprios com o nome do item, como o dos apps
+fn fixo_proprio(rt: &ID2D1RenderTarget, nome: &str) -> Option<ID2D1Bitmap> {
     reset_bmps(rt);
-    if let Some(b) = d().bmps.get("proprio:launchpad") {
+    let low = nome.to_lowercase();
+    let bk = format!("proprio:{low}");
+    if let Some(b) = d().bmps.get(&bk) {
         return b.clone();
     }
-    if d().custom_icon.get("launchpad:") == Some(&false) {
+    let ck = format!("{low}:");
+    if d().custom_icon.get(&ck) == Some(&false) {
         return None;
     }
-    let f = apps::custom_icon("Launchpad", "");
+    let f = apps::custom_icon(nome, "");
     let img = if f.is_empty() { None } else { ui::load_png(&f) };
-    d().custom_icon.insert("launchpad:".into(), img.is_some());
+    d().custom_icon.insert(ck, img.is_some());
     let mut img = img?;
     let st = ui::icon_style();
     if st != "padrao" {
         ui::style_icon(img.w, img.h, &mut img.px, &st);
     }
     let b = ui::bitmap(rt, img.w, img.h, &img.px);
-    d().bmps.insert("proprio:launchpad".into(), b.clone());
+    d().bmps.insert(bk, b.clone());
     b
 }
 fn icon_bitmap(rt: &ID2D1RenderTarget, a: &mut App) -> Option<ID2D1Bitmap> {
@@ -2177,10 +2185,16 @@ unsafe fn paint_on(rt: &ID2D1RenderTarget, k: f32, lbox: Option<LabelBox>) {
             if drew {
                 continue;
             }
-            b = pack_bitmap(rt, "folder downloads");
+            b = fixo_proprio(rt, "Downloads").or_else(|| pack_bitmap(rt, "folder downloads"));
             mac = b.is_some();
         } else if it.kind == Kind::Launchpad && !leo && {
             b = launchpad_proprio(rt);
+            b.is_some()
+        } {
+            mac = true;
+        } else if it.kind == Kind::Downloads && !leo && {
+            // Downloads como Pasta com o ícone escolhido pelo usuário
+            b = fixo_proprio(rt, "Downloads");
             b.is_some()
         } {
             mac = true;
@@ -2462,7 +2476,12 @@ fn context_menu(i: usize) {
     let it = d().items[i];
     match it.kind {
         Kind::Downloads => {
-            pilhas::menu(to_screen(it.cx, d().bg.top - 4.0));
+            // o Alterar Ícone… da pasta mora no menu da pilha (pilhas::menu devolve o pedido)
+            match pilhas::menu(to_screen(it.cx, d().bg.top - 4.0)) {
+                1 => apps::choose_icon("Downloads", ""),
+                2 => apps::restore_icon("Downloads", ""),
+                _ => {}
+            }
             d().stack_at = 0;
             d().stack_paths.clear();
             paint();

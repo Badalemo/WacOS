@@ -638,7 +638,7 @@ fn register_uninstall() {
     reg_set_str(hk, UNINST_KEY, Some("Publisher"), "WacOS");
     reg_set_str(hk, UNINST_KEY, Some("DisplayIcon"), &format!("{setup},0"));
     reg_set_str(hk, UNINST_KEY, Some("InstallLocation"), &dest);
-    reg_set_str(hk, UNINST_KEY, Some("URLInfoAbout"), "https://github.com/renzyxx/WacOS");
+    reg_set_str(hk, UNINST_KEY, Some("URLInfoAbout"), "https://gitlab.com/renzyx/WacOS");
     reg_set_str(hk, UNINST_KEY, Some("UninstallString"), &format!("\"{setup}\" --desinstalar"));
     reg_set_str(hk, UNINST_KEY, Some("ModifyPath"), &format!("\"{setup}\""));
     reg_set_dword(hk, UNINST_KEY, "NoRepair", 1);
@@ -1266,7 +1266,9 @@ fn check_github() {
         // edição em Rust: as releases do GitHub são do C++; instala só do pacote local (build-rust.ps1)
         return;
     }
-    let j = String::from_utf8_lossy(&http_get("api.github.com", "/repos/renzyxx/WacOS/releases/latest", "application/vnd.github+json", None, &|_, _| {})).to_string();
+    let j = String::from_utf8_lossy(&// 04/12/2026: a conta do GitHub foi suspensa; a versão mais nova vem do atualizacao.json do GitLab (mesmo formato
+    // da API de releases do GitHub: tag_name, published_at, body e assets[].browser_download_url/digest/size)
+    http_get("gitlab.com", "/renzyx/WacOS/-/raw/main/atualizacao.json", "application/json", None, &|_, _| {})).to_string();
     let mut r = Release::default();
     let mut err = String::new();
     if j.is_empty() {
@@ -2105,7 +2107,7 @@ fn next() {
             return;
         }
         Page::Error => {
-            shell_open("https://github.com/renzyxx/WacOS/releases/latest", None);
+            shell_open("https://gitlab.com/renzyx/WacOS", None);
             unsafe {
                 let _ = PostMessageW(a().hwnd, WM_CLOSE, WPARAM(0), LPARAM(0));
             }

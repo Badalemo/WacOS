@@ -270,6 +270,7 @@ impl IModalWindow_Impl for $t {
                     let _ = SetForegroundWindow(root);
                 }
                 let mut st = self.st.borrow_mut();
+                let tipo_antes = st.type_index;
                 if code == 0 {
                     if let Ok(t) = std::fs::read_to_string(&res) {
                         // o Finder grava com BOM (app2d::write_lines): com ele a 1ª linha virava "\u{feff}C:\..." e o
@@ -314,9 +315,17 @@ impl IModalWindow_Impl for $t {
                     let _ = self.inner.SetFileName(pc(&wz(file_name(&first))));
                 }
                 let ev = st.events.clone();
+                let tipo_mudou = !st.types.is_empty() && st.type_index != tipo_antes;
                 drop(st);
                 if let Some(ev) = ev {
                     if let Ok(me) = self.cast::<IFileDialog>() {
+                        // Discord (build-66): o Photoshop/Illustrator e outros só trocam o formato no OnTypeChange, como no
+                        // diálogo do Windows. Sem ele, "Salvar uma cópia" em PDF continuava PSD (pedia para substituir o
+                        // .psd) e o "Salvar como" com outro tipo voltava para a extensão antiga
+                        if tipo_mudou {
+                            log(&format!("  OnTypeChange: tipo {tipo_antes} -> {}", self.st.borrow().type_index));
+                            let _ = ev.OnTypeChange(&me);
+                        }
                         let _ = ev.OnFileOk(&me);
                     }
                 }

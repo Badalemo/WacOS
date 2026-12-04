@@ -630,6 +630,9 @@ pub fn navigate(path: &str, push: bool, select_name: &str, keep_columns: bool) {
     set_scroll(0.0);
     s().focus = -1;
     s().anchor = -1;
+    if !keep_columns {
+        crate::opcoes::apply_folder_view(); // finder_vista_por_pasta: a visão guardada desta pasta
+    }
     if !select_name.is_empty() {
         if let Some(i) = s().items.iter().position(|e| same_path(&e.name, select_name)) {
             select_only(i as i32);
