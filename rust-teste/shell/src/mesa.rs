@@ -3205,7 +3205,7 @@ fn tick() {
             let p = std::mem::take(&mut *UWP_PENDING.lock().unwrap());
             if !p.is_empty() {
                 log!("mesa: Explorador pronto; abrindo de novo {p}");
-                apps::activate_packaged(&format!("shell:AppsFolder\\{p}"), "");
+                apps::activate_packaged_retry(&format!("shell:AppsFolder\\{p}"));
             }
             if process_age_sec(pid_of(ex)) > 20.0 {
                 let idle = UWP_IDLE_SINCE.load(Ordering::Relaxed);
