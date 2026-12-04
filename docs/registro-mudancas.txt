@@ -2358,3 +2358,12 @@ Compilado (tudo), instalado, Shell e reserva do Finder reiniciados às 23:07 sem
 02/12/2026 - build-64 publicada (Rust, edição única) do 8700bb7: correções das regressões da build-63, atalhos
   personalizáveis, PRs portados; AuthUX 3e254e3 anexado (.tar.gz); notas com a explicação do falso positivo do Defender
   (dist/notas-64.md). Código público do main sincronizado (dba7084). DESFAZER: não apagar a release; publicar outra.
+
+[2026-12-04 05:30] Bugs do #bug-reports do Discord no Rust (1f2f47c, depois do ed39204)
+  - dialogo: com o tipo trocado no painel Salvar do Finder, dispara OnTypeChange antes do OnFileOk (Photoshop "Salvar
+    cópia" em PDF continuava PSD e pedia para substituir o .psd; "Salvar como" com outro tipo voltava a extensão).
+  - central.rs: a Central de Controle abre no monitor do ponteiro quando ele tem barra de menus (abria no principal).
+  - widgets.rs: sem janela da mesa visível os widgets iam para o topo e cobriam os apps; agora ficam no fundo.
+  Lista completa (corrigidos, já corrigidos, precisam de info) na nota discord-bugs-04-12.md das sessões.
+  Instalado no PC (versao.txt build-66 / ed39204+, backup do ajustes em WacOS-backupsjustes-2026-12-04-0527.txt).
+  Não testado na tela. DESFAZER: git revert 1f2f47c (ramo do Rust) e reinstalar.
