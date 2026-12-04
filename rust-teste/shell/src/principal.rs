@@ -1398,9 +1398,7 @@ unsafe extern "system" fn on_win_event(_: HWINEVENTHOOK, ev: u32, h: HWND, obj: 
     check_fullscreen();
 }
 fn changed() {
-    if apps::refresh() {
-        dock::update();
-    }
+    apps::refresh();
     menubar::update();
 }
 /// Aparência "Automático": claro das 7h às 19h, escuro no resto do dia

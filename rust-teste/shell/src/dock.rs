@@ -2775,9 +2775,10 @@ fn icon_slot_rect(it: &It) -> RECT {
     to_screen_rect(rf(it.cx - s / 2.0, top, it.cx + s / 2.0, top + s))
 }
 fn refresh_all() {
-    apps::refresh();
-    build_items();
-    paint();
+    if !apps::refresh() {
+        build_items();
+        paint();
+    }
 }
 fn left_click(i: usize) {
     let it = d().items[i];
@@ -3514,14 +3515,17 @@ pub fn icons_changed() {
     each(icons_changed_v); // PR #355: em todos os Docks
 }
 fn icons_changed_v() {
-    d().bmps.clear();
-    d().custom_icon.clear();
+    clear_icons_v();
     if itens_velhos() {
         build_items();
     }
     if !d().icons.0.is_null() {
         paint();
     }
+}
+fn clear_icons_v() {
+    d().bmps.clear();
+    d().custom_icon.clear();
 }
 pub fn reload_settings() {
     each(reload_settings_v); // PR #355: em todos os Docks
@@ -3756,13 +3760,59 @@ pub fn app_icon_target(h: HWND) -> RECT {
 pub fn update() {
     each(update_v); // PR #355: em todos os Docks
 }
+
+pub fn apps_changed(clear_icons: bool) {
+    let views = views();
+    for &view in &views {
+        let _view = UseView::new(view);
+        if clear_icons {
+            clear_icons_v();
+        }
+        if d().built_once {
+            build_items();
+        }
+    }
+    for view in views {
+        let _view = UseView::new(view);
+        if d().built_once && !d().icons.0.is_null() {
+            redraw_updated_v();
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn refresh_rebuilds_all_docks_after_an_app_disappears() {
+    let id = "wacos-test:closed-profile-picker";
+    apps::list().push(App { id: id.into(), ..Default::default() });
+    EXTRA.get().push(Box::new(new_d()));
+    each(build_items);
+    assert!(d().prev_apps.iter().any(|(app_id, _)| app_id == id));
+
+    let secondary = views()[1];
+    {
+        let _view = UseView::new(secondary);
+        apps::refresh();
+    }
+
+    let expected: Vec<_> = apps::list().iter().map(|app| app.id.as_str()).collect();
+    assert!(!expected.contains(&id));
+    each(|| {
+        let actual: Vec<_> = d().prev_apps.iter().map(|(app_id, _)| app_id.as_str()).collect();
+        assert_eq!(actual, expected);
+    });
+}
+
 fn update_v() {
     build_items();
+    redraw_updated_v();
+}
+fn redraw_updated_v() {
     d().last_frame = 0.0;
     if animating() {
         ui::frame_clock(d().icons, WM_DOCKFRAME, true);
     }
-    paint();
+    paint_v();
 }
 /// app em tela cheia na frente: some (as miniaturas das minimizadas também)
 /// PR #355: tela cheia no monitor `fm` (ou tela travada): some o Dock daquele monitor

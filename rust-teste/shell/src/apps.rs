@@ -805,10 +805,11 @@ pub fn refresh() -> bool {
     if salvar_perfis {
         save();
     }
-    if chrome_mudou {
-        crate::dock::clear_icons();
+    let changed = chrome_mudou || before != assinatura();
+    if changed {
+        crate::dock::apps_changed(chrome_mudou);
     }
-    chrome_mudou || before != assinatura()
+    changed
 }
 fn norm(s: &str) -> String {
     s.chars().filter(|c| c.is_alphanumeric()).flat_map(|c| c.to_lowercase()).collect()
