@@ -198,7 +198,7 @@ fn set_throttle(pid: u32, on: bool, n: &mut Nap) -> bool {
                 let _ = CloseHandle(h);
                 return false; // já se cuida sozinho
             }
-            s_.ControlMask = PROCESS_POWER_THROTTLING_EXECUTION_SPEED | PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION;
+            s_.ControlMask = PROCESS_POWER_THROTTLING_EXECUTION_SPEED;
             s_.StateMask = s_.ControlMask;
         } else if n.had_before {
             // 0/0 = o Windows decide
@@ -211,9 +211,9 @@ fn set_throttle(pid: u32, on: bool, n: &mut Nap) -> bool {
             let mut mcur = MEMORY_PRIORITY_INFORMATION::default();
             n.had_mem_before = GetProcessInformation(h, ProcessMemoryPriority, &mut mcur as *mut _ as *mut _, msz).is_ok();
             n.before_mem = mcur;
-            if !n.had_mem_before || mcur.MemoryPriority.0 > MEMORY_PRIORITY_LOW.0 {
-                let low = MEMORY_PRIORITY_INFORMATION { MemoryPriority: MEMORY_PRIORITY_LOW };
-                let _ = SetProcessInformation(h, ProcessMemoryPriority, &low as *const _ as *const _, msz);
+            if !n.had_mem_before || mcur.MemoryPriority.0 > MEMORY_PRIORITY_MEDIUM.0 {
+                let med = MEMORY_PRIORITY_INFORMATION { MemoryPriority: MEMORY_PRIORITY_MEDIUM };
+                let _ = SetProcessInformation(h, ProcessMemoryPriority, &med as *const _ as *const _, msz);
             }
             let pcur = GetPriorityClass(h);
             n.before_prio = pcur;
