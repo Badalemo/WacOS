@@ -1064,10 +1064,14 @@ pub fn choose_icon(name: &str, exe: &str) {
             let res = std::env::temp_dir().join(format!("ico{}.tmp", GetTickCount()));
             let res = res.to_string_lossy().into_owned();
             let start = crate::menubar::known_folder(&FOLDERID_Pictures);
-            let q = |s: &str| format!("\"{s}\"");
             let tipos = format!("{}|*.png;*.ico;*.jpg;*.jpeg;*.webp;*.bmp;*.gif;*.tif;*.tiff;*.heic||{}|*.ico;*.exe;*.dll", tr("Imagens"), tr("Ícones e programas"));
-            let cmd = format!("{} {} --escolher abrir --tipos {} --tipo 0 --ok {} --resultado {}", q(&finder), q(&start), q(&tipos), q(&tr("Escolher")), q(&res));
-            if let Ok(mut ch) = std::process::Command::new(&finder).raw_arg(cmd.splitn(2, ' ').nth(1).unwrap_or("")).spawn() {
+            if let Ok(mut ch) = std::process::Command::new(&finder)
+                .arg(&start)
+                .args(["--escolher", "abrir", "--tipos", &tipos, "--tipo", "0"])
+                .arg("--ok").arg(tr("Escolher"))
+                .arg("--resultado").arg(&res)
+                .spawn()
+            {
                 let _ = AllowSetForegroundWindow(ch.id());
                 let code = ch.wait().ok().and_then(|s| s.code()).unwrap_or(1);
                 let mut path = String::new();
