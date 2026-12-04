@@ -2398,3 +2398,17 @@ Compilado (tudo), instalado, Shell e reserva do Finder reiniciados às 23:07 sem
   - Traduções nas 12 línguas. Entrou na build-67 (compilada e instalada no PC pela sessão principal, versao.txt
     build-67 / ff19574). Não testado na tela; o PC não tem touchpad nem notebook (gesto e brilho sem teste).
   DESFAZER: git revert ff19574 (ramo do Rust) e reinstalar; desligar as chaves acima nos Ajustes.
+
+[2026-12-04 14:15] Vazamento de memória do WacOSShell (Discord, Blitz: 212 MB -> 1,1 GB, só voltava reabrindo) - ramo do Rust df1852f + c697c33
+  - Causa principal: ilha.rs layer_op (e dock.rs no reflexo, comum barravideo.rs) passavam a máscara e o pincel de
+    opacidade ao PushLayer dentro de ManuallyDrop e nunca soltavam: cada quadro da Ilha deixava geometrias/pincéis vivos,
+    e com eles memória da GPU e a cópia do driver na memória privada (~60 MB por abertura da Ilha grande).
+  - ui::soltar_gpu (Flush + ID2D1Device::ClearResources + IDXGIDevice3::Trim) chamado por memoria.rs quando a memória
+    subiu e o Shell está parado há 2,5 s (ou +128 MB, no máximo a cada 30 s): o driver guardava as texturas soltas de
+    tamanhos variados para reusar (teste à parte: 944 MB na GPU / 1,3 GB privada -> 7 / 60 MB). gpu_soltar=0 desliga.
+  - Diagnóstico ui::diag (diag_memoria=1, desligado): soma por janela a memória que cada quadro cria; relatório no shell.log.
+  - Medido no PC (Shell recém-aberto, Ilha aberta 20x por clique postado, Central 10x, 20 s parado):
+    antes (build-67): privada 444 -> 1.647 MB, GPU 498 -> 1.506 MB, nada voltava parado.
+    depois (c697c33): privada 404 -> ~450 MB no aquecimento e plana até o 20º ciclo; terminou em 428 MB.
+  - Instalado no PC (versao.txt rust-c697c33). Não publicado.
+  DESFAZER: git revert c697c33 df1852f (ramo do Rust) e reinstalar; ou gpu_soltar=0 no ajustes.txt só para a soltura.
