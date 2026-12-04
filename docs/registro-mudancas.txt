@@ -2452,3 +2452,19 @@ Compilado (tudo), instalado, Shell e reserva do Finder reiniciados às 23:07 sem
   - shell voz.rs: ditado que falha no idioma do WacOS tenta de novo no idioma de fala do Windows (kuronamii).
   Compilado do HEAD numa worktree limpa e instalado no PC. Não testado na tela.
   DESFAZER: git revert 9d7d66d (ramo do Rust) e reinstalar o backup.
+
+[2026-12-04 21:00] Merge requests do GitLab portadas para o Rust (4d08d45..8b5e635; vão na próxima build, ~06/12)
+  - !32 (OmarSeteen) setup: atualização sem SHA-256 publicado ou com SHA malformado é recusada (antes instalava sem
+    conferir).
+  - !33 (OmarSeteen) ilha_fontes + comum url_busca.rs: miniaturas das fontes da IA só por https a endereços públicos
+    (sem localhost/rede local; IP fixado com --resolve; 3 redirecionamentos conferidos; corpo até 2 MB; imagem até 25 Mpx).
+  - !34 (OmarSeteen) barra de menus: "Cor do texto" (Automático/Branco/Preto, barra_cor) e "Sigla do teclado"
+    (país ou idioma, barra_sigla_teclado) em Ajustes > Central de Controle. Padrão igual ao de antes.
+  - !1 (Pablo Valencia) memoria.rs App Nap: varreduras fora da thread da interface; subprocessos dormem e acordam com o
+    app; mantém a resolução do timer, prioridade de memória média e abaixo do normal (devolvidas ao acordar); apps em
+    soneca não são mais esvaziados à força sob pressão.
+  - !6 parcial (Pablo Valencia): TextEdit lê com checagem e salva atômico (temp + MoveFileEx); Time Machine só diz que
+    ativou se ativou e salvou. O resto da !6 (setup, trava do ajustes.txt, .gitignore, reinício) não foi portado.
+  Compilado (release) e testes novos passando numa worktree própria. Não instalado no PC, não testado na tela.
+  Nada foi aceito, comentado ou fechado no GitLab.
+  DESFAZER: git revert 4d08d45^..8b5e635 (ramo do Rust); só a soneca: git revert 85ca62d.
