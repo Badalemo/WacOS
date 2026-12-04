@@ -1064,7 +1064,7 @@ pub fn save_png(path: &str, w_: u32, h: u32, pbgra: &[u8]) -> bool {
     ok
 }
 /// lê a imagem escolhida, deixa quadrada (centrada), no máximo 512 px, e grava nos nomes do app
-fn save_custom_icon(name: &str, exe: &str, src: &str) -> bool {
+pub(crate) fn save_custom_icon(name: &str, exe: &str, src: &str) -> bool {
     let ext = src.to_lowercase();
     let icon = [".ico", ".exe", ".dll", ".lnk"].iter().any(|e| ext.ends_with(e));
     let icns = ext.ends_with(".icns"); // ícone do macOS: a maior imagem de dentro (icns.rs)
@@ -1160,13 +1160,19 @@ pub fn pick_file(name: &str, tipos: &str) -> Option<String> {
         out
     }
 }
-/// Dock/Launchpad > Alterar Ícone…: o Finder em modo escolher (ou a janela de Abrir do Windows), numa thread
+/// Dock/Launchpad > Alterar Ícone…: abre o seletor nativo (local primeiro; catálogo online opcional).
 pub fn choose_icon(name: &str, exe: &str) {
     if shell::foto() {
         return;
     }
+    if crate::iconpicker::show(name, exe) {
+        return;
+    }
     let (name, exe) = (name.to_string(), exe.to_string());
-    std::thread::spawn(move || unsafe {
+    std::thread::spawn(move || pick_local_icon(name, exe));
+}
+pub(crate) fn pick_local_icon(name: String, exe: String) {
+    unsafe {
         let finder = format!("{}\\{}", shell::dir(), nomes::EXE_FINDER);
         if std::path::Path::new(&finder).exists() {
             let res = std::env::temp_dir().join(format!("ico{}.tmp", GetTickCount()));
@@ -1219,7 +1225,7 @@ pub fn choose_icon(name: &str, exe: &str) {
             }
         }
         CoUninitialize();
-    });
+    }
 }
 pub fn restore_icon(name: &str, exe: &str) {
     let dir = custom_icon_dir();

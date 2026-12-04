@@ -2619,6 +2619,9 @@ pub fn rodar(args: &[String]) -> i32 {
         if !crate::novidades::create(hi) {
             log!("novidades: janela não criada");
         }
+        if !crate::iconpicker::create(hi) {
+            log!("iconpicker: janela não criada");
+        }
         // "Só Dock e barra de menus": o que não é a barra nem o Dock fica de fora
         let so_dock = shell::so_dock();
         if so_dock {

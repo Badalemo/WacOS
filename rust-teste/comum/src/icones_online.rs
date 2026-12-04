@@ -1,0 +1,700 @@
+//! Online macOS icon catalog client & cache (zero external dependencies).
+//! Off by default (`icones_online=0`). Opt-in fetches only `index.json` metadata
+//! and lazy-loads thumbnails/icons on demand into `%APPDATA%\Shell\icones-cache\`.
+
+use std::ffi::c_void;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, SystemTime};
+
+use windows::core::{w, PCWSTR};
+use windows::Win32::Networking::WinHttp::*;
+
+use crate::siri::{grava_chave, jle, jstr, le_chave};
+use crate::{ajustes, data_path, pc, wz};
+
+pub const DEFAULT_CATALOG_URL: &str = "https://badalemo.github.io/wacos-macos-icons/index.json";
+pub const KEY_ONLINE: &str = "icones_online";
+pub const KEY_CATALOG_URL: &str = "icones_catalogo_url";
+pub const MACOSICONS_KEY_SLOT: usize = 102;
+
+const INDEX_TTL_SECS: u64 = 24 * 3600;
+const MAX_INDEX_BYTES: usize = 16 * 1024 * 1024;
+const MAX_ICON_BYTES: usize = 8 * 1024 * 1024;
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct IconEntry {
+    pub id: String,
+    pub name: String,
+    pub source: String,
+    pub license: String,
+    pub tags: String,
+    pub thumb_url: String,
+    pub icon_url: String,
+    pub fallback_url: String,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct Catalog {
+    pub base_url: String,
+    pub generated: String,
+    pub icons: Vec<IconEntry>,
+}
+
+pub fn enabled() -> bool {
+    ajustes::setting(KEY_ONLINE, "0") == "1"
+}
+
+pub fn catalog_url() -> String {
+    let raw = ajustes::setting(KEY_CATALOG_URL, "");
+    let t = raw.trim();
+    if t.is_empty() {
+        DEFAULT_CATALOG_URL.to_string()
+    } else {
+        t.to_string()
+    }
+}
+
+pub fn has_macosicons_key() -> bool {
+    !le_chave(MACOSICONS_KEY_SLOT).trim().is_empty()
+}
+
+pub fn save_macosicons_key(key: &str) -> bool {
+    grava_chave(MACOSICONS_KEY_SLOT, key.trim())
+}
+
+pub fn cache_dir() -> PathBuf {
+    data_path("icones-cache")
+}
+
+pub fn parse_https_url(url: &str) -> Option<(String, u16, String)> {
+    let u = url.trim();
+    if u.is_empty() || u.bytes().any(|b| b <= 0x20 || b == 0x7f) {
+        return None;
+    }
+    let rest = u.strip_prefix("https://")?;
+    let (authority, path) = match rest.find('/') {
+        Some(i) => (&rest[..i], &rest[i..]),
+        None => (rest, "/"),
+    };
+    if authority.is_empty() || authority.contains('@') {
+        return None;
+    }
+    let (host, port) = if let Some((h, p)) = authority.rsplit_once(':') {
+        let port: u16 = p.parse().ok()?;
+        if port == 0 {
+            return None;
+        }
+        (h, port)
+    } else {
+        (authority, 443)
+    };
+    let hl = host.to_ascii_lowercase();
+    if hl.is_empty()
+        || hl == "localhost"
+        || hl == "::1"
+        || hl == "[::1]"
+        || hl == "0.0.0.0"
+        || hl.starts_with("127.")
+        || hl.starts_with("169.254.")
+    {
+        return None;
+    }
+    Some((host.to_string(), port, path.to_string()))
+}
+
+fn resolve_url(base_url: &str, raw: &str) -> String {
+    let t = raw.trim();
+    if t.is_empty() {
+        return String::new();
+    }
+    if t.starts_with("https://") {
+        return t.to_string();
+    }
+    let b = base_url.trim_end_matches('/');
+    if b.is_empty() {
+        return t.to_string();
+    }
+    let rel = t.trim_start_matches('/');
+    format!("{b}/{rel}")
+}
+
+fn http_request(
+    method: &str,
+    url: &str,
+    headers: &str,
+    body: &[u8],
+    max_bytes: usize,
+) -> Result<Vec<u8>, String> {
+    let (host, port, path) = parse_https_url(url).ok_or_else(|| "Invalid HTTPS URL".to_string())?;
+    unsafe {
+        let ses = WinHttpOpen(
+            w!("WacOS-IconPicker/1.0"),
+            WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
+            PCWSTR::null(),
+            PCWSTR::null(),
+            0,
+        );
+        if ses.is_null() {
+            return Err("WinHttpOpen failed".into());
+        }
+        let _ = WinHttpSetTimeouts(ses, 8000, 8000, 12000, 15000);
+        let hw = wz(&host);
+        let con = WinHttpConnect(ses, pc(&hw), port, 0);
+        let mut out = Vec::new();
+        let mut err: Option<String> = None;
+
+        if con.is_null() {
+            err = Some("Connection failed".into());
+        } else {
+            let mw = wz(method);
+            let pw = wz(&path);
+            let req = WinHttpOpenRequest(
+                con,
+                pc(&mw),
+                pc(&pw),
+                PCWSTR::null(),
+                PCWSTR::null(),
+                std::ptr::null(),
+                WINHTTP_FLAG_SECURE,
+            );
+            if req.is_null() {
+                err = Some("WinHttpOpenRequest failed".into());
+            } else {
+                let cab: Vec<u16> = headers.encode_utf16().collect();
+                let sent = WinHttpSendRequest(
+                    req,
+                    if cab.is_empty() { None } else { Some(&cab) },
+                    if body.is_empty() { None } else { Some(body.as_ptr() as *const c_void) },
+                    body.len() as u32,
+                    body.len() as u32,
+                    0,
+                )
+                .is_ok()
+                    && WinHttpReceiveResponse(req, std::ptr::null_mut()).is_ok();
+                if !sent {
+                    err = Some("Network request failed".into());
+                } else {
+                    let mut status = 0u32;
+                    let mut sz = 4u32;
+                    let _ = WinHttpQueryHeaders(
+                        req,
+                        WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
+                        PCWSTR::null(),
+                        Some(&mut status as *mut _ as *mut c_void),
+                        &mut sz,
+                        std::ptr::null_mut(),
+                    );
+                    if !(200..300).contains(&status) {
+                        err = Some(format!("HTTP {status}"));
+                    } else {
+                        let mut avail = 0u32;
+                        while WinHttpQueryDataAvailable(req, &mut avail).is_ok() && avail > 0 {
+                            if out.len().saturating_add(avail as usize) > max_bytes {
+                                err = Some("Response exceeded size limit".into());
+                                break;
+                            }
+                            let mut chunk = vec![0u8; avail as usize];
+                            let mut got = 0u32;
+                            if WinHttpReadData(req, chunk.as_mut_ptr() as *mut c_void, avail, &mut got).is_err()
+                                || got == 0
+                            {
+                                break;
+                            }
+                            out.extend_from_slice(&chunk[..got as usize]);
+                        }
+                    }
+                }
+                let _ = WinHttpCloseHandle(req);
+            }
+            let _ = WinHttpCloseHandle(con);
+        }
+        let _ = WinHttpCloseHandle(ses);
+        match err {
+            Some(e) => Err(e),
+            None => Ok(out),
+        }
+    }
+}
+
+fn find_matching_bracket(s: &str, open_idx: usize, open_ch: u8, close_ch: u8) -> Option<usize> {
+    let b = s.as_bytes();
+    if *b.get(open_idx)? != open_ch {
+        return None;
+    }
+    let mut depth = 0i32;
+    let mut in_str = false;
+    let mut esc = false;
+    for i in open_idx..b.len() {
+        let ch = b[i];
+        if in_str {
+            if esc {
+                esc = false;
+            } else if ch == b'\\' {
+                esc = true;
+            } else if ch == b'"' {
+                in_str = false;
+            }
+            continue;
+        }
+        if ch == b'"' {
+            in_str = true;
+        } else if ch == open_ch {
+            depth += 1;
+        } else if ch == close_ch {
+            depth -= 1;
+            if depth == 0 {
+                return Some(i);
+            }
+        }
+    }
+    None
+}
+
+fn find_json_array<'a>(s: &'a str, key: &str) -> Option<&'a str> {
+    let pat = format!("\"{key}\"");
+    let mut from = 0usize;
+    while let Some(pos) = s[from..].find(&pat).map(|x| x + from) {
+        let mut j = pos + pat.len();
+        let b = s.as_bytes();
+        while j < b.len() && b[j].is_ascii_whitespace() {
+            j += 1;
+        }
+        if j < b.len() && b[j] == b':' {
+            j += 1;
+            while j < b.len() && b[j].is_ascii_whitespace() {
+                j += 1;
+            }
+            if j < b.len() && b[j] == b'[' {
+                let end = find_matching_bracket(s, j, b'[', b']')?;
+                return Some(&s[j + 1..end]);
+            }
+        }
+        from = pos + 1;
+    }
+    None
+}
+
+fn extract_objects(arr: &str) -> Vec<&str> {
+    let b = arr.as_bytes();
+    let mut out = Vec::new();
+    let mut i = 0usize;
+    let mut in_str = false;
+    let mut esc = false;
+    while i < b.len() {
+        let ch = b[i];
+        if in_str {
+            if esc {
+                esc = false;
+            } else if ch == b'\\' {
+                esc = true;
+            } else if ch == b'"' {
+                in_str = false;
+            }
+            i += 1;
+            continue;
+        }
+        if ch == b'"' {
+            in_str = true;
+        } else if ch == b'{' {
+            if let Some(end) = find_matching_bracket(arr, i, b'{', b'}') {
+                out.push(&arr[i..=end]);
+                i = end + 1;
+                continue;
+            }
+            break;
+        }
+        i += 1;
+    }
+    out
+}
+
+fn parse_tags_field(obj: &str) -> String {
+    if let Some((t, _)) = jle(obj, "tags", 0) {
+        return t;
+    }
+    if let Some(arr) = find_json_array(obj, "tags") {
+        let mut words = Vec::new();
+        let b = arr.as_bytes();
+        let mut i = 0usize;
+        while i < b.len() {
+            if b[i] == b'"' {
+                let start = i + 1;
+                i += 1;
+                while i < b.len() && b[i] != b'"' {
+                    if b[i] == b'\\' && i + 1 < b.len() {
+                        i += 2;
+                    } else {
+                        i += 1;
+                    }
+                }
+                if i <= b.len() {
+                    words.push(arr[start..i].to_lowercase());
+                }
+            }
+            i += 1;
+        }
+        return words.join(" ");
+    }
+    String::new()
+}
+
+pub fn parse_catalog(json: &str, fallback_base: &str) -> Catalog {
+    let raw_base = jle(json, "base_url", 0).map(|x| x.0).unwrap_or_default();
+    let base_url = if raw_base.trim().is_empty() {
+        fallback_base.trim_end_matches('/').to_string()
+    } else {
+        raw_base.trim_end_matches('/').to_string()
+    };
+    let generated = jle(json, "generated", 0).map(|x| x.0).unwrap_or_default();
+
+    let mut icons = Vec::new();
+    if let Some(arr) = find_json_array(json, "icons") {
+        for obj in extract_objects(arr) {
+            let name = jle(obj, "name", 0).map(|x| x.0).unwrap_or_default();
+            let raw_url = jle(obj, "url", 0).map(|x| x.0).unwrap_or_default();
+            if name.trim().is_empty() || raw_url.trim().is_empty() {
+                continue;
+            }
+            let id = jle(obj, "id", 0).map(|x| x.0).unwrap_or_else(|| name.to_lowercase());
+            let source = jle(obj, "source", 0).map(|x| x.0).unwrap_or_else(|| "Catalog".to_string());
+            let license = jle(obj, "license", 0).map(|x| x.0).unwrap_or_default();
+            let raw_thumb = jle(obj, "thumb", 0).map(|x| x.0).unwrap_or_default();
+            let icon_url = resolve_url(&base_url, &raw_url);
+            let thumb_url = if raw_thumb.is_empty() {
+                icon_url.clone()
+            } else {
+                resolve_url(&base_url, &raw_thumb)
+            };
+            let tags = parse_tags_field(obj);
+            icons.push(IconEntry {
+                id,
+                name,
+                source,
+                license,
+                tags,
+                thumb_url,
+                icon_url,
+                fallback_url: String::new(),
+            });
+        }
+    }
+
+    Catalog { base_url, generated, icons }
+}
+
+pub fn parse_macosicons_hits(json: &str) -> Vec<IconEntry> {
+    let mut out = Vec::new();
+    let Some(arr) = find_json_array(json, "hits") else { return out };
+    for obj in extract_objects(arr) {
+        let name = jle(obj, "appName", 0).map(|x| x.0).unwrap_or_default();
+        let low = jle(obj, "lowResPngUrl", 0).map(|x| x.0).unwrap_or_default();
+        let icns = jle(obj, "icnsUrl", 0).map(|x| x.0).unwrap_or_default();
+        let id = jle(obj, "objectID", 0).map(|x| x.0).unwrap_or_else(|| name.to_lowercase());
+        if name.trim().is_empty() || (low.is_empty() && icns.is_empty()) {
+            continue;
+        }
+        let thumb_url = if !low.is_empty() { low.clone() } else { icns.clone() };
+        let icon_url = if !icns.is_empty() { icns } else { low.clone() };
+        let fallback_url = if !low.is_empty() && low != icon_url { low } else { String::new() };
+        out.push(IconEntry {
+            id: format!("mi-{id}"),
+            name: name.clone(),
+            source: "macOSicons".to_string(),
+            license: "BYOK".to_string(),
+            tags: name.to_lowercase(),
+            thumb_url,
+            icon_url,
+            fallback_url,
+        });
+    }
+    out
+}
+
+pub fn safe_cache_key(raw: &str) -> String {
+    let mut clean: String = raw
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '_' })
+        .take(48)
+        .collect();
+    if clean.is_empty() {
+        clean.push_str("icon");
+    }
+    let mut h: u64 = 1469598103934665603;
+    for b in raw.as_bytes() {
+        h ^= *b as u64;
+        h = h.wrapping_mul(1099511628211);
+    }
+    format!("{clean}-{h:016x}")
+}
+
+fn atomic_write(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    if let Some(p) = path.parent() {
+        std::fs::create_dir_all(p)?;
+    }
+    let tmp = path.with_extension("tmp");
+    std::fs::write(&tmp, bytes)?;
+    if let Err(e) = std::fs::rename(&tmp, path) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
+    }
+    Ok(())
+}
+
+fn is_fresh(path: &Path, ttl_secs: u64) -> bool {
+    let Ok(meta) = std::fs::metadata(path) else { return false };
+    let Ok(mod_t) = meta.modified() else { return false };
+    SystemTime::now()
+        .duration_since(mod_t)
+        .map(|d| d < Duration::from_secs(ttl_secs))
+        .unwrap_or(false)
+}
+
+fn fallback_base_from_index_url(url: &str) -> String {
+    match url.rsplit_once('/') {
+        Some((dir, _)) => dir.to_string(),
+        None => url.to_string(),
+    }
+}
+
+pub fn load_catalog(force_refresh: bool) -> Result<Catalog, String> {
+    let url = catalog_url();
+    let fallback_base = fallback_base_from_index_url(&url);
+    let idx_path = cache_dir().join("index.json");
+
+    if !force_refresh && is_fresh(&idx_path, INDEX_TTL_SECS) {
+        if let Ok(text) = std::fs::read_to_string(&idx_path) {
+            let cat = parse_catalog(&text, &fallback_base);
+            if !cat.icons.is_empty() {
+                return Ok(cat);
+            }
+        }
+    }
+
+    match http_request("GET", &url, "", &[], MAX_INDEX_BYTES) {
+        Ok(bytes) => {
+            let text = String::from_utf8_lossy(&bytes).into_owned();
+            let cat = parse_catalog(&text, &fallback_base);
+            if cat.icons.is_empty() {
+                return Err("Catalog returned 0 icons".into());
+            }
+            let _ = atomic_write(&idx_path, text.as_bytes());
+            Ok(cat)
+        }
+        Err(e) => {
+            if let Ok(text) = std::fs::read_to_string(&idx_path) {
+                let cat = parse_catalog(&text, &fallback_base);
+                if !cat.icons.is_empty() {
+                    return Ok(cat);
+                }
+            }
+            Err(e)
+        }
+    }
+}
+
+pub fn valid_image_magic(bytes: &[u8]) -> Option<&'static str> {
+    if bytes.starts_with(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]) {
+        Some("png")
+    } else if bytes.starts_with(b"icns") {
+        Some("icns")
+    } else if bytes.starts_with(&[0, 0, 1, 0]) {
+        Some("ico")
+    } else if bytes.starts_with(&[0xFF, 0xD8, 0xFF]) {
+        Some("jpg")
+    } else if bytes.len() >= 12 && &bytes[..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        Some("webp")
+    } else {
+        None
+    }
+}
+
+fn fetch_cached_image(sub: &str, key: &str, url: &str) -> Result<PathBuf, String> {
+    let dir = cache_dir().join(sub);
+    let safe = safe_cache_key(key);
+    for ext in ["png", "icns", "ico", "jpg", "webp"] {
+        let p = dir.join(format!("{safe}.{ext}"));
+        if p.is_file() {
+            return Ok(p);
+        }
+    }
+    let bytes = http_request("GET", url, "", &[], MAX_ICON_BYTES)?;
+    let ext = valid_image_magic(&bytes).ok_or_else(|| "Unsupported image format".to_string())?;
+    let p = dir.join(format!("{safe}.{ext}"));
+    atomic_write(&p, &bytes).map_err(|e| e.to_string())?;
+    Ok(p)
+}
+
+pub fn fetch_thumb(entry: &IconEntry) -> Result<PathBuf, String> {
+    let u = if entry.thumb_url.is_empty() { &entry.icon_url } else { &entry.thumb_url };
+    fetch_cached_image("thumbs", &format!("{}-thumb", entry.id), u)
+}
+
+pub fn fetch_full_icon(entry: &IconEntry) -> Result<PathBuf, String> {
+    fetch_cached_image("icons", &entry.id, &entry.icon_url)
+}
+
+pub fn fetch_url_icon(id: &str, url: &str) -> Result<PathBuf, String> {
+    fetch_cached_image("icons", &format!("{id}-alt"), url)
+}
+
+pub fn search_macosicons(query: &str) -> Result<Vec<IconEntry>, String> {
+    let key = le_chave(MACOSICONS_KEY_SLOT);
+    let key = key.trim();
+    if key.is_empty() {
+        return Err("No macOSicons.com API key configured".into());
+    }
+    let q = query.trim();
+    if q.is_empty() {
+        return Ok(Vec::new());
+    }
+    let headers = format!("Content-Type: application/json\r\nx-api-key: {key}\r\n");
+    let body = format!("{{\"query\":{}}}", jstr(q));
+    let bytes = http_request(
+        "POST",
+        "https://api.macosicons.com/api/v1/search",
+        &headers,
+        body.as_bytes(),
+        2 * 1024 * 1024,
+    )?;
+    let text = String::from_utf8_lossy(&bytes);
+    Ok(parse_macosicons_hits(&text))
+}
+
+fn source_rank(s: &str) -> u8 {
+    match s {
+        "Custom" => 0,
+        "Tahoe Glass" => 1,
+        "MacTahoe" => 2,
+        "WhiteSur" => 3,
+        _ => 4,
+    }
+}
+
+pub fn search<'a>(icons: &'a [IconEntry], query: &str, limit: usize) -> Vec<&'a IconEntry> {
+    let q = query.trim().to_lowercase();
+    if q.is_empty() {
+        let mut out: Vec<&IconEntry> = icons.iter().collect();
+        out.sort_by(|a, b| {
+            source_rank(&a.source)
+                .cmp(&source_rank(&b.source))
+                .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+        });
+        out.truncate(limit);
+        return out;
+    }
+
+    let tokens: Vec<&str> = q.split_whitespace().collect();
+    let mut scored: Vec<(u8, u8, &IconEntry)> = Vec::new();
+    for entry in icons {
+        let nl = entry.name.to_lowercase();
+        let tl = entry.tags.to_lowercase();
+        let score = if nl == q {
+            0
+        } else if nl.starts_with(&q) {
+            1
+        } else if nl.split_whitespace().any(|w| w.starts_with(&q)) {
+            2
+        } else if nl.contains(&q) {
+            3
+        } else if tl.split_whitespace().any(|w| w == q) {
+            4
+        } else if tl.contains(&q) {
+            5
+        } else if tokens.len() > 1 && tokens.iter().all(|t| nl.contains(t) || tl.contains(t)) {
+            6
+        } else {
+            continue;
+        };
+        scored.push((score, source_rank(&entry.source), entry));
+    }
+
+    scored.sort_by(|a, b| {
+        a.0.cmp(&b.0)
+            .then_with(|| a.1.cmp(&b.1))
+            .then_with(|| a.2.name.to_lowercase().cmp(&b.2.name.to_lowercase()))
+    });
+    scored.into_iter().take(limit).map(|x| x.2).collect()
+}
+
+pub fn clear_cache() -> usize {
+    let dir = cache_dir();
+    if !dir.exists() {
+        return 0;
+    }
+    let mut removed = 0usize;
+    for sub in ["thumbs", "icons"] {
+        let p = dir.join(sub);
+        if let Ok(rd) = std::fs::read_dir(&p) {
+            for e in rd.flatten() {
+                if std::fs::remove_file(e.path()).is_ok() {
+                    removed += 1;
+                }
+            }
+        }
+    }
+    let idx = dir.join("index.json");
+    if idx.is_file() && std::fs::remove_file(idx).is_ok() {
+        removed += 1;
+    }
+    removed
+}
+
+#[cfg(test)]
+mod testes {
+    use super::*;
+
+    #[test]
+    fn validates_https_urls() {
+        assert_eq!(
+            parse_https_url("https://badalemo.github.io/wacos-macos-icons/index.json"),
+            Some(("badalemo.github.io".into(), 443, "/wacos-macos-icons/index.json".into()))
+        );
+        assert!(parse_https_url("http://example.com/a.json").is_none());
+        assert!(parse_https_url("https://localhost/a.json").is_none());
+        assert!(parse_https_url("https://127.0.0.1/a.json").is_none());
+        assert!(parse_https_url("https://169.254.169.254/latest").is_none());
+    }
+
+    #[test]
+    fn parses_catalog_and_ranks_search() {
+        let json = r#"{
+          "version": 1,
+          "generated": "2026-12-03T00:00:00Z",
+          "base_url": "https://badalemo.github.io/wacos-macos-icons",
+          "icons": [
+            {"id":"ws-code","name":"Visual Studio Code","source":"WhiteSur","license":"GPL-3.0","tags":"vscode code","thumb":"thumbs/ws-code.png","url":"icons/ws-code.png"},
+            {"id":"mt-discord","name":"Discord","source":"MacTahoe","license":"GPL-3.0","tags":"com.discordapp.discord discord","thumb":"thumbs/mt-discord.png","url":"icons/mt-discord.png"},
+            {"id":"tg-discord","name":"Discord","source":"Tahoe Glass","license":"MIT","tags":"discord glass","thumb":"thumbs/tg-discord.png","url":"icons/tg-discord.png"}
+          ]
+        }"#;
+        let cat = parse_catalog(json, "https://fallback.example/x");
+        assert_eq!(cat.icons.len(), 3);
+        assert_eq!(cat.icons[1].thumb_url, "https://badalemo.github.io/wacos-macos-icons/thumbs/mt-discord.png");
+
+        let hits = search(&cat.icons, "discord", 10);
+        assert_eq!(hits.len(), 2);
+        assert_eq!(hits[0].source, "Tahoe Glass");
+        assert_eq!(hits[1].source, "MacTahoe");
+
+        let code_hits = search(&cat.icons, "vscode", 10);
+        assert_eq!(code_hits.len(), 1);
+        assert_eq!(code_hits[0].id, "ws-code");
+    }
+
+    #[test]
+    fn parses_macosicons_hits() {
+        let json = r#"{"hits":[{"appName":"Discord","objectID":"abc123","lowResPngUrl":"https://cdn.example/d.png","icnsUrl":"https://cdn.example/d.icns"}]}"#;
+        let hits = parse_macosicons_hits(json);
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].name, "Discord");
+        assert_eq!(hits[0].icon_url, "https://cdn.example/d.icns");
+        assert_eq!(hits[0].fallback_url, "https://cdn.example/d.png");
+    }
+
+    #[test]
+    fn checks_image_magic_bytes() {
+        assert_eq!(valid_image_magic(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 0]), Some("png"));
+        assert_eq!(valid_image_magic(b"icns\x00\x00"), Some("icns"));
+        assert_eq!(valid_image_magic(b"<html>bad</html>"), None);
+    }
+}
