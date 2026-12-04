@@ -2440,3 +2440,15 @@ Compilado (tudo), instalado, Shell e reserva do Finder reiniciados às 23:07 sem
     que estão tocando. #4 A (links buscados sozinhos) fica com o MR !33; a recusa de pacote sem SHA no Setup, com o !32.
   Compilado (shell + setup, release). Não testado na tela.
   DESFAZER: git revert a021fde (ramo do Rust).
+
+[2026-12-04 21:30] Bugs do Discord, rodada 4 (Rust 9d7d66d; vai na próxima build, ~06/12)
+  - shell ui.rs scale_mon + spotlight/central/alertas: o tamanho do painel usa a escala do monitor onde ele abre (no
+    monitor de 200 % ao lado de um de 100/150 % o Spotlight/Apps, a Central e os alertas abriam cortados na 1ª vez;
+    HotSauce, SE.V, zk).
+  - preview: vídeo ou música vai para o QuickTime/Música em vez de "Não foi possível abrir" (bloxxiechan); a lista do
+    Finder (setas) fica só com imagens e PDFs.
+  - shell principal.rs is_fullscreen: a marca MacJanelaAmpliada só vale com barra de título (o mpv ampliado pelo botão
+    verde e posto em tela cheia não escondia a barra de menus; Saitama). Suspeita, sem o mpv para testar.
+  - shell voz.rs: ditado que falha no idioma do WacOS tenta de novo no idioma de fala do Windows (kuronamii).
+  Compilado do HEAD numa worktree limpa e instalado no PC. Não testado na tela.
+  DESFAZER: git revert 9d7d66d (ramo do Rust) e reinstalar o backup.
