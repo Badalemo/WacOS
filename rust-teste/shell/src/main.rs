@@ -32,6 +32,7 @@ mod espacos;
 mod foto;
 mod fotojanela;
 mod genio;
+mod genio_gpu;
 mod gestos; // três dedos no touchpad (pedido do Discord), gesto_tres_dedos
 mod icns; // .icns do macOS como ícone próprio do Dock
 mod ilha;

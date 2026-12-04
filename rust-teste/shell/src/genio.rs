@@ -136,7 +136,7 @@ fn smooth(e0: f32, e1: f32, x: f32) -> f32 {
     t * t * (3.0 - 2.0 * t)
 }
 /// restaurar: a janela de verdade volta escondida atrás da camada (o app tem tempo de redesenhar)
-fn real_back() {
+pub(crate) fn real_back() {
     let st = s();
     if st.a.real_back || !unsafe { IsWindow(st.a.target).as_bool() } {
         return;
@@ -173,7 +173,8 @@ fn finish() {
     end_common();
 }
 /// o fim das duas versões: a janela volta (restaurar sem ter voltado) e o Dock se atualiza
-fn end_common() {
+pub(crate) fn end_common() {
+    hide_cap();
     let st = s();
     let h = st.a.target;
     let (restore, rb) = (st.a.restore, st.a.real_back);
@@ -210,7 +211,7 @@ fn scale_rect(p: f32) -> (f32, f32, f32, f32) {
     (l, t, ww + (tw - ww) * p, wh + (th - wh) * p)
 }
 /// onde fica a faixa [v0, v1] da janela (v = 0 no alto, 1 no pé) no instante p (0 = janela na tela, 1 = no Dock)
-fn strip_at(p: f32, v0: f32, v1: f32) -> (f32, f32, f32, f32) {
+pub(crate) fn strip_at(p: f32, v0: f32, v1: f32) -> (f32, f32, f32, f32) {
     let a = &s().a;
     if a.escala {
         let (l, t, w_, h) = scale_rect(p);
@@ -307,7 +308,7 @@ fn curve(v: &[f32], dur: f32) -> Option<IDCompositionAnimation> {
         Some(an)
     }
 }
-fn hide_cap() {
+pub(crate) fn hide_cap() {
     let cm = c();
     if cm.cap_th != 0 {
         unsafe {
@@ -315,8 +316,10 @@ fn hide_cap() {
         }
         cm.cap_th = 0;
     }
-    unsafe {
-        let _ = ShowWindow(cm.cap, SW_HIDE);
+    if !cm.cap.0.is_null() {
+        unsafe {
+            let _ = ShowWindow(cm.cap, SW_HIDE);
+        }
     }
 }
 fn clear() {
@@ -594,6 +597,98 @@ fn snap(h: HWND, show: bool) -> Option<(Vec<u32>, i32, i32)> {
             hide_cap();
         }
         Some((px, w_, hh))
+    }
+}
+/// Captures raw window pixels (opaque BGRA) + corner radius for SDF/shadow shader in genio_gpu.
+pub(crate) fn capture_raw(h: HWND, show: bool) -> Option<(Vec<u32>, i32, i32, f32)> {
+    let st = s();
+    if c().cap_th != 0 {
+        hide_cap();
+    }
+    let cap = c().cap;
+    if cap.0.is_null() {
+        return None;
+    }
+    unsafe {
+        let th = DwmRegisterThumbnail(cap, h).ok()?;
+        c().cap_th = th;
+        if let Ok(sz) = DwmQueryThumbnailSourceSize(th) {
+            let ins = st.a.inset;
+            if sz.cx > 2 * ins && sz.cy > 2 * ins {
+                st.a.src = RECT { left: ins, top: if st.a.maxed { ins } else { 0 }, right: sz.cx - ins, bottom: sz.cy - ins };
+            }
+        }
+        let (w_, hh) = (st.a.src.right - st.a.src.left, st.a.src.bottom - st.a.src.top);
+        if !(4..=16384).contains(&w_) || !(4..=16384).contains(&hh) {
+            hide_cap();
+            return None;
+        }
+        let cloak: i32 = if show { 0 } else { 1 };
+        let _ = DwmSetWindowAttribute(cap, DWMWA_CLOAK, &cloak as *const _ as *const _, 4);
+        let corner: u32 = if st.a.maxed { 1 } else { 2 };
+        let _ = DwmSetWindowAttribute(cap, DWMWINDOWATTRIBUTE(33), &corner as *const _ as *const _, 4);
+        let _ = SetWindowPos(cap, HWND_TOPMOST, st.a.win.left, st.a.win.top, w_, hh, SWP_NOACTIVATE | SWP_SHOWWINDOW);
+        let tp = DWM_THUMBNAIL_PROPERTIES {
+            dwFlags: DWM_TNP_RECTDESTINATION | DWM_TNP_RECTSOURCE | DWM_TNP_VISIBLE | DWM_TNP_OPACITY | DWM_TNP_SOURCECLIENTAREAONLY,
+            rcSource: st.a.src,
+            rcDestination: RECT { left: 0, top: 0, right: w_, bottom: hh },
+            fVisible: true.into(),
+            opacity: 255,
+            fSourceClientAreaOnly: false.into(),
+            ..Default::default()
+        };
+        let _ = DwmUpdateThumbnailProperties(th, &tp);
+        if show {
+            dock::raise();
+        }
+        let sdc = GetDC(None);
+        let mdc = CreateCompatibleDC(sdc);
+        let bi = BITMAPINFO { bmiHeader: BITMAPINFOHEADER { biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32, biWidth: w_, biHeight: -hh, biPlanes: 1, biBitCount: 32, biCompression: BI_RGB.0, ..Default::default() }, ..Default::default() };
+        let mut bits = std::ptr::null_mut();
+        let mut got = None;
+        if let Ok(bm) = CreateDIBSection(sdc, &bi, DIB_RGB_COLORS, &mut bits, None, 0) {
+            let old = SelectObject(mdc, bm);
+            let p = std::slice::from_raw_parts(bits as *const u32, (w_ * hh) as usize);
+            for tries in 0..2 {
+                if tries > 0 {
+                    let _ = DwmFlush();
+                }
+                if !PrintWindow(cap, mdc, PRINT_WINDOW_FLAGS(PW_RENDERFULLCONTENT)).as_bool() {
+                    continue;
+                }
+                let _ = GdiFlush();
+                let any = (0..hh as usize).step_by(7).any(|y| (0..w_ as usize).step_by(7).any(|x| p[y * w_ as usize + x] & 0xFF_FFFF != 0));
+                if any {
+                    got = Some(p.to_vec());
+                    break;
+                }
+            }
+            SelectObject(mdc, old);
+            let _ = DeleteObject(bm);
+        }
+        let _ = DeleteDC(mdc);
+        ReleaseDC(None, sdc);
+        let Some(mut px) = got else {
+            hide_cap();
+            return None;
+        };
+        let mut dpi = GetDpiForWindow(h);
+        if dpi == 0 {
+            dpi = 96;
+        }
+        let mut r = if st.a.maxed { 0.0 } else { 8.0 * dpi as f32 / 96.0 };
+        if !st.a.maxed {
+            let mut b = (h, false);
+            let _ = EnumWindows(Some(canto_cb), LPARAM(&mut b as *mut _ as isize));
+            if b.1 {
+                r = (if liquid::on() { 16.0 } else { 12.0 }) * dpi as f32 / 96.0;
+            }
+        }
+        px.iter_mut().for_each(|c_| *c_ |= 0xFF00_0000);
+        if !show {
+            hide_cap();
+        }
+        Some((px, w_, hh, r))
     }
 }
 /// o visual de referência do AddVisual (a interface base)
@@ -1084,6 +1179,9 @@ fn build_replica(except: HWND) {
     }
 }
 fn start(h: HWND, slot: RECT, restore: bool) {
+    if crate::genio_gpu::is_active() {
+        crate::genio_gpu::finish();
+    }
     let st = s();
     if st.running {
         // uma de cada vez
@@ -1114,7 +1212,11 @@ fn start(h: HWND, slot: RECT, restore: bool) {
     let (inset, maxed) = (st.a.inset, st.a.maxed); // calculados pelo window_area
     let escala = shell::setting("minimizar_efeito", "genio") == "escala";
     st.a = Anim { target: h, win: vis, slot, src, restore, inset, maxed, escala, dur: DURATION * anim::velocidade(), n: ((vis.bottom - vis.top) / 5).clamp(24, MAX_STRIPS), ..Default::default() };
-    if shell::setting("genio_motor", "composicao") == "composicao" && comp_start(h) {
+    let motor = shell::setting("genio_motor", "composicao");
+    if !escala && motor == "gpu" && comp_init(shell::inst()) && crate::genio_gpu::start(shell::inst(), h, st.ov_rect, restore) {
+        return;
+    }
+    if (motor == "composicao" || motor == "gpu") && comp_start(h) {
         return;
     }
     let o = st.ov_rect;
@@ -1178,9 +1280,8 @@ unsafe extern "system" fn on_minimize(_: HWINEVENTHOOK, ev: u32, h: HWND, obj: i
     if revelar::owns(h) || (oculta && !apps::oculta_com_genio(h)) || paused() {
         return; // Ocultar: só a da frente vai pelo gênio; Win+D: sem o gênio
     }
-    let st = s();
-    if st.running && st.a.target == h {
-        log!("gênio: aviso de minimizou {:.1} ms depois do começo", anim::now() - st.a.t0);
+    if busy(h) {
+        log!("gênio: aviso de minimizou {:.1} ms depois do começo", anim::now() - s().a.t0);
         return; // já começou pela pergunta do Windows
     }
     let slot = if oculta { dock::app_icon_target(h) } else { dock::minimize_target(h) };
@@ -1244,7 +1345,9 @@ pub fn create(hi: HINSTANCE) -> bool {
             }
             st.changed_anim = st.prev_anim; // ao sair devolve a do usuário, mesmo que um Shell anterior a tenha deixado desligada
         }
-        if !COMP_INICIADO.load(std::sync::atomic::Ordering::Relaxed) && shell::setting("genio_motor", "composicao") == "composicao" {
+        if !COMP_INICIADO.load(std::sync::atomic::Ordering::Relaxed)
+            && matches!(shell::setting("genio_motor", "composicao").as_str(), "composicao" | "gpu")
+        {
             comp_init(hi);
             COMP_INICIADO.store(true, std::sync::atomic::Ordering::Relaxed);
         }
@@ -1270,6 +1373,7 @@ pub fn stop() {
             finish();
         }
     }
+    crate::genio_gpu::finish();
     if st.changed_anim {
         // devolve a animação do Windows
         let mut ai = ANIMATIONINFO { cbSize: std::mem::size_of::<ANIMATIONINFO>() as u32, iMinAnimate: st.prev_anim as i32 };
@@ -1295,7 +1399,7 @@ pub fn vigia() {
     }
 }
 pub fn busy(h: HWND) -> bool {
-    s().running && s().a.target == h
+    (s().running && s().a.target == h) || crate::genio_gpu::busy(h)
 }
 /// Win+D: sem gênio por `ms`
 pub fn pause(ms: u32) {
@@ -1304,12 +1408,11 @@ pub fn pause(ms: u32) {
 /// HSHELL_GETMINRECT: o Windows vai minimizar `h` (ela ainda está na tela). Começa o gênio agora e responde com o lugar
 /// no Dock. false: não é uma janela nossa de animar
 pub fn on_min_rect(h: HWND, out: &mut RECT) -> bool {
-    let st = s();
-    if st.ov.0.is_null() || !ligado() || !wanted(h) || revelar::owns(h) || unsafe { IsIconic(h).as_bool() } || paused() {
+    if s().ov.0.is_null() || !ligado() || !wanted(h) || revelar::owns(h) || unsafe { IsIconic(h).as_bool() } || paused() {
         return false;
     }
-    if st.running && st.a.target == h {
-        *out = st.a.slot;
+    if busy(h) {
+        *out = s().a.slot;
         return true;
     }
     // oculta pelo clique no ícone do Dock: entra no ícone do app pelo gênio (issue #29); só a da frente
@@ -1329,6 +1432,10 @@ pub fn on_min_rect(h: HWND, out: &mut RECT) -> bool {
 }
 /// 0 parado, 1 minimizando, 2 restaurando
 pub fn phase(h: HWND) -> i32 {
+    let gp = crate::genio_gpu::phase(h);
+    if gp != 0 {
+        return gp;
+    }
     let st = s();
     if st.running && st.a.target == h {
         if st.a.restore {
