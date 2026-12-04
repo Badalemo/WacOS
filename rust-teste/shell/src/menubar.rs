@@ -920,10 +920,23 @@ fn locale_name(lcid: u32) -> String {
     }
     String::new()
 }
-/// "A" para o teclado americano (o "ABC" do Mac), senão a sigla do país do layout (BR, PT, ES…)
+/// "ar-SA" -> "AR", "en-US" -> "EN", "fil-PH" -> "FIL": o código do idioma, em maiúsculas
+fn badge_idioma(locale: &str) -> String {
+    let l = locale.split('-').next().unwrap_or("").to_uppercase();
+    if l.is_empty() {
+        "?".into()
+    } else {
+        l
+    }
+}
+/// "A" para o teclado americano (o "ABC" do Mac), senão a sigla do país do layout (BR, PT, ES…).
+/// barra_sigla_teclado=idioma: o código do idioma (EN, AR, PT…); o país do layout engana no árabe (ar-SA no layout, ar-EG no idioma)
 fn input_badge(hkl: isize) -> String {
     let mut layout = ((hkl as usize >> 16) & 0xFFFF) as u32;
     let lang = (hkl as usize & 0xFFFF) as u32;
+    if shell::setting("barra_sigla_teclado", "pais") == "idioma" {
+        return badge_idioma(&locale_name(lang));
+    }
     if layout & 0xF000 == 0xF000 {
         layout = lang; // layout alternativo: usa o idioma
     }
@@ -1141,8 +1154,19 @@ fn bar_glass(bar: HWND) {
         let _ = f(bar, &mut d);
     }
 }
+/// Ajustes > Central de Controle > "Cor da barra de menus": branco ou preto fixo (true = texto branco); None = automático
+fn barra_cor_fixa() -> Option<bool> {
+    match shell::setting("barra_cor", "auto").as_str() {
+        "branco" => Some(true),
+        "preto" => Some(false),
+        _ => None,
+    }
+}
 /// a claridade do que está atrás da barra: a faixa que a mesa desenhou; sem ela, o arquivo do papel de parede
 fn wallpaper_top_dark(fallback: bool) -> bool {
+    if let Some(d) = barra_cor_fixa() {
+        return d; // também tinge o vidro atrás da barra, que usa esta mesma resposta
+    }
     let baixo = embaixo();
     let prim = unsafe { MonitorFromPoint(POINT::default(), MONITOR_DEFAULTTOPRIMARY) };
     let faixa = if baixo { reserved_bottom(prim) } else { height() };
@@ -1327,6 +1351,9 @@ unsafe fn render_on(rt: &ID2D1RenderTarget, bar: HWND, wd: f32, hd: f32, sc: f32
     let bg_on0 = bar_background();
     if !bg_on0 || liquid::on() {
         dark = wallpaper_top_dark(dark);
+    }
+    if let Some(d) = barra_cor_fixa() {
+        dark = d; // o Leopard mais abaixo continua sempre claro
     }
     let leo = liquid::leopard();
     // Leopard: Lucida Grande 14 px no Mac; no Windows, a Lucida Sans Unicode
@@ -2466,7 +2493,8 @@ pub fn render_all() {
 /// redesenha só quando algo visível mudou
 fn render_if_changed() {
     let st = &s().st;
-    let mut sig = format!("{}|{}|{}|{}", s().app_name, clock_text(), ui::dark() as i32, s().titles.join(""));
+    let mut sig = format!("{}|{}|{}|{}|{:?}", s().app_name, clock_text(), ui::dark() as i32, s().titles.join(""), barra_cor_fixa());
+    sig.push_str(&shell::setting("barra_sigla_teclado", "pais"));
     sig += &format!("|{}{}{}{}{}{}{}{}|{}|{}|{}|{}", st.wlan as i32, st.wifi_on as i32, st.wired as i32, st.batt as i32, st.charging as i32, st.bt as i32, st.sound as i32, st.muted as i32, st.pct, (st.vol * 3.0).round(), st.hkl, st.phones as i32);
     for t in tray::icons() {
         sig += &format!("|{}{}{}", t.icon.0 as isize, t.hidden as i32, is_shown(&t) as i32);
@@ -3331,5 +3359,21 @@ fn encerra_bandeja(t: &tray::TrayIcon) {
             let _ = CloseHandle(h);
             log!("bandeja: {nome} encerrado (pid {pid})");
         }
+    }
+}
+
+#[cfg(test)]
+mod testes_sigla {
+    use super::badge_idioma;
+
+    #[test]
+    fn sigla_pelo_idioma_e_nao_pelo_pais() {
+        assert_eq!(badge_idioma("en-US"), "EN");
+        assert_eq!(badge_idioma("ar-SA"), "AR");
+        assert_eq!(badge_idioma("ar-EG"), "AR");
+        assert_eq!(badge_idioma("pt-BR"), "PT");
+        assert_eq!(badge_idioma("zh-Hans-CN"), "ZH");
+        assert_eq!(badge_idioma("fil-PH"), "FIL");
+        assert_eq!(badge_idioma(""), "?");
     }
 }

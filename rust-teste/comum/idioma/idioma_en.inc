@@ -524,3 +524,7 @@
 { L"Escolha um monitor para ele ter um papel de parede só dele. \"Todos os monitores\" volta a usar o mesmo em todos.", L"Choose a display to give it its own wallpaper. \"All displays\" goes back to using the same one on all of them." },
 { L"Botões da janela à direita", L"Window buttons on the right" },
 { L"Para quem vem do Windows: minimizar, ampliar e fechar ficam no canto direito da barra de título, com o fechar na ponta. Não vale nos apps com barra própria.", L"For people coming from Windows: minimize, zoom and close sit in the right corner of the title bar, with close at the edge. Does not apply to apps with their own title bar." },
+{ L"Cor do texto da barra de menus", L"Menu bar text color" },
+{ L"Sigla do teclado na barra de menus", L"Keyboard label in the menu bar" },
+{ L"País (A, BR…)", L"Country (A, BR…)" },
+{ L"Idioma (EN, AR…)", L"Language (EN, AR…)" },
