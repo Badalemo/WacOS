@@ -38,7 +38,7 @@ use comum::windows::Win32::UI::Shell::*;
 use comum::windows::Win32::UI::WindowsAndMessaging::*;
 use comum::{find_window, from_w, pc, w, wz};
 
-fn reg_str(root: HKEY, key: &str, name: &str) -> String {
+pub(crate) fn reg_str(root: HKEY, key: &str, name: &str) -> String {
     let mut buf = [0u16; 512];
     let mut cb = (buf.len() * 2) as u32;
     let (k, n) = (wz(key), wz(name));
@@ -49,7 +49,7 @@ fn reg_str(root: HKEY, key: &str, name: &str) -> String {
     }
     from_w(&buf)
 }
-fn reg_dword(root: HKEY, key: &str, name: &str, def: u32) -> u32 {
+pub(crate) fn reg_dword(root: HKEY, key: &str, name: &str, def: u32) -> u32 {
     let (mut v, mut cb) = (def, 4u32);
     let (k, n) = (wz(key), wz(name));
     unsafe {
@@ -1046,6 +1046,7 @@ pub struct Disk {
     pub label: String,
     pub total: u64,
     pub free: u64,
+    pub serial: Option<u32>,
 }
 pub fn disks() -> Vec<Disk> {
     let mut r = Vec::new();
@@ -1065,8 +1066,9 @@ pub fn disks() -> Vec<Disk> {
                 continue;
             }
             let mut label = [0u16; 260];
-            let _ = GetVolumeInformationW(pc(&rw), Some(&mut label), None, None, None, None);
-            r.push(Disk { root, label: from_w(&label), total: tot, free: fr });
+            let mut serial = 0;
+            let serial = GetVolumeInformationW(pc(&rw), Some(&mut label), Some(&mut serial), None, None, None).ok().map(|()| serial);
+            r.push(Disk { root, label: from_w(&label), total: tot, free: fr, serial });
         }
     }
     r
