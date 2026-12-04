@@ -2468,3 +2468,23 @@ Compilado (tudo), instalado, Shell e reserva do Finder reiniciados às 23:07 sem
   Compilado (release) e testes novos passando numa worktree própria. Não instalado no PC, não testado na tela.
   Nada foi aceito, comentado ou fechado no GitLab.
   DESFAZER: git revert 4d08d45^..8b5e635 (ramo do Rust); só a soneca: git revert 85ca62d.
+
+[2026-12-04 23:30] Merge requests grandes do GitLab (Jop3r) portadas para o Rust (abdd15e..2f61841; próxima build, ~06/12)
+  - !41 Ajustes > Armazenamento no estilo macOS: categorias por disco, Aplicativos (desinstalar), Arquivos Grandes,
+    Recomendações e limpeza. Tudo destrutivo pergunta antes (Não é o padrão); Downloads começa desmarcado e vai para a
+    Lixeira. Cache em %LOCALAPPDATA%\WacOS\storage_cache.json. Novas crates: serde, serde_json. Ajuste do porte: arquivo
+    preso em Temporários/Miniaturas/cache do DirectX é pulado em vez de dar erro.
+  - !30 app novo Utilitário de Compressão (WacOSArchiveUtility.exe): ZIP (com AES), 7z, tar/gz; RAR só leitura pelo
+    WinRAR/7-Zip instalado. Finder: Comprimir, Abrir no Utilitário, Expandir aqui/para, duplo clique abre o arquivo.
+    Bloqueia Zip Slip, links e sobrescrita. 79 crates novas, todas do crates.io (Rust puro). Ajustes do porte: build.cmd
+    (C++) fora; build.rs compila sem ícone se faltar o rc.exe.
+  - !43 Ajustes > Mouse completo (velocidade, precisão, clique duplo com teste, rolagem, Avançado, dispositivos). A
+    direção da rolagem precisa de admin. Ajustes do porte: barra lateral mantém a cena de Composição do Tahoe (a MR
+    tirava); trava de clique e rolagem de janela inativa passam o valor no pvParam; clique duplo mínimo volta a 200 ms.
+  - !44 Ajustes > Acessibilidade com páginas próprias (tela, áudio, legendas, teclado, teclado na tela próprio,
+    Narrador/Lupa). Só HKCU e SystemParametersInfo. Ajustes do porte: cena do Tahoe mantida; ligar Teclas de filtragem
+    pede confirmação; "Reduzir movimento" continua só do WacOS (a MR mudava a animação global do Windows).
+  Compilado (release, workspace inteiro) e testes passando numa worktree própria. Não instalado no PC, não testado na
+  tela. Nada foi aceito, comentado ou fechado no GitLab. !42 (Executar) não portada: muda o gancho do Win+R para todos.
+  DESFAZER: git revert abdd15e^..2f61841 (ramo do Rust); uma só: git revert <commit> (!41 abdd15e, !30 b4cf63d,
+  !43 75ce100, !44 2f61841; reverter !43 antes de !41 e !44 antes de !43 se der conflito no main.rs do Ajustes).
