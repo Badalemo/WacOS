@@ -2426,3 +2426,17 @@ Compilado (tudo), instalado, Shell e reserva do Finder reiniciados às 23:07 sem
   - Ajustes + 12 idiomas: os textos da atualização dizem GitLab (Austin).
   Compilado do HEAD numa worktree limpa e instalado no PC. Não testado na tela.
   DESFAZER: git revert 9b388a8 (ramo do Rust) e reinstalar o backup.
+
+[2026-12-04 20:40] Issues do GitLab #3, #4 e #5 (Rust a021fde; vai na próxima build, ~06/12; não instalado)
+  - #3 (atualizador ainda confiava no GitHub renzyxx): toolstualizar-github.ps1 lê o atualizacao.json do GitLab, sem
+    GitHub; recusa pacote sem SHA-256 ou fora de gitlab.com/renzyx/WacOS. O WacOSSetup não volta mais para a página de
+    releases do GitHub quando o GitLab falha e só aceita zip do projeto no GitLab. Testado: -Verificar lê build-67.
+    O toolstualizar-github.ps1 do main (empacotado pela build C++) continua o velho: copiar o do ramo do Rust na sync.
+  - #4 B / #5: @remember, @forget e @routine vindos da IA só valem se as palavras da pessoa pediram (ilha.rs
+    pedido_de_memoria); "@" no começo do fato é tirado; o prompt diz quando usar. Instruções guardadas são seguidas.
+  - #4 C: o modo agente passa por chamada (siri.rs comando_cli_modelo(..., ag)); a Siri nunca roda o CLI sem limite.
+  - #4 D: SJST de ilha_ia_agente, siri_provedor, siri_web, siri_modelo e atualiza* só de exe da pasta do WacOS.
+  - #5: modo agente ligado com Groq/Gemini não manda mais "ligar o modo agente"; @music search e YouTube não dizem
+    que estão tocando. #4 A (links buscados sozinhos) fica com o MR !33; a recusa de pacote sem SHA no Setup, com o !32.
+  Compilado (shell + setup, release). Não testado na tela.
+  DESFAZER: git revert a021fde (ramo do Rust).
