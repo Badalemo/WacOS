@@ -788,6 +788,11 @@ pub fn day_start(m: i64) -> i64 {
     s_.wMinute = 0;
     to_min(&s_)
 }
+pub fn local_days(m: i64, days: i64) -> SYSTEMTIME {
+    let local = from_min(m);
+    let noon = SYSTEMTIME { wHour: 12, wMinute: 0, ..local };
+    SYSTEMTIME { wHour: local.wHour, wMinute: local.wMinute, ..from_min(to_min(&noon) + days * 1440) }
+}
 pub fn local_now() -> SYSTEMTIME {
     unsafe { GetLocalTime() }
 }
@@ -825,9 +830,9 @@ pub fn due_text(m: i64, with_time: bool) -> String {
     let s_ = from_min(m);
     let mut d = if day == today {
         tr("Hoje")
-    } else if day == today + 24 * 60 {
+    } else if day == to_min(&local_days(today, 1)) {
         tr("Amanhã")
-    } else if day == today - 24 * 60 {
+    } else if day == to_min(&local_days(today, -1)) {
         tr("Ontem")
     } else if idioma::pt() {
         format!("{:02}/{:02}/{:04}", s_.wDay, s_.wMonth, s_.wYear)
