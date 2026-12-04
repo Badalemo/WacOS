@@ -638,7 +638,13 @@ unsafe fn draw(dc: &ID2D1DeviceContext, k: f32) {
     let st = s();
     let (wd, hd) = (ww() / k, hh() / k);
     // fundo: o papel de parede, escurecendo um pouco (no fechar, clareia de volta)
-    let mut dim = if st.closing { 1.0 - progress() } else { anim::ease_out(((anim::now() - st.open_at) / ANIM_MS as f64) as f32) };
+    let mut dim = if st.closing {
+        1.0 - progress()
+    } else if st.scrub_active || st.scrub_settle_target.is_some() {
+        st.scrub_p.clamp(0.0, 1.0)
+    } else {
+        anim::ease_out(((anim::now() - st.open_at) / ANIM_MS as f64) as f32)
+    };
     if st.comp {
         dim = 1.0;
     } else if let Some(wall) = &st.wall {
@@ -1178,6 +1184,11 @@ fn close(pick: HWND) {
     }
     st.bar_from = bar_now();
     st.bar_to = 0.0;
+    st.scrub_active = false;
+    st.scrub_settle_target = None;
+    st.scrub_raw = 0.0;
+    st.scrub_p = 0.0;
+    st.scrub_vel = 0.0;
     st.anim_at = anim::now();
     if liquid::on() {
         st.dur_ms = 260.0; // Tahoe: sair em ~0,28 s
@@ -1459,7 +1470,7 @@ unsafe extern "system" fn proc_(h: HWND, m: u32, w_: WPARAM, l: LPARAM) -> LRESU
                     st.scrub_p = target;
                     st.scrub_vel = 0.0;
                     ui::frame_clock(h, WM_MC_FRAME, false);
-                    if target < 0.5 {
+                    if target < 0.5 || st.closing {
                         finish();
                     } else {
                         st.anim_at = anim::now() - st.dur_ms as f64 - 100.0;
@@ -1879,6 +1890,8 @@ pub fn scrub_begin(app_expose: bool) {
     st.scrub_p = 0.0;
     st.scrub_vel = 0.0;
     st.scrub_settle_target = None;
+    st.open_at = anim::now();
+    st.anim_at = st.open_at;
     paint();
     unsafe {
         let _ = ShowWindow(st.wnd, SW_SHOW);
@@ -1889,7 +1902,7 @@ pub fn scrub_begin(app_expose: bool) {
 }
 pub fn scrub_update(delta_norm: f32) {
     let st = s();
-    if !st.scrub_active || !st.open {
+    if !st.scrub_active || !st.open || st.closing {
         return;
     }
     st.scrub_raw = (st.scrub_raw + delta_norm).clamp(0.0, 2.2);
@@ -1898,7 +1911,7 @@ pub fn scrub_update(delta_norm: f32) {
 }
 pub fn scrub_end(vel_norm_per_sec: f32) {
     let st = s();
-    if !st.scrub_active || !st.open {
+    if !st.scrub_active || !st.open || st.closing {
         return;
     }
     st.scrub_active = false;
