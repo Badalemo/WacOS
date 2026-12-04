@@ -553,8 +553,108 @@ pub fn spotlight() -> Page {
     p.groups.push(g(vec![atalho], "Teclado", "Com Alt+Espaço ou Ctrl+Espaço, o Win+Espaço volta a trocar o idioma do teclado no Windows."));
     // o Spotlight do Mac tem "Ajudar a melhorar a busca" e as sugestões da web; no WacOS, as do Google (spotlight_google)
     p.groups.push(g0(vec![toggle("Sugestões da web", || setting("spotlight_google", "1") == "1", |on| set_setting("spotlight_google", if on { "1" } else { "0" }), "O que você digita vai para o Google para sugerir pesquisas")]));
+    p.groups.push(g(
+        palavras_chave(),
+        &tr_pick("Atalhos de Palavra-Chave", "Keyword Shortcuts"),
+        &tr_pick("Digite a palavra no Spotlight e aperte Tab: \"kl\" + Tab + \"chrome\" lista os processos do Chrome para encerrar. Escolha a ação de cada palavra.", "Type the word in Spotlight and press Tab: \"kl\" + Tab + \"chrome\" lists the Chrome processes to kill. Pick the action for each word."),
+    ));
     p.groups.push(g(vec![uri("Permissões de Pesquisa", "ms-settings:search-permissions", 0xE721, C_GRAY), uri("Pesquisa no Windows (Indexação)", "ms-settings:cortana-windowssearch", 0xE8B7, C_BLUE)], "Resultados da Pesquisa", "O Spotlight usa o índice de pesquisa do Windows para achar arquivos."));
     p
+}
+
+// os atalhos de palavra-chave do Spotlight (comum::palavras): uma linha por palavra, com a ação num menu
+fn atalhos_kw() -> Vec<palavras::Atalho> {
+    palavras::ler(&setting(palavras::CHAVE, palavras::PADRAO))
+}
+fn grava_kw(l: &[palavras::Atalho]) {
+    set_setting(palavras::CHAVE, &palavras::gravar(l));
+    rebuild();
+}
+/// "Pesquisar num site": pede o endereço, com {q} onde entra o texto digitado
+fn pede_url_kw(palavra: String, atual: String) {
+    let pre = if atual.is_empty() { "https://www.example.com/search?q={q}".to_string() } else { atual };
+    crate::ask_text(
+        &format!("{} \u{201C}{}\u{201D}", tr_pick("Site do atalho", "Website for"), palavra),
+        &tr_pick("Endereço da pesquisa do site. {q} vira o texto digitado no Spotlight.", "The site's search address. {q} becomes the text typed in Spotlight."),
+        &tr_pick("OK", "OK"),
+        false,
+        Rc::new(move |u: String| {
+            let u = u.trim().to_string();
+            if u.is_empty() {
+                return;
+            }
+            let mut l = atalhos_kw();
+            if let Some(a) = l.iter_mut().find(|a| a.palavra == palavra) {
+                a.acao = palavras::Acao::Url;
+                a.arg = u;
+            }
+            grava_kw(&l);
+        }),
+        &pre,
+    );
+}
+fn palavras_chave() -> Vec<Row> {
+    let mut opts: Vec<String> = palavras::ACOES.iter().map(|a| a.nome()).collect();
+    opts.push(tr_pick("Remover atalho", "Remove shortcut"));
+    let mut rows: Vec<Row> = atalhos_kw()
+        .into_iter()
+        .map(|at| {
+            let (pg, ps) = (at.palavra.clone(), at.palavra.clone());
+            let mut r = popup_v(
+                &at.palavra,
+                opts.clone(),
+                move || atalhos_kw().iter().find(|a| a.palavra == pg).and_then(|a| palavras::ACOES.iter().position(|x| *x == a.acao)).map(|i| i as i32).unwrap_or(0),
+                move |i| {
+                    let mut l = atalhos_kw();
+                    let Some(pos) = l.iter().position(|a| a.palavra == ps) else { return };
+                    match palavras::ACOES.get(i.max(0) as usize).copied() {
+                        None => {
+                            l.remove(pos);
+                            grava_kw(&l);
+                        }
+                        Some(palavras::Acao::Url) => pede_url_kw(ps.clone(), l[pos].arg.clone()),
+                        Some(a) => {
+                            l[pos].acao = a;
+                            l[pos].arg.clear();
+                            grava_kw(&l);
+                        }
+                    }
+                },
+            );
+            if at.acao == palavras::Acao::Url {
+                r.detail = at.arg.clone();
+            }
+            r
+        })
+        .collect();
+    rows.push(button(
+        &tr_pick("Novo atalho", "New shortcut"),
+        &tr_pick("Adicionar\u{2026}", "Add\u{2026}"),
+        || {
+            crate::ask_text(
+                &tr_pick("Nova palavra-chave", "New keyword"),
+                &tr_pick("Uma palavra curta, sem espaços (ex.: \"tr\"). Depois escolha a ação dela na lista.", "A short word with no spaces (e.g. \"tr\"). Then pick its action in the list."),
+                &tr_pick("Adicionar", "Add"),
+                false,
+                Rc::new(|t: String| {
+                    let w = t.trim().to_lowercase();
+                    let mut l = atalhos_kw();
+                    if !palavras::palavra_valida(&w) || l.iter().any(|a| a.palavra == w) {
+                        return;
+                    }
+                    l.push(palavras::Atalho { palavra: w, acao: palavras::Acao::Google, arg: String::new() });
+                    grava_kw(&l);
+                }),
+                "",
+            );
+        },
+        "",
+    ));
+    rows.push(button(&tr_pick("Atalhos padrão", "Default shortcuts"), &tr_pick("Restaurar", "Restore"), || {
+        set_setting(palavras::CHAVE, palavras::PADRAO);
+        rebuild();
+    }, "kl, gg, yt, wiki, run, ai"));
+    rows
 }
 
 // ================= Imagem de Fundo
@@ -1456,7 +1556,7 @@ pub fn sidebar_items() -> &'static mut Vec<SideItem> {
         it("Mesa e Dock", 0xE7F4, 0x1C1C1E, mesa_dock, 1, "dock tamanho ampliação ocultar janelas", "dock"),
         it("Telas", 0xE706, C_BLUE, telas, 1, "monitor brilho resolução escala night shift luz noturna hdr rotação orientação display", "telas"),
         it("Protetor de Tela", 0xE8B9, C_CYAN, protetor, 1, "proteção de tela", "protetor"),
-        it("Spotlight", 0xE721, C_GRAY, spotlight, 1, "pesquisa busca índice", "spotlight"),
+        it("Spotlight", 0xE721, C_GRAY, spotlight, 1, "pesquisa busca índice atalhos palavra-chave keyword shortcuts", "spotlight"),
         it("Imagem de Fundo", 0xE771, C_TEAL, fundo, 1, "papel de parede wallpaper", "fundo"),
         it("Notificações", 0xEA8F, C_RED, notificacoes, 2, "avisos alertas notificações dos apps tela bloqueada dicas", "notificacoes"),
         it("Som", 0xE767, C_PINK, som, 2, "volume saída entrada alto-falante microfone mixer volume por app", "som"),
