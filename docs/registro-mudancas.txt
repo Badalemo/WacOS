@@ -2749,3 +2749,11 @@ Compilado (tudo), instalado, Shell e reserva do Finder reiniciados às 23:07 sem
     que aparece ao rolar. O motor não deixa a página correr por baixo da barra; isto é o que dá para fazer dentro dela.
   - Instalado no PC só o WacOSSafari.exe (o Safari aberto continua no antigo até fechar).
   DESFAZER: git revert 2e132f6 (ramo do Rust) e devolver o exe de %LOCALAPPDATA%\WacOS-backups\safari-20261205-0326.
+
+[2026-12-05 03:35] Botões do Mac experimentais em WinUI 3, UWP, Terminal, Bloco de Notas, Office e Firefox (Rust d672bbf)
+  - DLL: modo barra própria também nessas classes (jogos::classe_barra_propria); sem grupo movido; com a esquerda
+    ocupada pelo app, os botões ficam na faixa da direita. WinUI 3: a faixa vai até a filha ReunionWindowingCaptionControls.
+  - Shell: o ApplicationFrameHost (fora da DLL desde o início) recebe o gancho só com barra_mac_propria=1 e só para
+    o ApplicationFrameWindow. Outlook clássico continua fora (#322).
+  - Instalado no PC: rust-d672bbf (Shell reaberto pelo WMI). Conferido no WhatsApp (botões à direita).
+  DESFAZER: git revert d672bbf (ramo do Rust) e reinstalar a build anterior; ou barra_mac_propria=0 nos Ajustes.
