@@ -140,6 +140,7 @@
 { L"Mascote", L"Mascot" },
 { L"Normal", L"Normal" },
 { L"Tamanho ao abrir", L"Size when open" },
+{ L"Médio (painel compacto)", L"Medium (compact panel)" },
 { L"Grande (painel com barra lateral)", L"Large (panel with a sidebar)" },
 { L"Branco", L"White" },
 { L"Redondos", L"Round" },
