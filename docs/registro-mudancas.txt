@@ -2548,3 +2548,10 @@ Compilado (tudo), instalado, Shell e reserva do Finder reiniciados às 23:07 sem
     arrasto com o botão direito fica com o menu do Windows. Não testado na tela.
   Compilado (Finder, release).
   DESFAZER: git revert 8d1a86e (ramo do Rust).
+
+[2026-12-05 01:40] Bugs do Discord, rodada 5 (Rust 8cd3f37; vai na próxima build)
+  - shell som.rs: o aviso de volume do Windows também é escondido quando a tecla de volume passa pelo gancho (antes só
+    no volume mudado por fora); aceita a classe NativeHWNDHost e uma janela um pouco maior (Windows 26H2: aparecia junto
+    com o nosso; judah1232). Loga no shell.log a janela pequena achada e não escondida. Não testado no 26H2.
+  Compilado (cargo build do shell) numa worktree limpa; NÃO instalado (a outra sessão está instalando o HEAD).
+  DESFAZER: git revert 8cd3f37 (ramo do Rust).
