@@ -2555,3 +2555,19 @@ Compilado (tudo), instalado, Shell e reserva do Finder reiniciados às 23:07 sem
     com o nosso; judah1232). Loga no shell.log a janela pequena achada e não escondida. Não testado no 26H2.
   Compilado (cargo build do shell) numa worktree limpa; NÃO instalado (a outra sessão está instalando o HEAD).
   DESFAZER: git revert 8cd3f37 (ramo do Rust).
+
+[2026-12-05 05:30] Sugestões do Discord, rodada 2 (posts de 04/12), no Rust (816d248, depois do 8cd3f37)
+  - Histórico da área de transferência no Win+V (copiados.rs; historico_copiar=0): texto e imagens, até 100 itens
+    em %APPDATA%\Shell\copiados\ (indice.bin cifrado pelo DPAPI, imagens .png); desligar apaga o histórico.
+    O Win+V só é engolido pelo gancho com o ajuste ligado.
+  - Central de Controle: símbolos no tamanho do Mac (Tahoe/Golden Gate), Timer em camadas (simbolo::draw_camadas),
+    Wi-Fi/Bluetooth/AirDrop/Foco redondos 1x1 no Editar Controles, expansão dos módulos no tempo do Mac.
+    Vale por padrão (correção de fidelidade); Sequoia e Leopard sem mudança.
+  - Brilho de cada tela na Central (cc_brilho_por_monitor=0; DDC/CI e WMI do notebook).
+  - Ilha: contorno claro (ilha_contorno=0), tamanho (ilha_escala=100, 70-150), monitor (ilha_monitor=principal;
+    "todos" segue o ponteiro).
+  - Bolinha de privacidade: ignorar a escuta da palavra de ativação do próprio WacOS (privacidade_sem_wacos=0).
+  - Traduções nas 12 línguas. Respostas em dist\discord-features-r2.md (não postadas); itens em
+    dist\notas-proxima-build.md. Não instalado no PC (a sessão principal instala); cargo check do workspace ok;
+    não testado na tela (só a Central em fotos do modo foto); sem dois monitores nem notebook para testar.
+  DESFAZER: git revert 816d248 (ramo do Rust) e reinstalar; desligar as chaves acima nos Ajustes.
