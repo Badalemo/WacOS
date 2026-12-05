@@ -760,6 +760,12 @@ fn organize(raw: &[MItem]) -> Vec<MItem> {
         if !it.sub.is_empty() {
             it.sub = flatten(&it.sub);
         }
+        // os rótulos do Mac no lugar dos do Windows ("Sil", "Kısayol oluştur"): o verbo é o mesmo, só o nome muda
+        match it.verb.as_str() {
+            "delete" => it.label = tr("Mover para o Lixo"),
+            "link" => it.label = tr("Criar Atalho"),
+            _ => {}
+        }
         let (g, rank) = classify(&it);
         rs.push((it, g, rank));
     }

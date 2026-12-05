@@ -414,6 +414,14 @@ pub fn read_entries(folder: &str) -> Vec<Entry> {
                     strip_lnk(&mut e);
                     if e.dir {
                         e.emblem = emblem_for(&e.path);
+                        // pastas com nome traduzido pelo Windows (desktop.ini: Downloads, Documents...): o nome que o Explorador
+                        // mostra ("İndirilenler"), não o do disco. Só o rótulo; o nome de verdade continua para renomear e abrir
+                        if at & (FILE_ATTRIBUTE_READONLY.0 | FILE_ATTRIBUTE_SYSTEM.0) != 0 && std::path::Path::new(&join(&e.path, "desktop.ini")).exists() {
+                            let nome = crate::base::sh_display_name(&e.path);
+                            if !nome.is_empty() && nome != e.path {
+                                e.label = nome;
+                            }
+                        }
                     }
                     out.push(e);
                 }
