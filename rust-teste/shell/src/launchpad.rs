@@ -820,6 +820,35 @@ fn search_rect(g: &Geo) -> RectF {
     }
     rf(g.w / 2.0 - 150.0 * g.k, 29.0 * g.k, g.w / 2.0 + 150.0 * g.k, 59.0 * g.k)
 }
+/// o texto inteiro, ou "…" com o maior final dele que cabe na largura
+fn fim_que_cabe(t: &str, largura: f32, mede: impl Fn(&str) -> f32) -> String {
+    if mede(t) <= largura {
+        return t.to_string();
+    }
+    let c: Vec<char> = t.chars().collect();
+    // busca binária do primeiro começo que cabe
+    let (mut a, mut b) = (1usize, c.len());
+    while a < b {
+        let m = (a + b) / 2;
+        let s: String = std::iter::once('…').chain(c[m..].iter().copied()).collect();
+        if mede(&s) <= largura {
+            b = m;
+        } else {
+            a = m + 1;
+        }
+    }
+    std::iter::once('…').chain(c[a..].iter().copied()).collect()
+}
+#[cfg(test)]
+mod testes_busca {
+    #[test]
+    fn busca_longa_mostra_o_final_dentro_do_campo() {
+        let mede = |t: &str| t.chars().count() as f32;
+        assert_eq!(super::fim_que_cabe("abc", 5.0, mede), "abc");
+        assert_eq!(super::fim_que_cabe("abcdefghij", 5.0, mede), "…ghij");
+        assert_eq!(super::fim_que_cabe("abc", 0.5, mede), "…");
+    }
+}
 fn dots_y(g: &Geo) -> f32 {
     930.0 * g.k
 }
@@ -1014,8 +1043,15 @@ unsafe fn paint_on(dc: &ID2D1DeviceContext, g: &Geo) {
         dc.DrawRoundedRectangle(&comum::rr(sr, rad, rad), &br, 1.0, None);
     }
     if !leo_vazio {
-        let shown = if st.query.is_empty() { tr(if tahoe { "Buscar apps" } else { "Buscar" }) } else { st.query.clone() };
-        let (tw, gw) = (ui::text_width(&tf_search, &shown), 20.0 * g.k);
+        let gw = 20.0 * g.k;
+        let shown = if st.query.is_empty() {
+            tr(if tahoe { "Buscar apps" } else { "Buscar" })
+        } else {
+            // uma busca maior que o campo saía para fora dele: fica o fim (onde se escreve), com … no começo
+            let cabe = sr.right - sr.left - gw - if tahoe { 26.0 * g.k } else { 20.0 * g.k };
+            fim_que_cabe(&st.query, cabe, |t| ui::text_width(&tf_search, t))
+        };
+        let tw = ui::text_width(&tf_search, &shown);
         let tx = if tahoe {
             sr.left + 16.0 * g.k
         } else if st.query.is_empty() {
