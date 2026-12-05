@@ -68,38 +68,25 @@ pub fn cache_dir() -> PathBuf {
 
 pub fn parse_https_url(url: &str) -> Option<(String, u16, String)> {
     let u = url.trim();
-    if u.is_empty() || u.bytes().any(|b| b <= 0x20 || b == 0x7f) {
-        return None;
-    }
-    let rest = u.strip_prefix("https://")?;
-    let (authority, path) = match rest.find('/') {
-        Some(i) => (&rest[..i], &rest[i..]),
-        None => (rest, "/"),
-    };
-    if authority.is_empty() || authority.contains('@') {
-        return None;
-    }
-    let (host, port) = if let Some((h, p)) = authority.rsplit_once(':') {
-        let port: u16 = p.parse().ok()?;
-        if port == 0 {
-            return None;
+    let host = crate::url_busca::host_permitido(u)?;
+    let rest = &u[8..];
+    let path = match rest.find(|c: char| matches!(c, '/' | '?' | '#')) {
+        Some(i) => {
+            let tail = rest[i..].split('#').next().unwrap_or("");
+            if tail.is_empty() {
+                "/".to_string()
+            } else if tail.starts_with('/') {
+                tail.to_string()
+            } else {
+                format!("/{tail}")
+            }
         }
-        (h, port)
-    } else {
-        (authority, 443)
+        None => "/".to_string(),
     };
-    let hl = host.to_ascii_lowercase();
-    if hl.is_empty()
-        || hl == "localhost"
-        || hl == "::1"
-        || hl == "[::1]"
-        || hl == "0.0.0.0"
-        || hl.starts_with("127.")
-        || hl.starts_with("169.254.")
-    {
+    if path.bytes().any(|b| b <= 0x20 || b == 0x7f) {
         return None;
     }
-    Some((host.to_string(), port, path.to_string()))
+    Some((host, 443, path))
 }
 
 fn resolve_url(base_url: &str, raw: &str) -> String {
@@ -125,7 +112,15 @@ fn http_request(
     body: &[u8],
     max_bytes: usize,
 ) -> Result<Vec<u8>, String> {
+    use std::net::ToSocketAddrs;
     let (host, port, path) = parse_https_url(url).ok_or_else(|| "Invalid HTTPS URL".to_string())?;
+    let addrs: Vec<_> = (host.as_str(), port)
+        .to_socket_addrs()
+        .map_err(|_| "DNS resolution failed".to_string())?
+        .collect();
+    if addrs.is_empty() || !addrs.iter().all(|a| crate::url_busca::ip_publica(a.ip())) {
+        return Err("Blocked non-public address".into());
+    }
     unsafe {
         let ses = WinHttpOpen(
             w!("WacOS-IconPicker/1.0"),
@@ -160,6 +155,8 @@ fn http_request(
             if req.is_null() {
                 err = Some("WinHttpOpenRequest failed".into());
             } else {
+                let policy: u32 = WINHTTP_OPTION_REDIRECT_POLICY_DISALLOW_HTTPS_TO_HTTP;
+                let _ = WinHttpSetOption(Some(req), WINHTTP_OPTION_REDIRECT_POLICY, Some(&policy.to_ne_bytes()));
                 let cab: Vec<u16> = headers.encode_utf16().collect();
                 let sent = WinHttpSendRequest(
                     req,
@@ -649,10 +646,18 @@ mod testes {
             parse_https_url("https://badalemo.github.io/wacos-macos-icons/index.json"),
             Some(("badalemo.github.io".into(), 443, "/wacos-macos-icons/index.json".into()))
         );
+        assert_eq!(
+            parse_https_url("https://cdn.example.com/icon.icns?v=1"),
+            Some(("cdn.example.com".into(), 443, "/icon.icns?v=1".into()))
+        );
         assert!(parse_https_url("http://example.com/a.json").is_none());
         assert!(parse_https_url("https://localhost/a.json").is_none());
         assert!(parse_https_url("https://127.0.0.1/a.json").is_none());
         assert!(parse_https_url("https://169.254.169.254/latest").is_none());
+        assert!(parse_https_url("https://10.0.0.1/a.json").is_none());
+        assert!(parse_https_url("https://192.168.1.1/a.json").is_none());
+        assert!(parse_https_url("https://intranet/a.json").is_none());
+        assert!(parse_https_url("https://user@example.com/a.json").is_none());
     }
 
     #[test]
