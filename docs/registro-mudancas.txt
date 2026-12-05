@@ -2654,3 +2654,8 @@ Compilado (tudo), instalado, Shell e reserva do Finder reiniciados às 23:07 sem
     Ampliada e tela cheia: sem recorte. Medido contra o Safari-v27.png do 512 Pixels: recuo do canto a menos de 1 pt.
   - Instalado no PC só o WacOSSafari.exe (backup em %LOCALAPPDATA%\WacOS-backups\safari-20261205-0244).
   DESFAZER: git revert 00dc808 (ramo do Rust) e devolver o WacOSSafari.exe do backup.
+
+[2026-12-05 03:20] Dock: o Mapas entra fixado por padrão (Rust 7854f89). Instalação nova: junto com o que veio da
+  barra de tarefas. Dock que já existia: uma vez só, no fim (dock_mapas=1 no ajustes.txt); tirado pela pessoa, não
+  volta. Sem o WacOSMaps.exe ou no --foto, nada muda. Código: shell/src/apps.rs (mapas_no_dock).
+  DESFAZER: git revert 7854f89 (ramo do Rust); para tirar do Dock, arrastar para fora (não volta).
