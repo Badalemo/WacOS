@@ -107,7 +107,10 @@ fn texto(pcs: &[u64]) -> String {
 }
 fn responde(alvo: HWND, ms: u32) -> bool {
     let mut r = 0usize;
-    unsafe { SendMessageTimeoutW(alvo, WM_NULL, WPARAM(0), LPARAM(0), SMTO_NORMAL, ms, Some(&mut r)).0 != 0 }
+    // (05/12/2026) uma thread presa numa espera que ainda despacha mensagens enviadas (SendMessage para outro programa,
+    // chamada COM) responde ao WM_NULL e nunca era vista; o Windows a marca como "sem resposta" (IsHungAppWindow, 5 s)
+    // e é o mesmo critério do vigia da mesa, que a reiniciava sem deixar rastro
+    unsafe { SendMessageTimeoutW(alvo, WM_NULL, WPARAM(0), LPARAM(0), SMTO_NORMAL, ms, Some(&mut r)).0 != 0 && !IsHungAppWindow(alvo).as_bool() }
 }
 fn vigiar(alvo: isize, tid: u32) {
     let alvo = HWND(alvo as *mut c_void);
