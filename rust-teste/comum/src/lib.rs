@@ -34,6 +34,7 @@ pub mod whisper;
 pub mod squircle;
 pub mod tahoe;
 pub mod temperatura;
+pub mod url_busca; // URLs que o Shell aceita buscar (fontes da Ilha)
 pub mod util;
 pub mod vidro;
 
