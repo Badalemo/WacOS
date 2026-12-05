@@ -2671,3 +2671,21 @@ Compilado (tudo), instalado, Shell e reserva do Finder reiniciados às 23:07 sem
   - Conferido: janela de teste com Mica (C:\Users\Public\tb-janela.py) com a DLL nova. Matriz em
     rust-teste/janelas/MATRIZ-APPS.md. Nada instalado no PC por esta sessão.
   DESFAZER: git revert 0930b93 (ramo do Rust) e reinstalar a build anterior.
+
+[2026-12-05 04:30] Otimização do Shell: medições, menos trabalho parado e animações mais polidas (Rust 6a24415 a
+  992aa27). Medições novas: diag_desempenho=1 (shell.log a cada 10 s com CPU, timers que acordam o Shell, quadros
+  perdidos e trancos por painel, tempo de abrir) e --foto --medir=N (custo de desenho; ferramentas\medir-desenho.ps1 e
+  medir-parado.ps1). Parado: Cantos Ativos e Nota Rápida sem ação conferem o ajuste 1x/s em vez de ler o ponteiro
+  6-50x/s; as threads do App Nap dormem 4 s de uma vez (eram ~20 despertares/s); os relógios dos widgets não pintam
+  cobertos por app maximizado. Por quadro: o Dock pinta no quadro da tela, não a cada evento do mouse; o vidro real de
+  peça igual só é refeito se a janela andou ou o fundo foi montado de novo; o estilo dos ícones é memorizado pela
+  geração dos ajustes; a Central não copia a capa do álbum por quadro; ícone de notificação sem logo não é procurado de
+  novo a cada quadro; o fundo de manchas da Ilha grande a 15 q/s; o fade dos menus da barra vai para a Composição
+  (antes um laço de DwmFlush parava a thread da interface 150 ms). Animações: fechar no meio da abertura sai de onde
+  estava (anim::painel); saída do Liquid Glass e da Central do Tahoe com curva (não corte/linear); relógio da abertura
+  do Spotlight e da Central de Notificações começa quando aparecem; Reduzir movimento vale no Launchpad, Espaços,
+  Dashboard, ocultar do Dock, HUD de volume, Pilhas, Nota Rápida, gênio e menus. Tabela de antes e depois em
+  docs\otimizacao-2026-12-05.md. Compilado (release) e testes do shell e do comum passando; conferido com --foto
+  (Golden Gate e Sequoia, 9 painéis). O soltar da GPU (ui::soltar_gpu, gpu_soltar) e o ManuallyDrop das camadas não
+  foram tocados. Não instalado no PC; medição ao vivo do "depois" depende de instalar.
+  DESFAZER: git revert 992aa27 19b1be1 2718c26 dfd0c40 1a95768 66399e2 3311137 c229d32 81ff857 0c89554 8e0540a 1183655 6a24415 (ramo do Rust) e recompilar.
