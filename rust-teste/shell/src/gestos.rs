@@ -99,6 +99,11 @@ impl CentroidTracker {
 
     /// Feeds normalized Y in [0, 1] (0 = top, 1 = bottom) and returns `(start_scrub, dy_up, ended)`.
     pub fn update(&mut self, contacts: usize, mean_y: f32, target_fingers: usize, now_ms: f64) -> (bool, f32, bool) {
+        self.update_dir(contacts, mean_y, target_fingers, true, now_ms)
+    }
+
+    /// Same as `update`, but `allow_down_start = false` prevents tiny downward wobbles from starting scrub while MC is closed.
+    pub fn update_dir(&mut self, contacts: usize, mean_y: f32, target_fingers: usize, allow_down_start: bool, now_ms: f64) -> (bool, f32, bool) {
         if contacts == 0 {
             let was_scrub = self.scrubbing;
             self.active = false;
@@ -143,7 +148,8 @@ impl CentroidTracker {
         self.last_y = mean_y;
         self.last_ms = now_ms;
         if !self.scrubbing {
-            if dy_total.abs() >= 0.018 {
+            let trigger = if allow_down_start { dy_total.abs() >= 0.018 } else { dy_total >= 0.018 };
+            if trigger {
                 self.scrubbing = true;
                 return (true, dy_total * 3.4, false);
             }
@@ -192,11 +198,15 @@ impl SwipeDetector {
     }
 
     pub fn feed(&mut self, contacts: usize, c: (f32, f32), allow_vert: bool, now_ms: f64) -> SwipeAction {
+        self.feed_for(contacts, 3, c, allow_vert, now_ms)
+    }
+
+    pub fn feed_for(&mut self, contacts: usize, target: usize, c: (f32, f32), allow_vert: bool, now_ms: f64) -> SwipeAction {
         if contacts == 0 {
             self.reset();
             return SwipeAction::None;
         }
-        if contacts != 3 {
+        if contacts != target {
             if self.ini.is_none() {
                 return SwipeAction::None;
             }
@@ -333,6 +343,27 @@ struct HidpValueCaps {
     resto: [u16; 6],
 }
 
+/// HIDP_BUTTON_CAPS (72 bytes)
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct HidpButtonCaps {
+    usage_page: u16,
+    report_id: u8,
+    is_alias: u8,
+    bit_field: u16,
+    link_collection: u16,
+    link_usage: u16,
+    link_usage_page: u16,
+    is_range: u8,
+    is_string_range: u8,
+    is_designator_range: u8,
+    is_absolute: u8,
+    reserved: [u32; 10],
+    usage_min: u16,
+    usage_max: u16,
+    resto: [u16; 6],
+}
+
 #[link(name = "user32")]
 extern "system" {
     fn RegisterRawInputDevices(p: *const RawInputDevice, n: u32, cb: u32) -> BOOL;
@@ -344,6 +375,7 @@ extern "system" {
 extern "system" {
     fn HidP_GetCaps(pp: *const c_void, caps: *mut HidpCaps) -> i32;
     fn HidP_GetValueCaps(tipo: i32, caps: *mut HidpValueCaps, len: *mut u16, pp: *const c_void) -> i32;
+    fn HidP_GetButtonCaps(tipo: i32, caps: *mut HidpButtonCaps, len: *mut u16, pp: *const c_void) -> i32;
     fn HidP_GetUsageValue(tipo: i32, page: u16, link: u16, usage: u16, val: *mut u32, pp: *const c_void, rep: *const u8, len: u32) -> i32;
     fn HidP_GetUsages(tipo: i32, page: u16, link: u16, list: *mut u16, n: *mut u32, pp: *const c_void, rep: *const u8, len: u32) -> i32;
 }
@@ -356,21 +388,32 @@ const RIDEV_INPUTSINK: u32 = 0x100;
 const HIDP_INPUT: i32 = 0;
 const HIDP_OK: i32 = 0x0011_0000;
 const HEADER: usize = 24; // RAWINPUTHEADER em 64 bits
+const PAG_BOTAO: u16 = 0x09;
 const PAG_DIGITALIZADOR: u16 = 0x0D;
 const USO_TOUCHPAD: u16 = 0x05;
+const USO_TIP: u16 = 0x42;
+const USO_CONFIDENCE: u16 = 0x47;
+const USO_CONTACT_ID: u16 = 0x51;
+const USO_CONTACT_COUNT: u16 = 0x54;
 
 /// um touchpad: os dados pré-analisados do HID e, por dedo (coleção lógica), a faixa do X e do Y
 struct Dev {
     pp: Vec<u8>,
-    dedos: Vec<(u16, i32, i32, i32, i32)>, // (coleção, x mín, x máx, y mín, y máx)
+    dedos: Vec<(u16, i32, i32, i32, i32)>, // (coleção, x mín, x máx, y mín, y máx), ordenado por coleção
+    cc_link: Option<u16>,                  // Contact Count (0x54)
+    has_confidence: bool,                  // Confidence (0x47) para rejeição de palma
+    button_link: Option<u16>,              // botão físico do touchpad (page 0x09, usage 0x01)
 }
 #[derive(Default)]
 struct InputState {
     wnd: HWND,
     devs: HashMap<isize, Option<Dev>>,
-    contatos: HashMap<u32, (f32, f32)>, // id do contato -> posição (0..1)
-    ultimo: u32,                        // GetTickCount do último relatório
+    contatos: HashMap<u32, (f32, f32)>,       // id do contato -> posição (0..1)
+    frame_contatos: HashMap<u32, (f32, f32)>, // contatos acumulados do scan atual (quando há Contact Count)
+    frame_rem: usize,                         // contatos restantes esperados no scan híbrido atual
+    ultimo: u32,                              // GetTickCount do último relatório
     swipe: SwipeDetector,
+    down_swipe: SwipeDetector,
     tracker: CentroidTracker,
 }
 
@@ -517,7 +560,10 @@ fn ensure_input_thread(need: bool) {
                     st.wnd = wnd;
                     st.devs.clear();
                     st.contatos.clear();
+                    st.frame_contatos.clear();
+                    st.frame_rem = 0;
                     st.swipe.reset();
+                    st.down_swipe.reset();
                     st.tracker.reset();
                 });
                 while WANT_ACTIVE.load(Ordering::Acquire) && GetMessageW(&mut msg, None, 0, 0).as_bool() {
@@ -617,8 +663,23 @@ fn ensure_dev(st: &mut InputState, h: HANDLE) -> bool {
                     }
                 }
             }
-            log!("gestos: touchpad com {} dedos no relatório", dedos.len());
-            (!dedos.is_empty()).then_some(Dev { pp, dedos })
+            dedos.sort_by_key(|d| d.0);
+            let has_v = |c: &HidpValueCaps, page: u16, u: u16| c.usage_page == page && if c.is_range != 0 { (c.usage_min..=c.usage_max).contains(&u) } else { c.usage_min == u };
+            let cc_link = vc.iter().find(|c| has_v(c, PAG_DIGITALIZADOR, USO_CONTACT_COUNT)).map(|c| c.link_collection);
+            let mut has_confidence = false;
+            let mut button_link = None;
+            let mut bn = caps.n_in_button;
+            if bn > 0 {
+                let mut bc = vec![std::mem::zeroed::<HidpButtonCaps>(); bn as usize];
+                if HidP_GetButtonCaps(HIDP_INPUT, bc.as_mut_ptr(), &mut bn, pp.as_ptr() as *const c_void) == HIDP_OK {
+                    bc.truncate(bn as usize);
+                    let has_b = |c: &HidpButtonCaps, page: u16, u: u16| c.usage_page == page && if c.is_range != 0 { (c.usage_min..=c.usage_max).contains(&u) } else { c.usage_min == u };
+                    has_confidence = bc.iter().any(|c| has_b(c, PAG_DIGITALIZADOR, USO_CONFIDENCE));
+                    button_link = bc.iter().find(|c| has_b(c, PAG_BOTAO, 0x01)).map(|c| c.link_collection);
+                }
+            }
+            log!("gestos: touchpad com {} dedos no relatório (cc={:?}, conf={}, btn={:?})", dedos.len(), cc_link, has_confidence, button_link);
+            (!dedos.is_empty()).then_some(Dev { pp, dedos, cc_link, has_confidence, button_link })
         })
         .is_some()
 }
@@ -633,7 +694,10 @@ unsafe fn relatorio(st: &mut InputState, dev_key: isize, rep: &[u8]) {
     let agora = GetTickCount();
     if agora.wrapping_sub(st.ultimo) > 150 {
         st.contatos.clear(); // ficou parado (ou um "soltou" se perdeu): começa do zero
+        st.frame_contatos.clear();
+        st.frame_rem = 0;
         st.swipe.reset();
+        st.down_swipe.reset();
         if st.tracker.scrubbing {
             let vel = st.tracker.vel_y;
             st.tracker.reset();
@@ -643,39 +707,118 @@ unsafe fn relatorio(st: &mut InputState, dev_key: isize, rep: &[u8]) {
         }
     }
     st.ultimo = agora;
-    for &(link, x0, x1, y0, y1) in &d.dedos {
-        let mut id = 0u32;
-        if HidP_GetUsageValue(HIDP_INPUT, PAG_DIGITALIZADOR, link, 0x51, &mut id, pp, rep.as_ptr(), rep.len() as u32) != HIDP_OK {
-            continue; // este relatório não traz este dedo (modo híbrido: os dedos vêm em vários relatórios)
+
+    if let Some(blink) = d.button_link {
+        let mut busos = [0u16; 8];
+        let mut bn = busos.len() as u32;
+        if HidP_GetUsages(HIDP_INPUT, PAG_BOTAO, blink, busos.as_mut_ptr(), &mut bn, pp, rep.as_ptr(), rep.len() as u32) == HIDP_OK && busos[..bn as usize].contains(&0x01) {
+            st.contatos.clear();
+            st.frame_contatos.clear();
+            st.frame_rem = 0;
+            st.swipe.reset();
+            st.down_swipe.reset();
+            if st.tracker.scrubbing {
+                let vel = st.tracker.vel_y;
+                st.tracker.reset();
+                flush_scrub_end(vel);
+            } else {
+                st.tracker.reset();
+            }
+            if !st.wnd.0.is_null() {
+                let _ = KillTimer(st.wnd, T_SCRUB_END);
+            }
+            return;
         }
-        let mut usos = [0u16; 16];
-        let mut n = usos.len() as u32;
-        let ok = HidP_GetUsages(HIDP_INPUT, PAG_DIGITALIZADOR, link, usos.as_mut_ptr(), &mut n, pp, rep.as_ptr(), rep.len() as u32) == HIDP_OK;
-        let encostado = ok && usos[..n as usize].contains(&0x42); // Tip Switch
-        if !encostado {
-            st.contatos.remove(&id);
-            continue;
-        }
-        let (mut x, mut y) = (0u32, 0u32);
-        HidP_GetUsageValue(HIDP_INPUT, 1, link, 0x30, &mut x, pp, rep.as_ptr(), rep.len() as u32);
-        HidP_GetUsageValue(HIDP_INPUT, 1, link, 0x31, &mut y, pp, rep.as_ptr(), rep.len() as u32);
-        let fx = (x as i32 - x0) as f32 / (x1 - x0) as f32;
-        let fy = (y as i32 - y0) as f32 / (y1 - y0) as f32;
-        st.contatos.insert(id, (fx, fy));
     }
+
+    let mut used_cc = false;
+    if let Some(cc_link) = d.cc_link {
+        let mut cc = 0u32;
+        if HidP_GetUsageValue(HIDP_INPUT, PAG_DIGITALIZADOR, cc_link, USO_CONTACT_COUNT, &mut cc, pp, rep.as_ptr(), rep.len() as u32) == HIDP_OK {
+            used_cc = true;
+            if cc > 0 {
+                st.frame_contatos.clear();
+                st.frame_rem = cc as usize;
+            } else if st.frame_rem == 0 {
+                st.frame_contatos.clear();
+                st.contatos.clear();
+            }
+            if st.frame_rem > 0 {
+                let take = st.frame_rem.min(d.dedos.len());
+                for &(link, x0, x1, y0, y1) in &d.dedos[..take] {
+                    let mut id = 0u32;
+                    if HidP_GetUsageValue(HIDP_INPUT, PAG_DIGITALIZADOR, link, USO_CONTACT_ID, &mut id, pp, rep.as_ptr(), rep.len() as u32) != HIDP_OK {
+                        continue;
+                    }
+                    let mut usos = [0u16; 16];
+                    let mut n = usos.len() as u32;
+                    let ok = HidP_GetUsages(HIDP_INPUT, PAG_DIGITALIZADOR, link, usos.as_mut_ptr(), &mut n, pp, rep.as_ptr(), rep.len() as u32) == HIDP_OK;
+                    let slice = &usos[..n as usize];
+                    let tip = ok && slice.contains(&USO_TIP);
+                    let conf = !d.has_confidence || (ok && slice.contains(&USO_CONFIDENCE));
+                    if !tip || !conf {
+                        continue;
+                    }
+                    let (mut x, mut y) = (0u32, 0u32);
+                    HidP_GetUsageValue(HIDP_INPUT, 1, link, 0x30, &mut x, pp, rep.as_ptr(), rep.len() as u32);
+                    HidP_GetUsageValue(HIDP_INPUT, 1, link, 0x31, &mut y, pp, rep.as_ptr(), rep.len() as u32);
+                    let fx = (x as i32 - x0) as f32 / (x1 - x0) as f32;
+                    let fy = (y as i32 - y0) as f32 / (y1 - y0) as f32;
+                    st.frame_contatos.insert(id, (fx, fy));
+                }
+                st.frame_rem -= take;
+                if st.frame_rem > 0 {
+                    return;
+                }
+                st.contatos = std::mem::take(&mut st.frame_contatos);
+            }
+        }
+    }
+
+    if !used_cc {
+        let mut seen_active = Vec::with_capacity(d.dedos.len());
+        for &(link, x0, x1, y0, y1) in &d.dedos {
+            let mut id = 0u32;
+            if HidP_GetUsageValue(HIDP_INPUT, PAG_DIGITALIZADOR, link, USO_CONTACT_ID, &mut id, pp, rep.as_ptr(), rep.len() as u32) != HIDP_OK {
+                continue;
+            }
+            let mut usos = [0u16; 16];
+            let mut n = usos.len() as u32;
+            let ok = HidP_GetUsages(HIDP_INPUT, PAG_DIGITALIZADOR, link, usos.as_mut_ptr(), &mut n, pp, rep.as_ptr(), rep.len() as u32) == HIDP_OK;
+            let slice = &usos[..n as usize];
+            let tip = ok && slice.contains(&USO_TIP);
+            let conf = !d.has_confidence || (ok && slice.contains(&USO_CONFIDENCE));
+            if !tip || !conf {
+                if !seen_active.contains(&id) {
+                    st.contatos.remove(&id);
+                }
+                continue;
+            }
+            seen_active.push(id);
+            let (mut x, mut y) = (0u32, 0u32);
+            HidP_GetUsageValue(HIDP_INPUT, 1, link, 0x30, &mut x, pp, rep.as_ptr(), rep.len() as u32);
+            HidP_GetUsageValue(HIDP_INPUT, 1, link, 0x31, &mut y, pp, rep.as_ptr(), rep.len() as u32);
+            let fx = (x as i32 - x0) as f32 / (x1 - x0) as f32;
+            let fy = (y as i32 - y0) as f32 / (y1 - y0) as f32;
+            st.contatos.insert(id, (fx, fy));
+        }
+    }
+
     let n = st.contatos.len();
     let quer_3_horiz = CFG_3_HORIZ.load(Ordering::Acquire);
     let quer_scrub = CFG_SCRUB.load(Ordering::Acquire);
     let now_ms = anim::now();
     let (sx, sy) = st.contatos.values().fold((0.0, 0.0), |a, p| (a.0 + p.0, a.1 + p.1));
     let c = if n > 0 { (sx / n as f32, sy / n as f32) } else { (0.0, 0.0) };
+    let mc_open = missioncontrol::is_open();
 
     if quer_scrub {
         let target_fingers = CFG_TARGET_FINGERS.load(Ordering::Acquire);
 
-        if quer_3_horiz && !st.tracker.scrubbing {
+        if quer_3_horiz && !st.tracker.scrubbing && !mc_open {
             if let SwipeAction::Horiz(dir) = st.swipe.feed(n, c, false, now_ms) {
                 st.tracker.reset();
+                st.down_swipe.reset();
                 if !st.wnd.0.is_null() {
                     let _ = KillTimer(st.wnd, T_SCRUB_END);
                 }
@@ -684,28 +827,32 @@ unsafe fn relatorio(st: &mut InputState, dev_key: isize, rep: &[u8]) {
             }
         }
 
-        let horiz_dom = quer_3_horiz && !st.tracker.scrubbing && st.swipe.horiz_dominant(c);
-        if (!horiz_dom && !st.swipe.horiz_fired) || st.tracker.scrubbing {
-            let (start_scrub, dy, ended) = st.tracker.update(n, c.1, target_fingers, now_ms);
+        let horiz_dom = quer_3_horiz && n == 3 && !st.tracker.scrubbing && !mc_open && st.swipe.horiz_dominant(c);
+        if !mc_open && !st.tracker.scrubbing && !horiz_dom && !st.swipe.horiz_fired {
+            if let SwipeAction::Vert(false) = st.down_swipe.feed_for(n, target_fingers, c, true, now_ms) {
+                st.tracker.reset();
+                st.swipe.vert_done = true;
+                if !st.wnd.0.is_null() {
+                    let _ = KillTimer(st.wnd, T_SCRUB_END);
+                }
+                let baixo = shell::setting("gestos_baixo", "janelas");
+                match baixo.as_str() {
+                    "janelas" => shell::na_interface(Box::new(|| missioncontrol::toggle_front_app())),
+                    "mesa" => shell::na_interface(Box::new(|| mesa::win_key('D' as u16))),
+                    _ => {}
+                }
+                return;
+            }
+        }
+
+        if (!horiz_dom && !st.swipe.horiz_fired && !st.down_swipe.vert_done) || st.tracker.scrubbing {
+            let (start_scrub, dy, ended) = st.tracker.update_dir(n, c.1, target_fingers, mc_open, now_ms);
             if n == target_fingers && !st.wnd.0.is_null() {
                 let _ = SetTimer(st.wnd, T_SCRUB_END, 220, None);
             }
             if start_scrub {
-                if dy > 0.0 || missioncontrol::is_open() {
-                    flush_scrub_begin_and_dy(dy);
-                } else {
-                    st.tracker.reset();
-                    st.swipe.vert_done = true;
-                    if !st.wnd.0.is_null() {
-                        let _ = KillTimer(st.wnd, T_SCRUB_END);
-                    }
-                    let baixo = shell::setting("gestos_baixo", "janelas");
-                    match baixo.as_str() {
-                        "janelas" => shell::na_interface(Box::new(|| missioncontrol::toggle_front_app())),
-                        "mesa" => shell::na_interface(Box::new(|| mesa::win_key('D' as u16))),
-                        _ => {}
-                    }
-                }
+                st.down_swipe.reset();
+                flush_scrub_begin_and_dy(dy);
             } else if st.tracker.scrubbing && dy.abs() > 1e-5 {
                 queue_scrub_dy(dy);
             }
@@ -716,6 +863,7 @@ unsafe fn relatorio(st: &mut InputState, dev_key: isize, rep: &[u8]) {
                 let vel = st.tracker.vel_y;
                 st.tracker.reset();
                 st.swipe.reset();
+                st.down_swipe.reset();
                 flush_scrub_end(vel);
             }
         }
@@ -731,16 +879,18 @@ unsafe fn relatorio(st: &mut InputState, dev_key: isize, rep: &[u8]) {
         let _ = KillTimer(st.wnd, T_SCRUB_END);
     }
     match st.swipe.feed(n, c, true, now_ms) {
-        SwipeAction::Horiz(dir) => shell::na_interface(Box::new(move || troca(dir))),
+        SwipeAction::Horiz(dir) if !mc_open => shell::na_interface(Box::new(move || troca(dir))),
         SwipeAction::Vert(cima) => shell::na_interface(Box::new(move || vertical(cima))),
-        SwipeAction::None => {}
+        _ => {}
     }
 }
 
 /// os apps com janela na ordem de uso (a mesma regra do seletor: os visíveis por Z-order, depois os minimizados)
 fn ordem_de_uso() -> Vec<String> {
     let mut v: Vec<String> = Vec::new();
-    apps::refresh();
+    if apps::list().is_empty() {
+        apps::refresh();
+    }
     unsafe {
         let me = comum::windows::Win32::System::Threading::GetCurrentProcessId();
         let mut h = GetTopWindow(None).unwrap_or_default();
@@ -764,14 +914,20 @@ fn ordem_de_uso() -> Vec<String> {
     }
     v
 }
+pub fn should_reset_sequence(elapsed_ms: u32, empty: bool, fg_matches: bool) -> bool {
+    elapsed_ms > 3000 || empty || (elapsed_ms > 350 && !fg_matches)
+}
+
 /// dir 1 = o próximo da lista (mais antigo), -1 = volta (com wrap-around nas pontas)
 fn troca(dir: i32) {
     let st = troca_s();
     let agora = unsafe { GetTickCount() };
     let fg = unsafe { GetForegroundWindow() };
-    let frente = apps::of_window(fg).map(|a| a.id.clone());
-    // sequência nova: passou tempo, ou o usuário trocou de app por outro caminho no meio
-    let nova = agora.wrapping_sub(st.ult_gesto) > 3000 || st.ordem.is_empty() || frente.as_ref() != st.ordem.get(st.pos);
+    let root = if fg.0.is_null() { HWND::default() } else { unsafe { GetAncestor(fg, GA_ROOTOWNER) } };
+    let frente = apps::of_window(root).or_else(|| apps::of_window(fg)).map(|a| a.id.clone());
+    // sequência nova: passou tempo, ou o usuário trocou de app por outro caminho no meio (com 350 ms de folga pro async)
+    let elapsed = agora.wrapping_sub(st.ult_gesto);
+    let nova = should_reset_sequence(elapsed, st.ordem.is_empty(), frente.as_ref() == st.ordem.get(st.pos));
     if nova {
         st.ordem = ordem_de_uso();
         st.pos = frente.as_ref().and_then(|f| st.ordem.iter().position(|x| x == f)).unwrap_or(0);
@@ -851,7 +1007,10 @@ unsafe extern "system" fn proc_(h: HWND, m: u32, w_: WPARAM, l: LPARAM) -> LRESU
         INP.with(|cell| {
             let mut st = cell.borrow_mut();
             st.contatos.clear();
+            st.frame_contatos.clear();
+            st.frame_rem = 0;
             st.swipe.reset();
+            st.down_swipe.reset();
             if st.tracker.scrubbing {
                 let vel = st.tracker.vel_y;
                 st.tracker.reset();
@@ -983,5 +1142,34 @@ mod gestos_tests {
         assert_eq!(wrap_step(0, 1, 1), None);
         assert_eq!(wrap_step(usize::MAX, -1, 3), Some(2));
         assert_eq!(wrap_step(usize::MAX, 1, 3), Some(0));
+    }
+
+    #[test]
+    fn hidp_button_caps_size_is_72_bytes() {
+        assert_eq!(std::mem::size_of::<HidpButtonCaps>(), 72);
+    }
+
+    #[test]
+    fn centroid_tracker_blocks_downward_start_when_mc_closed() {
+        let mut tr = CentroidTracker::default();
+        assert_eq!(tr.update_dir(3, 0.50, 3, false, 100.0), (false, 0.0, false));
+        // Small 0.025 downward wobble should NOT trigger scrub when MC is closed
+        assert_eq!(tr.update_dir(3, 0.525, 3, false, 120.0), (false, 0.0, false));
+        // Upward 0.025 SHOULD trigger scrub even when MC is closed
+        let mut tr_up = CentroidTracker::default();
+        assert_eq!(tr_up.update_dir(3, 0.50, 3, false, 100.0), (false, 0.0, false));
+        assert!(tr_up.update_dir(3, 0.475, 3, false, 120.0).0);
+        // When MC is open (allow_down_start = true), downward 0.025 SHOULD trigger scrub
+        let mut tr_mc = CentroidTracker::default();
+        assert_eq!(tr_mc.update_dir(3, 0.50, 3, true, 100.0), (false, 0.0, false));
+        assert!(tr_mc.update_dir(3, 0.525, 3, true, 120.0).0);
+    }
+
+    #[test]
+    fn should_reset_sequence_respects_async_activation_grace() {
+        assert!(!should_reset_sequence(150, false, false));
+        assert!(should_reset_sequence(400, false, false));
+        assert!(should_reset_sequence(3500, false, true));
+        assert!(should_reset_sequence(50, true, true));
     }
 }
