@@ -948,6 +948,46 @@ fn side() -> f32 {
         0.0
     }
 }
+/// o histórico abrindo e fechando: a janela muda de tamanho uma vez só (abrindo: no começo; fechando: no fim) e só a
+/// lateral desliza (~220 ms). Redimensionar a janela a cada quadro fazia ela inteira tremer.
+struct AnimLateral {
+    on: bool,
+    de: f32,
+    para: f32,
+    t0: u32,
+}
+static ANIM_LATERAL: Global<AnimLateral> = Global::new(AnimLateral { on: false, de: 1.0, para: 1.0, t0: 0 });
+const T_LATERAL: usize = 9;
+const LATERAL_MS: f32 = 220.0;
+/// quanto da lateral está à vista: 0 = escondida à esquerda, 1 = no lugar
+fn side_k() -> f32 {
+    let an = ANIM_LATERAL.get();
+    if !an.on {
+        return 1.0;
+    }
+    let t = (unsafe { GetTickCount() }.wrapping_sub(an.t0) as f32 / LATERAL_MS).min(1.0);
+    let e = 1.0 - (1.0 - t).powi(3); // sai rápido e assenta devagar
+    an.de + (an.para - an.de) * e
+}
+fn passo_lateral() {
+    let an = ANIM_LATERAL.get();
+    if !an.on {
+        return;
+    }
+    if unsafe { GetTickCount() }.wrapping_sub(an.t0) as f32 >= LATERAL_MS {
+        an.on = false;
+        unsafe {
+            let _ = KillTimer(a().hwnd, T_LATERAL);
+        }
+        if an.para <= 0.0 {
+            // fechou: agora sim a janela encolhe
+            a().sidebar = false;
+            apply_layout(-(SBW as i32));
+            return;
+        }
+    }
+    invalidate();
+}
 fn conv_on() -> bool {
     a().convert && a().mode != Mode::Prog
 }
@@ -2557,6 +2597,14 @@ unsafe fn draw_sidebar(rt: &ID2D1RenderTarget, br: &ID2D1SolidColorBrush, pal: &
     if !a().sidebar {
         return;
     }
+    // abrindo/fechando: a lateral desliza da esquerda (a janela já está no tamanho com ela)
+    let mut old = mat::ident();
+    rt.GetTransform(&mut old);
+    rt.SetTransform(&mat::mul(&mat::trans((side_k() - 1.0) * SBW, 0.0), &old));
+    draw_sidebar_in(rt, br, pal);
+    rt.SetTransform(&old);
+}
+unsafe fn draw_sidebar_in(rt: &ID2D1RenderTarget, br: &ID2D1SolidColorBrush, pal: &Pal) {
     let (_, ch) = client();
     br.SetColor(&pal.sidebar);
     rt.FillRectangle(&rf(0.0, 0.0, SBW, ch), br);
@@ -2979,9 +3027,28 @@ fn history_menu(i: i32, scr: POINT) {
     invalidate();
 }
 fn toggle_sidebar() {
-    a().sidebar = !a().sidebar;
     a().hist_scroll = 0.0;
-    apply_layout(if a().sidebar { SBW as i32 } else { -(SBW as i32) });
+    let foto = a().foto_size.is_some() || a().hwnd.0.is_null();
+    let an = ANIM_LATERAL.get();
+    let abrir = !a().sidebar || (an.on && an.para <= 0.0);
+    if foto {
+        a().sidebar = abrir;
+        apply_layout(if abrir { SBW as i32 } else { -(SBW as i32) });
+        return;
+    }
+    let k = if a().sidebar { side_k() } else { 0.0 };
+    if abrir && !a().sidebar {
+        a().sidebar = true;
+        apply_layout(SBW as i32); // a janela cresce para a esquerda de uma vez; as teclas ficam no mesmo lugar da tela
+    }
+    an.on = true;
+    an.de = k;
+    an.para = if abrir { 1.0 } else { 0.0 };
+    an.t0 = unsafe { GetTickCount() };
+    unsafe {
+        SetTimer(a().hwnd, T_LATERAL, 15, None);
+    }
+    invalidate();
 }
 fn hit_test_nc(h: HWND, l: LPARAM) -> LRESULT {
     let p = screen_to_client(h, l);
@@ -3102,7 +3169,9 @@ extern "system" fn wnd_proc(h: HWND, m: u32, w_: WPARAM, l: LPARAM) -> LRESULT {
                 invalidate();
             }
             WM_TIMER => {
-                if w_.0 == 1 {
+                if w_.0 == T_LATERAL {
+                    passo_lateral();
+                } else if w_.0 == 1 {
                     tick();
                 } else if w_.0 == 2 && read_dark() != a().dark {
                     SendMessageW(h, WM_SETTINGCHANGE, WPARAM(0), LPARAM(0));
