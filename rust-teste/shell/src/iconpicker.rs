@@ -7,7 +7,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use comum::campo::TextField;
-use comum::icones_online::{self, IconEntry};
+use comum::icones_online::{self, IconEntry, MacOSiconsPage, MacOSiconsSort};
 use comum::windows::core::*;
 use comum::windows::Win32::Foundation::*;
 use comum::windows::Win32::Graphics::Direct2D::*;
@@ -17,6 +17,7 @@ use comum::windows::Win32::Graphics::Gdi::{BeginPaint, EndPaint, GetMonitorInfoW
 use comum::windows::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
 use comum::windows::Win32::UI::Controls::WM_MOUSELEAVE;
 use comum::windows::Win32::UI::Input::KeyboardAndMouse::*;
+use comum::windows::Win32::UI::Shell::ShellExecuteW;
 use comum::windows::Win32::UI::WindowsAndMessaging::*;
 use comum::*;
 
@@ -27,7 +28,7 @@ const H: f32 = 520.0;
 const HEADER_H: f32 = 46.0;
 const TOOLBAR_H: f32 = 46.0;
 const GRID_TOP: f32 = HEADER_H + TOOLBAR_H + 8.0;
-const GRID_BOTTOM: f32 = H - 30.0;
+const GRID_BOTTOM: f32 = H - 36.0;
 const COLS: usize = 6;
 const CELL_W: f32 = 100.0;
 const CELL_H: f32 = 104.0;
@@ -40,7 +41,7 @@ const WM_IP_THUMB: u32 = WM_APP + 192;
 const WM_IP_APPLIED: u32 = WM_APP + 193;
 const WM_IP_MACOSICONS: u32 = WM_APP + 194;
 
-const MAX_THUMB_CACHE: usize = 240;
+const MAX_THUMB_CACHE: usize = 400;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum SourceTab {
@@ -60,6 +61,9 @@ enum Hit {
     SearchBox,
     SearchClear,
     SearchGo,
+    MiLoadMore,
+    MiSortBtn,
+    MiWebBtn,
     Tile(usize),
     LocalTile(usize),
 }
@@ -87,6 +91,12 @@ struct PickerState {
     filtered: Vec<usize>,
     mi_loading: bool,
     mi_results: Vec<IconEntry>,
+    mi_query: String,
+    mi_page: u32,
+    mi_total_pages: u32,
+    mi_total_hits: u32,
+    mi_has_more: bool,
+    mi_sort: MacOSiconsSort,
     local_icons: Vec<(String, String)>,
     thumbs: HashMap<String, ui::Img>,
     pending_thumbs: HashSet<String>,
@@ -102,6 +112,9 @@ struct PickerState {
     r_search: RectF,
     r_clear: RectF,
     r_go: RectF,
+    r_mi_more: RectF,
+    r_mi_sort: RectF,
+    r_mi_web: RectF,
 }
 
 static STATE: Global<Option<PickerState>> = Global::new(None);
@@ -131,6 +144,12 @@ fn st() -> &'static mut PickerState {
         filtered: Vec::new(),
         mi_loading: false,
         mi_results: Vec::new(),
+        mi_query: String::new(),
+        mi_page: 0,
+        mi_total_pages: 0,
+        mi_total_hits: 0,
+        mi_has_more: false,
+        mi_sort: MacOSiconsSort::Relevance,
         local_icons: Vec::new(),
         thumbs: HashMap::new(),
         pending_thumbs: HashSet::new(),
@@ -145,6 +164,9 @@ fn st() -> &'static mut PickerState {
         r_search: rf(0.0, 0.0, 0.0, 0.0),
         r_clear: rf(0.0, 0.0, 0.0, 0.0),
         r_go: rf(0.0, 0.0, 0.0, 0.0),
+        r_mi_more: rf(0.0, 0.0, 0.0, 0.0),
+        r_mi_sort: rf(0.0, 0.0, 0.0, 0.0),
+        r_mi_web: rf(0.0, 0.0, 0.0, 0.0),
     })
 }
 
@@ -193,7 +215,7 @@ fn refresh_local_icons() {
 fn refilter() {
     let p = st();
     let q = p.search.string();
-    let hits = icones_online::search(&p.catalog, &q, 180);
+    let hits = icones_online::search(&p.catalog, &q, 360);
     let mut idxs = Vec::with_capacity(hits.len());
     let base_ptr = p.catalog.as_ptr() as usize;
     for h in hits {
@@ -252,24 +274,50 @@ fn spawn_catalog_load(force: bool) {
     });
 }
 
-fn spawn_macosicons_search() {
+fn mi_sort_label(sort: MacOSiconsSort) -> String {
+    match sort {
+        MacOSiconsSort::Relevance => tr_pick("Relevância", "Relevance"),
+        MacOSiconsSort::Popular => tr_pick("Populares", "Popular"),
+        MacOSiconsSort::Newest => tr_pick("Recentes", "Newest"),
+    }
+}
+
+fn spawn_macosicons_search(page: u32, append: bool, force_refresh: bool) {
     let p = st();
     if !p.online_enabled || p.mi_loading {
         return;
     }
-    let q = p.search.string();
-    if q.trim().is_empty() {
+    let q = if append && !p.mi_query.trim().is_empty() {
+        p.mi_query.clone()
+    } else {
+        p.search.string()
+    };
+    let q = q.trim().to_string();
+    if q.is_empty() {
         p.status = tr_pick("Digite um nome de app para buscar no macOSicons.", "Type an app name to search macOSicons.");
         paint();
         return;
     }
+    let page = page.max(1);
+    if !append {
+        p.mi_query = q.clone();
+        p.mi_page = 0;
+        p.mi_total_pages = 0;
+        p.mi_total_hits = 0;
+        p.mi_has_more = false;
+    }
     p.mi_loading = true;
-    p.status = tr_pick("Buscando no macOSicons.com…", "Searching macOSicons.com…");
+    p.status = if append {
+        format!("{} {}…", tr_pick("Carregando página", "Loading page"), page)
+    } else {
+        tr_pick("Buscando no macOSicons.com…", "Searching macOSicons.com…")
+    };
+    let sort = p.mi_sort;
     let hwnd = p.wnd.0 as isize;
     let gen = p.gen;
     std::thread::spawn(move || {
-        let res = icones_online::search_macosicons(&q);
-        let boxed = Box::into_raw(Box::new((gen, res))) as isize;
+        let res = icones_online::search_macosicons_page(&q, page, sort, force_refresh);
+        let boxed = Box::into_raw(Box::new((gen, append, res))) as isize;
         unsafe {
             let _ = PostMessageW(HWND(hwnd as *mut _), WM_IP_MACOSICONS, WPARAM(0), LPARAM(boxed));
         }
@@ -702,10 +750,47 @@ unsafe fn paint_on(dc: &ID2D1DeviceContext) {
         dc.PopAxisAlignedClip();
     }
 
-    // Status bar
+    // Status bar + macOSicons pagination/sort/web controls
+    let mut status_right = W - 18.0;
+    if p.online_enabled && p.tab == SourceTab::MacOSicons {
+        let bar_top = H - 30.0;
+        let bar_bot = H - 6.0;
+        let tf_btn = ui::fmt(11.5, DWRITE_FONT_WEIGHT_MEDIUM);
+
+        let web_lbl = "Web ↗";
+        let ww = (ui::text_width(&tf_btn, web_lbl) + 18.0).max(58.0);
+        p.r_mi_web = rf(status_right - ww, bar_top, status_right, bar_bot);
+        draw_pill(&dc, &br, p.r_mi_web, web_lbl, false, p.hover == Hit::MiWebBtn, p.press == Hit::MiWebBtn, dark);
+        status_right = p.r_mi_web.left - 6.0;
+
+        let sort_lbl = mi_sort_label(p.mi_sort);
+        let sw = (ui::text_width(&tf_btn, &sort_lbl) + 20.0).max(74.0);
+        p.r_mi_sort = rf(status_right - sw, bar_top, status_right, bar_bot);
+        draw_pill(&dc, &br, p.r_mi_sort, &sort_lbl, false, p.hover == Hit::MiSortBtn, p.press == Hit::MiSortBtn, dark);
+        status_right = p.r_mi_sort.left - 6.0;
+
+        if p.mi_has_more && !p.mi_loading {
+            let more_lbl = tr_pick("Carregar mais", "Load More");
+            let mw = (ui::text_width(&tf_btn, &more_lbl) + 20.0).max(86.0);
+            p.r_mi_more = rf(status_right - mw, bar_top, status_right, bar_bot);
+            draw_pill(&dc, &br, p.r_mi_more, &more_lbl, true, p.hover == Hit::MiLoadMore, p.press == Hit::MiLoadMore, dark);
+            status_right = p.r_mi_more.left - 8.0;
+        } else {
+            p.r_mi_more = rf(0.0, 0.0, 0.0, 0.0);
+        }
+    } else {
+        p.r_mi_more = rf(0.0, 0.0, 0.0, 0.0);
+        p.r_mi_sort = rf(0.0, 0.0, 0.0, 0.0);
+        p.r_mi_web = rf(0.0, 0.0, 0.0, 0.0);
+    }
+
     br.SetColor(&ink2);
     let tf_st = ui::format(11.0, DWRITE_FONT_WEIGHT_NORMAL, false, DWRITE_TEXT_ALIGNMENT_LEADING);
-    ui::text(&rt, &p.status, &tf_st, rf(18.0, H - 26.0, W - 18.0, H - 6.0), &br.cast().unwrap());
+    if let Ok(dots) = ui::dw().CreateEllipsisTrimmingSign(&tf_st) {
+        let tr_ = DWRITE_TRIMMING { granularity: DWRITE_TRIMMING_GRANULARITY_CHARACTER, delimiter: 0, delimiterCount: 0 };
+        let _ = tf_st.SetTrimming(&tr_, &dots);
+    }
+    ui::text(&rt, &p.status, &tf_st, rf(18.0, H - 30.0, status_right, H - 6.0), &br.cast().unwrap());
 }
 
 fn paint() {
@@ -800,6 +885,15 @@ fn hit_test(pt_: Ponto) -> Hit {
     if inside(p.r_search, pt_) {
         return Hit::SearchBox;
     }
+    if inside(p.r_mi_more, pt_) {
+        return Hit::MiLoadMore;
+    }
+    if inside(p.r_mi_sort, pt_) {
+        return Hit::MiSortBtn;
+    }
+    if inside(p.r_mi_web, pt_) {
+        return Hit::MiWebBtn;
+    }
     if pt_.y >= GRID_TOP && pt_.y < GRID_BOTTOM {
         let n = active_len();
         for i in 0..n {
@@ -841,7 +935,7 @@ fn on_click(what: Hit, pos: Ponto, shift: bool) {
             p.tab = SourceTab::MacOSicons;
             p.scroll_y = 0.0;
             if p.mi_results.is_empty() {
-                spawn_macosicons_search();
+                spawn_macosicons_search(1, false, false);
             } else {
                 ensure_visible_thumbs();
                 paint();
@@ -851,7 +945,7 @@ fn on_click(what: Hit, pos: Ponto, shift: bool) {
             if p.tab == SourceTab::GitHub {
                 spawn_catalog_load(true);
             } else {
-                spawn_macosicons_search();
+                spawn_macosicons_search(1, false, true);
             }
             paint();
         }
@@ -870,7 +964,30 @@ fn on_click(what: Hit, pos: Ponto, shift: bool) {
             }
             paint();
         }
-        Hit::SearchGo => spawn_macosicons_search(),
+        Hit::SearchGo => spawn_macosicons_search(1, false, false),
+        Hit::MiLoadMore => {
+            if p.mi_has_more && !p.mi_loading {
+                spawn_macosicons_search(p.mi_page.saturating_add(1).max(1), true, false);
+            }
+        }
+        Hit::MiSortBtn => {
+            p.mi_sort = p.mi_sort.next();
+            if !p.search.string().trim().is_empty() || !p.mi_query.is_empty() {
+                spawn_macosicons_search(1, false, false);
+            } else {
+                paint();
+            }
+        }
+        Hit::MiWebBtn => {
+            let q = p.search.string();
+            let q = if q.trim().is_empty() { p.mi_query.as_str() } else { q.as_str() };
+            let url = icones_online::macosicons_web_url(q);
+            if url.starts_with("https://macosicons.com/") {
+                unsafe {
+                    ShellExecuteW(None, w!("open"), &HSTRING::from(url.as_str()), None, None, SW_SHOWNORMAL);
+                }
+            }
+        }
         Hit::Tile(idx) => {
             if let Some(entry) = active_entry(idx) {
                 apply_online_icon(entry);
@@ -925,15 +1042,53 @@ unsafe extern "system" fn proc_(h: HWND, m: u32, w_: WPARAM, l: LPARAM) -> LRESU
             LRESULT(0)
         }
         WM_IP_MACOSICONS => {
-            let boxed = Box::from_raw(l.0 as *mut (u64, std::result::Result<Vec<IconEntry>, String>));
-            let (gen, res) = *boxed;
+            let boxed = Box::from_raw(l.0 as *mut (u64, bool, std::result::Result<MacOSiconsPage, String>));
+            let (gen, append, res) = *boxed;
             if gen == p.gen {
                 p.mi_loading = false;
                 match res {
-                    Ok(hits) => {
-                        p.status = format!("macOSicons: {} {}", hits.len(), tr_pick("resultados", "results"));
-                        p.mi_results = hits;
-                        p.scroll_y = 0.0;
+                    Ok(pg) => {
+                        let page_has_more = if append {
+                            let existing: HashSet<String> = p.mi_results.iter().map(|e| e.id.clone()).collect();
+                            let mut added = 0usize;
+                            for hit in &pg.hits {
+                                if !existing.contains(&hit.id) {
+                                    p.mi_results.push(hit.clone());
+                                    added += 1;
+                                }
+                            }
+                            added > 0 && pg.has_more(p.mi_results.len())
+                        } else {
+                            p.mi_results = pg.hits.clone();
+                            p.scroll_y = 0.0;
+                            pg.has_more(p.mi_results.len())
+                        };
+                        p.mi_page = pg.page;
+                        p.mi_total_pages = pg.total_pages;
+                        p.mi_total_hits = pg.total_hits;
+                        p.mi_has_more = page_has_more;
+
+                        let cache_note = if pg.from_cache { " · cache" } else { "" };
+                        p.status = if pg.total_hits > 0 && pg.total_pages > 0 {
+                            format!(
+                                "macOSicons: {}/{} (p. {}/{}{})",
+                                p.mi_results.len(),
+                                pg.total_hits,
+                                pg.page,
+                                pg.total_pages,
+                                cache_note
+                            )
+                        } else if pg.total_hits > 0 {
+                            format!("macOSicons: {}/{}{}", p.mi_results.len(), pg.total_hits, cache_note)
+                        } else {
+                            format!(
+                                "macOSicons: {} {} (p. {}{})",
+                                p.mi_results.len(),
+                                tr_pick("resultados", "results"),
+                                pg.page,
+                                cache_note
+                            )
+                        };
                         ensure_visible_thumbs();
                     }
                     Err(e) => {
@@ -988,7 +1143,7 @@ unsafe extern "system" fn proc_(h: HWND, m: u32, w_: WPARAM, l: LPARAM) -> LRESU
             }
             if p.online_enabled && p.search_focused {
                 if vk == VK_RETURN.0 && p.tab == SourceTab::MacOSicons {
-                    spawn_macosicons_search();
+                    spawn_macosicons_search(1, false, false);
                     return LRESULT(0);
                 }
                 let shift = GetKeyState(VK_SHIFT.0 as i32) < 0;
@@ -1146,6 +1301,11 @@ pub fn show(name: &str, exe: &str) -> bool {
     p.catalog_loading = false;
     p.mi_loading = false;
     p.mi_results.clear();
+    p.mi_query.clear();
+    p.mi_page = 0;
+    p.mi_total_pages = 0;
+    p.mi_total_hits = 0;
+    p.mi_has_more = false;
     p.pending_thumbs.clear();
 
     refresh_local_icons();

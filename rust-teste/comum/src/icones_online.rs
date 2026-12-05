@@ -16,6 +16,67 @@ pub const DEFAULT_CATALOG_URL: &str = "https://badalemo.github.io/wacos-macos-ic
 pub const KEY_ONLINE: &str = "icones_online";
 pub const KEY_CATALOG_URL: &str = "icones_catalogo_url";
 pub const MACOSICONS_KEY_SLOT: usize = 102;
+pub const MACOSICONS_PER_PAGE: u32 = 100;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum MacOSiconsSort {
+    #[default]
+    Relevance,
+    Popular,
+    Newest,
+}
+
+impl MacOSiconsSort {
+    pub fn next(self) -> Self {
+        match self {
+            Self::Relevance => Self::Popular,
+            Self::Popular => Self::Newest,
+            Self::Newest => Self::Relevance,
+        }
+    }
+
+    pub fn cache_tag(self) -> &'static str {
+        match self {
+            Self::Relevance => "rel",
+            Self::Popular => "pop",
+            Self::Newest => "new",
+        }
+    }
+
+    pub fn api_sort(self) -> Option<&'static str> {
+        match self {
+            Self::Relevance => None,
+            Self::Popular => Some("downloads:desc"),
+            Self::Newest => Some("timeStamp:desc"),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct MacOSiconsPage {
+    pub hits: Vec<IconEntry>,
+    pub page: u32,
+    pub total_pages: u32,
+    pub total_hits: u32,
+    pub per_page: u32,
+    pub from_cache: bool,
+}
+
+impl MacOSiconsPage {
+    pub fn has_more(&self, loaded_count: usize) -> bool {
+        if self.hits.is_empty() {
+            return false;
+        }
+        if self.total_pages > 0 {
+            return self.page < self.total_pages;
+        }
+        if self.total_hits > 0 {
+            return (loaded_count as u32) < self.total_hits;
+        }
+        let step = if self.per_page > 0 { self.per_page } else { 50 };
+        self.hits.len() >= step as usize
+    }
+}
 
 const INDEX_TTL_SECS: u64 = 24 * 3600;
 const MAX_INDEX_BYTES: usize = 16 * 1024 * 1024;
@@ -379,6 +440,70 @@ pub fn parse_catalog(json: &str, fallback_base: &str) -> Catalog {
     Catalog { base_url, generated, icons }
 }
 
+fn find_top_level_u32(json: &str, key: &str) -> Option<u32> {
+    let b = json.as_bytes();
+    let pat = format!("\"{key}\"");
+    let pb = pat.as_bytes();
+    let mut i = 0usize;
+    let mut depth = 0i32;
+    let mut in_str = false;
+    let mut esc = false;
+    while i < b.len() {
+        let ch = b[i];
+        if in_str {
+            if esc {
+                esc = false;
+            } else if ch == b'\\' {
+                esc = true;
+            } else if ch == b'"' {
+                in_str = false;
+            }
+            i += 1;
+            continue;
+        }
+        match ch {
+            b'{' | b'[' => {
+                depth += 1;
+                i += 1;
+            }
+            b'}' | b']' => {
+                depth -= 1;
+                i += 1;
+            }
+            b'"' => {
+                if depth == 1 && i + pb.len() <= b.len() && &b[i..i + pb.len()] == pb {
+                    let mut j = i + pb.len();
+                    while j < b.len() && b[j].is_ascii_whitespace() {
+                        j += 1;
+                    }
+                    if j < b.len() && b[j] == b':' {
+                        j += 1;
+                        while j < b.len() && b[j].is_ascii_whitespace() {
+                            j += 1;
+                        }
+                        if j < b.len() && b[j] == b'"' {
+                            j += 1;
+                        }
+                        let start = j;
+                        while j < b.len() && b[j].is_ascii_digit() {
+                            j += 1;
+                        }
+                        if j > start {
+                            if let Ok(v) = json[start..j].parse::<u32>() {
+                                return Some(v);
+                            }
+                        }
+                    }
+                }
+                in_str = true;
+                i += 1;
+            }
+            _ => i += 1,
+        }
+    }
+    None
+}
+
 pub fn parse_macosicons_hits(json: &str) -> Vec<IconEntry> {
     let mut out = Vec::new();
     let Some(arr) = find_json_array(json, "hits") else { return out };
@@ -405,6 +530,48 @@ pub fn parse_macosicons_hits(json: &str) -> Vec<IconEntry> {
         });
     }
     out
+}
+
+pub fn parse_macosicons_page(json: &str, requested_page: u32) -> MacOSiconsPage {
+    let hits = parse_macosicons_hits(json);
+    let page = find_top_level_u32(json, "page").unwrap_or(requested_page).max(1);
+    let total_hits = find_top_level_u32(json, "totalHits")
+        .or_else(|| find_top_level_u32(json, "nbHits"))
+        .or_else(|| find_top_level_u32(json, "estimatedTotalHits"))
+        .unwrap_or(0);
+    let per_page = find_top_level_u32(json, "hitsPerPage")
+        .or_else(|| find_top_level_u32(json, "limit"))
+        .unwrap_or(0);
+    let mut total_pages = find_top_level_u32(json, "totalPages")
+        .or_else(|| find_top_level_u32(json, "nbPages"))
+        .unwrap_or(0);
+    if total_pages == 0 && total_hits > 0 && per_page > 0 {
+        total_pages = (total_hits + per_page - 1) / per_page;
+    }
+    MacOSiconsPage {
+        hits,
+        page,
+        total_pages,
+        total_hits,
+        per_page,
+        from_cache: false,
+    }
+}
+
+pub fn macosicons_web_url(query: &str) -> String {
+    let q = query.trim();
+    if q.is_empty() {
+        return "https://macosicons.com/".to_string();
+    }
+    let mut enc = String::with_capacity(q.len() * 2);
+    for b in q.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+            enc.push(b as char);
+        } else {
+            enc.push_str(&format!("%{b:02X}"));
+        }
+    }
+    format!("https://macosicons.com/#/{enc}")
 }
 
 pub fn safe_cache_key(raw: &str) -> String {
@@ -534,27 +701,86 @@ pub fn fetch_url_icon(id: &str, url: &str) -> Result<PathBuf, String> {
     fetch_cached_image("icons", &format!("{id}-alt"), url)
 }
 
-pub fn search_macosicons(query: &str) -> Result<Vec<IconEntry>, String> {
+pub fn search_macosicons_page(
+    query: &str,
+    page: u32,
+    sort: MacOSiconsSort,
+    force_refresh: bool,
+) -> Result<MacOSiconsPage, String> {
+    let q = query.trim();
+    let page = page.max(1);
+    if q.is_empty() {
+        return Ok(MacOSiconsPage { page: 1, ..Default::default() });
+    }
+    let cache_key = safe_cache_key(&format!(
+        "{}-{}-p{}-{}",
+        q.to_lowercase(),
+        sort.cache_tag(),
+        page,
+        MACOSICONS_PER_PAGE
+    ));
+    let cache_path = cache_dir().join("mi-search").join(format!("{cache_key}.json"));
+    if !force_refresh && is_fresh(&cache_path, INDEX_TTL_SECS) {
+        if let Ok(text) = std::fs::read_to_string(&cache_path) {
+            let mut res = parse_macosicons_page(&text, page);
+            res.from_cache = true;
+            return Ok(res);
+        }
+    }
+
     let key = le_chave(MACOSICONS_KEY_SLOT);
     let key = key.trim();
     if key.is_empty() {
         return Err("No macOSicons.com API key configured".into());
     }
-    let q = query.trim();
-    if q.is_empty() {
-        return Ok(Vec::new());
-    }
     let headers = format!("Content-Type: application/json\r\nx-api-key: {key}\r\n");
-    let body = format!("{{\"query\":{}}}", jstr(q));
-    let bytes = http_request(
+    let sort_part = match sort.api_sort() {
+        Some(s) => format!(",\"sort\":[\"{s}\"]"),
+        None => String::new(),
+    };
+    let v1_body = format!(
+        "{{\"query\":{},\"limit\":{},\"page\":{},\"searchOptions\":{{\"hitsPerPage\":{},\"page\":{}{}}}}}",
+        jstr(q),
+        MACOSICONS_PER_PAGE,
+        page,
+        MACOSICONS_PER_PAGE,
+        page,
+        sort_part
+    );
+    let bytes = match http_request(
         "POST",
         "https://api.macosicons.com/api/v1/search",
         &headers,
-        body.as_bytes(),
-        2 * 1024 * 1024,
-    )?;
+        v1_body.as_bytes(),
+        4 * 1024 * 1024,
+    ) {
+        Ok(b) => b,
+        Err(e) if e.contains("HTTP 400") || e.contains("HTTP 404") || e.contains("HTTP 422") => {
+            let legacy_body = format!(
+                "{{\"query\":{},\"searchOptions\":{{\"hitsPerPage\":{},\"page\":{}{}}}}}",
+                jstr(q),
+                MACOSICONS_PER_PAGE,
+                page,
+                sort_part
+            );
+            http_request(
+                "POST",
+                "https://api.macosicons.com/api/search",
+                &headers,
+                legacy_body.as_bytes(),
+                4 * 1024 * 1024,
+            )?
+        }
+        Err(e) => return Err(e),
+    };
     let text = String::from_utf8_lossy(&bytes);
-    Ok(parse_macosicons_hits(&text))
+    let parsed = parse_macosicons_page(&text, page);
+    let _ = atomic_write(&cache_path, text.as_bytes());
+    Ok(parsed)
+}
+
+pub fn search_macosicons(query: &str) -> Result<Vec<IconEntry>, String> {
+    search_macosicons_page(query, 1, MacOSiconsSort::Relevance, false).map(|p| p.hits)
 }
 
 fn source_rank(s: &str) -> u8 {
@@ -619,7 +845,7 @@ pub fn clear_cache() -> usize {
         return 0;
     }
     let mut removed = 0usize;
-    for sub in ["thumbs", "icons"] {
+    for sub in ["thumbs", "icons", "mi-search"] {
         let p = dir.join(sub);
         if let Ok(rd) = std::fs::read_dir(&p) {
             for e in rd.flatten() {
@@ -694,6 +920,30 @@ mod testes {
         assert_eq!(hits[0].name, "Discord");
         assert_eq!(hits[0].icon_url, "https://cdn.example/d.icns");
         assert_eq!(hits[0].fallback_url, "https://cdn.example/d.png");
+    }
+
+    #[test]
+    fn parses_macosicons_page_metadata_and_web_url() {
+        let json = r#"{"hits":[{"appName":"Safari","objectID":"1","downloads":7523,"page":99,"lowResPngUrl":"https://cdn.example/s.png","icnsUrl":"https://cdn.example/s.icns"}],"query":"Safari","totalHits":142,"limit":50,"offset":0,"page":1,"totalPages":3}"#;
+        let pg = parse_macosicons_page(json, 1);
+        assert_eq!(pg.hits.len(), 1);
+        assert_eq!(pg.page, 1);
+        assert_eq!(pg.total_hits, 142);
+        assert_eq!(pg.total_pages, 3);
+        assert_eq!(pg.per_page, 50);
+        assert!(pg.has_more(1));
+
+        let last = parse_macosicons_page(
+            r#"{"hits":[{"appName":"Safari","objectID":"2","lowResPngUrl":"https://cdn.example/s2.png"}],"totalHits":142,"hitsPerPage":100,"page":2,"totalPages":2}"#,
+            2,
+        );
+        assert!(!last.has_more(142));
+
+        assert_eq!(macosicons_web_url("VS Code"), "https://macosicons.com/#/VS%20Code");
+        assert_eq!(macosicons_web_url(""), "https://macosicons.com/");
+        assert_eq!(MacOSiconsSort::Relevance.next(), MacOSiconsSort::Popular);
+        assert_eq!(MacOSiconsSort::Popular.next(), MacOSiconsSort::Newest);
+        assert_eq!(MacOSiconsSort::Newest.next(), MacOSiconsSort::Relevance);
     }
 
     #[test]
