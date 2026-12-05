@@ -2595,3 +2595,16 @@ Compilado (tudo), instalado, Shell e reserva do Finder reiniciados às 23:07 sem
     (PostMessage). Não instalado no PC; não testado com cliques e digitação na tela.
   - Arquivos novos em %APPDATA%\Shell\Safari: fixadas.txt e sessao.txt.
   DESFAZER: git revert 0b33986 04ec1c7 (ramo do Rust) e recompilar o WacOSSafari.
+
+[2026-12-05 02:30] Mapas com o layout do Maps do macOS (Rust 211a443). Mapa de ponta a ponta: a nossa faixa de barra
+  saiu e o WebView2 cobre a janela; no Golden Gate e agora também no Tahoe a janela usa a barra unificada (52), e os
+  semáforos da WacOSWindow.dll (janela em camadas MacJanelaBarra) ficam por cima do mapa e levam o clique. A página
+  (apps\mapas\src\pagina.js) troca a coluna de ícones do site pela lateral do Mac: vidro, busca, Lugares (Fixados,
+  Lugares Salvos, Guias, Rotas), Recentes, Termos e Condições; colada no Golden Gate (macOS 27), solta no Tahoe
+  (macOS 26), sem o espaço dos semáforos nos outros temas. Cartão do site flutuando ao lado, arredondado; no lugar,
+  pílula Fixar/Salvar/Copiar Link (dados no localStorage do perfil). Botões do mapa numa coluna no alto à direita;
+  tempo + IQA do centro do mapa (Open-Meteo) no canto. Um Mapas só (abrir de novo traz a janela). Testado com --foto
+  (Golden Gate escuro/claro, busca, lugar, --modo tahoe e plano) e a janela de verdade pela WMI (semáforos sobre o
+  mapa). Não testado: arrastar a janela pela lateral (app-region). O site segue em inglês (o servidor da Apple
+  manda en-US). Não instalado no PC.
+  DESFAZER: git revert 211a443 (ramo do Rust).
