@@ -920,19 +920,34 @@ fn locale_name(lcid: u32) -> String {
     }
     String::new()
 }
-/// "A" para o teclado americano (o "ABC" do Mac), senão a sigla do país do layout (BR, PT, ES…)
+/// "ar-SA" -> "AR", "en-US" -> "EN", "fil-PH" -> "FIL": o código do idioma, em maiúsculas
+fn badge_idioma(locale: &str) -> String {
+    match locale.split('-').next() {
+        Some(l) if !l.is_empty() => l.to_uppercase(),
+        _ => "?".into(),
+    }
+}
 fn input_badge(hkl: isize) -> String {
+    sigla_teclado(hkl, shell::setting("barra_sigla_teclado", "pais") == "idioma", locale_name)
+}
+/// "A" para o teclado americano (o "ABC" do Mac), senão a sigla do país do layout (BR, PT, ES…).
+/// por_idioma (barra_sigla_teclado=idioma): o código do idioma (EN, AR, PT…); o país do layout engana no árabe (ar-SA no layout, ar-EG no idioma).
+/// `nome` traz o nome de locale de um LCID; vem de fora para o teste não depender do Windows
+fn sigla_teclado(hkl: isize, por_idioma: bool, nome: impl Fn(u32) -> String) -> String {
     let mut layout = ((hkl as usize >> 16) & 0xFFFF) as u32;
     let lang = (hkl as usize & 0xFFFF) as u32;
+    if por_idioma {
+        return badge_idioma(&nome(lang));
+    }
     if layout & 0xF000 == 0xF000 {
         layout = lang; // layout alternativo: usa o idioma
     }
     if layout == 0x0409 {
         return "A".into();
     }
-    let mut n = locale_name(layout);
+    let mut n = nome(layout);
     if n.is_empty() {
-        n = locale_name(lang);
+        n = nome(lang);
     }
     if n.is_empty() {
         return "?".into();
@@ -1141,8 +1156,23 @@ fn bar_glass(bar: HWND) {
         let _ = f(bar, &mut d);
     }
 }
+/// Ajustes > Central de Controle > "Cor da barra de menus": branco ou preto fixo (true = texto branco); None = automático
+fn barra_cor_fixa() -> Option<bool> {
+    cor_fixa(&shell::setting("barra_cor", "auto"))
+}
+/// "branco" e "preto" são os textos que o Ajustes grava; qualquer outro valor (inclusive um arquivo editado à mão) cai no automático
+fn cor_fixa(valor: &str) -> Option<bool> {
+    match valor {
+        "branco" => Some(true),
+        "preto" => Some(false),
+        _ => None,
+    }
+}
 /// a claridade do que está atrás da barra: a faixa que a mesa desenhou; sem ela, o arquivo do papel de parede
 fn wallpaper_top_dark(fallback: bool) -> bool {
+    if let Some(d) = barra_cor_fixa() {
+        return d; // também tinge o vidro atrás da barra, que usa esta mesma resposta
+    }
     let baixo = embaixo();
     let prim = unsafe { MonitorFromPoint(POINT::default(), MONITOR_DEFAULTTOPRIMARY) };
     let faixa = if baixo { reserved_bottom(prim) } else { height() };
@@ -1327,6 +1357,9 @@ unsafe fn render_on(rt: &ID2D1RenderTarget, bar: HWND, wd: f32, hd: f32, sc: f32
     let bg_on0 = bar_background();
     if !bg_on0 || liquid::on() {
         dark = wallpaper_top_dark(dark);
+    }
+    if let Some(d) = barra_cor_fixa() {
+        dark = d; // o Leopard mais abaixo continua sempre claro
     }
     let leo = liquid::leopard();
     // Leopard: Lucida Grande 14 px no Mac; no Windows, a Lucida Sans Unicode
@@ -2466,7 +2499,8 @@ pub fn render_all() {
 /// redesenha só quando algo visível mudou
 fn render_if_changed() {
     let st = &s().st;
-    let mut sig = format!("{}|{}|{}|{}", s().app_name, clock_text(), ui::dark() as i32, s().titles.join(""));
+    let mut sig = format!("{}|{}|{}|{}|{:?}", s().app_name, clock_text(), ui::dark() as i32, s().titles.join(""), barra_cor_fixa());
+    sig.push_str(&shell::setting("barra_sigla_teclado", "pais"));
     sig += &format!("|{}{}{}{}{}{}{}{}|{}|{}|{}|{}", st.wlan as i32, st.wifi_on as i32, st.wired as i32, st.batt as i32, st.charging as i32, st.bt as i32, st.sound as i32, st.muted as i32, st.pct, (st.vol * 3.0).round(), st.hkl, st.phones as i32);
     for t in tray::icons() {
         sig += &format!("|{}{}{}", t.icon.0 as isize, t.hidden as i32, is_shown(&t) as i32);
@@ -3331,5 +3365,70 @@ fn encerra_bandeja(t: &tray::TrayIcon) {
             let _ = CloseHandle(h);
             log!("bandeja: {nome} encerrado (pid {pid})");
         }
+    }
+}
+
+#[cfg(test)]
+mod testes_sigla {
+    use super::{badge_idioma, cor_fixa, sigla_teclado};
+
+    /// o que o Windows responderia para estes LCIDs; um LCID que não conhece volta vazio, como o LCIDToLocaleName
+    fn nome(lcid: u32) -> String {
+        match lcid {
+            0x0401 => "ar-SA",
+            0x0C01 => "ar-EG",
+            0x0409 => "en-US",
+            0x0416 => "pt-BR",
+            _ => "",
+        }
+        .into()
+    }
+    fn hkl(layout: u32, lang: u32) -> isize {
+        ((layout << 16) | lang) as isize
+    }
+
+    #[test]
+    fn teclado_americano_e_a_no_modo_pais_e_en_no_modo_idioma() {
+        assert_eq!(sigla_teclado(hkl(0x0409, 0x0409), false, nome), "A");
+        assert_eq!(sigla_teclado(hkl(0x0409, 0x0409), true, nome), "EN");
+    }
+
+    #[test]
+    fn teclado_arabe_o_pais_do_layout_engana_e_o_idioma_nao() {
+        // layout ar-SA, idioma ar-EG: o caso que motivou a opção
+        assert_eq!(sigla_teclado(hkl(0x0401, 0x0C01), false, nome), "SA");
+        assert_eq!(sigla_teclado(hkl(0x0401, 0x0C01), true, nome), "AR");
+    }
+
+    #[test]
+    fn layout_alternativo_usa_o_idioma_no_modo_pais() {
+        assert_eq!(sigla_teclado(hkl(0xF0A0, 0x0416), false, nome), "BR");
+    }
+
+    #[test]
+    fn locale_desconhecido_vira_interrogacao_nos_dois_modos() {
+        assert_eq!(sigla_teclado(hkl(0x0999, 0x0999), false, nome), "?");
+        assert_eq!(sigla_teclado(hkl(0x0999, 0x0999), true, nome), "?");
+    }
+
+    #[test]
+    fn cor_fixa_so_aceita_os_textos_que_o_ajustes_grava() {
+        assert_eq!(cor_fixa("branco"), Some(true));
+        assert_eq!(cor_fixa("preto"), Some(false));
+        assert_eq!(cor_fixa("auto"), None);
+        assert_eq!(cor_fixa(""), None);
+        assert_eq!(cor_fixa("Branco"), None);
+        assert_eq!(cor_fixa("white"), None);
+    }
+
+    #[test]
+    fn sigla_pelo_idioma_e_nao_pelo_pais() {
+        assert_eq!(badge_idioma("en-US"), "EN");
+        assert_eq!(badge_idioma("ar-SA"), "AR");
+        assert_eq!(badge_idioma("ar-EG"), "AR");
+        assert_eq!(badge_idioma("pt-BR"), "PT");
+        assert_eq!(badge_idioma("zh-Hans-CN"), "ZH");
+        assert_eq!(badge_idioma("fil-PH"), "FIL");
+        assert_eq!(badge_idioma(""), "?");
     }
 }
