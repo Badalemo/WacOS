@@ -2286,7 +2286,9 @@ fn render_pagina(rt: &ID2D1RenderTarget) {
                 fill_rr(&c, panel, panel_r(), if dark { col(0.0, 0.0, 0.0, 0.1) } else { col(1.0, 1.0, 1.0, 0.18) });
             }
         } else {
-            if main_dc.is_none() {
+            // sem a Composição, ou no Windows 10 com o recorte de cantos (cantos_win10: com a região o DWM não põe mais o
+            // fundo atrás da lateral translúcida, que ficava quase transparente): o acrílico chapado por baixo
+            if main_dc.is_none() || CANTOS.get().2 != 0 {
                 br.SetColor(&acrilico());
                 rt.FillRectangle(&rf(0.0, 0.0, m.side_w, sh), &br);
             }
@@ -2842,6 +2844,7 @@ fn apply_window_theme() {
             if let Some(sh) = SOMBRA.get().as_mut() {
                 sh.set_radius(comum::tahoe::window_r(gg));
             }
+            cantos_win10();
             return;
         }
         if com_gfx {
@@ -2865,7 +2868,50 @@ fn apply_window_theme() {
             let _ = DwmSetWindowAttribute(h, DWMWINDOWATTRIBUTE(38), &backdrop as *const _ as *const c_void, 4);
         }
     }
+    cantos_win10();
 }
+/// Windows 10: o DWMWCP_ROUND acima só existe no Windows 11, e a janela ficava com cantos retos. Aqui ela ganha o recorte
+/// de cantos contínuos (o mesmo do Safari) e a sombra própria acompanha o raio. O quadro do DWM fica: sem ele o fundo
+/// escuro da barra lateral ficava transparente demais. Ampliada ou minimizada: sem recorte. No Windows 11 não faz nada.
+fn cantos_win10() {
+    let h = a().hwnd;
+    if h.0.is_null() || comum::squircle::win11() || modo_foto() {
+        return;
+    }
+    unsafe {
+        // Tahoe com o vidro da Composição: os cantos já são desenhados por ele (comum::tahoe::frame)
+        let vidro = a().tahoe && GFX.get().is_some();
+        let sem = vidro || IsZoomed(h).as_bool() || IsIconic(h).as_bool();
+        let rdip = if a().tahoe { comum::tahoe::window_r(golden()) } else { 10.0 }; // Sequoia: 10 pt
+        let mut wr = RECT::default();
+        let _ = GetWindowRect(h, &mut wr);
+        let (w, hh) = (wr.right - wr.left, wr.bottom - wr.top);
+        let chave = if sem { (0, 0, 0) } else { (w, hh, (rdip * a().scale).round() as i32) };
+        if *CANTOS.get() == chave {
+            return;
+        }
+        let tinha = CANTOS.get().2 != 0;
+        *CANTOS.get() = chave;
+        if sem {
+            if tinha {
+                let _ = SetWindowRgn(h, None, true);
+                if !vidro {
+                    if let Some(sh) = SOMBRA.get().as_mut() {
+                        sh.set_radius(0.0);
+                    }
+                }
+            }
+            return;
+        }
+        let _ = SetWindowRgn(h, comum::squircle::regiao(w, hh, chave.2), true); // a janela fica dona da região
+        if let Some(sh) = SOMBRA.get().as_mut() {
+            sh.set_radius(rdip);
+            sh.update();
+        }
+    }
+}
+/// (largura, altura, raio em px) do último recorte; raio 0 = sem recorte
+static CANTOS: Global<(i32, i32, i32)> = Global::new((0, 0, 0));
 /// Renomear um app (pedido no Discord, 24/11/2026): o Dock e o Launchpad abrem os Ajustes com
 /// --pagina="renomear:<nome atual>|<chave>|<chave>...". O nome novo vai para %APPDATA%\Shell\nomes-apps.txt
 fn pedido_renomear(id: &str) -> bool {
@@ -3013,6 +3059,7 @@ extern "system" fn wnd_proc(h: HWND, m: u32, w_: WPARAM, l: LPARAM) -> LRESULT {
                 if let Some(r) = &a().hrt {
                     let _ = r.Resize(&D2D_SIZE_U { width: loword(l.0 as usize), height: hiword(l.0 as usize) });
                 }
+                cantos_win10();
                 a().scroll = a().scroll.min(max_scroll());
                 a().scroll_target = a().scroll;
                 invalidate();
