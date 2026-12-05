@@ -2581,3 +2581,17 @@ Compilado (tudo), instalado, Shell e reserva do Finder reiniciados às 23:07 sem
     quem clonava não compilava o workspace (Discord: Blitz). rust-teste\.gitignore agora reinclui a pasta.
     No main público só entra na próxima sincronização do rust-teste (com a publicação).
   DESFAZER: git revert 76757c3 (ramo do Rust) e reinstalar.
+
+[2026-12-05 07:20] Safari: ampliar certo e o que faltava do Safari original (Rust 04ec1c7, 0b33986)
+  - Ampliar (botão verde / duplo clique) cobria o monitor inteiro, por cima da barra de menus e do Dock (janela
+    WS_POPUP): o WM_GETMINMAXINFO agora limita à área de trabalho. Conferido com ShowWindow no PC.
+  - Novo: tela cheia de verdade (View > Enter Full Screen, F11/Ctrl+Alt+F; a barra volta com o mouse no alto),
+    vídeo em tela cheia (YouTube), abas fixadas (Window > Pin Tab, abrem em toda janela), alto-falante na aba e
+    no campo com Mute Tab, sugestões no campo de endereço (Principal Resultado, Busca, Favoritos e Histórico,
+    domínio completando), arrastar abas, History > Recently Closed e Reopen All Windows from Last Session,
+    File > Export as PDF, menu Develop (Web Inspector, Empty Caches), Window > Minimize/Zoom/Move Tab,
+    AutoPreenchimento ligado. Comparação completa em docs\safari-temas.md (ramo do Rust).
+  - Conferido: fotos (abas fixadas Tahoe/Sequoia, sugestões Golden) e tela cheia/ampliar com a janela real
+    (PostMessage). Não instalado no PC; não testado com cliques e digitação na tela.
+  - Arquivos novos em %APPDATA%\Shell\Safari: fixadas.txt e sessao.txt.
+  DESFAZER: git revert 0b33986 04ec1c7 (ramo do Rust) e recompilar o WacOSSafari.
