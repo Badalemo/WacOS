@@ -1,0 +1,3 @@
+# The C++ edition is discontinued; WacOS is written in Rust (rust-teste/).
+# Keep the old C++ sources out of the GitHub language stats.
+src/** linguist-detectable=false
