@@ -2689,3 +2689,20 @@ Compilado (tudo), instalado, Shell e reserva do Finder reiniciados às 23:07 sem
   (Golden Gate e Sequoia, 9 painéis). O soltar da GPU (ui::soltar_gpu, gpu_soltar) e o ManuallyDrop das camadas não
   foram tocados. Não instalado no PC; medição ao vivo do "depois" depende de instalar.
   DESFAZER: git revert 992aa27 19b1be1 2718c26 dfd0c40 1a95768 66399e2 3311137 c229d32 81ff857 0c89554 8e0540a 1183655 6a24415 (ramo do Rust) e recompilar.
+
+[2026-12-05 03:05] Safari: menu do botão direito próprio, atalhos com a página em foco, popup das extensões e animações (Rust f70be98)
+  - Botão direito na página: o menu do motor (cara do Edge) virou o menu de vidro do WacOS (ContextMenuRequested +
+    deferral), com os itens das extensões e os nomes/atalhos do Safari; "Inspect Element" só com Avançado >
+    recursos para desenvolvedores.
+  - Atalhos (Ctrl+T, Ctrl+W, Ctrl+L...) não funcionavam com a página em foco: liam o Ctrl com GetKeyState; agora
+    GetAsyncKeyState. No campo de endereço: Ctrl+A seleciona tudo e os atalhos do Safari seguem para a janela.
+  - Popup das extensões aparecia vazio/transparente (o motor não desenha numa janela que estava escondida): avisa
+    o controlador ao mostrar, pinta o fundo e mede o conteúdo (max-content) para o tamanho, como o Chrome.
+    Limite do motor: a página do popup não enxerga a aba atual (chrome.tabs), então algumas (uBlock) mostram
+    "not a website".
+  - Borda: a página fica 1 px (2 no escuro) para dentro e ganha o mesmo canto (região na janela-filha do
+    WebView2), então o fio da borda contorna a janela inteira.
+  - Animações: barra lateral desliza, barra de busca desce, lista de sugestões abre, Visão Geral/Ajustes/Histórico
+    esmaecem ao entrar.
+  - Instalado no PC só o WacOSSafari.exe (backup em %LOCALAPPDATA%\WacOS-backups\safari-20261205-0304).
+  DESFAZER: git revert f70be98 (ramo do Rust) e devolver o WacOSSafari.exe do backup.
