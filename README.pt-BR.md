@@ -6,13 +6,15 @@
 
 **macOS sobre o Windows 11: barra de menus, Dock, Finder, Spotlight, Central de Controle e Liquid Glass, em Rust nativo.**
 
-[![Stars](https://img.shields.io/gitlab/stars/renzyx%2FWacOS?style=flat&logo=gitlab&label=Stars)](https://gitlab.com/renzyx/WacOS/-/starrers)
-[![Forks](https://img.shields.io/gitlab/forks/renzyx%2FWacOS?style=flat&logo=gitlab&label=Forks)](https://gitlab.com/renzyx/WacOS/-/forks)
-[![Latest build](https://img.shields.io/badge/dynamic/json?url=https%3A%2F%2Fgitlab.com%2Frenzyx%2FWacOS%2F-%2Fraw%2Fmain%2Fatualizacao.json&query=%24.tag_name&style=flat&label=Build)](https://gitlab.com/renzyx/WacOS/-/tree/downloads)
+[![Stars](https://img.shields.io/github/stars/renzyxreal/WacOS?style=flat&logo=github&label=Stars)](https://github.com/renzyxreal/WacOS/stargazers)
+[![Downloads](https://img.shields.io/github/downloads/renzyxreal/WacOS/total?style=flat&logo=github&label=Downloads)](https://github.com/renzyxreal/WacOS/releases)
+[![Forks](https://img.shields.io/github/forks/renzyxreal/WacOS?style=flat&logo=github&label=Forks)](https://github.com/renzyxreal/WacOS/forks)
+[![Latest build](https://img.shields.io/github/v/release/renzyxreal/WacOS?style=flat&label=Build)](https://github.com/renzyxreal/WacOS/releases/latest)
+[![Also on GitLab](https://img.shields.io/badge/also_on-GitLab-FC6D26?style=flat&logo=gitlab&logoColor=white)](https://gitlab.com/renzyx/WacOS)
 ![Windows 11](https://img.shields.io/badge/Windows-11-0078D4?style=flat&logo=windows11&logoColor=white)
 ![Rust](https://img.shields.io/badge/Rust-native-B7410E?style=flat&logo=rust&logoColor=white)
 
-[![Download WacOS](https://img.shields.io/badge/DOWNLOAD-WacOS_for_Windows_11-0A84FF?style=for-the-badge&logo=windows11&logoColor=white)](https://gitlab.com/renzyx/WacOS/-/tree/downloads)
+[![Download WacOS](https://img.shields.io/badge/DOWNLOAD-WacOS_for_Windows_11-0A84FF?style=for-the-badge&logo=windows11&logoColor=white)](https://github.com/renzyxreal/WacOS/releases/latest)
 [![Join the WacOS Discord](https://img.shields.io/badge/DISCORD-Join_us-5865F2?style=for-the-badge&logo=discord&logoColor=white)](https://discord.gg/bDVydgSKPv)
 [![Buy me a coffee](https://img.shields.io/badge/BUY_ME_A_COFFEE-renzyx-FFDD00?style=for-the-badge&logo=buymeacoffee&logoColor=black)](https://buymeacoffee.com/renzyx)
 
@@ -139,7 +141,7 @@ Ative em **Ajustes do Sistema > Apple Intelligence e Siri**: escolha um serviço
 
 ## Instalação
 
-1. Baixe o arquivo `WacOS-<date>.zip` na [versão mais recente](https://gitlab.com/renzyx/WacOS/-/tree/downloads).
+1. Baixe o arquivo `WacOS-<date>.zip` na [versão mais recente](https://github.com/renzyxreal/WacOS/releases/latest).
 2. Extraia-o em qualquer local e abra **`WacOSSetup.exe`**: um único aplicativo que instala, atualiza, modifica e desinstala o WacOS, no estilo do Instalador do macOS.
 
 O arquivo ZIP da versão inclui estas fontes, sons e cursores (eles não estão no repositório, e o `WacOSSetup.exe` não os baixa). Eles pertencem aos seus respectivos proprietários e não estão cobertos pela licença do WacOS (consulte [Licença](#licença)):
@@ -172,9 +174,9 @@ Os aplicativos integrados mantêm os cantos das janelas desenhados pelo Windows,
 
 ## Atualizações
 
-Novas versões são publicadas como lançamentos numerados (`build-N`). Em **Ajustes do Sistema > Geral > Atualização de Software**, o WacOS verifica o GitLab automaticamente, mostra a versão instalada, a versão mais recente e os commits que ainda não estão presentes na sua instalação. A opção **Atualizar Agora** abre o `WacOSSetup.exe`, que baixa o novo pacote, verifica seu SHA-256 com o valor publicado no `atualizacao.json` e o instala (somente programas, ícones e sons são substituídos; suas configurações são mantidas).
+Novas versões são publicadas como lançamentos numerados (`build-N`). Em **Ajustes do Sistema > Geral > Atualização de Software**, o WacOS verifica o GitHub automaticamente (ou o GitLab, se o GitHub não responder), mostra a versão instalada, a versão mais recente e os commits que ainda não estão presentes na sua instalação. A opção **Atualizar Agora** abre o `WacOSSetup.exe`, que baixa o novo pacote, verifica seu SHA-256 com o valor publicado na versão e o instala (somente programas, ícones e sons são substituídos; suas configurações são mantidas).
 
-Desde 04/12/2026 o projeto fica no GitLab (gitlab.com/renzyx/WacOS); as builds ficam no [branch `downloads`](https://gitlab.com/renzyx/WacOS/-/tree/downloads).
+As builds ficam nas [Releases do GitHub](https://github.com/renzyxreal/WacOS/releases) e, como espelho, no GitLab (gitlab.com/renzyx/WacOS, [branch `downloads`](https://gitlab.com/renzyx/WacOS/-/tree/downloads)).
 
 ## É seguro?
 
@@ -186,8 +188,8 @@ Uma pergunta justa para qualquer programa que substitui sua barra de tarefas. Vo
   - `geocoding-api.open-meteo.com`: pesquisa de cidades no Clima e no Relógio. Recebe o nome pesquisado e seu idioma.
   - `date.nager.at`: feriados nacionais no Calendário (ativado por padrão; desmarque esse calendário para interromper as consultas). Recebe o ano e o código do país definidos pela região do Windows.
   - `suggestqueries.google.com`: sugestões do Spotlight. Recebe o que você digita no Spotlight e seu idioma, conforme você digita. Ativado por padrão; `spotlight_google=0` em `%APPDATA%\Shell\ajustes.txt` desativa esse recurso.
-  - `gitlab.com` (`atualizacao.json` no `main`): atualizações. O shell verifica 90 segundos após sua inicialização e a cada 6 horas (desativar a notificação de atualização não interrompe a verificação). A página Atualização de Software e o `WacOSSetup.exe` também realizam verificações durante a atualização. A verificação também envia o ID do commit instalado para listar as alterações.
-  - `gitlab.com` (branch `downloads`): download do pacote quando você escolhe atualizar.
+  - `api.github.com` (a versão mais recente de renzyxreal/WacOS), ou `gitlab.com` (`atualizacao.json` no `main`) quando o GitHub não responde: atualizações. O shell verifica 90 segundos após sua inicialização e a cada 6 horas (desativar a notificação de atualização não interrompe a verificação). A página Atualização de Software e o `WacOSSetup.exe` também realizam verificações durante a atualização. A verificação também envia o ID do commit instalado para listar as alterações.
+  - `github.com` (a versão), ou `gitlab.com` (branch `downloads`) numa atualização pelo GitLab: download do pacote quando você escolhe atualizar.
   - Somente no antigo `instalar.cmd`, para arquivos ausentes do pacote e apenas se você autorizar: `devimages-cdn.apple.com` (fontes), `raw.githubusercontent.com` (sons) e `winget`, que utiliza seus próprios endereços (7-Zip, para extrair as fontes).
 
   Links, pesquisas na Web e a página do cursor no DeviantArt são abertos no seu navegador. Execute o WacOS com um firewall, como simplewall ou GlassWire, e monitore as conexões por conta própria (a verificação de atualização aparece como `powershell.exe`).
