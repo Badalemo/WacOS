@@ -550,7 +550,7 @@ pub fn sobre() -> Page {
     let mut disks = Vec::new();
     for d in sys::disks() {
         let name = if d.label.is_empty() { d.root.clone() } else { format!("{} ({})", d.label, &d.root[..2]) };
-        disks.push(button(&name, "Ajustes de Armazenamento…", || push_page("Armazenamento", armazenamento), &format!("{}{}{}", size_txt(d.free), tr(" disponíveis de "), size_txt(d.total))));
+        disks.push(button(&name, "Ajustes de Armazenamento…", crate::storage::open, &format!("{}{}{}", size_txt(d.free), tr(" disponíveis de "), size_txt(d.total))));
     }
     if !disks.is_empty() {
         p.groups.push(g(disks, "Armazenamento", ""));
@@ -565,25 +565,6 @@ pub fn sobre() -> Page {
     }))])));
     p
 }
-pub fn armazenamento() -> Page {
-    let mut p = Page::default();
-    for d in sys::disks() {
-        let name = format!("{} ({})", if d.label.is_empty() { tr("Disco Local") } else { d.label.clone() }, &d.root[..2]);
-        let (total, free) = (d.total, d.free);
-        let r = custom(84.0, move |c, rr| unsafe {
-            text(c, &name, rf(rr.left + 12.0, rr.top + 10.0, rr.right - 12.0, rr.top + 28.0), &c.bold, c.text);
-            text(c, &format!("{}{}{}", size_txt(total - free), tr(" usados de "), size_txt(total)), rf(rr.left + 12.0, rr.top + 28.0, rr.right - 12.0, rr.top + 44.0), &c.note, c.text2);
-            let bar = rf(rr.left + 12.0, rr.top + 52.0, rr.right - 12.0, rr.top + 66.0);
-            fill_rr(c, bar, 4.0, if c.dark { col(1.0, 1.0, 1.0, 0.1) } else { col(0.0, 0.0, 0.0, 0.07) });
-            let k = if total > 0 { (total - free) as f32 / total as f32 } else { 0.0 };
-            fill_rr(c, rf(bar.left, bar.top, bar.left + (bar.right - bar.left) * k, bar.bottom), 4.0, col(1.0, 0.62, 0.04, 1.0));
-        });
-        p.groups.push(g0(vec![r]));
-    }
-    p.groups.push(plain(buttons(vec![("Recomendações…", f0(|| open_uri("ms-settings:storagesense")))])));
-    p
-}
-
 // ---- Atualização do WacOS pelo GitHub (tools\atualizar-github.ps1). Ao abrir a página o Ajustes confere sozinho,
 // numa thread, a versão instalada (bin\versao.txt), a mais nova publicada e os commits que faltam; o botão só
 // aparece quando há o que instalar e roda o mesmo script, que baixa e troca só o que mudou.
@@ -976,7 +957,7 @@ pub fn geral() -> Page {
         p.groups.push(g0(vec![hero]));
     }
     p.groups.push(g0(vec![link("Sobre", || push_page("Sobre", sobre), 0xE7F4, C_GRAY), link("Atualização de Software", || push_page("Atualização de Software", atualizacao), 0xE895, C_GRAY), link("Novidades desta versão", abrir_novidades, 0xE734, C_ORANGE)]));
-    p.groups.push(g0(vec![link("Armazenamento", || push_page("Armazenamento", armazenamento), 0xEDA2, C_GRAY)]));
+    p.groups.push(g0(vec![link("Armazenamento", crate::storage::open, 0xEDA2, C_GRAY)]));
     p.groups.push(g0(vec![uri("Compartilhamento por Proximidade", "ms-settings:crossdevice", 0xE72D, C_BLUE), link("Itens de Início", || push_page("Itens de Início", inicio), 0xE8FD, C_GRAY)]));
     // Idioma do WacOS (idioma=<código> no ajustes.txt): o Shell troca na hora; este app também; os outros ao abrir
     let langs: Vec<String> = idioma::MENU_ORDER.iter().map(|&l| idioma::INFO[l].native.to_string()).collect();
