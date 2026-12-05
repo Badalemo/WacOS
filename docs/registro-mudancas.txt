@@ -2639,3 +2639,11 @@ Compilado (tudo), instalado, Shell e reserva do Finder reiniciados às 23:07 sem
     teste (45 favoritos, 3000 visitas, 7 extensões) — perfis de teste apagados depois. Popup das extensões não testado
     com clique na tela.
   DESFAZER: git revert 82dbb25 (ramo do Rust) e reinstalar o WacOSSafari.exe do backup em %LOCALAPPDATA%\WacOS-backups.
+
+[2026-12-05 03:50] Mapas: sugestões enquanto digita, ícones de categoria e botão da conta (Rust 7e38b2b). A busca da
+  lateral manda o texto para o campo escondido do site e mostra a lista do autocompletar dele (ul.mw-search-list) na
+  lateral, com o ícone de categoria da Apple, nome e endereço; setas, Enter e Esc. Recentes, Fixados e Salvos com o
+  ícone da categoria (guardado como data:, o link do CDN tem chave que vence) ou a cor do marcador do mapa. Corrigido:
+  a página do lugar com o título da anterior ("Search") virava um recente. Botão da conta no alto da coluna (Fixados,
+  Lugares Salvos, Limpar Recentes, Relatar um Problema). Testado pelo CDP; dados de teste tirados do perfil do app.
+  DESFAZER: git revert 7e38b2b (ramo do Rust).
