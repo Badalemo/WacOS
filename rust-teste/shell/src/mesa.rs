@@ -2106,14 +2106,19 @@ fn begin_edit_at(idx: i32) {
         if !st.edit_font.is_invalid() {
             let _ = DeleteObject(st.edit_font);
         }
-        st.edit_font = CreateFontW(-((12.0 * k).round() as i32), 0, 0, 0, FW_NORMAL.0 as i32, 0, 0, 0, DEFAULT_CHARSET.0 as u32, 0, 0, CLEARTYPE_QUALITY.0 as u32, 0, w!("Segoe UI"));
+        // o campo de renomear como o do Finder do Mac: a fonte da interface, sem a borda branca do Windows, as cores do
+        // tema (WM_CTLCOLOREDIT) e cantos arredondados
+        let fam = wz(&ui::family());
+        st.edit_font = CreateFontW(-((12.0 * k).round() as i32), 0, 0, 0, FW_NORMAL.0 as i32, 0, 0, 0, DEFAULT_CHARSET.0 as u32, 0, 0, CLEARTYPE_QUALITY.0 as u32, 0, pc(&fam));
         let (x, ww, hh) = (lb.left as i32 - (4.0 * k) as i32, (lb.right - lb.left + 8.0 * k) as i32, (20.0 * k) as i32);
-        st.edit = CreateWindowExW(WINDOW_EX_STYLE(0), w!("EDIT"), pc(&wz(&it.name)), WS_CHILD | WS_VISIBLE | WS_BORDER | WINDOW_STYLE((ES_CENTER | ES_AUTOHSCROLL) as u32), x, lb.top as i32 - (2.0 * k) as i32, ww, hh, p.h, None, st.hi, None).unwrap_or_default();
+        st.edit = CreateWindowExW(WINDOW_EX_STYLE(0), w!("EDIT"), pc(&wz(&it.name)), WS_CHILD | WS_VISIBLE | WINDOW_STYLE((ES_CENTER | ES_AUTOHSCROLL) as u32), x, lb.top as i32 - (2.0 * k) as i32, ww, hh, p.h, None, st.hi, None).unwrap_or_default();
         if st.edit.0.is_null() {
             return;
         }
         st.edit_idx = idx;
         SendMessageW(st.edit, WM_SETFONT, WPARAM(st.edit_font.0 as usize), LPARAM(1));
+        let rad = (8.0 * k).round() as i32;
+        let _ = SetWindowRgn(st.edit, CreateRoundRectRgn(0, 0, ww + 1, hh + 1, rad, rad), true);
         st.edit_old = SetWindowLongPtrW(st.edit, GWLP_WNDPROC, edit_proc as *const () as usize as isize);
         let n = it.name.encode_utf16().count();
         let dot = if it.dir { None } else { it.name.rfind('.').map(|d| it.name[..d].encode_utf16().count()) };
@@ -2601,6 +2606,21 @@ unsafe extern "system" fn desk_proc(h: HWND, m: u32, wp: WPARAM, l: LPARAM) -> L
             return LRESULT(0);
         }
         WM_MOUSEACTIVATE => return LRESULT(MA_ACTIVATE as isize),
+        WM_CTLCOLOREDIT if !st.edit.0.is_null() && HWND(l.0 as *mut std::ffi::c_void) == st.edit => {
+            // as cores do campo de renomear: claro no tema claro, grafite no escuro (era sempre o branco do Windows)
+            static PINCEIS: std::sync::Mutex<[isize; 2]> = std::sync::Mutex::new([0, 0]);
+            let dark = ui::dark();
+            let (fundo, texto) = if dark { (0x003A_3A3Cu32, 0x00F5_F5F5u32) } else { (0x00FF_FFFFu32, 0x001C_1C1Eu32) };
+            let hdc = HDC(wp.0 as *mut std::ffi::c_void);
+            SetTextColor(hdc, COLORREF(texto));
+            SetBkColor(hdc, COLORREF(fundo));
+            let mut p = PINCEIS.lock().unwrap();
+            let i = dark as usize;
+            if p[i] == 0 {
+                p[i] = CreateSolidBrush(COLORREF(fundo)).0 as isize;
+            }
+            return LRESULT(p[i]);
+        }
         WM_SETTINGCHANGE => {
             if wp.0 == SPI_SETDESKWALLPAPER.0 as usize && is_primary {
                 load_wallpapers();
