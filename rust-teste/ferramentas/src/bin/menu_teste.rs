@@ -613,6 +613,12 @@ fn main() {
         make_fonts(h);
         // tamanho inicial proporcional ao DPI
         let _ = SetWindowPos(h, None, 0, 0, sc(820.0), sc(560.0), SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
+        if a.len() >= 4 && a[1] == "--invoke" {
+            // MenuTeste --invoke <arquivo> "<texto do item>": executa o item como o clique faria (diagnóstico)
+            let rc = if ctxmenu::invoke_by_label(h, &a[2], &a[3]) { 0 } else { 1 };
+            log(&format!("invoke: terminou sem derrubar o processo (rc={rc})"));
+            std::process::exit(rc);
+        }
         if dump {
             let rc = if ctxmenu::dump_to_log(h, &start, dump_bg) { 0 } else { 1 };
             std::process::exit(rc);

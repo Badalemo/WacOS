@@ -2520,6 +2520,56 @@ pub fn dump_to_log(owner: HWND, path: &str, background: bool) -> bool {
     *ACTIVE.get() = None;
     true
 }
+/// Diagnóstico (MenuTeste --invoke): executa o item `label` do menu do arquivo `path` sem mostrar o menu, pelo mesmo
+/// caminho do clique (IContextMenu legado, e o IExplorerCommand do menu moderno se o texto só existir lá).
+pub fn invoke_by_label(owner: HWND, path: &str, label: &str) -> bool {
+    fn find(v: &[MItem], l: &str) -> Option<u32> {
+        for m in v {
+            if !m.sep && m.cmd != 0 && m.sub.is_empty() && m.label.eq_ignore_ascii_case(l) {
+                return Some(m.cmd);
+            }
+            if let Some(c) = find(&m.sub, l) {
+                return Some(c);
+            }
+        }
+        None
+    }
+    let paths = vec![path.to_string()];
+    let folder = path.rsplit_once(['\\', '/']).map(|x| x.0).unwrap_or(path).to_string();
+    let Some(sm) = load_shell_menu(owner, &folder, &paths, CMF_NORMAL | CMF_CANRENAME) else { return false };
+    *ACTIVE.get() = Some(sm.cm.clone());
+    let mut nt = 0;
+    let raw = read_menu(&sm.cm, sm.hmenu, 0, &mut nt);
+    let ok = match find(&raw, label) {
+        Some(cmd) => {
+            let t0 = unsafe { GetTickCount() };
+            let hr = unsafe { invoke_cmd(owner, &sm.cm, cmd, POINT { x: 200, y: 200 }, &folder) };
+            log(&format!("invoke: \"{label}\" (id {cmd}) -> 0x{:08X} em {} ms", hr.0 as u32, unsafe { GetTickCount() }.wrapping_sub(t0)));
+            hr.0 >= 0
+        }
+        None => {
+            let ja: Vec<String> = Vec::new();
+            match crate::modernos::para(owner, &folder, &paths, &ja) {
+                Some(m) => match m.comandos.iter().find(|c| c.titulo.eq_ignore_ascii_case(label)) {
+                    Some(c) => {
+                        let hr = unsafe { c.cmd.Invoke(&m.itens, None) };
+                        log(&format!("invoke (moderno): \"{label}\" -> {:?}", hr));
+                        hr.is_ok()
+                    }
+                    None => {
+                        log(&format!("invoke: \"{label}\" não achado"));
+                        false
+                    }
+                },
+                None => false,
+            }
+        }
+    };
+    // as extensões costumam lançar um processo/thread: dá tempo antes de soltar o menu
+    pump_for(4000);
+    *ACTIVE.get() = None;
+    ok
+}
 /// Carrega as extensões de menu de contexto antes do primeiro uso (o primeiro menu fica rápido).
 pub fn warmup(owner: HWND, folder: &str, file: &str) {
     let t0 = unsafe { GetTickCount() };
