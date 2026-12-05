@@ -2571,3 +2571,13 @@ Compilado (tudo), instalado, Shell e reserva do Finder reiniciados às 23:07 sem
     dist\notas-proxima-build.md. Não instalado no PC (a sessão principal instala); cargo check do workspace ok;
     não testado na tela (só a Central em fotos do modo foto); sem dois monitores nem notebook para testar.
   DESFAZER: git revert 816d248 (ramo do Rust) e reinstalar; desligar as chaves acima nos Ajustes.
+
+[2026-12-05 06:10] Windows recém-formatado: runtime do Visual C++ embutido; fontes de ferramentas no git (Rust 76757c3)
+  - Todos os .exe/.dll importavam VCRUNTIME140.dll (o Safari também VCRUNTIME140_1.dll), e o pacote não traz o
+    Visual C++ Redistributable: num Windows limpo nem o WacOSSetup abria. Agora build-rust.ps1 (RUSTFLAGS) e
+    rust-teste\.cargo\config.toml compilam com -C target-feature=+crt-static; o UCRT (api-ms-win-crt-*) já vem
+    no Windows 10/11.
+  - rust-teste\ferramentas\src\bin\*.rs (6 arquivos) estavam fora do git pela regra "bin/" do .gitignore da raiz;
+    quem clonava não compilava o workspace (Discord: Blitz). rust-teste\.gitignore agora reinclui a pasta.
+    No main público só entra na próxima sincronização do rust-teste (com a publicação).
+  DESFAZER: git revert 76757c3 (ramo do Rust) e reinstalar.
