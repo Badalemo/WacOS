@@ -79,6 +79,35 @@ thread da interface. O ganho aparece por quadro e por segundo:
 | Fade dos menus da barra | 19b1be1 | 150 ms de thread da interface parada a cada menu fechado | 0 ms (o fade roda na Composição) |
 | Relógios dos widgets cobertos | 992aa27 | pinta e apresenta 1×/s | não pinta |
 
+## Depois, ao vivo no PC
+
+Build `rust-6314a4d`, que contém todos os commits acima. Foi instalada pela sessão da barra de título às 03:08 e medida
+com `diag_desempenho=1` entre 03:09 e 03:11. O Chrome tocava vídeo na frente e outras sessões compilavam.
+
+| Medida | Valor |
+|---|---|
+| CPU parado, nenhum painel animando (4 janelas de 10 s) | 2,3 %, 2,8 %, 3,8 % e 4,4 % de um núcleo (antes: 4,0 % em 30 s, nas mesmas condições de uso) |
+| Despertares da thread da interface por segundo, parado | 43–50 |
+| ↳ equalizador da Ilha (TM_EQ, só com música tocando) | ~21 |
+| ↳ bandeja (200 ms, mantida de propósito) | 5 |
+| ↳ vidro real (T_RG 250 ms) | 4 |
+| ↳ mesa (500 ms), monitores do Dock (500 ms) | 2 cada |
+| ↳ barra de menus (relógio), Nota Rápida (agora 1 s), principal (1 s) | 1 cada |
+| Dock ampliando | 513 quadros em 10 s a 175 Hz, 5 perdidos, 6 trancos, pior intervalo 18 ms, atraso médio 0,8 ms |
+| Ilha animando | 184 quadros em 10 s, 0 perdidos, 1 tranco, pior intervalo 12 ms |
+| Ilha, 1ª animação logo depois de subir | 82 perdidos em 112, pior 185 ms (aquecimento: fontes e ícones ainda carregando) |
+
+Os Cantos Ativos e a Nota Rápida não aparecem mais entre os despertares frequentes. Antes, os dois juntos davam 13 por
+segundo.
+
+Próximos alvos, pelo que a medição mostrou:
+- **Equalizador da Ilha:** com música tocando, repinta a Ilha inteira ~21 vezes por segundo só para mexer 4 barras. Dá
+  para apresentar só o retângulo das barras.
+- **Vidro real (T_RG):** a rede de segurança de 250 ms pode ir para 1–2 s, porque os ganchos de janela já avisam as
+  mudanças.
+- **Monitores do Dock:** o timer de 500 ms pode virar WM_DISPLAYCHANGE.
+- **Primeira abertura da Ilha:** aquecer as fontes e os ícones antes de a Ilha aparecer.
+
 ## Animações
 
 O que estava certo e continua igual:
@@ -108,5 +137,3 @@ O que mudou:
   Composição.
 - O menubar consulta volume e Wi-Fi a cada 1–5 s em vez de usar avisos do Windows (IAudioEndpointVolumeCallback e
   WlanRegisterNotification).
-- **Medir depois no PC:** precisa instalar a build. Com `diag_desempenho=1`, as linhas `desempenho:` do shell.log dão os
-  timers e os quadros perdidos de cada painel para fechar esta tabela com números ao vivo.
