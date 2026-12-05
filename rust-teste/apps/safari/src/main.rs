@@ -1032,9 +1032,50 @@ pub fn aplicar_cantos() {
 }
 static CANTOS: Global<(i32, i32, i32)> = Global::new((0, 0, 0));
 
-/// o recorte de cantos contínuos (comum::squircle::regiao, o mesmo dos Ajustes no Windows 10)
+/// recorte w × h com os quatro cantos contínuos de raio r (px), linha por linha (o CreateRoundRectRgn do Windows é um
+/// arco simples e não é simétrico); o pixel entra quando o centro dele está dentro da curva
 fn regiao_squircle(w: i32, h: i32, r: i32) -> HRGN {
-    comum::squircle::regiao(w, h, r)
+    let rr = comum::squircle::sq_raio(r as f32, w as f32 / 2.0, h as f32 / 2.0);
+    let pf = comum::squircle::perfil_sq(rr);
+    let e = if rr > 0.0 { pf.p } else { 0.0 };
+    let ei = e.ceil() as i32;
+    // quantos pixels ficam de fora no começo da linha (y a partir da borda mais perto)
+    let recuo = |yy: i32| -> i32 {
+        if rr <= 0.0 || yy as f32 >= e {
+            return 0;
+        }
+        let dy = yy as f32 + 0.5;
+        // a curva: na distância dx da borda esquerda ela está na altura y_at(dx); o pixel entra quando dy >= y_at(dx)
+        let mut k = 0;
+        while k < ei && dy < pf.y_at(k as f32 + 0.5) {
+            k += 1;
+        }
+        k
+    };
+    let mut rows: Vec<RECT> = Vec::new();
+    let mut y = 0;
+    while y < h {
+        if y >= ei && y < h - ei {
+            rows.push(RECT { left: 0, top: y, right: w, bottom: h - ei });
+            y = h - ei;
+            continue;
+        }
+        let yy = if y < ei { y } else { h - 1 - y };
+        let k = recuo(yy);
+        if 2 * k < w {
+            rows.push(RECT { left: k, top: y, right: w - k, bottom: y + 1 });
+        }
+        y += 1;
+    }
+    let hdr = std::mem::size_of::<RGNDATAHEADER>();
+    let n = rows.len() * std::mem::size_of::<RECT>();
+    let mut buf = vec![0u8; hdr + n];
+    unsafe {
+        let rd = buf.as_mut_ptr() as *mut RGNDATAHEADER;
+        *rd = RGNDATAHEADER { dwSize: hdr as u32, iType: RDH_RECTANGLES, nCount: rows.len() as u32, nRgnSize: n as u32, rcBound: RECT { left: 0, top: 0, right: w, bottom: h } };
+        std::ptr::copy_nonoverlapping(rows.as_ptr() as *const u8, buf.as_mut_ptr().add(hdr), n);
+        ExtCreateRegion(None, buf.len() as u32, buf.as_ptr() as *const RGNDATA)
+    }
 }
 
 fn salvar_fixadas() {

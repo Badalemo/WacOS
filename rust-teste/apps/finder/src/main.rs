@@ -399,7 +399,23 @@ fn apply_window_theme() {
             let backdrop = 3i32;
             let _ = DwmSetWindowAttribute(h, DWMWINDOWATTRIBUTE(38), &backdrop as *const _ as *const c_void, 4);
         }
+        if !comum::squircle::win11() {
+            // Windows 10: sem o quadro do DWM quando a janela desenha os próprios cantos (senão ele pinta o retângulo
+            // inteiro por trás dos cantos transparentes); a sombra própria acompanha o raio
+            let w10 = cantos_win10();
+            let p = if w10 { DWMNCRP_DISABLED } else { DWMNCRP_USEWINDOWSTYLE };
+            let _ = DwmSetWindowAttribute(h, DWMWA_NCRENDERING_POLICY, &p as *const _ as *const c_void, 4);
+            if let Some(sh) = SOMBRA.get().as_mut() {
+                sh.set_radius(if w10 { 10.0 } else { 0.0 });
+            }
+        }
     }
+}
+/// Windows 10 no Sequoia: o DWMWCP_ROUND acima só existe no Windows 11 e a janela ficava com cantos retos. Com a
+/// Composição ela mesma recorta o conteúdo no canto contínuo de 10 pt, com borda suavizada, e desenha o contorno do Mac
+/// (tahoe::sequoia_rim), como o Tahoe já fazia. No Windows 11 nada muda.
+fn cantos_win10() -> bool {
+    !comum::squircle::win11() && !s().tahoe && GFX.get().is_some() && !leopard_theme() && !modo_foto()
 }
 // ---------------------------------------------------------------------------
 // desenho
@@ -429,8 +445,15 @@ unsafe fn render_gfx(dc: &ID2D1DeviceContext) {
     let dpi = s().scale * 96.0;
     // barra lateral transparente (acrílico do DWM); barras de cima e de baixo sólidas, como no Finder
     rt.Clear(Some(&col(0.0, 0.0, 0.0, 0.0)));
-    let win_r = if tahoe { comum::tahoe::radius(hw, golden()) } else { 0.0 };
-    let win_clip = tahoe && comum::tahoe::push_window_clip(dc, w_, h, win_r);
+    let w10 = cantos_win10();
+    let win_r = if tahoe {
+        comum::tahoe::radius(hw, golden())
+    } else if w10 && !IsZoomed(hw).as_bool() {
+        10.0 // Sequoia no Windows 10
+    } else {
+        0.0
+    };
+    let win_clip = comum::tahoe::push_window_clip(dc, w_, h, win_r); // raio 0 (sem recorte): false
     if golden() {
         pal.bar = pal.content;
         comum::tahoe::set_panel(hw, rf(0.0, 0.0, 0.0, 0.0), 0.0);
@@ -459,6 +482,12 @@ unsafe fn render_gfx(dc: &ID2D1DeviceContext) {
             rt.FillGeometry(hole, &b, None);
         }
     } else {
+        if w10 {
+            // Windows 10: sem o quadro do DWM não há acrílico atrás da lateral translúcida; o fundo chapado do desenho
+            // sem a Composição por baixo
+            b.SetColor(&if dark { col(0.16, 0.16, 0.17, 1.0) } else { app2d::tinted(col(0.925, 0.925, 0.93, 1.0)) });
+            rt.FillRectangle(&rf(0.0, 0.0, sw, h), &b);
+        }
         b.SetColor(&pal.side);
         rt.FillRectangle(&rf(0.0, 0.0, sw, h), &b);
         b.SetColor(&pal.content);
@@ -542,7 +571,11 @@ unsafe fn render_gfx(dc: &ID2D1DeviceContext) {
     painel::draw_go_to(&rt, &pal, &b);
     if win_clip {
         dc.PopLayer();
-        comum::tahoe::window_rim(&rt, &b, w_, h, win_r, dark);
+        if tahoe {
+            comum::tahoe::window_rim(&rt, &b, w_, h, win_r, dark);
+        } else {
+            comum::tahoe::sequoia_rim(&rt, &b, w_, h, win_r, dark);
+        }
     }
 }
 /// PR #345: divisas finas, alinhadas ao pixel, embaixo da barra de ferramentas (Tahoe e Leopard) e em cima do rodapé

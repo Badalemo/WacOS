@@ -507,6 +507,21 @@ pub unsafe fn window_rim(dc: &ID2D1RenderTarget, br: &ID2D1SolidColorBrush, w: f
     br.SetColor(&if dark { col(1.0, 1.0, 1.0, 0.16) } else { col(0.0, 0.0, 0.0, 0.16) });
     dc.DrawGeometry(&g, br, 1.0, None);
 }
+/// contorno da janela no Sequoia (o mesmo do Safari, ui::borda_janela): escuro, um fio preto por fora e um claro
+/// fino por dentro; claro, um fio cinza
+pub unsafe fn sequoia_rim(dc: &ID2D1RenderTarget, br: &ID2D1SolidColorBrush, w: f32, h: f32, radius: f32, dark: bool) {
+    let f = factory(dc);
+    if let Some(g) = squircle::squircle(&f, rf(0.5, 0.5, w - 0.5, h - 0.5), radius - 0.5) {
+        br.SetColor(&if dark { col(0.0, 0.0, 0.0, 0.85) } else { col(0.0, 0.0, 0.0, 0.22) });
+        dc.DrawGeometry(&g, br, 1.0, None);
+    }
+    if dark {
+        if let Some(g) = squircle::squircle(&f, rf(1.5, 1.5, w - 1.5, h - 1.5), radius - 1.5) {
+            br.SetColor(&col(1.0, 1.0, 1.0, 0.13));
+            dc.DrawGeometry(&g, br, 1.0, None);
+        }
+    }
+}
 /// Tudo o que vem depois fica recortado no contorno da janela (canto contínuo). PopLayer depois, se true.
 pub unsafe fn push_window_clip(dc: &ID2D1DeviceContext, w: f32, h: f32, radius: f32) -> bool {
     if radius <= 0.0 {
