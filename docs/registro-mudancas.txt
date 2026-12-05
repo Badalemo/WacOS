@@ -2764,3 +2764,10 @@ Compilado (tudo), instalado, Shell e reserva do Finder reiniciados às 23:07 sem
   - Conferido: o clique nas sugestões do campo funciona (teste --testar-sugestao abre o campo, escreve "git" e
     clica na 1a sugestão: foi para o GitLab). O Safari aberto antes da instalação seguia na versão antiga.
   DESFAZER: git revert 2ea2099 (ramo do Rust) e devolver o WacOSSafari.exe anterior.
+
+[2026-12-05 03:55] Botões do Mac sempre à esquerda fora do Chromium; janela coberta sem medida (Rust 057a11d, cae0dcf)
+  - 057a11d: o ícone e o título do app (WhatsApp) andam para depois dos botões; clique na cópia vai para a filha do app
+    no ponto (WinUI 3/UWP: age como a barra). A direita só quando não há como levar o que está à esquerda.
+  - cae0dcf: janela de barra própria toda coberta não é medida nem tem a cor trocada pela foto (vinha cinza).
+  - Instalado no PC: rust-cae0dcf (Shell reaberto pelo WMI). Conferido no WhatsApp e no ChatGPT.
+  DESFAZER: git revert cae0dcf 057a11d (ramo do Rust) e reinstalar a build anterior.
