@@ -2495,3 +2495,13 @@ Compilado (tudo), instalado, Shell e reserva do Finder reiniciados às 23:07 sem
   Spotlight a cada duas vezes (broco) e menu Options do Pro Tools (sin): pedido o shell.log.
   Compilado do HEAD numa worktree limpa e instalado no PC. Não testado na tela.
   DESFAZER: git revert 860cddc (ramo do Rust) e reinstalar o backup.
+
+[2026-12-04 21:50] Mapas: app novo WacOSMaps (Rust 87c3a6b), o Apple Maps da web (maps.apple.com) num WebView2
+  (webview2-com 0.33, loader estático, sem DLL a mais) embaixo de uma barra nossa em Direct2D: a unificada do macOS 27
+  com os semáforos no Tahoe/Golden Gate. Barra: lateral, Rotas, Minha localização, Mapa/Híbrido/Satélite e busca
+  (escreve no campo da página). CSS injetado esconde os botões da página que foram para a barra; a página avisa o tipo
+  de mapa e a lateral. Links fora da apple.com abrem no navegador; localização só para o próprio site; tema da página
+  segue claro/escuro; cookies em %LOCALAPPDATA%\WacOS\Maps. --foto usa o CapturePreview. Integrado: Launchpad/Apps,
+  Spotlight, Forçar Encerrar, Setup, tools\recursos.ps1 (Maps.png); textos nos 12 idiomas. Testado com --foto (mapa
+  escuro; claro + satélite + busca). Não instalado no PC; página do site fica em inglês mesmo com pt-BR.
+  DESFAZER: git revert 87c3a6b (ramo do Rust).
