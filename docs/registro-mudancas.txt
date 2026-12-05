@@ -2757,3 +2757,10 @@ Compilado (tudo), instalado, Shell e reserva do Finder reiniciados às 23:07 sem
     o ApplicationFrameWindow. Outlook clássico continua fora (#322).
   - Instalado no PC: rust-d672bbf (Shell reaberto pelo WMI). Conferido no WhatsApp (botões à direita).
   DESFAZER: git revert d672bbf (ramo do Rust) e reinstalar a build anterior; ou barra_mac_propria=0 nos Ajustes.
+
+[2026-12-05 03:45] Safari: linha clara na borda esquerda com o vidro (Rust 2ea2099)
+  - No modo de vidro (Tahoe/Sequoia) a superfície do Windows aparecia numa coluna de 1 px na borda, abaixo da
+    barra. Agora o quadro do DWM cobre a janela inteira (margens -1), como no Arquivador.
+  - Conferido: o clique nas sugestões do campo funciona (teste --testar-sugestao abre o campo, escreve "git" e
+    clica na 1a sugestão: foi para o GitLab). O Safari aberto antes da instalação seguia na versão antiga.
+  DESFAZER: git revert 2ea2099 (ramo do Rust) e devolver o WacOSSafari.exe anterior.
