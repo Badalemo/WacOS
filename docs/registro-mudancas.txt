@@ -2623,3 +2623,19 @@ Compilado (tudo), instalado, Shell e reserva do Finder reiniciados às 23:07 sem
   o X da busca só fecha o cartão de busca; Guias/Rotas ficam marcados na lateral; no satélite/híbrido a lateral e o
   tempo ficam escuros como o site; a pílula do lugar fica com Fixar e Salvar. Dados de teste tirados do perfil do app.
   DESFAZER: git revert fbcc1a7 (ramo do Rust).
+
+[2026-12-05 03:10] Safari: extensões do Chrome, importar perfis do Chrome, sincronização e Ajustes em abas (Rust 82dbb25)
+  - Extensões do Chrome (Manifest V3) pelo motor do WebView2: faixa "Add to Safari" nas páginas da Chrome Web Store
+    (baixa o .crx de clients2.google.com e desempacota), ícones na barra com o popup numa janelinha própria,
+    Ajustes > Extensões (ligar/desligar, remover, carregar de pasta). Pastas em %LOCALAPPDATA%\WacOS\Safari\Extensoes.
+  - Importar do Google Chrome (File > Import From / Ajustes > Perfis): favoritos, histórico (SQLite, rusqlite) e
+    extensões de cada perfil do Chrome, para este perfil ou como perfil novo. Senhas e cookies não vêm (o Chrome
+    cifra para ele mesmo).
+  - Ajustes > Sincronização: perfil vinculado a um perfil do Chrome; a cada abertura puxa o que é novo (sentido único).
+  - Ajustes em abas: Geral (O Safari abre com: janela nova/última sessão), Abas, Busca (sugestões), Privacidade,
+    Perfis, Extensões, Sincronização, Avançado (endereço completo, zoom padrão, menu Develop).
+  - Dados agora por perfil (Personal continua na raiz; outros em %APPDATA%\Shell\Safari\perfis\<nome>).
+  - Conferido: uBlock Origin Lite instalado da loja; import do perfil "Profile 1" do Chrome deste PC num perfil de
+    teste (45 favoritos, 3000 visitas, 7 extensões) — perfis de teste apagados depois. Popup das extensões não testado
+    com clique na tela.
+  DESFAZER: git revert 82dbb25 (ramo do Rust) e reinstalar o WacOSSafari.exe do backup em %LOCALAPPDATA%\WacOS-backups.
