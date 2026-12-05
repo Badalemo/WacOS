@@ -2505,3 +2505,19 @@ Compilado (tudo), instalado, Shell e reserva do Finder reiniciados às 23:07 sem
   Spotlight, Forçar Encerrar, Setup, tools\recursos.ps1 (Maps.png); textos nos 12 idiomas. Testado com --foto (mapa
   escuro; claro + satélite + busca). Não instalado no PC; página do site fica em inglês mesmo com pt-BR.
   DESFAZER: git revert 87c3a6b (ramo do Rust).
+
+[2026-12-05 00:40] Merge requests do GitLab: 6 aceitas na main pública, 7 devolvidas aos autores (pedido do usuário)
+  - Mescladas (push de 92c2479 na main do GitLab; o GitLab marcou como merged): !32, !33, !1, !34, !41, !30. Antes do push
+    elas foram mescladas juntas numa worktree, com o workspace inteiro compilando e os testes de comum, setup, shell,
+    ajustes e arquivador passando. Conflitos só no fim dos idioma_*.inc (mantidos os dois lados) e no Cargo.lock (o do
+    ramo do Rust).
+  - Não é build nova: sem tag, sem zip, atualizacao.json igual. A próxima sincronização do rust-teste troca estes
+    arquivos pelas versões do ramo do Rust (com os ajustes do porte).
+  - Comentário pedindo correção (em inglês): !43 e !44 (tiram a cena do Tahoe da barra lateral; ClickLock; Teclas de
+    filtragem; Reduzir movimento global), !42 (Win+R tomado sem opção; bloqueio na thread da interface; rolagem
+    duplicada no ctxmenu), !6 (setup sem kill trava instalação; relançamento duplo; Winlogon; .gitignore; trava do
+    ajustes.txt), !2 (muda o tema padrão da Ilha; sempre ligado; pincéis por quadro), !4 (some Vozes/Temas/Guia; código
+    morto; I/O), !5 (token na linha de comando; host não-local; injeção no PowerShell; sempre ligado).
+  - main local: merge da gitlab/main (c701642).
+  DESFAZER: na main do GitLab, git revert -m 1 92c2479 83bbbc2 444aea1 e67af43 3238fbd 00fcb3d e push (as MRs continuam
+  constando como merged).
