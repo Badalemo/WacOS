@@ -20,20 +20,66 @@
 //! do hid.dll, declaradas aqui (o crate windows não tem essas features ligadas no comum, e ligar recompilaria tudo).
 #![allow(non_snake_case)]
 
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
+use std::sync::Mutex;
 
 use comum::windows::core::*;
 use comum::windows::Win32::Foundation::*;
+use comum::windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use comum::windows::Win32::System::Registry::*;
 use comum::windows::Win32::System::SystemInformation::GetTickCount;
+use comum::windows::Win32::System::Threading::GetCurrentThreadId;
 use comum::windows::Win32::UI::WindowsAndMessaging::*;
 
 use crate::{anim, apps, jogo, launchpad, log, mesa, missioncontrol, shell};
 
 const T_SCRUB_END: usize = 0x4754;
+const FLICKER_GRACE_MS: f64 = 45.0;
+
 static PAUSED: AtomicBool = AtomicBool::new(false);
+static WANT_ACTIVE: AtomicBool = AtomicBool::new(false);
+static INPUT_TID: AtomicU32 = AtomicU32::new(0);
+static INPUT_STARTING: AtomicBool = AtomicBool::new(false);
+static LAST_ON: AtomicBool = AtomicBool::new(false);
+static CFG_3_HORIZ: AtomicBool = AtomicBool::new(false);
+static CFG_SCRUB: AtomicBool = AtomicBool::new(false);
+static CFG_TARGET_FINGERS: AtomicUsize = AtomicUsize::new(3);
+static SCRUB_DY: Mutex<f32> = Mutex::new(0.0);
+static SCRUB_QUEUED: AtomicBool = AtomicBool::new(false);
+
+fn queue_scrub_dy(dy: f32) {
+    *SCRUB_DY.lock().unwrap() += dy;
+    if !SCRUB_QUEUED.swap(true, Ordering::AcqRel) {
+        shell::na_interface(Box::new(|| {
+            SCRUB_QUEUED.store(false, Ordering::Release);
+            let mut g = SCRUB_DY.lock().unwrap();
+            let d = *g;
+            *g = 0.0;
+            drop(g);
+            if d.abs() > 1e-6 {
+                missioncontrol::scrub_update(d);
+            }
+        }));
+    }
+}
+
+fn flush_scrub_begin_and_dy(dy: f32) {
+    *SCRUB_DY.lock().unwrap() = 0.0;
+    SCRUB_QUEUED.store(false, Ordering::Release);
+    shell::na_interface(Box::new(move || {
+        missioncontrol::scrub_begin(false);
+        missioncontrol::scrub_update(dy);
+    }));
+}
+
+fn flush_scrub_end(vel: f32) {
+    *SCRUB_DY.lock().unwrap() = 0.0;
+    SCRUB_QUEUED.store(false, Ordering::Release);
+    shell::na_interface(Box::new(move || missioncontrol::scrub_end(vel)));
+}
 
 #[derive(Default)]
 pub struct CentroidTracker {
@@ -43,6 +89,7 @@ pub struct CentroidTracker {
     pub last_y: f32,
     pub last_ms: f64,
     pub vel_y: f32,
+    pub off_since_ms: Option<f64>,
 }
 
 impl CentroidTracker {
@@ -52,12 +99,28 @@ impl CentroidTracker {
 
     /// Feeds normalized Y in [0, 1] (0 = top, 1 = bottom) and returns `(start_scrub, dy_up, ended)`.
     pub fn update(&mut self, contacts: usize, mean_y: f32, target_fingers: usize, now_ms: f64) -> (bool, f32, bool) {
-        if contacts != target_fingers {
+        if contacts == 0 {
             let was_scrub = self.scrubbing;
             self.active = false;
             self.scrubbing = false;
+            self.off_since_ms = None;
             return (false, 0.0, was_scrub);
         }
+        if contacts != target_fingers {
+            if !self.active {
+                return (false, 0.0, false);
+            }
+            let since = *self.off_since_ms.get_or_insert(now_ms);
+            if now_ms - since < FLICKER_GRACE_MS {
+                return (false, 0.0, false);
+            }
+            let was_scrub = self.scrubbing;
+            self.active = false;
+            self.scrubbing = false;
+            self.off_since_ms = None;
+            return (false, 0.0, was_scrub);
+        }
+        self.off_since_ms = None;
         if !self.active {
             self.active = true;
             self.scrubbing = false;
@@ -71,13 +134,16 @@ impl CentroidTracker {
         let dy_step = self.last_y - mean_y;
         let dt = ((now_ms - self.last_ms) / 1000.0).max(0.004) as f32;
         if dy_step.abs() > 1e-5 {
-            let inst_v = (dy_step * 3.4) / dt;
-            self.vel_y = self.vel_y * 0.45 + inst_v * 0.55;
+            let peel_off = (self.vel_y > 0.35 && dy_step < 0.0 && dy_step.abs() < 0.008) || (self.vel_y < -0.35 && dy_step > 0.0 && dy_step.abs() < 0.008);
+            if !peel_off {
+                let inst_v = (dy_step * 3.4) / dt;
+                self.vel_y = self.vel_y * 0.65 + inst_v * 0.35;
+            }
         }
         self.last_y = mean_y;
         self.last_ms = now_ms;
         if !self.scrubbing {
-            if dy_total.abs() >= 0.020 {
+            if dy_total.abs() >= 0.018 {
                 self.scrubbing = true;
                 return (true, dy_total * 3.4, false);
             }
@@ -85,6 +151,121 @@ impl CentroidTracker {
         }
         (false, dy_step * 3.4, false)
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SwipeAction {
+    None,
+    Horiz(i32),
+    Vert(bool),
+}
+
+#[derive(Default)]
+pub struct SwipeDetector {
+    pub ini: Option<(f32, f32)>,
+    pub last: (f32, f32),
+    pub last_ms: f64,
+    pub vel: (f32, f32),
+    pub off_since_ms: Option<f64>,
+    pub vert_done: bool,
+    pub horiz_fired: bool,
+    pub last_fire_ms: f64,
+}
+
+impl SwipeDetector {
+    const DIST_FIRST: f32 = 0.075;
+    const DIST_STEP: f32 = 0.09;
+    const FLICK_MIN_DIST: f32 = 0.035;
+    const FLICK_MIN_VEL: f32 = 0.45;
+    const AXIS_RATIO: f32 = 1.15;
+    const STEP_COOLDOWN_MS: f64 = 140.0;
+
+    pub fn reset(&mut self) {
+        *self = Self::default();
+    }
+
+    pub fn horiz_dominant(&self, c: (f32, f32)) -> bool {
+        let Some(ini) = self.ini else { return false };
+        let dx = (c.0 - ini.0).abs();
+        let dy = (c.1 - ini.1).abs();
+        dx > dy * Self::AXIS_RATIO && (dx >= 0.015 || self.vel.0.abs() >= 0.35)
+    }
+
+    pub fn feed(&mut self, contacts: usize, c: (f32, f32), allow_vert: bool, now_ms: f64) -> SwipeAction {
+        if contacts == 0 {
+            self.reset();
+            return SwipeAction::None;
+        }
+        if contacts != 3 {
+            if self.ini.is_none() {
+                return SwipeAction::None;
+            }
+            let since = *self.off_since_ms.get_or_insert(now_ms);
+            if now_ms - since >= FLICKER_GRACE_MS {
+                self.reset();
+            }
+            return SwipeAction::None;
+        }
+        self.off_since_ms = None;
+        let Some(ini) = self.ini else {
+            self.ini = Some(c);
+            self.last = c;
+            self.last_ms = now_ms;
+            self.vel = (0.0, 0.0);
+            return SwipeAction::None;
+        };
+        let dt = ((now_ms - self.last_ms) / 1000.0).max(0.004) as f32;
+        let sx = c.0 - self.last.0;
+        let sy = c.1 - self.last.1;
+        if sx.abs() > 1e-5 {
+            self.vel.0 = self.vel.0 * 0.6 + (sx / dt) * 0.4;
+        }
+        if sy.abs() > 1e-5 {
+            self.vel.1 = self.vel.1 * 0.6 + (sy / dt) * 0.4;
+        }
+        self.last = c;
+        self.last_ms = now_ms;
+
+        if self.vert_done {
+            return SwipeAction::None;
+        }
+
+        let dx = c.0 - ini.0;
+        let dy = c.1 - ini.1;
+
+        let dist_req = if self.horiz_fired { Self::DIST_STEP } else { Self::DIST_FIRST };
+        let cooldown_ok = !self.horiz_fired || (now_ms - self.last_fire_ms >= Self::STEP_COOLDOWN_MS);
+        let dist_hit = dx.abs() >= dist_req;
+        let flick_hit = !self.horiz_fired && dx.abs() >= Self::FLICK_MIN_DIST && self.vel.0.abs() >= Self::FLICK_MIN_VEL && (dx * self.vel.0 > 0.0);
+        if cooldown_ok && (dist_hit || flick_hit) && dx.abs() > dy.abs() * Self::AXIS_RATIO {
+            self.ini = Some(c);
+            self.horiz_fired = true;
+            self.last_fire_ms = now_ms;
+            self.vel = (0.0, 0.0);
+            return SwipeAction::Horiz(if dx < 0.0 { 1 } else { -1 });
+        }
+
+        if allow_vert && !self.horiz_fired {
+            let v_dist = dy.abs() >= Self::DIST_FIRST;
+            let v_flick = dy.abs() >= Self::FLICK_MIN_DIST && self.vel.1.abs() >= Self::FLICK_MIN_VEL && (dy * self.vel.1 > 0.0);
+            if (v_dist || v_flick) && dy.abs() > dx.abs() * Self::AXIS_RATIO {
+                self.vert_done = true;
+                return SwipeAction::Vert(dy < 0.0);
+            }
+        }
+
+        SwipeAction::None
+    }
+}
+
+pub fn wrap_step(pos: usize, dir: i32, len: usize) -> Option<usize> {
+    if len <= 1 {
+        return None;
+    }
+    if pos == usize::MAX {
+        return Some(if dir >= 0 { 0 } else { len - 1 });
+    }
+    Some(((pos as i64 + dir as i64).rem_euclid(len as i64)) as usize)
 }
 
 // ---- Raw Input e HidP (user32 / hid.dll)
@@ -184,21 +365,28 @@ struct Dev {
     dedos: Vec<(u16, i32, i32, i32, i32)>, // (coleção, x mín, x máx, y mín, y máx)
 }
 #[derive(Default)]
-struct S {
+struct InputState {
     wnd: HWND,
     devs: HashMap<isize, Option<Dev>>,
     contatos: HashMap<u32, (f32, f32)>, // id do contato -> posição (0..1)
     ultimo: u32,                        // GetTickCount do último relatório
-    ini: Option<(f32, f32)>,            // centro dos 3 dedos quando o gesto começou
-    feito: bool,                        // este toque já disparou (um gesto por toque)
-    ordem: Vec<String>,                 // ordem dos apps congelada durante uma sequência de gestos
-    pos: usize,
-    ult_gesto: u32,
+    swipe: SwipeDetector,
     tracker: CentroidTracker,
 }
-static S_: comum::Global<Option<S>> = comum::Global::new(None);
-fn s() -> &'static mut S {
-    S_.get().get_or_insert_with(S::default)
+
+thread_local! {
+    static INP: RefCell<InputState> = RefCell::new(InputState::default());
+}
+
+#[derive(Default)]
+struct TrocaState {
+    ordem: Vec<String>,
+    pos: usize,
+    ult_gesto: u32,
+}
+static TROCA: comum::Global<Option<TrocaState>> = comum::Global::new(None);
+fn troca_s() -> &'static mut TrocaState {
+    TROCA.get().get_or_insert_with(TrocaState::default)
 }
 
 fn ligado() -> bool {
@@ -301,84 +489,103 @@ fn devolve_gesto_4_do_windows() {
     devolve_ptp(VALOR_PTP4, arquivo_antes_4(), "gesto de quatro dedos");
 }
 
+fn ensure_input_thread(need: bool) {
+    WANT_ACTIVE.store(need, Ordering::Release);
+    let tid = INPUT_TID.load(Ordering::Acquire);
+    if need && tid == 0 && INPUT_STARTING.compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire).is_ok() {
+        std::thread::spawn(|| unsafe {
+            shell::thread_de_gancho();
+            let mut msg = MSG::default();
+            let _ = PeekMessageW(&mut msg, None, 0, 0, PM_NOREMOVE);
+            INPUT_TID.store(GetCurrentThreadId(), Ordering::Release);
+            INPUT_STARTING.store(false, Ordering::Release);
+            let hi = HINSTANCE(GetModuleHandleW(None).unwrap_or_default().0);
+            RegisterClassW(&WNDCLASSW { lpfnWndProc: Some(proc_), hInstance: hi, lpszClassName: w!("ShellGestos"), ..Default::default() });
+            while WANT_ACTIVE.load(Ordering::Acquire) {
+                let wnd = CreateWindowExW(WINDOW_EX_STYLE(0), w!("ShellGestos"), w!(""), WINDOW_STYLE(0), 0, 0, 0, 0, HWND_MESSAGE, None, hi, None).unwrap_or_default();
+                if wnd.0.is_null() {
+                    break;
+                }
+                let d = RawInputDevice { usage_page: PAG_DIGITALIZADOR, usage: USO_TOUCHPAD, flags: RIDEV_INPUTSINK, target: wnd };
+                if !RegisterRawInputDevices(&d, 1, std::mem::size_of::<RawInputDevice>() as u32).as_bool() {
+                    log!("gestos: RegisterRawInputDevices falhou");
+                    let _ = DestroyWindow(wnd);
+                    break;
+                }
+                INP.with(|cell| {
+                    let mut st = cell.borrow_mut();
+                    st.wnd = wnd;
+                    st.devs.clear();
+                    st.contatos.clear();
+                    st.swipe.reset();
+                    st.tracker.reset();
+                });
+                while WANT_ACTIVE.load(Ordering::Acquire) && GetMessageW(&mut msg, None, 0, 0).as_bool() {
+                    let _ = TranslateMessage(&msg);
+                    DispatchMessageW(&msg);
+                }
+                let rem = RawInputDevice { usage_page: PAG_DIGITALIZADOR, usage: USO_TOUCHPAD, flags: RIDEV_REMOVE, target: HWND::default() };
+                let _ = RegisterRawInputDevices(&rem, 1, std::mem::size_of::<RawInputDevice>() as u32);
+                let _ = KillTimer(wnd, T_SCRUB_END);
+                let _ = DestroyWindow(wnd);
+                INP.with(|cell| {
+                    *cell.borrow_mut() = InputState::default();
+                });
+            }
+            INPUT_TID.store(0, Ordering::Release);
+        });
+    } else if !need && tid != 0 {
+        unsafe {
+            let _ = PostThreadMessageW(tid, WM_QUIT, WPARAM(0), LPARAM(0));
+        }
+    }
+}
+
 /// liga/desliga conforme o ajuste (na abertura do Shell e a cada ShellAjustesMudaram); thread da interface
 pub fn sync() {
-    let st = s();
     let quer_3_horiz = ligado();
     let quer_scrub = scrub_ligado();
-    let need_3_ptp_suppress = quer_3_horiz || (quer_scrub && dedos_alvo() == 3);
+    let target = dedos_alvo();
+    CFG_3_HORIZ.store(quer_3_horiz, Ordering::Release);
+    CFG_SCRUB.store(quer_scrub, Ordering::Release);
+    CFG_TARGET_FINGERS.store(target, Ordering::Release);
+    let need_3_ptp_suppress = quer_3_horiz || (quer_scrub && target == 3);
     let need_4_ptp_suppress = quer_scrub;
     let quer = (quer_3_horiz || quer_scrub) && tem_touchpad();
-    let tem = !st.wnd.0.is_null();
-    if quer == tem {
-        if tem {
-            if need_3_ptp_suppress {
-                desliga_gesto_do_windows();
-            } else {
-                devolve_gesto_do_windows();
-            }
-            if need_4_ptp_suppress {
-                desliga_gesto_4_do_windows();
-            } else {
-                devolve_gesto_4_do_windows();
-            }
+    if quer {
+        if need_3_ptp_suppress {
+            desliga_gesto_do_windows();
         } else {
-            if !need_3_ptp_suppress {
-                devolve_gesto_do_windows();
-            }
-            if !need_4_ptp_suppress {
-                devolve_gesto_4_do_windows();
-            }
-        }
-        return;
-    }
-    unsafe {
-        if quer {
-            let hi = HINSTANCE(comum::windows::Win32::System::LibraryLoader::GetModuleHandleW(None).unwrap_or_default().0);
-            RegisterClassW(&WNDCLASSW { lpfnWndProc: Some(proc_), hInstance: hi, lpszClassName: w!("ShellGestos"), ..Default::default() });
-            st.wnd = CreateWindowExW(WINDOW_EX_STYLE(0), w!("ShellGestos"), w!(""), WINDOW_STYLE(0), 0, 0, 0, 0, HWND_MESSAGE, None, hi, None).unwrap_or_default();
-            if st.wnd.0.is_null() {
-                return;
-            }
-            let d = RawInputDevice { usage_page: PAG_DIGITALIZADOR, usage: USO_TOUCHPAD, flags: RIDEV_INPUTSINK, target: st.wnd };
-            if !RegisterRawInputDevices(&d, 1, std::mem::size_of::<RawInputDevice>() as u32).as_bool() {
-                log!("gestos: RegisterRawInputDevices falhou");
-                let _ = DestroyWindow(st.wnd);
-                st.wnd = HWND::default();
-                return;
-            }
-            if need_3_ptp_suppress {
-                desliga_gesto_do_windows();
-            }
-            if need_4_ptp_suppress {
-                desliga_gesto_4_do_windows();
-            }
-            log!("gestos: touchpad ligado (3-dedos={}, scrub={})", quer_3_horiz, quer_scrub);
-        } else {
-            let d = RawInputDevice { usage_page: PAG_DIGITALIZADOR, usage: USO_TOUCHPAD, flags: RIDEV_REMOVE, target: HWND::default() };
-            let _ = RegisterRawInputDevices(&d, 1, std::mem::size_of::<RawInputDevice>() as u32);
-            let _ = KillTimer(st.wnd, T_SCRUB_END);
-            let _ = DestroyWindow(st.wnd);
-            st.wnd = HWND::default();
-            st.devs.clear();
-            st.contatos.clear();
-            st.tracker.reset();
             devolve_gesto_do_windows();
+        }
+        if need_4_ptp_suppress {
+            desliga_gesto_4_do_windows();
+        } else {
             devolve_gesto_4_do_windows();
+        }
+    } else {
+        devolve_gesto_do_windows();
+        devolve_gesto_4_do_windows();
+    }
+    ensure_input_thread(quer);
+    let was = LAST_ON.swap(quer, Ordering::AcqRel);
+    if quer != was {
+        if quer {
+            log!("gestos: touchpad ligado (thread dedicada, 3-dedos={}, scrub={})", quer_3_horiz, quer_scrub);
+        } else {
             log!("gestos: touchpad desligado");
         }
     }
 }
 /// o Shell vai fechar: o gesto do Windows volta (o Shell sem rodar não pode deixar o touchpad sem gesto nenhum)
 pub fn sair() {
-    if !s().wnd.0.is_null() {
-        devolve_gesto_do_windows();
-        devolve_gesto_4_do_windows();
-    }
+    ensure_input_thread(false);
+    LAST_ON.store(false, Ordering::Release);
+    devolve_gesto_do_windows();
+    devolve_gesto_4_do_windows();
 }
 
-fn dev_de(h: HANDLE) -> Option<&'static Dev> {
-    let st = s();
+fn ensure_dev(st: &mut InputState, h: HANDLE) -> bool {
     st.devs
         .entry(h.0 as isize)
         .or_insert_with(|| unsafe {
@@ -413,25 +620,24 @@ fn dev_de(h: HANDLE) -> Option<&'static Dev> {
             log!("gestos: touchpad com {} dedos no relatório", dedos.len());
             (!dedos.is_empty()).then_some(Dev { pp, dedos })
         })
-        .as_ref()
+        .is_some()
 }
 
-/// um relatório do touchpad: atualiza os dedos encostados e vê se virou gesto
-unsafe fn relatorio(d: &Dev, rep: &[u8]) {
-    if PAUSED.load(Ordering::Relaxed) || jogo::ativo() || jogo::na_frente() {
+/// um relatório do touchpad (na thread dedicada): atualiza os dedos encostados e vê se virou gesto
+unsafe fn relatorio(st: &mut InputState, dev_key: isize, rep: &[u8]) {
+    if PAUSED.load(Ordering::Relaxed) || jogo::vidro_pausado() {
         return;
     }
-    let st = s();
+    let Some(Some(d)) = st.devs.get(&dev_key) else { return };
     let pp = d.pp.as_ptr() as *const c_void;
     let agora = GetTickCount();
     if agora.wrapping_sub(st.ultimo) > 150 {
         st.contatos.clear(); // ficou parado (ou um "soltou" se perdeu): começa do zero
-        st.ini = None;
-        st.feito = false;
+        st.swipe.reset();
         if st.tracker.scrubbing {
             let vel = st.tracker.vel_y;
             st.tracker.reset();
-            shell::na_interface(Box::new(move || missioncontrol::scrub_end(vel)));
+            flush_scrub_end(vel);
         } else {
             st.tracker.reset();
         }
@@ -458,52 +664,38 @@ unsafe fn relatorio(d: &Dev, rep: &[u8]) {
         st.contatos.insert(id, (fx, fy));
     }
     let n = st.contatos.len();
-    let quer_3_horiz = ligado();
-    let quer_scrub = scrub_ligado();
+    let quer_3_horiz = CFG_3_HORIZ.load(Ordering::Acquire);
+    let quer_scrub = CFG_SCRUB.load(Ordering::Acquire);
+    let now_ms = anim::now();
+    let (sx, sy) = st.contatos.values().fold((0.0, 0.0), |a, p| (a.0 + p.0, a.1 + p.1));
+    let c = if n > 0 { (sx / n as f32, sy / n as f32) } else { (0.0, 0.0) };
 
     if quer_scrub {
-        let target_fingers = dedos_alvo();
-        let (sx, sy) = st.contatos.values().fold((0.0, 0.0), |a, p| (a.0 + p.0, a.1 + p.1));
-        let c = if n > 0 { (sx / n as f32, sy / n as f32) } else { (0.0, 0.0) };
+        let target_fingers = CFG_TARGET_FINGERS.load(Ordering::Acquire);
 
-        let mut horiz_dominant = false;
-        if quer_3_horiz && n == 3 && !st.tracker.scrubbing && !st.feito {
-            if let Some(ini) = st.ini {
-                let (dx, dy) = (c.0 - ini.0, c.1 - ini.1);
-                if dx.abs() > dy.abs() * 1.2 && dx.abs() > 0.02 {
-                    horiz_dominant = true;
+        if quer_3_horiz && !st.tracker.scrubbing {
+            if let SwipeAction::Horiz(dir) = st.swipe.feed(n, c, false, now_ms) {
+                st.tracker.reset();
+                if !st.wnd.0.is_null() {
+                    let _ = KillTimer(st.wnd, T_SCRUB_END);
                 }
-                if dx.abs() > 0.15 && dx.abs() > dy.abs() * 1.5 {
-                    st.feito = true;
-                    st.tracker.reset();
-                    let dir = if dx < 0.0 { 1 } else { -1 };
-                    shell::na_interface(Box::new(move || troca(dir)));
-                    return;
-                }
-            } else {
-                st.ini = Some(c);
-            }
-        } else if n != 3 {
-            st.ini = None;
-            if n == 0 {
-                st.feito = false;
+                shell::na_interface(Box::new(move || troca(dir)));
+                return;
             }
         }
 
-        if (!st.feito && !horiz_dominant) || st.tracker.scrubbing {
-            let (start_scrub, dy, ended) = st.tracker.update(n, c.1, target_fingers, anim::now());
+        let horiz_dom = quer_3_horiz && !st.tracker.scrubbing && st.swipe.horiz_dominant(c);
+        if (!horiz_dom && !st.swipe.horiz_fired) || st.tracker.scrubbing {
+            let (start_scrub, dy, ended) = st.tracker.update(n, c.1, target_fingers, now_ms);
             if n == target_fingers && !st.wnd.0.is_null() {
                 let _ = SetTimer(st.wnd, T_SCRUB_END, 220, None);
             }
             if start_scrub {
-                st.feito = true;
                 if dy > 0.0 || missioncontrol::is_open() {
-                    shell::na_interface(Box::new(move || {
-                        missioncontrol::scrub_begin(false);
-                        missioncontrol::scrub_update(dy);
-                    }));
+                    flush_scrub_begin_and_dy(dy);
                 } else {
                     st.tracker.reset();
+                    st.swipe.vert_done = true;
                     if !st.wnd.0.is_null() {
                         let _ = KillTimer(st.wnd, T_SCRUB_END);
                     }
@@ -515,7 +707,7 @@ unsafe fn relatorio(d: &Dev, rep: &[u8]) {
                     }
                 }
             } else if st.tracker.scrubbing && dy.abs() > 1e-5 {
-                shell::na_interface(Box::new(move || missioncontrol::scrub_update(dy)));
+                queue_scrub_dy(dy);
             }
             if ended {
                 if !st.wnd.0.is_null() {
@@ -523,7 +715,8 @@ unsafe fn relatorio(d: &Dev, rep: &[u8]) {
                 }
                 let vel = st.tracker.vel_y;
                 st.tracker.reset();
-                shell::na_interface(Box::new(move || missioncontrol::scrub_end(vel)));
+                st.swipe.reset();
+                flush_scrub_end(vel);
             }
         }
         return;
@@ -532,32 +725,15 @@ unsafe fn relatorio(d: &Dev, rep: &[u8]) {
     if !quer_3_horiz {
         return;
     }
-    if n != 3 {
-        if n == 0 {
-            st.feito = false; // soltou todos: o próximo toque pode gestuar de novo
-        }
-        st.ini = None;
-        return;
+    if n == 3 && !st.wnd.0.is_null() {
+        let _ = SetTimer(st.wnd, T_SCRUB_END, 220, None);
+    } else if n == 0 && !st.wnd.0.is_null() {
+        let _ = KillTimer(st.wnd, T_SCRUB_END);
     }
-    let (sx, sy) = st.contatos.values().fold((0.0, 0.0), |a, p| (a.0 + p.0, a.1 + p.1));
-    let c = (sx / 3.0, sy / 3.0);
-    let Some(ini) = st.ini else {
-        st.ini = Some(c);
-        return;
-    };
-    if st.feito {
-        return;
-    }
-    let (dx, dy) = (c.0 - ini.0, c.1 - ini.1);
-    // ~15% da largura do touchpad, com uma direção bem maior que a outra (como o Mac, não dispara na diagonal)
-    if dx.abs() > 0.15 && dx.abs() > dy.abs() * 1.5 {
-        st.feito = true;
-        let dir = if dx < 0.0 { 1 } else { -1 };
-        shell::na_interface(Box::new(move || troca(dir)));
-    } else if dy.abs() > 0.15 && dy.abs() > dx.abs() * 1.5 {
-        st.feito = true;
-        let cima = dy < 0.0;
-        shell::na_interface(Box::new(move || vertical(cima)));
+    match st.swipe.feed(n, c, true, now_ms) {
+        SwipeAction::Horiz(dir) => shell::na_interface(Box::new(move || troca(dir))),
+        SwipeAction::Vert(cima) => shell::na_interface(Box::new(move || vertical(cima))),
+        SwipeAction::None => {}
     }
 }
 
@@ -588,29 +764,27 @@ fn ordem_de_uso() -> Vec<String> {
     }
     v
 }
-/// dir 1 = o próximo da lista (mais antigo), -1 = volta
+/// dir 1 = o próximo da lista (mais antigo), -1 = volta (com wrap-around nas pontas)
 fn troca(dir: i32) {
-    let st = s();
+    let st = troca_s();
     let agora = unsafe { GetTickCount() };
     let fg = unsafe { GetForegroundWindow() };
     let frente = apps::of_window(fg).map(|a| a.id.clone());
     // sequência nova: passou tempo, ou o usuário trocou de app por outro caminho no meio
-    let nova = agora.wrapping_sub(st.ult_gesto) > 2000 || st.ordem.is_empty() || frente.as_ref() != st.ordem.get(st.pos);
+    let nova = agora.wrapping_sub(st.ult_gesto) > 3000 || st.ordem.is_empty() || frente.as_ref() != st.ordem.get(st.pos);
     if nova {
         st.ordem = ordem_de_uso();
         st.pos = frente.as_ref().and_then(|f| st.ordem.iter().position(|x| x == f)).unwrap_or(0);
-        if frente.is_none() && dir > 0 && !st.ordem.is_empty() {
-            st.pos = usize::MAX; // nenhum app na frente: o 1º gesto traz o mais recente
+        if frente.is_none() && !st.ordem.is_empty() {
+            st.pos = usize::MAX;
         }
     }
     st.ult_gesto = agora;
-    let n = st.ordem.len() as i64;
-    let alvo = if st.pos == usize::MAX { 0 } else { st.pos as i64 + dir as i64 };
-    if n == 0 || alvo < 0 || alvo >= n {
+    let Some(alvo) = wrap_step(st.pos, dir, st.ordem.len()) else {
         log!("gestos: três dedos {} sem app para trocar", if dir > 0 { "esquerda" } else { "direita" });
-        return; // nas pontas fica onde está, como as telas cheias do Mac
-    }
-    st.pos = alvo as usize;
+        return;
+    };
+    st.pos = alvo;
     let id = st.ordem[st.pos].clone();
     if let Some(a) = apps::find_by_id(&id) {
         log!("gestos: três dedos -> {}", a.name);
@@ -651,19 +825,22 @@ unsafe extern "system" fn proc_(h: HWND, m: u32, w_: WPARAM, l: LPARAM) -> LRESU
                 let tipo = u32::from_ne_bytes(buf[0..4].try_into().unwrap());
                 let dev = HANDLE(isize::from_ne_bytes(buf[8..16].try_into().unwrap()) as *mut c_void);
                 if tipo == RIM_TYPEHID {
-                    if let Some(d) = dev_de(dev) {
-                        // RAWHID: tamanho de cada relatório, quantos, e os relatórios em seguida
-                        let cada = u32::from_ne_bytes(buf[HEADER..HEADER + 4].try_into().unwrap()) as usize;
-                        let quantos = u32::from_ne_bytes(buf[HEADER + 4..HEADER + 8].try_into().unwrap()) as usize;
-                        let dados = &buf[HEADER + 8..];
-                        if cada > 0 {
-                            for i in 0..quantos {
-                                if let Some(rep) = dados.get(i * cada..(i + 1) * cada) {
-                                    relatorio(d, rep);
+                    INP.with(|cell| {
+                        let mut st = cell.borrow_mut();
+                        if ensure_dev(&mut st, dev) {
+                            // RAWHID: tamanho de cada relatório, quantos, e os relatórios em seguida
+                            let cada = u32::from_ne_bytes(buf[HEADER..HEADER + 4].try_into().unwrap()) as usize;
+                            let quantos = u32::from_ne_bytes(buf[HEADER + 4..HEADER + 8].try_into().unwrap()) as usize;
+                            let dados = &buf[HEADER + 8..];
+                            if cada > 0 {
+                                for i in 0..quantos {
+                                    if let Some(rep) = dados.get(i * cada..(i + 1) * cada) {
+                                        relatorio(&mut st, dev.0 as isize, rep);
+                                    }
                                 }
                             }
                         }
-                    }
+                    });
                 }
             }
         }
@@ -671,20 +848,22 @@ unsafe extern "system" fn proc_(h: HWND, m: u32, w_: WPARAM, l: LPARAM) -> LRESU
     }
     if m == WM_TIMER && w_.0 == T_SCRUB_END {
         let _ = KillTimer(h, T_SCRUB_END);
-        let st = s();
-        st.feito = false;
-        st.ini = None;
-        if st.tracker.scrubbing {
-            let vel = st.tracker.vel_y;
-            st.tracker.reset();
-            shell::na_interface(Box::new(move || missioncontrol::scrub_end(vel)));
-        } else {
-            st.tracker.reset();
-        }
+        INP.with(|cell| {
+            let mut st = cell.borrow_mut();
+            st.contatos.clear();
+            st.swipe.reset();
+            if st.tracker.scrubbing {
+                let vel = st.tracker.vel_y;
+                st.tracker.reset();
+                flush_scrub_end(vel);
+            } else {
+                st.tracker.reset();
+            }
+        });
         return LRESULT(0);
     }
     if m == WM_INPUT_DEVICE_CHANGE {
-        s().devs.clear();
+        INP.with(|cell| cell.borrow_mut().devs.clear());
     }
     DefWindowProcW(h, m, w_, l)
 }
@@ -721,5 +900,88 @@ mod gestos_tests {
         assert!(tr.vel_y > 0.0);
         let (_, _, ended2) = tr.update(0, 0.0, 3, 140.0);
         assert!(ended2);
+    }
+
+    #[test]
+    fn swipe_detector_fast_flick_and_lower_threshold() {
+        let mut sw = SwipeDetector::default();
+        assert_eq!(sw.feed(3, (0.50, 0.50), true, 100.0), SwipeAction::None);
+        // Tiny 0.02 jitter should not trigger
+        assert_eq!(sw.feed(3, (0.48, 0.50), true, 140.0), SwipeAction::None);
+        // Reset and do a fast 0.04 flick left
+        sw.reset();
+        assert_eq!(sw.feed(3, (0.50, 0.50), true, 200.0), SwipeAction::None);
+        assert_eq!(sw.feed(3, (0.46, 0.50), true, 210.0), SwipeAction::Horiz(1));
+        // Slow 0.08 swipe right with slight 1.25x diagonal
+        sw.reset();
+        assert_eq!(sw.feed(3, (0.50, 0.50), true, 300.0), SwipeAction::None);
+        assert_eq!(sw.feed(3, (0.58, 0.56), true, 600.0), SwipeAction::Horiz(-1));
+    }
+
+    #[test]
+    fn swipe_detector_tolerates_brief_contact_flicker() {
+        let mut sw = SwipeDetector::default();
+        assert_eq!(sw.feed(3, (0.50, 0.50), true, 100.0), SwipeAction::None);
+        assert_eq!(sw.feed(3, (0.47, 0.50), true, 200.0), SwipeAction::None);
+        // Brief 2-finger drop for 20ms (< 45ms grace) keeps ini
+        assert_eq!(sw.feed(2, (0.47, 0.50), true, 210.0), SwipeAction::None);
+        assert_eq!(sw.feed(2, (0.47, 0.50), true, 220.0), SwipeAction::None);
+        assert_eq!(sw.feed(3, (0.42, 0.50), true, 230.0), SwipeAction::Horiz(1));
+
+        // Longer >50ms drop resets ini
+        sw.reset();
+        assert_eq!(sw.feed(3, (0.50, 0.50), true, 200.0), SwipeAction::None);
+        assert_eq!(sw.feed(2, (0.45, 0.50), true, 210.0), SwipeAction::None);
+        assert_eq!(sw.feed(2, (0.45, 0.50), true, 265.0), SwipeAction::None);
+        assert!(sw.ini.is_none());
+    }
+
+    #[test]
+    fn swipe_detector_continuous_multi_step_and_reset() {
+        let mut sw = SwipeDetector::default();
+        assert_eq!(sw.feed(3, (0.80, 0.50), true, 100.0), SwipeAction::None);
+        assert_eq!(sw.feed(3, (0.72, 0.50), true, 200.0), SwipeAction::Horiz(1));
+        // Inside 140ms cooldown should not double-fire
+        assert_eq!(sw.feed(3, (0.60, 0.50), true, 280.0), SwipeAction::None);
+        // After 140ms cooldown and >= 0.09 step, fires again without lifting
+        assert_eq!(sw.feed(3, (0.50, 0.50), true, 360.0), SwipeAction::Horiz(1));
+        // Clean reset on n == 0
+        assert_eq!(sw.feed(0, (0.0, 0.0), true, 400.0), SwipeAction::None);
+        assert!(sw.ini.is_none());
+        assert!(!sw.horiz_fired);
+    }
+
+    #[test]
+    fn centroid_tracker_flicker_grace_and_peel_off_filter() {
+        let mut tr = CentroidTracker::default();
+        assert_eq!(tr.update(3, 0.60, 3, 100.0), (false, 0.0, false));
+        let (start, _, ended) = tr.update(3, 0.55, 3, 120.0);
+        assert!(start);
+        assert!(!ended);
+        assert!(tr.vel_y > 0.0);
+        // Tiny negative peel-off tick preserves positive vel_y
+        let (_, _, ended_peel) = tr.update(3, 0.553, 3, 130.0);
+        assert!(!ended_peel);
+        assert!(tr.vel_y > 0.0);
+        // Brief 2-finger drop within 20ms does NOT end scrub
+        let (_, _, ended_flicker) = tr.update(2, 0.55, 3, 140.0);
+        assert!(!ended_flicker);
+        // Back to 3 fingers resumes
+        let (_, _, ended_resume) = tr.update(3, 0.52, 3, 155.0);
+        assert!(!ended_resume);
+        // Sustained >50ms drop at 2 fingers ends scrub
+        let (_, _, ended_hold) = tr.update(2, 0.52, 3, 165.0);
+        assert!(!ended_hold);
+        let (_, _, ended_timeout) = tr.update(2, 0.52, 3, 220.0);
+        assert!(ended_timeout);
+    }
+
+    #[test]
+    fn wrap_step_wraps_bidirectionally() {
+        assert_eq!(wrap_step(0, -1, 3), Some(2));
+        assert_eq!(wrap_step(2, 1, 3), Some(0));
+        assert_eq!(wrap_step(0, 1, 1), None);
+        assert_eq!(wrap_step(usize::MAX, -1, 3), Some(2));
+        assert_eq!(wrap_step(usize::MAX, 1, 3), Some(0));
     }
 }

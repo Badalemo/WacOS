@@ -1172,6 +1172,7 @@ fn close(pick: HWND) {
         return;
     }
     st.closing = true;
+    MC_OPEN.store(false, std::sync::atomic::Ordering::Release);
     st.pick = pick;
     st.hover = -1;
     for i in 0..st.wins.len() {
@@ -1245,6 +1246,7 @@ fn finish() {
     st.drop_desk = -1;
     st.open = false;
     st.closing = false;
+    MC_OPEN.store(false, std::sync::atomic::Ordering::Release);
     st.scrub_active = false;
     st.scrub_settle_target = None;
     st.scrub_raw = 0.0;
@@ -1720,7 +1722,7 @@ unsafe extern "system" fn proc_(h: HWND, m: u32, w_: WPARAM, l: LPARAM) -> LRESU
             LRESULT(0)
         }
         WM_ACTIVATE => {
-            if (w_.0 & 0xFFFF) as u32 == WA_INACTIVE && st.open && !st.closing {
+            if (w_.0 & 0xFFFF) as u32 == WA_INACTIVE && st.open && !st.closing && !st.scrub_active {
                 close(HWND::default());
             }
             LRESULT(0)
@@ -1815,7 +1817,7 @@ pub fn create(hi: HINSTANCE) -> bool {
     true
 }
 pub fn is_open() -> bool {
-    s().open && !s().closing
+    MC_OPEN.load(std::sync::atomic::Ordering::Acquire)
 }
 pub fn toggle_front_app() {
     unsafe {
@@ -1884,8 +1886,12 @@ pub fn scrub_begin(app_expose: bool) {
     st.bar_to = 0.0;
     layout(0.0);
     st.comp = false;
+    if st.cd.is_some() && st.cwins.is_some() {
+        comp_reset(1.0);
+    }
     st.open = true;
     st.closing = false;
+    MC_OPEN.store(true, std::sync::atomic::Ordering::Release);
     st.hover = -1;
     L_DOWN.store(false, std::sync::atomic::Ordering::Relaxed);
     st.pick = HWND::default();
@@ -1944,6 +1950,7 @@ pub fn toggle_app(app_id: &str, app_name: &str) {
 }
 /// o botão esquerdo desceu nesta janela (um "subir" vindo de fora não é clique, issue #99)
 static L_DOWN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static MC_OPEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 pub fn toggle() {
     let _m = crate::desempenho::Abrir::new("missioncontrol");
     let st = s();
@@ -1983,6 +1990,7 @@ pub fn toggle() {
     st.closing = false;
     crate::ilha::set_overview(true);
     crate::menubar::set_overview(unsafe { MonitorFromRect(&st.mon, MONITOR_DEFAULTTONEAREST) });
+    MC_OPEN.store(true, std::sync::atomic::Ordering::Release);
     st.hover = -1;
     L_DOWN.store(false, std::sync::atomic::Ordering::Relaxed);
     st.pick = HWND::default();
@@ -2047,8 +2055,12 @@ pub fn foto(tela_w: f32, tela_h: f32, aberta: bool) {
     st.wall = load_wall_bitmap(&wallpaper_path());
     st.desk_wall = st.wall.clone();
     st.comp = false;
+    if st.cd.is_some() && st.cwins.is_some() {
+        comp_reset(1.0);
+    }
     st.open = true;
     st.closing = false;
+    MC_OPEN.store(true, std::sync::atomic::Ordering::Release);
     st.open_at = anim::now() - 2000.0;
     st.anim_at = st.open_at;
     st.dur_ms = 450.0;
