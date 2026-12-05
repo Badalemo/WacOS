@@ -206,6 +206,7 @@ struct Kb {
     win_eaten: bool,
     space_held: bool,
     tab_held: bool,
+    finder_held: bool,
     win_vk: u32,
     win_at: u32,
     win_passed: bool,
@@ -348,6 +349,12 @@ unsafe extern "system" fn key_hook(code: i32, w: WPARAM, l: LPARAM) -> LRESULT {
     }
     let mods = || down_now(VK_CONTROL) || down_now(VK_SHIFT) || down_now(VK_MENU);
     let (ctrl, shift, alt) = (down_now(VK_CONTROL), down_now(VK_SHIFT), down_now(VK_MENU));
+    if vk == 'E' as u32 && st.finder_held {
+        if !down {
+            st.finder_held = false;
+        }
+        return LRESULT(1);
+    }
     // issue #568: os atalhos escolhidos pelo usuário valem antes dos fixos
     let tecla_mod = [VK_LWIN, VK_RWIN, VK_LCONTROL, VK_RCONTROL, VK_CONTROL, VK_LMENU, VK_RMENU, VK_MENU, VK_LSHIFT, VK_RSHIFT, VK_SHIFT].iter().any(|v| v.0 as u32 == vk);
     if !tecla_mod {
@@ -382,7 +389,7 @@ unsafe extern "system" fn key_hook(code: i32, w: WPARAM, l: LPARAM) -> LRESULT {
                 // nosso painel na frente e o painel fechando no soltar abria também o Iniciar. Com o painel aberto, o Win
                 // inteiro fica com o Shell (o Windows não o vê, então não tem Iniciar para abrir)
                 let painel = crate::launchpad::is_open() || crate::spotlight::is_open();
-                *st = Kb { win_down: true, win_combo: mods(), win_vk: vk, win_at: k.time, cap_key: st.cap_key, mac_key_vk: st.mac_key_vk, spot_segura: st.spot_segura, win_engolido: painel, ..Default::default() };
+                *st = Kb { win_down: true, win_combo: mods(), win_vk: vk, win_at: k.time, cap_key: st.cap_key, mac_key_vk: st.mac_key_vk, spot_segura: st.spot_segura, finder_held: st.finder_held, win_engolido: painel, ..Default::default() };
             }
             if st.win_engolido {
                 return LRESULT(1);
@@ -619,8 +626,14 @@ unsafe extern "system" fn key_hook(code: i32, w: WPARAM, l: LPARAM) -> LRESULT {
         post(WM_APP_WINKEY, 'S' as usize, 0); // Win+Shift+S sem a nossa Captura e sem o Explorador
         return LRESULT(1);
     }
-    if st.win_down && down && !st.win_combo && (vk == 'E' as u32 || vk == 'D' as u32) && !shift && !ctrl {
-        // Win+E (Finder) e Win+D (mostrar a mesa) são sempre nossos
+    // Win+E (Finder) e Win+D (mostrar a mesa) são sempre nossos
+    if st.win_down && down && vk == 'E' as u32 && !shift && !ctrl && !alt {
+        st.finder_held = true;
+        eat(st);
+        post(WM_APP_WINKEY, vk as usize, 0);
+        return LRESULT(1);
+    }
+    if st.win_down && down && !st.win_combo && vk == 'D' as u32 && !shift && !ctrl {
         eat(st);
         post(WM_APP_WINKEY, vk as usize, 0);
         return LRESULT(1);
