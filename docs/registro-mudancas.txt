@@ -2706,3 +2706,19 @@ Compilado (tudo), instalado, Shell e reserva do Finder reiniciados às 23:07 sem
     esmaecem ao entrar.
   - Instalado no PC só o WacOSSafari.exe (backup em %LOCALAPPDATA%\WacOS-backups\safari-20261205-0304).
   DESFAZER: git revert f70be98 (ramo do Rust) e devolver o WacOSSafari.exe do backup.
+
+[2026-12-05 03:18] Safari: campo de endereço de volta, menus que fecham, vidro e molas (Rust 5d42e30)
+  - Campo de endereço sumia (f70be98): o recorte de canto da página pegava todas as janelas-filhas, inclusive o
+    campo de texto. Agora só as do motor (Chrome_WidgetWin*).
+  - Menus de vidro não fechavam ao clicar na página (a página é de outro processo): timer vigia o botão do mouse
+    em cima da janela e fecha o menu.
+  - Menu do botão direito: símbolos do Tahoe nos itens do Safari e o ícone da extensão nos itens dela.
+  - Extensões: "Ocultar na Barra" (menu da extensão e Ajustes > Extensões; extensoes_ocultas.txt do perfil).
+  - Animações com mola (resposta 0,4 s, amortecimento 0,72): barra lateral, busca, sugestões e as vistas entram
+    crescendo de 94 %.
+  - Liquid Glass: no Tahoe e no Sequoia a janela desenha pela Composição (comum::tahoe::Gfx, abaixo da página) e a
+    barra lateral é o vidro desfocado do papel de parede (tahoe::frame/set_panel), como no Finder e nos Ajustes.
+  - Abertura: medida em ~0,4 s até a página (--medir grava %TEMP%\safari-tempo.log). A sincronização com o Chrome,
+    que travava a abertura, foi para uma thread; o menu History usa o histórico em cache.
+  - Instalado no PC só o WacOSSafari.exe (backup em %LOCALAPPDATA%\WacOS-backups\safari-20261205-0317).
+  DESFAZER: git revert 5d42e30 (ramo do Rust) e devolver o WacOSSafari.exe do backup.
