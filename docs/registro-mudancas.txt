@@ -2722,3 +2722,11 @@ Compilado (tudo), instalado, Shell e reserva do Finder reiniciados às 23:07 sem
     que travava a abertura, foi para uma thread; o menu History usa o histórico em cache.
   - Instalado no PC só o WacOSSafari.exe (backup em %LOCALAPPDATA%\WacOS-backups\safari-20261205-0317).
   DESFAZER: git revert 5d42e30 (ramo do Rust) e devolver o WacOSSafari.exe do backup.
+
+[2026-12-05 03:30] Barra própria: cor atrás dos botões do Mac e grupo da esquerda (Rust 6314a4d, 3d346f7)
+  - 6314a4d: com o app inativo e um ponto de leitura coberto, a cor ficava a inicial (#202020); agora cada lado é
+    lido à parte e o coberto vem da foto do app. O alvo de desenho D2D da faixa é reaproveitado por thread.
+  - 3d346f7: o grupo da esquerda leva o grupo seguinte junto (ChatGPT: ícones + menus) quando não há vão logo depois.
+  - Instalado no PC: rust-6314a4d e depois rust-3d346f7 (WacOSSetup --teste instalar; Shell reaberto pelo WMI).
+    Backup do ajustes em %LOCALAPPDATA%\WacOS-backups\ajustes-titlebar-20261205-0307.txt.
+  DESFAZER: git revert 3d346f7 6314a4d (ramo do Rust) e reinstalar a build anterior.
