@@ -52,7 +52,7 @@ impl CentroidTracker {
 
     /// Feeds normalized Y in [0, 1] (0 = top, 1 = bottom) and returns `(start_scrub, dy_up, ended)`.
     pub fn update(&mut self, contacts: usize, mean_y: f32, target_fingers: usize, now_ms: f64) -> (bool, f32, bool) {
-        if contacts < target_fingers {
+        if contacts != target_fingers {
             let was_scrub = self.scrubbing;
             self.active = false;
             self.scrubbing = false;
@@ -71,19 +71,19 @@ impl CentroidTracker {
         let dy_step = self.last_y - mean_y;
         let dt = ((now_ms - self.last_ms) / 1000.0).max(0.004) as f32;
         if dy_step.abs() > 1e-5 {
-            let inst_v = (dy_step * 2.6) / dt;
+            let inst_v = (dy_step * 3.4) / dt;
             self.vel_y = self.vel_y * 0.45 + inst_v * 0.55;
         }
         self.last_y = mean_y;
         self.last_ms = now_ms;
         if !self.scrubbing {
-            if dy_total.abs() >= 0.025 {
+            if dy_total.abs() >= 0.020 {
                 self.scrubbing = true;
-                return (true, dy_total * 2.6, false);
+                return (true, dy_total * 3.4, false);
             }
             return (false, 0.0, false);
         }
-        (false, dy_step * 2.6, false)
+        (false, dy_step * 3.4, false)
     }
 }
 
@@ -246,46 +246,59 @@ fn tem_touchpad() -> bool {
 // ---- o gesto do Windows: guardado e desligado enquanto o nosso vale
 const CHAVE_PTP: PCWSTR = w!("Software\\Microsoft\\Windows\\CurrentVersion\\PrecisionTouchPad");
 const VALOR_PTP: PCWSTR = w!("ThreeFingerSlideEnabled");
-fn le_ptp() -> Option<u32> {
+const VALOR_PTP4: PCWSTR = w!("FourFingerSlideEnabled");
+fn le_ptp_val(valor: PCWSTR) -> Option<u32> {
     let mut v = 0u32;
     let mut sz = 4u32;
-    let r = unsafe { RegGetValueW(HKEY_CURRENT_USER, CHAVE_PTP, VALOR_PTP, RRF_RT_REG_DWORD, None, Some(&mut v as *mut u32 as *mut c_void), Some(&mut sz)) };
+    let r = unsafe { RegGetValueW(HKEY_CURRENT_USER, CHAVE_PTP, valor, RRF_RT_REG_DWORD, None, Some(&mut v as *mut u32 as *mut c_void), Some(&mut sz)) };
     (r == ERROR_SUCCESS).then_some(v)
 }
-fn grava_ptp(v: Option<u32>) {
+fn grava_ptp_val(valor: PCWSTR, v: Option<u32>) {
     unsafe {
         let r = match v {
-            Some(v) => RegSetKeyValueW(HKEY_CURRENT_USER, CHAVE_PTP, VALOR_PTP, REG_DWORD.0, Some(&v as *const u32 as *const c_void), 4),
-            None => RegDeleteKeyValueW(HKEY_CURRENT_USER, CHAVE_PTP, VALOR_PTP),
+            Some(v) => RegSetKeyValueW(HKEY_CURRENT_USER, CHAVE_PTP, valor, REG_DWORD.0, Some(&v as *const u32 as *const c_void), 4),
+            None => RegDeleteKeyValueW(HKEY_CURRENT_USER, CHAVE_PTP, valor),
         };
-        log!("gestos: ThreeFingerSlideEnabled = {:?} ({})", v, r.0);
+        log!("gestos: PTP = {:?} ({})", v, r.0);
     }
 }
 fn arquivo_antes() -> std::path::PathBuf {
     comum::data_path("gesto-tres-dedos-antes.txt")
 }
-fn desliga_gesto_do_windows() {
-    let f = arquivo_antes();
+fn arquivo_antes_4() -> std::path::PathBuf {
+    comum::data_path("gesto-quatro-dedos-antes.txt")
+}
+fn desliga_ptp(valor: PCWSTR, f: std::path::PathBuf, label: &str) {
     if !f.exists() {
-        // só guarda na primeira vez: ligar de novo não pode sobrescrever o valor original com o nosso 0
-        let antes = le_ptp().map(|v| v.to_string()).unwrap_or_else(|| "ausente".into());
+        let antes = le_ptp_val(valor).map(|v| v.to_string()).unwrap_or_else(|| "ausente".into());
         if std::fs::write(&f, &antes).is_err() {
-            log!("gestos: não deu para guardar o valor antigo; o gesto do Windows fica como está");
+            log!("gestos: não deu para guardar {label}; o gesto do Windows fica como está");
             return;
         }
-        log!("gestos: gesto de três dedos do Windows guardado ({antes})");
+        log!("gestos: {label} do Windows guardado ({antes})");
     }
-    if le_ptp() != Some(0) {
-        grava_ptp(Some(0));
+    if le_ptp_val(valor) != Some(0) {
+        grava_ptp_val(valor, Some(0));
     }
 }
-fn devolve_gesto_do_windows() {
-    let f = arquivo_antes();
+fn devolve_ptp(valor: PCWSTR, f: std::path::PathBuf, label: &str) {
     let Ok(antes) = std::fs::read_to_string(&f) else { return };
     let antes = antes.trim();
-    grava_ptp(if antes == "ausente" { None } else { antes.parse().ok() });
+    grava_ptp_val(valor, if antes == "ausente" { None } else { antes.parse().ok() });
     let _ = std::fs::remove_file(&f);
-    log!("gestos: gesto de três dedos do Windows devolvido ({antes})");
+    log!("gestos: {label} do Windows devolvido ({antes})");
+}
+fn desliga_gesto_do_windows() {
+    desliga_ptp(VALOR_PTP, arquivo_antes(), "gesto de três dedos");
+}
+fn devolve_gesto_do_windows() {
+    devolve_ptp(VALOR_PTP, arquivo_antes(), "gesto de três dedos");
+}
+fn desliga_gesto_4_do_windows() {
+    desliga_ptp(VALOR_PTP4, arquivo_antes_4(), "gesto de quatro dedos");
+}
+fn devolve_gesto_4_do_windows() {
+    devolve_ptp(VALOR_PTP4, arquivo_antes_4(), "gesto de quatro dedos");
 }
 
 /// liga/desliga conforme o ajuste (na abertura do Shell e a cada ShellAjustesMudaram); thread da interface
@@ -294,6 +307,7 @@ pub fn sync() {
     let quer_3_horiz = ligado();
     let quer_scrub = scrub_ligado();
     let need_3_ptp_suppress = quer_3_horiz || (quer_scrub && dedos_alvo() == 3);
+    let need_4_ptp_suppress = quer_scrub;
     let quer = (quer_3_horiz || quer_scrub) && tem_touchpad();
     let tem = !st.wnd.0.is_null();
     if quer == tem {
@@ -303,8 +317,18 @@ pub fn sync() {
             } else {
                 devolve_gesto_do_windows();
             }
-        } else if !need_3_ptp_suppress {
-            devolve_gesto_do_windows();
+            if need_4_ptp_suppress {
+                desliga_gesto_4_do_windows();
+            } else {
+                devolve_gesto_4_do_windows();
+            }
+        } else {
+            if !need_3_ptp_suppress {
+                devolve_gesto_do_windows();
+            }
+            if !need_4_ptp_suppress {
+                devolve_gesto_4_do_windows();
+            }
         }
         return;
     }
@@ -326,6 +350,9 @@ pub fn sync() {
             if need_3_ptp_suppress {
                 desliga_gesto_do_windows();
             }
+            if need_4_ptp_suppress {
+                desliga_gesto_4_do_windows();
+            }
             log!("gestos: touchpad ligado (3-dedos={}, scrub={})", quer_3_horiz, quer_scrub);
         } else {
             let d = RawInputDevice { usage_page: PAG_DIGITALIZADOR, usage: USO_TOUCHPAD, flags: RIDEV_REMOVE, target: HWND::default() };
@@ -337,6 +364,7 @@ pub fn sync() {
             st.contatos.clear();
             st.tracker.reset();
             devolve_gesto_do_windows();
+            devolve_gesto_4_do_windows();
             log!("gestos: touchpad desligado");
         }
     }
@@ -345,6 +373,7 @@ pub fn sync() {
 pub fn sair() {
     if !s().wnd.0.is_null() {
         devolve_gesto_do_windows();
+        devolve_gesto_4_do_windows();
     }
 }
 
@@ -397,6 +426,15 @@ unsafe fn relatorio(d: &Dev, rep: &[u8]) {
     let agora = GetTickCount();
     if agora.wrapping_sub(st.ultimo) > 150 {
         st.contatos.clear(); // ficou parado (ou um "soltou" se perdeu): começa do zero
+        st.ini = None;
+        st.feito = false;
+        if st.tracker.scrubbing {
+            let vel = st.tracker.vel_y;
+            st.tracker.reset();
+            shell::na_interface(Box::new(move || missioncontrol::scrub_end(vel)));
+        } else {
+            st.tracker.reset();
+        }
     }
     st.ultimo = agora;
     for &(link, x0, x1, y0, y1) in &d.dedos {
@@ -428,9 +466,13 @@ unsafe fn relatorio(d: &Dev, rep: &[u8]) {
         let (sx, sy) = st.contatos.values().fold((0.0, 0.0), |a, p| (a.0 + p.0, a.1 + p.1));
         let c = if n > 0 { (sx / n as f32, sy / n as f32) } else { (0.0, 0.0) };
 
+        let mut horiz_dominant = false;
         if quer_3_horiz && n == 3 && !st.tracker.scrubbing && !st.feito {
             if let Some(ini) = st.ini {
                 let (dx, dy) = (c.0 - ini.0, c.1 - ini.1);
+                if dx.abs() > dy.abs() * 1.2 && dx.abs() > 0.02 {
+                    horiz_dominant = true;
+                }
                 if dx.abs() > 0.15 && dx.abs() > dy.abs() * 1.5 {
                     st.feito = true;
                     st.tracker.reset();
@@ -448,10 +490,10 @@ unsafe fn relatorio(d: &Dev, rep: &[u8]) {
             }
         }
 
-        if !st.feito || st.tracker.scrubbing {
+        if (!st.feito && !horiz_dominant) || st.tracker.scrubbing {
             let (start_scrub, dy, ended) = st.tracker.update(n, c.1, target_fingers, anim::now());
-            if n >= target_fingers && !st.wnd.0.is_null() {
-                let _ = SetTimer(st.wnd, T_SCRUB_END, 120, None);
+            if n == target_fingers && !st.wnd.0.is_null() {
+                let _ = SetTimer(st.wnd, T_SCRUB_END, 220, None);
             }
             if start_scrub {
                 st.feito = true;
@@ -461,6 +503,10 @@ unsafe fn relatorio(d: &Dev, rep: &[u8]) {
                         missioncontrol::scrub_update(dy);
                     }));
                 } else {
+                    st.tracker.reset();
+                    if !st.wnd.0.is_null() {
+                        let _ = KillTimer(st.wnd, T_SCRUB_END);
+                    }
                     let baixo = shell::setting("gestos_baixo", "janelas");
                     match baixo.as_str() {
                         "janelas" => shell::na_interface(Box::new(|| missioncontrol::toggle_front_app())),
@@ -476,6 +522,7 @@ unsafe fn relatorio(d: &Dev, rep: &[u8]) {
                     let _ = KillTimer(st.wnd, T_SCRUB_END);
                 }
                 let vel = st.tracker.vel_y;
+                st.tracker.reset();
                 shell::na_interface(Box::new(move || missioncontrol::scrub_end(vel)));
             }
         }
@@ -625,6 +672,8 @@ unsafe extern "system" fn proc_(h: HWND, m: u32, w_: WPARAM, l: LPARAM) -> LRESU
     if m == WM_TIMER && w_.0 == T_SCRUB_END {
         let _ = KillTimer(h, T_SCRUB_END);
         let st = s();
+        st.feito = false;
+        st.ini = None;
         if st.tracker.scrubbing {
             let vel = st.tracker.vel_y;
             st.tracker.reset();

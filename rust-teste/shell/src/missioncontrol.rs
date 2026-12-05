@@ -88,6 +88,7 @@ struct S {
     /// janela escolhida: vai para a frente depois de fechar
     pick: HWND,
     wall: Option<ID2D1Bitmap>,
+    wall_bmp_key: String,
     /// papel de parede das miniaturas das Mesas (lido numa thread)
     desk_wall: Option<ID2D1Bitmap>,
     desk_key: String,
@@ -185,7 +186,7 @@ pub fn rubber_band(p: f32) -> f32 {
     }
 }
 pub fn settle_should_open(p: f32, vel: f32) -> bool {
-    (p + vel * 0.14) >= 0.45
+    (p + vel * 0.14) >= 0.35
 }
 fn ww() -> f32 {
     (s().mon.right - s().mon.left) as f32
@@ -1153,9 +1154,17 @@ fn load_wall_bitmap(path: &str) -> Option<ID2D1Bitmap> {
     if path.is_empty() {
         return None;
     }
-    let img = ui::load_png(path)?;
+    let mut img = ui::load_png(path)?;
+    ui::downscale(&mut img, 1920);
     let dc = ui::gpu()?;
     ui::bitmap(&dc.cast().ok()?, img.w, img.h, &img.px)
+}
+
+fn ensure_wall_cached(st: &mut S, path: &str) {
+    if st.wall_bmp_key != path || st.wall.is_none() {
+        st.wall_bmp_key = path.to_string();
+        st.wall = load_wall_bitmap(path);
+    }
 }
 fn close(pick: HWND) {
     let st = s();
@@ -1269,7 +1278,6 @@ fn finish() {
         }
         st.pick = HWND::default();
     }
-    st.wall = None;
     crate::ilha::set_overview(false);
     crate::menubar::set_overview(HMONITOR::default());
 }
@@ -1831,9 +1839,7 @@ pub fn scrub_begin(app_expose: bool) {
         } else {
             comp_stop();
             st.comp = false;
-            if st.wall.is_none() {
-                st.wall = load_wall_bitmap(&wallpaper_path());
-            }
+            ensure_wall_cached(st, &wallpaper_path());
             st.scrub_active = true;
             st.scrub_raw = 1.0;
             st.scrub_p = 1.0;
@@ -1864,7 +1870,7 @@ pub fn scrub_begin(app_expose: bool) {
     st.app_next = false;
     st.mon = primary_mon();
     let path = wallpaper_path();
-    st.wall = load_wall_bitmap(&path);
+    ensure_wall_cached(st, &path);
     load_desk_wall(&path);
     load_desks();
     unsafe {
@@ -1955,7 +1961,6 @@ pub fn toggle() {
     st.mon = primary_mon();
     // papel de parede (o Mission Control mostra a mesa vazia por trás das janelas)
     let path = wallpaper_path();
-    st.wall = None;
     load_desk_wall(&path);
     load_desks();
     unsafe {
@@ -1966,7 +1971,7 @@ pub fn toggle() {
     let tem_cartoes = st.wins.iter().any(|w| w.placeholder);
     st.comp = !tem_cartoes && !app_expose() && shell::setting("mc_motor", "composicao") == "composicao" && comp_init();
     if !st.comp {
-        st.wall = load_wall_bitmap(&path);
+        ensure_wall_cached(st, &path);
     }
     for i in 0..st.wins.len() {
         st.wins[i].from = frame_f(&st.wins[i]);
@@ -2003,7 +2008,7 @@ pub fn toggle() {
                     let _ = cd.Commit();
                 }
             }
-            st.wall = load_wall_bitmap(&path);
+            ensure_wall_cached(st, &path);
         }
         log!("mission control: preparo do compositor {:.1} ms", anim::now() - t0);
     }
@@ -2054,6 +2059,7 @@ pub fn foto(tela_w: f32, tela_h: f32, aberta: bool) {
     paint();
     st.open = false;
     st.wall = None;
+    st.wall_bmp_key.clear();
     st.desk_wall = None;
 }
 /// modo foto --medir: só repinta (o estado do foto() continua)

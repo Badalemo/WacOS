@@ -50,6 +50,8 @@ impl WheelAccumulator {
 static WND: AtomicIsize = AtomicIsize::new(0);
 static HOOK: AtomicIsize = AtomicIsize::new(0);
 static HOOK_TID: AtomicU32 = AtomicU32::new(0);
+static HOOK_WANT: AtomicBool = AtomicBool::new(false);
+static HOOK_STARTING: AtomicBool = AtomicBool::new(false);
 static PAUSED: AtomicBool = AtomicBool::new(false);
 static WHEEL_SMOOTH_ON: AtomicBool = AtomicBool::new(false);
 static MOUSE_ACT_MEIO: AtomicU32 = AtomicU32::new(0);
@@ -168,25 +170,35 @@ unsafe extern "system" fn mouse_hook(code: i32, w_: WPARAM, l: LPARAM) -> LRESUL
 }
 
 fn ensure_hook(need: bool) {
-    let running = HOOK_TID.load(Ordering::Relaxed) != 0;
-    if need && !running {
+    HOOK_WANT.store(need, Ordering::Release);
+    let running = HOOK_TID.load(Ordering::Acquire) != 0;
+    if need && !running && HOOK_STARTING.compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire).is_ok() {
         std::thread::spawn(|| unsafe {
             let tid = comum::windows::Win32::System::Threading::GetCurrentThreadId();
-            HOOK_TID.store(tid, Ordering::Relaxed);
+            HOOK_TID.store(tid, Ordering::Release);
+            HOOK_STARTING.store(false, Ordering::Release);
             shell::thread_de_gancho();
             let hmod = GetModuleHandleW(None).map(|m| HINSTANCE(m.0)).unwrap_or_default();
-            let hk = SetWindowsHookExW(WH_MOUSE_LL, Some(mouse_hook), hmod, 0).unwrap_or_default();
-            HOOK.store(hk.0 as isize, Ordering::Relaxed);
-            let mut msg = MSG::default();
-            while GetMessageW(&mut msg, None, 0, 0).as_bool() {}
-            let old = HHOOK(HOOK.swap(0, Ordering::Relaxed) as *mut _);
-            if !old.is_invalid() {
-                let _ = UnhookWindowsHookEx(old);
+            loop {
+                if !HOOK_WANT.load(Ordering::Acquire) {
+                    break;
+                }
+                let hk = SetWindowsHookExW(WH_MOUSE_LL, Some(mouse_hook), hmod, 0).unwrap_or_default();
+                HOOK.store(hk.0 as isize, Ordering::Release);
+                let mut msg = MSG::default();
+                while HOOK_WANT.load(Ordering::Acquire) && GetMessageW(&mut msg, None, 0, 0).as_bool() {}
+                let old = HHOOK(HOOK.swap(0, Ordering::AcqRel) as *mut _);
+                if !old.is_invalid() {
+                    let _ = UnhookWindowsHookEx(old);
+                }
+                if !HOOK_WANT.load(Ordering::Acquire) {
+                    break;
+                }
             }
-            HOOK_TID.store(0, Ordering::Relaxed);
+            HOOK_TID.store(0, Ordering::Release);
         });
     } else if !need && running {
-        let tid = HOOK_TID.load(Ordering::Relaxed);
+        let tid = HOOK_TID.load(Ordering::Acquire);
         if tid != 0 {
             unsafe {
                 let _ = PostThreadMessageW(tid, WM_QUIT, WPARAM(0), LPARAM(0));
