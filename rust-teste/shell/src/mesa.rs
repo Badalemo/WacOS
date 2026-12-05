@@ -4010,10 +4010,17 @@ pub fn watchdog(args: &[String]) -> bool {
                 let (mut c, mut e, mut k, mut u) = Default::default();
                 let lived = if GetProcessTimes(proc_, &mut c, &mut e, &mut k, &mut u).is_ok() { (ft64(e) - ft64(c)) as f64 / 1e7 } else { 0.0 };
                 std::thread::sleep(std::time::Duration::from_millis(1500));
-                if GetSystemMetrics(SM_SHUTTINGDOWN) == 0 && GetShellWindow().0.is_null() {
-                    if winlogon_is_ours() && lived > 30.0 {
-                        let _ = std::process::Command::new(&exe).current_dir(parent(&exe)).spawn();
-                    } else {
+                if GetSystemMetrics(SM_SHUTTINGDOWN) == 0 {
+                    // queda real (NTSTATUS 0xCxxxxxxx como pânico/fast-fail 0xC0000409, AV 0xC0000005, heap 0xC0000374,
+                    // pilha 0xC00000FD, ou abort 3): reinicia também no modo explorer=fundo se rodou por >30 s.
+                    // Encerramento externo (Task Manager = 1, Stop-Process = 0xFFFFFFFF) não dispara reinício.
+                    let caiu = (codigo & 0xF000_0000) == 0xC000_0000 || codigo == 3;
+                    if lived > 30.0 && (caiu || (winlogon_is_ours() && GetShellWindow().0.is_null())) {
+                        vlog("reiniciando o Shell após queda");
+                        if std::process::Command::new(&exe).current_dir(parent(&exe)).spawn().is_err() && GetShellWindow().0.is_null() {
+                            start_explorer("vigia: o Shell não reabriu");
+                        }
+                    } else if GetShellWindow().0.is_null() {
                         start_explorer("vigia: o Shell caiu");
                     }
                 }
