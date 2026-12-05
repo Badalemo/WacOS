@@ -67,6 +67,14 @@ impl Gfx {
     /// D3D11 (com suporte a vídeo: o Quick Look toca vídeo neste dispositivo) na placa que liga a tela, D2D e a swap
     /// chain da Composição na janela. None: sem GPU utilizável nem WARP (quem chama cai no HwndRenderTarget).
     pub fn init(hwnd: HWND) -> Option<Gfx> {
+        Self::init_layer(hwnd, true)
+    }
+
+    pub fn init_below_children(hwnd: HWND) -> Option<Gfx> {
+        Self::init_layer(hwnd, false)
+    }
+
+    fn init_layer(hwnd: HWND, above_children: bool) -> Option<Gfx> {
         unsafe {
             let flags = D3D11_CREATE_DEVICE_BGRA_SUPPORT | D3D11_CREATE_DEVICE_VIDEO_SUPPORT;
             let mut d3d: Option<ID3D11Device> = None;
@@ -103,7 +111,7 @@ impl Gfx {
             };
             let swap = factory.CreateSwapChainForComposition(&d3d, &desc, None).ok()?;
             let dcomp: IDCompositionDevice = DCompositionCreateDevice(&dxgi).ok()?;
-            let target = dcomp.CreateTargetForHwnd(hwnd, true).ok()?;
+            let target = dcomp.CreateTargetForHwnd(hwnd, above_children).ok()?;
             let visual = dcomp.CreateVisual().ok()?;
             visual.SetContent(&swap).ok()?;
             target.SetRoot(&visual).ok()?;

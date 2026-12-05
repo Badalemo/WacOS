@@ -12,6 +12,7 @@ rem   build.cmd terminal  so o Terminal (WacOSTerminal.exe: PowerShell e Prompt 
 rem   build.cmd calculadora  so a Calculadora (WacOSCalculator.exe)
 rem   build.cmd notas     so o Notas (WacOSNotes.exe)
 rem   build.cmd captura   so a Captura de Tela (WacOSScreenshot.exe: Win+Shift+3/4/5)
+rem   build.cmd arquivador  compila a Utilidade de Arquivamento e o Finder da edicao Rust
 rem   build.cmd preview   so a Pre-Visualizacao (WacOSPreview.exe: imagens e PDF)
 rem   build.cmd apps      so Lembretes, Calendario e TextEdit
 rem   build.cmd janelas   barra de titulo do Mac nos outros programas (WacOSWindow.dll, 32 e 64 bits, e WacOSTitleBars.exe)
@@ -33,8 +34,14 @@ powershell -NoProfile -ExecutionPolicy Bypass -File tools\versao.ps1 >nul 2>nul
 rem icones e descricoes (VERSIONINFO) de cada programa
 set "RES=bin\obj\res"
 powershell -NoProfile -ExecutionPolicy Bypass -File tools\recursos.ps1 -Out %RES% >nul || exit /b 1
-for %%n in (WacOSShell WacOSFinder WacOSSettings WacOSActivityMonitor WacOSTerminal WacOSCalculator WacOSNotes WacOSScreenshot WacOSPreview WacOSReminders WacOSCalendar WacOSTextEdit WacOSClock WacOSWeather WacOSContacts WacOSPhotos WacOSTimeMachine WacOSMusic WacOSQuickTime WacOSForceQuit WacOSTitleBars WacOSSetup WacOSWindow WacOSWindow32 WacOSGancho WacOSGancho32) do (
+for %%n in (WacOSArchiveUtility WacOSShell WacOSFinder WacOSSettings WacOSActivityMonitor WacOSTerminal WacOSCalculator WacOSNotes WacOSScreenshot WacOSPreview WacOSReminders WacOSCalendar WacOSTextEdit WacOSClock WacOSWeather WacOSContacts WacOSPhotos WacOSTimeMachine WacOSMusic WacOSQuickTime WacOSForceQuit WacOSTitleBars WacOSSetup WacOSWindow WacOSWindow32 WacOSGancho WacOSGancho32) do (
   rc /nologo /fo %RES%\%%n.res %RES%\%%n.rc >nul || exit /b 1
+)
+
+if /i "%1"=="arquivador" (
+  set "WACOS_RES=%CD%\%RES%"
+  cargo build --manifest-path rust-teste\Cargo.toml --release -p wacos-arquivador -p wacos-finder || exit /b 1
+  exit /b 0
 )
 
 set CFLAGS=/nologo /EHsc /O2 /W3 /std:c++20 /utf-8 /DUNICODE /D_UNICODE /Fo:bin\obj\

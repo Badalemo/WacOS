@@ -18,6 +18,7 @@ $itens = @(
     'WacOSNotes|Notes|Notes.png',
     'WacOSScreenshot|Screenshot|Screenshot.png',
     'WacOSPreview|Preview|Preview.png',
+    'WacOSArchiveUtility|Archive Utility|zip.png',
     'WacOSReminders|Reminders|Reminders.png',
     'WacOSCalendar|Calendar|Calendar.png',
     'WacOSTextEdit|TextEdit|Textedit.png',
