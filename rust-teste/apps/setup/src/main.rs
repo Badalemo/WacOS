@@ -1345,6 +1345,38 @@ fn sha256_file(path: &str) -> String {
         out
     }
 }
+/// The package is installed only when the release published a SHA-256 and the download matches it. A missing or
+/// malformed digest fails closed: an empty one used to skip the check, so a release without a digest installed unchecked.
+fn package_matches(published: &str, actual: &str) -> bool {
+    published.len() == 64 && published.bytes().all(|b| b.is_ascii_hexdigit()) && published.eq_ignore_ascii_case(actual)
+}
+#[cfg(test)]
+mod tests {
+    use super::package_matches;
+    const GOOD: &str = "debe85f48db809eaf93ae180e251699262a856ecc9ac49dda41976708137bd3b";
+    #[test]
+    fn accepts_a_matching_digest_in_any_case() {
+        assert!(package_matches(GOOD, GOOD));
+        assert!(package_matches(&GOOD.to_uppercase(), GOOD));
+    }
+    #[test]
+    fn refuses_when_either_side_is_empty() {
+        // no digest published (the old unchecked install), or hashing the download failed
+        assert!(!package_matches("", GOOD));
+        assert!(!package_matches(GOOD, ""));
+        assert!(!package_matches("", ""));
+    }
+    #[test]
+    fn refuses_a_malformed_digest() {
+        assert!(!package_matches(&GOOD[..63], &GOOD[..63]));
+        assert!(!package_matches(&format!("{GOOD}0"), &format!("{GOOD}0")));
+        assert!(!package_matches(&"g".repeat(64), &"g".repeat(64)));
+    }
+    #[test]
+    fn refuses_a_different_digest() {
+        assert!(!package_matches(GOOD, &"0".repeat(64)));
+    }
+}
 fn split_url(u: &str) -> (String, String) {
     let hs = u.find("://").map(|x| x + 3).unwrap_or(0);
     let ps = u[hs..].find('/').map(|x| x + hs).unwrap_or(u.len());
@@ -1372,8 +1404,8 @@ fn do_update() {
     }
     status(&t("Conferindo o pacote (SHA-256)…", "Checking the package (SHA-256)…"));
     set_prog(0.54);
-    if !r.sha.is_empty() && sha256_file(&zip) != r.sha {
-        fail(&t("O arquivo baixado não bate com o publicado (SHA-256). Nada foi instalado.", "The download doesn't match the published package (SHA-256). Nothing was installed."));
+    if !package_matches(&r.sha, &sha256_file(&zip)) {
+        fail(&if r.sha.is_empty() { t("A versão publicada não traz o SHA-256 do pacote. Nada foi instalado.", "The release has no SHA-256 for the package. Nothing was installed.") } else { t("O arquivo baixado não bate com o publicado (SHA-256). Nada foi instalado.", "The download doesn't match the published package (SHA-256). Nothing was installed.") });
         done(false);
         return;
     }
