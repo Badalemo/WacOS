@@ -1676,6 +1676,7 @@ fn draw_sidebar(c0: &Ctx, pal: &Pal, hh: f32) {
     };
     let cs = sdc.as_ref().map(|d| make_ctx(&d.cast().unwrap(), &c0.br, pal));
     let c = cs.as_ref().unwrap_or(c0);
+    let clipped = tahoe && !golden() && unsafe { push_round(c0, panel, panel_r()) };
     unsafe {
         c.rt.PushAxisAlignedClip(&rf(0.0, if sdc.is_some() { panel.top } else { m.search_y + SEARCH_H + 6.0 }, m.side_w, hh - if tahoe && !golden() { 9.0 } else { 0.0 }), D2D1_ANTIALIAS_MODE_ALIASED);
     }
@@ -1757,6 +1758,9 @@ fn draw_sidebar(c0: &Ctx, pal: &Pal, hh: f32) {
             comum::tahoe::scene_end(1);
             comum::tahoe::scene_draw(d, 1, panel, m.search_y + SEARCH_H + 12.0 - panel.top, col(0.0, 0.0, 0.0, 0.0));
         }
+    }
+    if clipped {
+        unsafe { c0.rt.PopLayer(); }
     }
     draw_lights(c0);
     draw_search(c0, pal);
