@@ -902,13 +902,16 @@ pub fn canto_leve(h: HWND) {
         return;
     }
     unsafe {
-        let pref: u32 = if leopard::on() { 3 } else { 2 }; // DWMWCP_ROUNDSMALL / DWMWCP_ROUND
+        // tela cheia (vídeo do YouTube, F11): sem cantos arredondados nem contorno, senão uma linha clara fica em volta da
+        // tela inteira (issue #101 fez o mesmo para as janelas sem barra própria)
+        let cheia = fullscreen(h);
+        let pref: u32 = if cheia { 1 } else if leopard::on() { 3 } else { 2 }; // DWMWCP_DONOTROUND / ROUNDSMALL / ROUND
         let _ = DwmSetWindowAttribute(h, DWMWINDOWATTRIBUTE(33), &pref as *const _ as *const _, 4);
         // contorno do Mac: escuro numa janela clara, um cinza um pouco mais claro que a janela numa escura
         let fundo = GetPropW(h, PROP_FUNDO).0 as isize;
         let dk = if fundo != 0 { fundo == 2 } else { dark() };
-        let border = if dk { rgb(0x4A, 0x4A, 0x4D) } else { rgb(0xC2, 0xC2, 0xC5) };
-        let marca = if dk { 2 } else { 1 };
+        let border = if cheia { 0xFFFF_FFFEu32 } else if dk { rgb(0x4A, 0x4A, 0x4D) } else { rgb(0xC2, 0xC2, 0xC5) }; // DWMWA_COLOR_NONE na tela cheia
+        let marca = if cheia { 3 } else if dk { 2 } else { 1 }; // a troca de marca é o que regrava o contorno (ao sair da tela cheia também)
         if GetPropW(h, PROP_CANTO).0 as isize != marca {
             let _ = DwmSetWindowAttribute(h, DWMWINDOWATTRIBUTE(34), &border as *const _ as *const _, 4);
             let _ = SetPropW(h, PROP_CANTO, HANDLE(marca as *mut _));
@@ -1007,6 +1010,10 @@ pub unsafe extern "system" fn leve_proc(h: HWND, m: u32, w_: WPARAM, l: LPARAM, 
         // só quando o tamanho mudou: o Chromium troca a moldura já marcado como maximizado e antes de crescer
         if m == WM_WINDOWPOSCHANGED && l.0 != 0 && (*(l.0 as *const WINDOWPOS)).flags.0 & SWP_NOSIZE.0 == 0 && !iconic(h) {
             let _ = SetPropW(h, PROP_LEVE, HANDLE(if zoomed(h) { 2 } else { 1 } as *mut _));
+            // entrou ou saiu da tela cheia: não espera o timer de 2 s para tirar ou devolver o contorno
+            if fullscreen(h) != (GetPropW(h, PROP_CANTO).0 as isize == 3) {
+                canto_leve(h);
+            }
         }
         if m == WM_WINDOWPOSCHANGING && l.0 != 0 {
             let wp = &*(l.0 as *const WINDOWPOS);
