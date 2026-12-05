@@ -8470,6 +8470,10 @@ fn apply_full(on: bool) {
         }
         st.shown = false;
         st.rgn = RECT::default();
+        // com ilha_vidro=1 o fundo de vidro é outra janela: só o vidro_segue a esconde, e o caminho que o chama
+        // (fim da animação para Hidden) não roda aqui, porque o modo já foi trocado à força. Sem isto a pílula de
+        // vidro ficava por cima do vídeo em tela cheia
+        vidro_segue();
         st.mode = Mode::Hidden;
         st.prev = Mode::Hidden;
         st.open_on = false;
