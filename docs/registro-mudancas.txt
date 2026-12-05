@@ -2647,3 +2647,10 @@ Compilado (tudo), instalado, Shell e reserva do Finder reiniciados às 23:07 sem
   a página do lugar com o título da anterior ("Search") virava um recente. Botão da conta no alto da coluna (Fixados,
   Lugares Salvos, Limpar Recentes, Relatar um Problema). Testado pelo CDP; dados de teste tirados do perfil do app.
   DESFAZER: git revert 7e38b2b (ramo do Rust).
+
+[2026-12-05 02:45] Safari: cantos da janela como os da Apple (Rust 00dc808)
+  - Recorte com canto contínuo (squircle de comum::squircle): Sequoia 10 pt, Tahoe 26 pt (janela com barra),
+    Golden Gate 16 pt (MEDIDAS.md). O DWM só arredonda 8 px; o fio de 1 px da borda é desenhado pelo app.
+    Ampliada e tela cheia: sem recorte. Medido contra o Safari-v27.png do 512 Pixels: recuo do canto a menos de 1 pt.
+  - Instalado no PC só o WacOSSafari.exe (backup em %LOCALAPPDATA%\WacOS-backups\safari-20261205-0244).
+  DESFAZER: git revert 00dc808 (ramo do Rust) e devolver o WacOSSafari.exe do backup.
