@@ -14,6 +14,9 @@ mod paginas;
 mod paginas2;
 mod paginas3;
 mod sistema;
+mod storage;
+mod storage_cache;
+mod storage_scan;
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ffi::c_void;
@@ -232,14 +235,17 @@ pub fn modo_foto() -> bool {
 static SETTINGS: Global<BTreeMap<String, String>> = Global::new(BTreeMap::new());
 static SETTINGS_PATH: Global<String> = Global::new(String::new());
 static SLIDE: Global<(bool, u32, String)> = Global::new((false, 0, String::new())); // arrastando, último envio, chave pendente
-fn load_settings() {
+fn load_settings() -> bool {
     // sem conseguir abrir (arquivo trocado naquele instante), fica o que já estava lido
     if modo_foto() {
-        return;
+        return false;
     }
     if let Ok(m) = ajustes::ler(std::path::Path::new(SETTINGS_PATH.get().as_str())) {
+        let changed = *SETTINGS.get() != m;
         *SETTINGS.get() = m;
+        return changed;
     }
+    false
 }
 pub fn setting(k: &str, def: &str) -> String {
     SETTINGS.get().get(k).cloned().unwrap_or_else(|| def.to_string())
@@ -422,12 +428,15 @@ pub fn select_side_id(id: &str) {
 }
 /// todo texto das páginas passa por aqui: o idioma (Geral > Idioma) se aplica no desenho
 pub fn text(c: &Ctx, s: &str, r: RectF, tf: &IDWriteTextFormat, cor: Cor) {
+    text_raw(c, &tr(s), r, tf, cor);
+}
+pub fn text_raw(c: &Ctx, s: &str, r: RectF, tf: &IDWriteTextFormat, cor: Cor) {
     if s.is_empty() {
         return;
     }
     unsafe {
         c.br.SetColor(&cor);
-        c.rt.DrawText(&w(&tr(s)), tf, &r, &c.br, D2D1_DRAW_TEXT_OPTIONS_CLIP | D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT, DWRITE_MEASURING_MODE_NATURAL);
+        c.rt.DrawText(&w(s), tf, &r, &c.br, D2D1_DRAW_TEXT_OPTIONS_CLIP | D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT, DWRITE_MEASURING_MODE_NATURAL);
     }
 }
 pub fn text_width(s: &str, tf: &IDWriteTextFormat) -> f32 {
@@ -624,6 +633,14 @@ pub fn bitmap_from_file(path: &str, max_px: u32) -> Option<ID2D1Bitmap> {
         return None;
     }
     let key = format!("{path}|{max_px}");
+    let path = path.to_owned();
+    bitmap_cached(key, move || load_pixels(&path, max_px))
+}
+
+fn bitmap_cached(
+    key: String,
+    load: impl FnOnce() -> Option<(u32, u32, Vec<u8>)> + Send + 'static,
+) -> Option<ID2D1Bitmap> {
     if let Some(b) = BMP_D2D.get().get_or_insert_with(HashMap::new).get(&key) {
         return Some(b.clone());
     }
@@ -639,14 +656,17 @@ pub fn bitmap_from_file(path: &str, max_px: u32) -> Option<ID2D1Bitmap> {
         None => {
             if modo_foto() {
                 // a foto espera a imagem (sem a thread)
-                let r = load_pixels(path, max_px);
-                BMP_PX.lock().unwrap().get_or_insert_with(HashMap::new).insert(key, r);
-                return bitmap_from_file(path, max_px);
+                let (w_, h, pixels) = load()?;
+                let rt = a().rt.clone()?;
+                let bitmap = unsafe { bitmap_bgra(&rt, w_, h, &pixels) }?;
+                BMP_PX.lock().unwrap().get_or_insert_with(HashMap::new).insert(key.clone(), Some((w_, h, pixels)));
+                BMP_D2D.get().get_or_insert_with(HashMap::new).insert(key, bitmap.clone());
+                return Some(bitmap);
             }
             if !BMP_PENDING.lock().unwrap().get_or_insert_with(HashSet::new).insert(key.clone()) {
                 return None;
             }
-            let (path, h) = (path.to_string(), HWND_ATOM.load(Ordering::Relaxed));
+            let h = HWND_ATOM.load(Ordering::Relaxed);
             std::thread::spawn(move || {
                 // no máximo 3 de cada vez: os papéis de parede do Mac têm até 8K
                 static SEM: Mutex<i32> = Mutex::new(0);
@@ -659,10 +679,11 @@ pub fn bitmap_from_file(path: &str, max_px: u32) -> Option<ID2D1Bitmap> {
                     drop(n);
                     std::thread::sleep(std::time::Duration::from_millis(15));
                 }
-                unsafe {
-                    let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+                let com = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
+                let res = Box::new(BmpResult { key, px: load() });
+                if com.is_ok() {
+                    unsafe { CoUninitialize() };
                 }
-                let res = Box::new(BmpResult { key, px: load_pixels(&path, max_px) });
                 *SEM.lock().unwrap() -= 1;
                 let raw = Box::into_raw(res);
                 unsafe {
@@ -3057,18 +3078,24 @@ extern "system" fn wnd_proc(h: HWND, m: u32, w_: WPARAM, l: LPARAM) -> LRESULT {
                         let _ = BringWindowToTop(h);
                     }
                     T_REFRESH => {
-                        load_settings();
-                        if reload_theme() {
+                        let settings_changed = load_settings();
+                        let theme_changed = reload_theme();
+                        if theme_changed {
                             invalidate();
                         }
                         if !a().sheet.open && a().drag.0 < 0 && !ctxmenu::is_open() {
                             let d = read_dark();
-                            if d != a().dark {
+                            let dark_changed = d != a().dark;
+                            if dark_changed {
                                 a().dark = d;
                                 apply_window_theme();
                             }
-                            show_page();
-                            invalidate();
+                            if settings_changed || theme_changed || dark_changed || !storage::is_page(&a().page.title) {
+                                show_page();
+                                invalidate();
+                            } else if storage::sense_changed(&a().page.title) {
+                                invalidate();
+                            }
                         }
                     }
                     T_ANIM => {
@@ -3087,6 +3114,8 @@ extern "system" fn wnd_proc(h: HWND, m: u32, w_: WPARAM, l: LPARAM) -> LRESULT {
                         if a().scroll == a().scroll_target {
                             RELOGIO.store(false, Ordering::SeqCst); // chegou: a thread do ritmo para
                         }
+                        let now = GetTickCount();
+                        a().toggle_anim.retain(|_, (started, _)| now.wrapping_sub(*started) < 450);
                         if a().scroll == a().scroll_target && a().toggle_anim.is_empty() {
                             let _ = KillTimer(h, T_ANIM);
                         }
@@ -3214,6 +3243,9 @@ extern "system" fn wnd_proc(h: HWND, m: u32, w_: WPARAM, l: LPARAM) -> LRESULT {
                     let id = String::from_utf16_lossy(std::slice::from_raw_parts(cd.lpData as *const u16, cd.cbData as usize / 2));
                     let i = sidebar_index_for(&id);
                     if pedido_renomear(&id) {
+                    } else if id == "armazenamento" {
+                        select_side_id("geral");
+                        storage::open();
                     } else if i >= 0 {
                         select_side(i as usize);
                     } else if id == "atualizacao" {
@@ -3273,6 +3305,7 @@ fn foto(pasta: &str, so: Option<String>) {
     let _ = std::fs::create_dir_all(pasta);
     let (w_, h) = a().foto.unwrap();
     let ids: Vec<(i32, String)> = match &so {
+        Some(id) if id == "armazenamento" => Vec::new(),
         Some(id) => vec![(sidebar_index_for(id), id.clone())],
         None => sidebar_items().iter().enumerate().map(|(i, it)| (i as i32, it.id.clone())).collect(),
     };
@@ -3323,6 +3356,22 @@ fn foto(pasta: &str, so: Option<String>) {
         a().leo_all = true;
         a().scroll = 0.0;
         println!("00-mostrar-todos: {:?}", shot("00-mostrar-todos"));
+    }
+    if so.as_deref() == Some("armazenamento") {
+        a().hist = vec![Entry { side: sidebar_index_for("geral"), stack: Vec::new() }];
+        a().hist_at = 0;
+        a().leo_all = false;
+        storage::capture_pages(|name| {
+            println!("{name}: {:?}", shot(name));
+            if rolar {
+                let end = max_scroll();
+                if end > 0.0 {
+                    a().scroll = end;
+                    a().scroll_target = end;
+                    println!("{name}-fim: {:?}", shot(&format!("{name}-fim")));
+                }
+            }
+        });
     }
     // a folha de senha do Wi-Fi e as subpáginas de Geral
     if so.is_none() {
@@ -3508,6 +3557,9 @@ fn main() {
         *SOMBRA.get() = Some(comum::tahoe::Shadow::create(h));
         a().hwnd = h;
         HWND_ATOM.store(h.0 as isize, Ordering::Relaxed);
+        if page == "armazenamento" {
+            storage::open();
+        }
         app2d::s().wnd = h;
         ampliacao::janela(h); // abrir e fechar animados (o Shell anima)
         a().scale = GetDpiForWindow(h) as f32 / 96.0;

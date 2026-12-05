@@ -133,19 +133,24 @@ pub fn init() -> bool {
         if s().d2d.is_none() || s().dw.is_none() {
             return false;
         }
-        // issue #283: no tema Mac OS X (Leopard) o texto é em Lucida, não a SF do macOS novo
-        s().family = if crate::semaforo::leopard() && has_font("Lucida Sans Unicode") {
-            "Lucida Sans Unicode"
-        } else if has_font("SF Pro Text") {
-            "SF Pro Text"
-        } else if has_font("Inter") {
-            "Inter"
-        } else {
-            "Segoe UI"
-        }
-        .into();
+        update_family();
         true
     }
+}
+
+/// Atualiza a fonte compartilhada quando o estilo do WacOS muda.
+pub fn update_family() {
+    // issue #283: no tema Mac OS X (Leopard) o texto é em Lucida, não a SF do macOS novo
+    s().family = if crate::semaforo::leopard() && has_font("Lucida Sans Unicode") {
+        "Lucida Sans Unicode"
+    } else if has_font("SF Pro Text") {
+        "SF Pro Text"
+    } else if has_font("Inter") {
+        "Inter"
+    } else {
+        "Segoe UI"
+    }
+    .into();
 }
 
 /// --tema claro|escuro (teste)

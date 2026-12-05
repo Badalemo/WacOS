@@ -730,6 +730,10 @@ fn decode_bytes(b: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
         cv.Initialize(&fr, &GUID_WICPixelFormat32bppPBGRA, WICBitmapDitherTypeNone, None, 0.0, WICBitmapPaletteTypeCustom).ok()?;
         let (mut w, mut h) = (0, 0);
         cv.GetSize(&mut w, &mut h).ok()?;
+        // o tamanho vem do cabeçalho da imagem: um arquivo pequeno pode declarar bilhões de pixels e esgotar a memória do Shell
+        if w == 0 || h == 0 || w as u64 * h as u64 > 25_000_000 {
+            return None;
+        }
         let mut px = vec![0u8; (w * h * 4) as usize];
         cv.CopyPixels(std::ptr::null(), w * 4, &mut px).ok()?;
         Some((w, h, px))

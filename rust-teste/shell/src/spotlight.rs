@@ -866,6 +866,7 @@ const OWN: &[(&str, &str, &str)] = &[
     (nomes::EXE_CALCULATOR, "Calculadora", "calculator calc"),
     (nomes::EXE_SCREENSHOT, "Captura de Tela", "screenshot print captura recorte snipping"),
     (nomes::EXE_PREVIEW, "Pré-Visualização", "preview visualizador fotos imagens pdf leitor"),
+    (nomes::EXE_ARCHIVE, "Utilitário de Arquivamento", "archive utility zip 7z tar gzip rar compactar expandir"),
     (nomes::EXE_REMINDERS, "Lembretes", "reminders tarefas todo afazeres lista"),
     (nomes::EXE_CALENDAR, "Calendário", "calendar agenda eventos compromissos"),
     (nomes::EXE_TEXTEDIT, "TextEdit", "editor de texto bloco de notas notepad wordpad rtf documento"),

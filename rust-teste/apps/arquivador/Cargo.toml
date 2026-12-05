@@ -1,0 +1,18 @@
+[package]
+name = "wacos-arquivador"
+version = "0.1.0"
+edition = "2021"
+publish = false
+build = "build.rs"
+
+[[bin]]
+name = "WacOSArchiveUtility"
+path = "src/main.rs"
+
+[dependencies]
+comum = { package = "wacos-comum", path = "../../comum" }
+zip = { version = "4.6.1", default-features = false, features = ["deflate", "aes-crypto", "deflate64", "bzip2"] }
+flate2 = "1"
+tar = { version = "0.4", default-features = false }
+sevenz-rust2 = "0.27"
+tempfile = "3"

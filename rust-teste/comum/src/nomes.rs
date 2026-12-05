@@ -9,6 +9,7 @@ pub const EXE_TERMINAL: &str = "WacOSTerminal.exe";
 pub const EXE_CALCULATOR: &str = "WacOSCalculator.exe";
 pub const EXE_NOTES: &str = "WacOSNotes.exe";
 pub const EXE_SCREENSHOT: &str = "WacOSScreenshot.exe";
+pub const EXE_ARCHIVE: &str = "WacOSArchiveUtility.exe";
 pub const EXE_PREVIEW: &str = "WacOSPreview.exe";
 pub const EXE_REMINDERS: &str = "WacOSReminders.exe";
 pub const EXE_CALENDAR: &str = "WacOSCalendar.exe";
