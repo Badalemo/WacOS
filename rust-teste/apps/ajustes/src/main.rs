@@ -2245,11 +2245,17 @@ fn render_pagina(rt: &ID2D1RenderTarget) {
     unsafe {
         // fundo: barra lateral translúcida (com a Composição, o acrílico do sistema; sem ela, chapado) e conteúdo opaco
         let hw = a().hwnd;
-        let win_r = if tahoe && main_dc.is_some() { comum::tahoe::radius(hw, golden()) } else { 0.0 };
+        let win_r = if tahoe && main_dc.is_some() {
+            comum::tahoe::radius(hw, golden())
+        } else if main_dc.is_some() && cantos_win10() && !IsZoomed(hw).as_bool() {
+            10.0 // Sequoia
+        } else {
+            0.0
+        };
         let win_clip = match &main_dc {
             Some(d) => {
                 rt.Clear(Some(&col(0.0, 0.0, 0.0, 0.0)));
-                tahoe && comum::tahoe::push_window_clip(d, sw, sh, win_r)
+                comum::tahoe::push_window_clip(d, sw, sh, win_r) // raio 0 (sem recorte): false
             }
             None => false,
         };
@@ -2288,7 +2294,9 @@ fn render_pagina(rt: &ID2D1RenderTarget) {
                 fill_rr(&c, panel, panel_r(), if dark { col(0.0, 0.0, 0.0, 0.1) } else { col(1.0, 1.0, 1.0, 0.18) });
             }
         } else {
-            if main_dc.is_none() {
+            // sem a Composição, ou no Windows 10 com os cantos desenhados (cantos_win10: sem o quadro do DWM não há mais
+            // fundo atrás da lateral translúcida, que ficava quase transparente): o acrílico chapado por baixo
+            if main_dc.is_none() || cantos_win10() {
                 br.SetColor(&acrilico());
                 rt.FillRectangle(&rf(0.0, 0.0, m.side_w, sh), &br);
             }
@@ -2451,7 +2459,11 @@ fn render_pagina(rt: &ID2D1RenderTarget) {
     if win_clip {
         unsafe {
             rt.PopLayer();
-            comum::tahoe::window_rim(rt, &br, sw, sh, win_r, dark);
+            if tahoe {
+                comum::tahoe::window_rim(rt, &br, sw, sh, win_r, dark);
+            } else {
+                comum::tahoe::sequoia_rim(rt, &br, sw, sh, win_r, dark);
+            }
         }
     }
     if !a().toggle_anim.is_empty() && !a().hwnd.0.is_null() {
@@ -2867,6 +2879,24 @@ fn apply_window_theme() {
             let _ = DwmSetWindowAttribute(h, DWMWINDOWATTRIBUTE(38), &backdrop as *const _ as *const c_void, 4);
         }
     }
+    if !comum::squircle::win11() {
+        // Windows 10: sem o quadro do DWM quando a janela desenha os próprios cantos (senão ele pinta o retângulo inteiro
+        // por trás dos cantos transparentes); a sombra própria acompanha o raio
+        let w10 = cantos_win10();
+        let p = if w10 { DWMNCRP_DISABLED } else { DWMNCRP_USEWINDOWSTYLE };
+        unsafe {
+            let _ = DwmSetWindowAttribute(h, DWMWA_NCRENDERING_POLICY, &p as *const _ as *const c_void, 4);
+        }
+        if let Some(sh) = SOMBRA.get().as_mut() {
+            sh.set_radius(if w10 { 10.0 } else { 0.0 });
+        }
+    }
+}
+/// Windows 10 no Sequoia: o DWMWCP_ROUND acima só existe no Windows 11 e a janela ficava com cantos retos. Com a
+/// Composição (swap chain com transparência) ela mesma recorta o conteúdo no canto contínuo de 10 pt, com borda
+/// suavizada, e desenha o contorno do Mac (tahoe::sequoia_rim), como o Tahoe já fazia. No Windows 11 nada muda.
+fn cantos_win10() -> bool {
+    !comum::squircle::win11() && !a().tahoe && GFX.get().is_some() && !leo() && !modo_foto()
 }
 /// Renomear um app (pedido no Discord, 24/11/2026): o Dock e o Launchpad abrem os Ajustes com
 /// --pagina="renomear:<nome atual>|<chave>|<chave>...". O nome novo vai para %APPDATA%\Shell\nomes-apps.txt

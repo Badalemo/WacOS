@@ -1108,6 +1108,12 @@ fn render() {
         let Some(rt) = a().rt.clone() else { return };
         rt.BeginDraw();
         render_into(&rt);
+        if cantos_win10() > 0 {
+            let (sw, sh) = client();
+            if let Ok(br) = rt.CreateSolidColorBrush(&col(0.0, 0.0, 0.0, 1.0), None) {
+                comum::tahoe::sequoia_rim(&rt, &br, sw, sh, 10.0, true);
+            }
+        }
         if let Err(e) = rt.EndDraw(None, None) {
             if e.code() == D2DERR_RECREATE_TARGET {
                 a().rt = None;
@@ -1117,6 +1123,12 @@ fn render() {
         if !a().shown {
             a().shown = true;
             ampliacao::revelar(h); // abrir animado (o Shell mostra no fim) ou já
+            if !comum::squircle::win11() && a().foto.is_none() {
+                let mut sh = comum::tahoe::Shadow::create(h);
+                sh.set_radius(10.0);
+                *SOMBRA.get() = Some(sh);
+                sombra_update();
+            }
         }
     }
 }
@@ -1418,6 +1430,25 @@ fn foto_salvar(p: &str) {
     println!("foto: {p} {r:?}");
 }
 
+/// Windows 10: o DWMWCP_ROUND não existe e a janela ficava com cantos retos e sem o contorno do Mac. O raio do recorte
+/// em px (10 pt; 0 = sem recorte: Windows 11, maximizada, minimizada)
+fn cantos_win10() -> i32 {
+    let h = a().hwnd;
+    if comum::squircle::win11() || h.0.is_null() || unsafe { IsZoomed(h).as_bool() || IsIconic(h).as_bool() } {
+        return 0;
+    }
+    (10.0 * scale()).round() as i32
+}
+static CANTOS: Global<(i32, i32, i32)> = Global::new((0, 0, 0));
+/// Windows 10: com o recorte o DWM tira a sombra da janela; a sombra própria do Mac (a mesma do Finder) no lugar dela
+static SOMBRA: Global<Option<comum::tahoe::Shadow>> = Global::new(None);
+fn sombra_update() {
+    if let Some(sh) = SOMBRA.get().as_mut() {
+        sh.set_active(a().active);
+        sh.update();
+    }
+}
+
 extern "system" fn wnd_proc(h: HWND, m: u32, w_: WPARAM, l: LPARAM) -> LRESULT {
     unsafe {
         if A.get().is_none() || a().hwnd.0.is_null() {
@@ -1437,6 +1468,13 @@ extern "system" fn wnd_proc(h: HWND, m: u32, w_: WPARAM, l: LPARAM) -> LRESULT {
                 }
                 return LRESULT(0);
             }
+            // Windows 10 com o recorte de cantos (cantos_win10): sem o quadro do DWM o Windows pintava por cima, no
+            // arrastar e ao ativar, a barra clássica (os três botões do Windows 95)
+            // o tema do Windows desenha a barra clássica por estas duas (WM_NCUAHDRAWCAPTION/FRAME, sem documentação)
+            // quando a janela está sem o quadro do DWM: também no arrastar, por fora do WM_NCPAINT
+            0x00AE | 0x00AF if CANTOS.get().2 != 0 => return LRESULT(0),
+            WM_NCPAINT if CANTOS.get().2 != 0 => return LRESULT(0),
+            WM_NCACTIVATE if CANTOS.get().2 != 0 => return DefWindowProcW(h, m, w_, LPARAM(-1)),
             WM_NCHITTEST => return hit_test_nc(h, l),
             WM_NCLBUTTONDBLCLK if w_.0 == HTCAPTION as usize => ampliacao::alternar(h), // a mesma animação do botão verde
             WM_GETMINMAXINFO => {
@@ -1447,6 +1485,7 @@ extern "system" fn wnd_proc(h: HWND, m: u32, w_: WPARAM, l: LPARAM) -> LRESULT {
                 if let Some(r) = &a().hrt {
                     let _ = r.Resize(&D2D_SIZE_U { width: loword(l.0 as usize), height: hiword(l.0 as usize) });
                 }
+                comum::squircle::recorte_win10(h, cantos_win10(), &mut *CANTOS.get());
                 if a().scr.cols > 0 {
                     apply_size();
                 }
@@ -1470,6 +1509,11 @@ extern "system" fn wnd_proc(h: HWND, m: u32, w_: WPARAM, l: LPARAM) -> LRESULT {
             WM_ACTIVATE => {
                 a().active = loword(w_.0) != WA_INACTIVE || a().foto.is_some();
                 invalidate();
+                sombra_update();
+            }
+            WM_WINDOWPOSCHANGED => {
+                sombra_update();
+                return DefWindowProcW(h, m, w_, l); // WM_SIZE e WM_MOVE
             }
             WM_TERM_OUTPUT => {
                 let chunk = {

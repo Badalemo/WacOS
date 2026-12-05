@@ -1687,7 +1687,8 @@ unsafe fn render(rt: &ID2D1RenderTarget) {
     let Ok(br) = rt.CreateSolidColorBrush(&pal.text, None) else { return };
     layout_buttons();
     // a lateral: o acrílico do DWM (com a Composição; sem ela, chapado) com o véu por cima; lista e editor sólidos
-    if GFX.get().is_none() {
+    // (Windows 10: sem o quadro do DWM não há acrílico atrás da lateral, que ficava preta; chapado também)
+    if GFX.get().is_none() || cantos_win10() {
         br.SetColor(&acrilico());
         rt.FillRectangle(&rf(0.0, 0.0, side_w(), ch), &br);
     }
@@ -1806,8 +1807,51 @@ unsafe fn paint_gfx(g: &comum::tahoe::Gfx) {
     render(&rt);
     if pushed {
         rt.PopLayer();
+        if cantos_win10() {
+            // o contorno do Mac (no Windows 11 é a borda fina do DWM): Sequoia, um fio escuro por fora e, no escuro, um
+            // claro por dentro (o mesmo de tahoe::sequoia_rim, no retângulo arredondado do recorte acima)
+            let dark = a().dark;
+            if semaforo::liquid() {
+                br_rim(&rt, rf(0.5, 0.5, cw - 0.5, ch - 0.5), r_ - 0.5, if dark { col(1.0, 1.0, 1.0, 0.16) } else { col(0.0, 0.0, 0.0, 0.16) });
+            } else {
+                br_rim(&rt, rf(0.5, 0.5, cw - 0.5, ch - 0.5), r_ - 0.5, if dark { col(0.0, 0.0, 0.0, 0.85) } else { col(0.0, 0.0, 0.0, 0.22) });
+                if dark {
+                    br_rim(&rt, rf(1.5, 1.5, cw - 1.5, ch - 1.5), r_ - 1.5, col(1.0, 1.0, 1.0, 0.13));
+                }
+            }
+        }
     }
     let _ = g.end();
+}
+unsafe fn br_rim(rt: &ID2D1RenderTarget, r: RectF, raio: f32, c: Cor) {
+    if let Ok(b) = rt.CreateSolidColorBrush(&c, None) {
+        rt.DrawRoundedRectangle(&rr(r, raio, raio), &b, 1.0, None);
+    }
+}
+/// Windows 10: o DWM não arredonda (DWMWCP_ROUND só existe no 11) e pintava o retângulo inteiro, preto, por trás dos
+/// cantos já recortados acima e da lateral transparente. Aqui a janela fica sem o quadro do DWM (quadro_win10) e desenha
+/// o próprio contorno. No Windows 11 nada muda.
+fn cantos_win10() -> bool {
+    !comum::squircle::win11() && GFX.get().is_some() && !semaforo::leopard()
+}
+fn quadro_win10(h: HWND) {
+    if comum::squircle::win11() {
+        return;
+    }
+    let w10 = cantos_win10();
+    let p = if w10 { DWMNCRP_DISABLED } else { DWMNCRP_USEWINDOWSTYLE };
+    unsafe {
+        let _ = DwmSetWindowAttribute(h, DWMWA_NCRENDERING_POLICY, &p as *const _ as *const c_void, 4);
+    }
+    if let Some(sh) = SOMBRA.get().as_mut() {
+        sh.set_radius(if !w10 {
+            0.0
+        } else if semaforo::liquid() {
+            16.0
+        } else {
+            12.0
+        });
+    }
 }
 fn paint() {
     unsafe {
@@ -3773,6 +3817,7 @@ fn main() {
             }
         }
         *SOMBRA.get() = Some(comum::tahoe::Shadow::create(h));
+        quadro_win10(h);
         let _ = SetWindowPos(h, None, 0, 0, 0, 0, SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
         // primeira nota da pasta (ou a última aberta)
         build_side();
