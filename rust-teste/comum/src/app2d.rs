@@ -793,6 +793,11 @@ pub fn day_start(m: i64) -> i64 {
     s_.wMinute = 0;
     to_min(&s_)
 }
+pub fn local_days(m: i64, days: i64) -> SYSTEMTIME {
+    let local = from_min(m);
+    let noon = SYSTEMTIME { wHour: 12, wMinute: 0, ..local };
+    SYSTEMTIME { wHour: local.wHour, wMinute: local.wMinute, ..from_min(to_min(&noon) + days * 1440) }
+}
 pub fn local_now() -> SYSTEMTIME {
     unsafe { GetLocalTime() }
 }
