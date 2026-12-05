@@ -3900,8 +3900,12 @@ pub fn watchdog(args: &[String]) -> bool {
                 }
             }
             let st = GetLocalTime();
-            let caminho = format!("{dir}\travou-{:02}{:02}{:02}.dmp", st.wHour, st.wMinute, st.wSecond);
-            let Ok(hp) = OpenProcess(PROCESS_QUERY_INFORMATION | PROCESS_VM_READ, false, pid) else { return };
+            // (05/12/2026) era "{dir}\travou-": o \t virava um TAB no nome, o CreateFileW falhava calado e nunca saiu um dump
+            let caminho = format!("{dir}\\travou-{:02}{:02}{:02}.dmp", st.wHour, st.wMinute, st.wSecond);
+            let Ok(hp) = OpenProcess(PROCESS_QUERY_INFORMATION | PROCESS_VM_READ, false, pid) else {
+                vlog(&format!("{motivo}: sem acesso ao Shell para gravar o minidump"));
+                return;
+            };
             if let Ok(hf) = CreateFileW(pc(&wz(&caminho)), FILE_GENERIC_WRITE.0, FILE_SHARE_NONE, None, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, None) {
                 let ok = MiniDumpWriteDump(hp, pid, hf, MINIDUMP_TYPE(MiniDumpWithThreadInfo.0 | MiniDumpWithUnloadedModules.0), None, None, None).is_ok();
                 let _ = CloseHandle(hf);
