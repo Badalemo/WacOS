@@ -2488,3 +2488,10 @@ Compilado (tudo), instalado, Shell e reserva do Finder reiniciados às 23:07 sem
   tela. Nada foi aceito, comentado ou fechado no GitLab. !42 (Executar) não portada: muda o gancho do Win+R para todos.
   DESFAZER: git revert abdd15e^..2f61841 (ramo do Rust); uma só: git revert <commit> (!41 abdd15e, !30 b4cf63d,
   !43 75ce100, !44 2f61841; reverter !43 antes de !41 e !44 antes de !43 se der conflito no main.rs do Ajustes).
+
+[2026-12-04 21:10] Bugs do Discord, rodada 4b (Rust 860cddc; vai na próxima build, ~06/12)
+  - shell spotlight.rs load_apps: o app do Windows com o mesmo nome de um app do WacOS (Relógio, Terminal) sai do
+    Apps; aparecia duas vezes no Golden Gate (Saar).
+  Spotlight a cada duas vezes (broco) e menu Options do Pro Tools (sin): pedido o shell.log.
+  Compilado do HEAD numa worktree limpa e instalado no PC. Não testado na tela.
+  DESFAZER: git revert 860cddc (ramo do Rust) e reinstalar o backup.
