@@ -2615,3 +2615,11 @@ Compilado (tudo), instalado, Shell e reserva do Finder reiniciados às 23:07 sem
     teste com o QQ.
   Compilado (cargo build do Finder) numa worktree limpa; NÃO instalado.
   DESFAZER: git revert f5d896b (ramo do Rust).
+
+[2026-12-05 03:10] Mapas: bugs da lateral e do cartão (Rust fbcc1a7), achados dirigindo o WebView2 do app pelo CDP
+  (porta de depuração por WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS, cliques e fotos dentro da página, sem mexer no
+  mouse do PC). Cartão do site volta a 420 px (a 380 cortava fotos, avaliações e a coluna Custo); Fixados e Lugares
+  Salvos abrem por cima do cartão do site (antes ficavam atrás); menu de Termos sem links repetidos e acima do rodapé;
+  o X da busca só fecha o cartão de busca; Guias/Rotas ficam marcados na lateral; no satélite/híbrido a lateral e o
+  tempo ficam escuros como o site; a pílula do lugar fica com Fixar e Salvar. Dados de teste tirados do perfil do app.
+  DESFAZER: git revert fbcc1a7 (ramo do Rust).
