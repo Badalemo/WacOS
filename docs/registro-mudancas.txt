@@ -2608,3 +2608,10 @@ Compilado (tudo), instalado, Shell e reserva do Finder reiniciados às 23:07 sem
   mapa). Não testado: arrastar a janela pela lateral (app-region). O site segue em inglês (o servidor da Apple
   manda en-US). Não instalado no PC.
   DESFAZER: git revert 211a443 (ramo do Rust).
+
+[2026-12-05 02:45] Bugs do Discord, rodada 6 (Rust f5d896b; vai na próxima build)
+  - finder main.rs: o Abrir/Salvar do WacOS fica "sempre na frente" quando quem pediu é uma janela sempre na frente
+    (o recorte do QQ: o Salvar abria atrás da tela do recorte e o botão parecia não fazer nada; Flying pig). Sem
+    teste com o QQ.
+  Compilado (cargo build do Finder) numa worktree limpa; NÃO instalado.
+  DESFAZER: git revert f5d896b (ramo do Rust).
