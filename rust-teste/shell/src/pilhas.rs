@@ -710,8 +710,10 @@ unsafe extern "system" fn proc_(h: HWND, m: u32, w_: WPARAM, l: LPARAM) -> LRESU
                 let st = s();
                 let to = if l.0 != 0 { HWND(l.0 as *mut _) } else { GetForegroundWindow() };
                 let clicou = GetAsyncKeyState(VK_LBUTTON.0 as i32) < 0 || GetAsyncKeyState(VK_RBUTTON.0 as i32) < 0;
-                if st.open && !st.closing && !to.0.is_null() && crate::apps::is_shell_window(to) && !clicou && anim::now() - st.open_at < 700.0 {
-                    log!("pilha: o foco foi para outra janela do Shell logo depois de abrir; pegando de volta");
+                // o mesmo com o app que estava na frente antes do clique no Dock (clicar num app e logo na pasta
+                // Downloads): o Windows devolvia o foco a ele e a pilha abria e fechava sozinha
+                if st.open && !st.closing && !clicou && anim::now() - st.open_at < 700.0 {
+                    log!("pilha: o foco foi para outra janela ({}) logo depois de abrir; pegando de volta", if to.0.is_null() { String::new() } else { shell::class_name(to) });
                     let _ = PostMessageW(h, WM_PL_REFOCO, WPARAM(0), LPARAM(0));
                     return LRESULT(0);
                 }
