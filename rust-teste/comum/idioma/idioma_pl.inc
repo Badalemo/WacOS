@@ -288,6 +288,7 @@
 { L"Aperte o novo atalho…", L"Naciśnij nowy skrót…" },
 { L"Esc cancela", L"Esc anuluje" },
 { L"Clique num atalho e aperte as teclas novas (Esc cancela). O atalho escolhido vale antes dos atalhos fixos do WacOS e dos apps.", L"Kliknij skrót i naciśnij nowe klawisze (Esc anuluje). Wybrany skrót ma pierwszeństwo przed stałymi skrótami WacOS i aplikacji." },
+{ L"Usar Ícone do App", L"Użyj własnej ikony aplikacji" },
 { L"Mostrar barra quando o Dock estiver oculto", L"Pokazuj pasek, gdy Dock jest ukryty" },
 // Sugestões do Discord (04/12/2026)
 { L"Apps sem os botões do Mac", L"Aplikacje bez przycisków Maca" },

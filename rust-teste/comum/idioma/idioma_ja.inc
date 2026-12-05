@@ -288,6 +288,7 @@
 { L"Aperte o novo atalho…", L"新しいショートカットを押してください…" },
 { L"Esc cancela", L"Escでキャンセル" },
 { L"Clique num atalho e aperte as teclas novas (Esc cancela). O atalho escolhido vale antes dos atalhos fixos do WacOS e dos apps.", L"ショートカットをクリックして新しいキーを押します（Escでキャンセル）。選んだショートカットはWacOSとアプリの既定のショートカットより優先されます。" },
+{ L"Usar Ícone do App", L"アプリ本来のアイコンを使用" },
 { L"Mostrar barra quando o Dock estiver oculto", L"Dock が非表示のときにバーを表示" },
 // Sugestões do Discord (04/12/2026)
 { L"Apps sem os botões do Mac", L"Macのボタンを付けないApp" },
