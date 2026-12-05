@@ -2536,3 +2536,15 @@ Compilado (tudo), instalado, Shell e reserva do Finder reiniciados às 23:07 sem
   DESFAZER: git revert ad8181f 91ce1cd cd4b7a5 d93cb97 (ramo do Rust); para tirar o registro de navegador:
   WacOSSafari não deixa nada fora do HKCU (apagar HKCU\Software\Clients\StartMenuInternet\WacOSSafari,
   HKCU\Software\Classes\WacOSSafariURL e WacOSSafariHTML e o valor WacOSSafari em RegisteredApplications).
+
+[2026-12-05 08:30] Issue do GitLab #6 (Rust 8d1a86e; vai na próxima build; não instalado)
+  - Finder "Abrir com > Finder" num .zip: o porte em Rust mandava para o Explorador (e, desde b4cf63d, para o
+    Utilitário de Compactação). Agora expande ao lado (pasta com o nome do zip, ou o item único do topo) e abre o
+    resultado no Finder, como o C++ fazia até a build-65 (acoes.rs expand_one, main.rs resolve_start). Testado:
+    --abrir num zip de teste criou a pasta com os dois arquivos.
+  - Colar e soltar numa pasta do Finder com nome repetido: o alerta do Mac (Substituir / Manter Ambos com " 2" /
+    Parar) no lugar do "Substituir ou Ignorar Arquivos" do Explorador (conflito.rs: MessageBox com os botões
+    renomeados por gancho CBT; o Shell a desenha como alerta do Mac). Sem conflito, o Windows faz como antes;
+    arrasto com o botão direito fica com o menu do Windows. Não testado na tela.
+  Compilado (Finder, release).
+  DESFAZER: git revert 8d1a86e (ramo do Rust).
