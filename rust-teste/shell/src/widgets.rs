@@ -1710,7 +1710,9 @@ unsafe extern "system" fn timer_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) ->
                 if !st.w[i].on {
                     continue;
                 }
-                if below {
+                // arrastando: o arrastado fica por cima dos outros até soltar. Refazer a ordem aqui punha, um por um, os
+                // outros widgets acima dele, e ele passava por trás deles
+                if below && st.drag.is_none() {
                     place_at_desktop(i);
                 }
                 // o digital sem segundos só muda na virada do minuto (all)
