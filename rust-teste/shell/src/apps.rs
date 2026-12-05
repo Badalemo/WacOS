@@ -1376,12 +1376,21 @@ fn expand_known_folder(p: &str) -> String {
 }
 /// app empacotado ("shell:AppsFolder\<AUMID com !>") pelo ativador do Windows, numa thread
 pub fn activate_packaged(target: &str, args: &str) -> bool {
+    activate_packaged_inner(target, args, true)
+}
+
+pub(crate) fn activate_packaged_retry(target: &str) -> bool {
+    activate_packaged_inner(target, "", false)
+}
+
+fn activate_packaged_inner(target: &str, args: &str, allow_explorer: bool) -> bool {
     let Some(id) = target.strip_prefix("shell:AppsFolder\\") else { return false };
     if !id.contains('!') {
         return false;
     }
     let done = Arc::new(AtomicBool::new(false));
-    if mesa::standalone() {
+    let retry = allow_explorer && args.is_empty() && mesa::standalone();
+    if retry {
         let (id, done) = (id.to_string(), done.clone());
         std::thread::spawn(move || {
             std::thread::sleep(std::time::Duration::from_millis(2500));
@@ -1401,7 +1410,10 @@ pub fn activate_packaged(target: &str, args: &str) -> bool {
         done.store(true, Ordering::Relaxed);
         match r {
             Ok(pid) => log!("app empacotado aberto em {} ms (pid {pid}): {id}", GetTickCount() - t0),
-            Err(e) => log!("app empacotado não abriu pelo ativador (0x{:08X}, {} ms): {id}", e.code().0 as u32, GetTickCount() - t0),
+            Err(ref e) => log!("app empacotado não abriu pelo ativador (0x{:08X}, {} ms): {id}", e.code().0 as u32, GetTickCount() - t0),
+        }
+        if r.is_err() && retry {
+            shell::na_interface(Box::new(move || mesa::need_explorer(&id)));
         }
         CoUninitialize();
     });
