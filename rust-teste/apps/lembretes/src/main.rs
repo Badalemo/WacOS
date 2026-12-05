@@ -2,6 +2,8 @@
 //! listas do usuário, subtarefas, repetição. Dados em %APPDATA%\Shell\lembretes.txt (o Shell avisa na hora).
 #![windows_subsystem = "windows"]
 
+mod repeat;
+
 use std::ffi::c_void;
 
 use comum::app2d::{self, *};
@@ -701,18 +703,9 @@ fn advance(r: &mut Rem) {
                 }
             },
             3 => r.due += 7 * 24 * 60,
-            4 => {
+            4 | 5 => {
                 let mut s = from_min(r.due);
-                let mo = s.wMonth;
-                s.wMonth = mo % 12 + 1;
-                if mo == 12 {
-                    s.wYear += 1;
-                }
-                r.due = to_min(&s);
-            }
-            5 => {
-                let mut s = from_min(r.due);
-                s.wYear += 1;
+                (s.wYear, s.wMonth, s.wDay) = repeat::add_months(s.wYear, s.wMonth, s.wDay, if r.repeat == 4 { 1 } else { 12 });
                 r.due = to_min(&s);
             }
             _ => return,
@@ -722,6 +715,37 @@ fn advance(r: &mut Rem) {
         }
     }
 }
+#[cfg(test)]
+mod repeat_tests {
+    use super::*;
+
+    #[test]
+    fn advance_month_end() {
+        let year = local_now().wYear + 1;
+        let start = SYSTEMTIME { wYear: year, wMonth: 1, wDay: 31, wHour: 12, wMinute: 30, ..Default::default() };
+        let mut r = Rem { due: to_min(&start), repeat: 4, ..Default::default() };
+        advance(&mut r);
+        let next = from_min(r.due);
+        let expected = repeat::add_months(year, 1, 31, 1);
+        assert_eq!((next.wYear, next.wMonth, next.wDay), expected);
+        assert_eq!((next.wHour, next.wMinute), (12, 30));
+    }
+
+    #[test]
+    fn advance_leap_day() {
+        let mut year = local_now().wYear + 1;
+        while repeat::add_months(year, 1, 31, 1).2 != 29 {
+            year += 1;
+        }
+        let start = SYSTEMTIME { wYear: year, wMonth: 2, wDay: 29, wHour: 12, wMinute: 30, ..Default::default() };
+        let mut r = Rem { due: to_min(&start), repeat: 5, ..Default::default() };
+        advance(&mut r);
+        let next = from_min(r.due);
+        assert_eq!((next.wYear, next.wMonth, next.wDay), (year + 1, 2, 28));
+        assert_eq!((next.wHour, next.wMinute), (12, 30));
+    }
+}
+
 fn complete(id: i32) {
     let r = find_rem(id).unwrap();
     if !r.done && r.repeat != 0 && r.due != 0 {
