@@ -822,6 +822,50 @@ pub unsafe fn draw_sidebar(rt: &ID2D1RenderTarget, pal: &Palette, b: &ID2D1Solid
     }
     rt.PopAxisAlignedClip();
 }
+/// Nome cortado no meio, como o Finder: começo + "…" + fim (a extensão e alguns caracteres antes dela), em vez de
+/// perder a extensão com reticências no fim. `width` mede um texto; nome que cabe volta como está.
+pub fn middle_trim(label: &str, max_w: f32, width: impl Fn(&str) -> f32) -> String {
+    if label.is_empty() || max_w <= 0.0 || width(label) <= max_w {
+        return label.to_string();
+    }
+    let ch: Vec<char> = label.chars().collect();
+    let ext = match label.rfind('.') {
+        Some(i) if i > 0 && label.len() - i <= 8 => label[i..].chars().count(),
+        _ => 0,
+    };
+    let mut tail_len = (ext + 6).min(ch.len() / 2);
+    loop {
+        let tail: String = ch[ch.len() - tail_len..].iter().collect();
+        let fits = |n: usize| {
+            let t: String = ch[..n].iter().collect::<String>() + "\u{2026}" + &tail;
+            width(&t) <= max_w
+        };
+        let most = ch.len() - tail_len;
+        if fits(0) {
+            // maior começo que cabe (a largura só cresce com n)
+            let (mut lo, mut hi) = (0usize, most);
+            while lo < hi {
+                let mid = (lo + hi + 1) / 2;
+                if fits(mid) {
+                    lo = mid;
+                } else {
+                    hi = mid - 1;
+                }
+            }
+            return ch[..lo].iter().collect::<String>().trim_end().to_string() + "\u{2026}" + &tail;
+        }
+        if tail_len == 0 {
+            return "\u{2026}".to_string();
+        }
+        tail_len -= 1; // nem "…" + fim cabe: o fim encolhe
+    }
+}
+/// nome de arquivo na lista e nas colunas (cortado no meio quando não cabe em `r`)
+pub fn name_text(rt: &ID2D1RenderTarget, label: &str, tf: &IDWriteTextFormat, r: RectF, b: &ID2D1Brush) {
+    let max_w = r.right - r.left;
+    let shown = middle_trim(label, max_w, |t| text_width(t, tf));
+    text(rt, &shown, tf, r, b);
+}
 pub fn text_width(t: &str, tf: &IDWriteTextFormat) -> f32 {
     unsafe {
         let Ok(l) = app2d::dw().CreateTextLayout(&w(t), tf, 4000.0, 40.0) else { return 0.0 };
@@ -1320,4 +1364,36 @@ pub fn hit_header(p: Ponto) -> Option<SortCol> {
 #[allow(unused)]
 fn _uso() {
     let _ = unsafe { GetTickCount() };
+}
+
+#[cfg(test)]
+mod testes_nome {
+    use super::middle_trim;
+    // largura fingida: 7 px por caractere
+    fn w(t: &str) -> f32 {
+        t.chars().count() as f32 * 7.0
+    }
+    #[test]
+    fn cabe_fica_igual() {
+        assert_eq!(middle_trim("foto.png", 200.0, w), "foto.png");
+    }
+    #[test]
+    fn corta_no_meio_e_guarda_a_extensao() {
+        let n = "Relatorio anual de vendas da empresa para o conselho 2026.pdf";
+        let r = middle_trim(n, 200.0, w);
+        assert!(r.ends_with("2026.pdf"), "{r}");
+        assert!(r.contains('\u{2026}') && r.starts_with("Relatorio"), "{r}");
+        assert!(w(&r) <= 200.0, "{r}");
+    }
+    #[test]
+    fn sem_extensao_guarda_o_fim() {
+        let r = middle_trim("pasta sem ponto com nome absurdamente longo demais", 150.0, w);
+        assert!(r.starts_with("pasta") && r.ends_with("demais"), "{r}");
+        assert!(w(&r) <= 150.0, "{r}");
+    }
+    #[test]
+    fn espaco_minusculo_nao_quebra() {
+        assert_eq!(middle_trim("abcdefghij.txt", 3.0, w), "\u{2026}");
+        assert!(w(&middle_trim("abcdefghij.txt", 30.0, w)) <= 30.0);
+    }
 }

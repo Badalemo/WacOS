@@ -161,7 +161,7 @@ pub unsafe fn draw_list_rows(rt: &ID2D1RenderTarget, pal: &Palette, b: &ID2D1Sol
                 lr.right -= dots + 8.0;
             }
             b.SetColor(&main);
-            text(rt, &e.label, &tf_row, lr, &bb);
+            name_text(rt, &e.label, &tf_row, lr, &bb);
             if dots > 0.0 {
                 // etiquetas logo depois do nome
                 draw_tag_dots(rt, b, (lr.left + text_width(&e.label, &tf_row) + 6.0).min(lr.right + 6.0), (lr.top + lr.bottom) / 2.0, e.tags, if e.sel { if active { pal.accent } else { pal.inactive_sel } } else { pal.content });
@@ -228,7 +228,7 @@ pub unsafe fn draw_column(rt: &ID2D1RenderTarget, pal: &Palette, b: &ID2D1SolidC
         let dots = tag_dots_width(e.tags);
         if j as i32 != skip_label {
             b.SetColor(&if blue { col(1.0, 1.0, 1.0, 1.0) } else { pal.text });
-            text(rt, &e.label, &tf_row, rf(x + if s().col_icons { 35.0 } else { 14.0 }, top, x + col_w() - 22.0 - if dots > 0.0 { dots + 6.0 } else { 0.0 }, top + ROW_H), &bb);
+            name_text(rt, &e.label, &tf_row, rf(x + if s().col_icons { 35.0 } else { 14.0 }, top, x + col_w() - 22.0 - if dots > 0.0 { dots + 6.0 } else { 0.0 }, top + ROW_H), &bb);
         }
         if dots > 0.0 {
             draw_tag_dots(rt, b, x + col_w() - 24.0 - dots, cy, e.tags, if sel { if blue { pal.accent } else { pal.inactive_sel } } else { pal.content });
