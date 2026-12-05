@@ -34,7 +34,7 @@ use comum::windows::Win32::System::SystemInformation::GetTickCount;
 use comum::windows::Win32::System::Threading::GetCurrentThreadId;
 use comum::windows::Win32::UI::WindowsAndMessaging::*;
 
-use crate::{anim, apps, jogo, launchpad, log, mesa, missioncontrol, shell};
+use crate::{anim, apps, espaco_slide, jogo, launchpad, log, mesa, missioncontrol, shell};
 
 const T_SCRUB_END: usize = 0x4754;
 const FLICKER_GRACE_MS: f64 = 45.0;
@@ -47,8 +47,11 @@ static LAST_ON: AtomicBool = AtomicBool::new(false);
 static CFG_3_HORIZ: AtomicBool = AtomicBool::new(false);
 static CFG_SCRUB: AtomicBool = AtomicBool::new(false);
 static CFG_TARGET_FINGERS: AtomicUsize = AtomicUsize::new(3);
+static CFG_REDUCE_MOTION: AtomicBool = AtomicBool::new(false);
 static SCRUB_DY: Mutex<f32> = Mutex::new(0.0);
 static SCRUB_QUEUED: AtomicBool = AtomicBool::new(false);
+static SLIDE_DX: Mutex<f32> = Mutex::new(0.0);
+static SLIDE_QUEUED: AtomicBool = AtomicBool::new(false);
 
 fn queue_scrub_dy(dy: f32) {
     *SCRUB_DY.lock().unwrap() += dy;
@@ -79,6 +82,123 @@ fn flush_scrub_end(vel: f32) {
     *SCRUB_DY.lock().unwrap() = 0.0;
     SCRUB_QUEUED.store(false, Ordering::Release);
     shell::na_interface(Box::new(move || missioncontrol::scrub_end(vel)));
+}
+
+fn queue_slide_dx(dx: f32) {
+    *SLIDE_DX.lock().unwrap() += dx;
+    if !SLIDE_QUEUED.swap(true, Ordering::AcqRel) {
+        shell::na_interface(Box::new(|| {
+            SLIDE_QUEUED.store(false, Ordering::Release);
+            let mut g = SLIDE_DX.lock().unwrap();
+            let d = *g;
+            *g = 0.0;
+            drop(g);
+            if d.abs() > 1e-6 {
+                espaco_slide::scrub_update(d);
+            }
+        }));
+    }
+}
+
+fn flush_slide_begin_and_dx(mode: espaco_slide::SlideMode, dx: f32) {
+    *SLIDE_DX.lock().unwrap() = 0.0;
+    SLIDE_QUEUED.store(false, Ordering::Release);
+    shell::na_interface(Box::new(move || {
+        espaco_slide::scrub_begin(mode);
+        espaco_slide::scrub_update(dx);
+    }));
+}
+
+fn flush_slide_end(vel: f32) {
+    *SLIDE_DX.lock().unwrap() = 0.0;
+    SLIDE_QUEUED.store(false, Ordering::Release);
+    shell::na_interface(Box::new(move || espaco_slide::scrub_end(vel)));
+}
+
+#[derive(Default)]
+pub struct HorizTracker {
+    pub active: bool,
+    pub scrubbing: bool,
+    pub start_x: f32,
+    pub start_y: f32,
+    pub last_x: f32,
+    pub last_ms: f64,
+    pub vel_x: f32,
+    pub off_since_ms: Option<f64>,
+}
+
+impl HorizTracker {
+    const GAIN_X: f32 = 1.45;
+
+    pub fn reset(&mut self) {
+        *self = Self::default();
+    }
+
+    pub fn is_horiz_leaning(&self, mean_x: f32, mean_y: f32) -> bool {
+        if !self.active {
+            return false;
+        }
+        let dx = (mean_x - self.start_x).abs();
+        let dy = (mean_y - self.start_y).abs();
+        dx > dy * 1.15 && (dx >= 0.012 || self.vel_x.abs() >= 0.30)
+    }
+
+    /// Feeds normalized (x, y) in [0, 1] and returns `(start_slide, dx_scaled, ended)`.
+    pub fn update(&mut self, contacts: usize, mean_x: f32, mean_y: f32, target_fingers: usize, now_ms: f64) -> (bool, f32, bool) {
+        if contacts == 0 {
+            let was_scrub = self.scrubbing;
+            self.active = false;
+            self.scrubbing = false;
+            self.off_since_ms = None;
+            return (false, 0.0, was_scrub);
+        }
+        if contacts != target_fingers {
+            if !self.active {
+                return (false, 0.0, false);
+            }
+            let since = *self.off_since_ms.get_or_insert(now_ms);
+            if now_ms - since < FLICKER_GRACE_MS {
+                return (false, 0.0, false);
+            }
+            let was_scrub = self.scrubbing;
+            self.active = false;
+            self.scrubbing = false;
+            self.off_since_ms = None;
+            return (false, 0.0, was_scrub);
+        }
+        self.off_since_ms = None;
+        if !self.active {
+            self.active = true;
+            self.scrubbing = false;
+            self.start_x = mean_x;
+            self.start_y = mean_y;
+            self.last_x = mean_x;
+            self.last_ms = now_ms;
+            self.vel_x = 0.0;
+            return (false, 0.0, false);
+        }
+        let dx_total = mean_x - self.start_x;
+        let dy_total = mean_y - self.start_y;
+        let dx_step = mean_x - self.last_x;
+        let dt = ((now_ms - self.last_ms) / 1000.0).max(0.004) as f32;
+        if dx_step.abs() > 1e-5 {
+            let peel_off = (self.vel_x > 0.35 && dx_step < 0.0 && dx_step.abs() < 0.008) || (self.vel_x < -0.35 && dx_step > 0.0 && dx_step.abs() < 0.008);
+            if !peel_off {
+                let inst_v = (dx_step * Self::GAIN_X) / dt;
+                self.vel_x = self.vel_x * 0.65 + inst_v * 0.35;
+            }
+        }
+        self.last_x = mean_x;
+        self.last_ms = now_ms;
+        if !self.scrubbing {
+            if dx_total.abs() >= 0.018 && dx_total.abs() > dy_total.abs() * 1.15 {
+                self.scrubbing = true;
+                return (true, dx_total * Self::GAIN_X, false);
+            }
+            return (false, 0.0, false);
+        }
+        (false, dx_step * Self::GAIN_X, false)
+    }
 }
 
 #[derive(Default)]
@@ -415,6 +535,8 @@ struct InputState {
     swipe: SwipeDetector,
     down_swipe: SwipeDetector,
     tracker: CentroidTracker,
+    horiz_3: HorizTracker,
+    horiz_4: HorizTracker,
 }
 
 thread_local! {
@@ -565,6 +687,8 @@ fn ensure_input_thread(need: bool) {
                     st.swipe.reset();
                     st.down_swipe.reset();
                     st.tracker.reset();
+                    st.horiz_3.reset();
+                    st.horiz_4.reset();
                 });
                 while WANT_ACTIVE.load(Ordering::Acquire) && GetMessageW(&mut msg, None, 0, 0).as_bool() {
                     let _ = TranslateMessage(&msg);
@@ -595,9 +719,10 @@ pub fn sync() {
     CFG_3_HORIZ.store(quer_3_horiz, Ordering::Release);
     CFG_SCRUB.store(quer_scrub, Ordering::Release);
     CFG_TARGET_FINGERS.store(target, Ordering::Release);
+    CFG_REDUCE_MOTION.store(anim::reduce_motion(), Ordering::Release);
     let need_3_ptp_suppress = quer_3_horiz || (quer_scrub && target == 3);
-    let need_4_ptp_suppress = quer_scrub;
     let quer = (quer_3_horiz || quer_scrub) && tem_touchpad();
+    let need_4_ptp_suppress = quer;
     if quer {
         if need_3_ptp_suppress {
             desliga_gesto_do_windows();
@@ -617,7 +742,7 @@ pub fn sync() {
     let was = LAST_ON.swap(quer, Ordering::AcqRel);
     if quer != was {
         if quer {
-            log!("gestos: touchpad ligado (thread dedicada, 3-dedos={}, scrub={})", quer_3_horiz, quer_scrub);
+            log!("gestos: touchpad ligado (thread dedicada, 3-dedos={}, scrub={}, slide-1:1=true)", quer_3_horiz, quer_scrub);
         } else {
             log!("gestos: touchpad desligado");
         }
@@ -698,12 +823,28 @@ unsafe fn relatorio(st: &mut InputState, dev_key: isize, rep: &[u8]) {
         st.frame_rem = 0;
         st.swipe.reset();
         st.down_swipe.reset();
-        if st.tracker.scrubbing {
+        if st.horiz_4.scrubbing {
+            let vel = st.horiz_4.vel_x;
+            st.horiz_4.reset();
+            st.horiz_3.reset();
+            st.tracker.reset();
+            flush_slide_end(vel);
+        } else if st.horiz_3.scrubbing {
+            let vel = st.horiz_3.vel_x;
+            st.horiz_3.reset();
+            st.horiz_4.reset();
+            st.tracker.reset();
+            flush_slide_end(vel);
+        } else if st.tracker.scrubbing {
             let vel = st.tracker.vel_y;
             st.tracker.reset();
+            st.horiz_3.reset();
+            st.horiz_4.reset();
             flush_scrub_end(vel);
         } else {
             st.tracker.reset();
+            st.horiz_3.reset();
+            st.horiz_4.reset();
         }
     }
     st.ultimo = agora;
@@ -717,12 +858,28 @@ unsafe fn relatorio(st: &mut InputState, dev_key: isize, rep: &[u8]) {
             st.frame_rem = 0;
             st.swipe.reset();
             st.down_swipe.reset();
-            if st.tracker.scrubbing {
+            if st.horiz_4.scrubbing {
+                let vel = st.horiz_4.vel_x;
+                st.horiz_4.reset();
+                st.horiz_3.reset();
+                st.tracker.reset();
+                flush_slide_end(vel);
+            } else if st.horiz_3.scrubbing {
+                let vel = st.horiz_3.vel_x;
+                st.horiz_3.reset();
+                st.horiz_4.reset();
+                st.tracker.reset();
+                flush_slide_end(vel);
+            } else if st.tracker.scrubbing {
                 let vel = st.tracker.vel_y;
                 st.tracker.reset();
+                st.horiz_3.reset();
+                st.horiz_4.reset();
                 flush_scrub_end(vel);
             } else {
                 st.tracker.reset();
+                st.horiz_3.reset();
+                st.horiz_4.reset();
             }
             if !st.wnd.0.is_null() {
                 let _ = KillTimer(st.wnd, T_SCRUB_END);
@@ -807,30 +964,141 @@ unsafe fn relatorio(st: &mut InputState, dev_key: isize, rep: &[u8]) {
     let n = st.contatos.len();
     let quer_3_horiz = CFG_3_HORIZ.load(Ordering::Acquire);
     let quer_scrub = CFG_SCRUB.load(Ordering::Acquire);
+    let reduce_motion = CFG_REDUCE_MOTION.load(Ordering::Acquire);
     let now_ms = anim::now();
     let (sx, sy) = st.contatos.values().fold((0.0, 0.0), |a, p| (a.0 + p.0, a.1 + p.1));
     let c = if n > 0 { (sx / n as f32, sy / n as f32) } else { (0.0, 0.0) };
     let mc_open = missioncontrol::is_open();
 
+    // Priority 1: Active 4-finger Spaces 1:1 horizontal slide
+    if st.horiz_4.scrubbing {
+        let (_, dx, ended) = st.horiz_4.update(n, c.0, c.1, 4, now_ms);
+        if n == 4 && !st.wnd.0.is_null() {
+            let _ = SetTimer(st.wnd, T_SCRUB_END, 220, None);
+        }
+        if dx.abs() > 1e-5 {
+            queue_slide_dx(dx);
+        }
+        if ended {
+            if !st.wnd.0.is_null() {
+                let _ = KillTimer(st.wnd, T_SCRUB_END);
+            }
+            let vel = st.horiz_4.vel_x;
+            st.horiz_4.reset();
+            st.horiz_3.reset();
+            st.tracker.reset();
+            st.swipe.reset();
+            st.down_swipe.reset();
+            flush_slide_end(vel);
+        }
+        return;
+    }
+
+    // Priority 2: Active 3-finger Apps 1:1 horizontal slide
+    if st.horiz_3.scrubbing {
+        let (_, dx, ended) = st.horiz_3.update(n, c.0, c.1, 3, now_ms);
+        if n == 3 && !st.wnd.0.is_null() {
+            let _ = SetTimer(st.wnd, T_SCRUB_END, 220, None);
+        }
+        if dx.abs() > 1e-5 {
+            queue_slide_dx(dx);
+        }
+        if ended {
+            if !st.wnd.0.is_null() {
+                let _ = KillTimer(st.wnd, T_SCRUB_END);
+            }
+            let vel = st.horiz_3.vel_x;
+            st.horiz_3.reset();
+            st.horiz_4.reset();
+            st.tracker.reset();
+            st.swipe.reset();
+            st.down_swipe.reset();
+            flush_slide_end(vel);
+        }
+        return;
+    }
+
+    // Priority 3: Active Mission Control 1:1 vertical scrub
+    if st.tracker.scrubbing {
+        let target_fingers = CFG_TARGET_FINGERS.load(Ordering::Acquire);
+        let (_, dy, ended) = st.tracker.update_dir(n, c.1, target_fingers, mc_open, now_ms);
+        if n == target_fingers && !st.wnd.0.is_null() {
+            let _ = SetTimer(st.wnd, T_SCRUB_END, 220, None);
+        }
+        if dy.abs() > 1e-5 {
+            queue_scrub_dy(dy);
+        }
+        if ended {
+            if !st.wnd.0.is_null() {
+                let _ = KillTimer(st.wnd, T_SCRUB_END);
+            }
+            let vel = st.tracker.vel_y;
+            st.tracker.reset();
+            st.swipe.reset();
+            st.down_swipe.reset();
+            flush_scrub_end(vel);
+        }
+        return;
+    }
+
+    // Idle arbitration: 4-finger Spaces 1:1 horizontal slide
+    if !mc_open && !reduce_motion {
+        let (start4, dx4, ended4) = st.horiz_4.update(n, c.0, c.1, 4, now_ms);
+        if start4 {
+            st.horiz_3.reset();
+            st.tracker.reset();
+            st.swipe.reset();
+            st.down_swipe.reset();
+            if !st.wnd.0.is_null() {
+                let _ = SetTimer(st.wnd, T_SCRUB_END, 220, None);
+            }
+            flush_slide_begin_and_dx(espaco_slide::SlideMode::Spaces, dx4);
+            return;
+        }
+        if ended4 {
+            st.horiz_4.reset();
+        }
+    }
+
+    // Idle arbitration: 3-finger Apps 1:1 horizontal slide (or instant SwipeDetector when reduce_motion is on)
+    if quer_3_horiz && !mc_open {
+        if !reduce_motion {
+            let (start3, dx3, ended3) = st.horiz_3.update(n, c.0, c.1, 3, now_ms);
+            if start3 {
+                st.horiz_4.reset();
+                st.tracker.reset();
+                st.swipe.reset();
+                st.down_swipe.reset();
+                if !st.wnd.0.is_null() {
+                    let _ = SetTimer(st.wnd, T_SCRUB_END, 220, None);
+                }
+                flush_slide_begin_and_dx(espaco_slide::SlideMode::Apps, dx3);
+                return;
+            }
+            if ended3 {
+                st.horiz_3.reset();
+            }
+        } else if let SwipeAction::Horiz(dir) = st.swipe.feed(n, c, false, now_ms) {
+            st.tracker.reset();
+            st.down_swipe.reset();
+            if !st.wnd.0.is_null() {
+                let _ = KillTimer(st.wnd, T_SCRUB_END);
+            }
+            shell::na_interface(Box::new(move || troca(dir)));
+            return;
+        }
+    }
+
+    let horiz_dom = !mc_open && ((n == 3 && quer_3_horiz && (st.horiz_3.is_horiz_leaning(c.0, c.1) || st.swipe.horiz_dominant(c))) || (n == 4 && st.horiz_4.is_horiz_leaning(c.0, c.1)));
+
     if quer_scrub {
         let target_fingers = CFG_TARGET_FINGERS.load(Ordering::Acquire);
 
-        if quer_3_horiz && !st.tracker.scrubbing && !mc_open {
-            if let SwipeAction::Horiz(dir) = st.swipe.feed(n, c, false, now_ms) {
-                st.tracker.reset();
-                st.down_swipe.reset();
-                if !st.wnd.0.is_null() {
-                    let _ = KillTimer(st.wnd, T_SCRUB_END);
-                }
-                shell::na_interface(Box::new(move || troca(dir)));
-                return;
-            }
-        }
-
-        let horiz_dom = quer_3_horiz && n == 3 && !st.tracker.scrubbing && !mc_open && st.swipe.horiz_dominant(c);
-        if !mc_open && !st.tracker.scrubbing && !horiz_dom && !st.swipe.horiz_fired {
+        if !mc_open && !horiz_dom && !st.swipe.horiz_fired {
             if let SwipeAction::Vert(false) = st.down_swipe.feed_for(n, target_fingers, c, true, now_ms) {
                 st.tracker.reset();
+                st.horiz_3.reset();
+                st.horiz_4.reset();
                 st.swipe.vert_done = true;
                 if !st.wnd.0.is_null() {
                     let _ = KillTimer(st.wnd, T_SCRUB_END);
@@ -845,26 +1113,23 @@ unsafe fn relatorio(st: &mut InputState, dev_key: isize, rep: &[u8]) {
             }
         }
 
-        if (!horiz_dom && !st.swipe.horiz_fired && !st.down_swipe.vert_done) || st.tracker.scrubbing {
+        if !horiz_dom && !st.swipe.horiz_fired && !st.down_swipe.vert_done {
             let (start_scrub, dy, ended) = st.tracker.update_dir(n, c.1, target_fingers, mc_open, now_ms);
             if n == target_fingers && !st.wnd.0.is_null() {
                 let _ = SetTimer(st.wnd, T_SCRUB_END, 220, None);
             }
             if start_scrub {
                 st.down_swipe.reset();
+                st.horiz_3.reset();
+                st.horiz_4.reset();
                 flush_scrub_begin_and_dy(dy);
-            } else if st.tracker.scrubbing && dy.abs() > 1e-5 {
-                queue_scrub_dy(dy);
-            }
-            if ended {
+            } else if ended {
                 if !st.wnd.0.is_null() {
                     let _ = KillTimer(st.wnd, T_SCRUB_END);
                 }
-                let vel = st.tracker.vel_y;
                 st.tracker.reset();
                 st.swipe.reset();
                 st.down_swipe.reset();
-                flush_scrub_end(vel);
             }
         }
         return;
@@ -878,15 +1143,13 @@ unsafe fn relatorio(st: &mut InputState, dev_key: isize, rep: &[u8]) {
     } else if n == 0 && !st.wnd.0.is_null() {
         let _ = KillTimer(st.wnd, T_SCRUB_END);
     }
-    match st.swipe.feed(n, c, true, now_ms) {
-        SwipeAction::Horiz(dir) if !mc_open => shell::na_interface(Box::new(move || troca(dir))),
-        SwipeAction::Vert(cima) => shell::na_interface(Box::new(move || vertical(cima))),
-        _ => {}
+    if let SwipeAction::Vert(cima) = st.swipe.feed(n, c, reduce_motion || mc_open, now_ms) {
+        shell::na_interface(Box::new(move || vertical(cima)));
     }
 }
 
 /// os apps com janela na ordem de uso (a mesma regra do seletor: os visíveis por Z-order, depois os minimizados)
-fn ordem_de_uso() -> Vec<String> {
+pub(crate) fn ordem_de_uso() -> Vec<String> {
     let mut v: Vec<String> = Vec::new();
     if apps::list().is_empty() {
         apps::refresh();
@@ -916,6 +1179,17 @@ fn ordem_de_uso() -> Vec<String> {
 }
 pub fn should_reset_sequence(elapsed_ms: u32, empty: bool, fg_matches: bool) -> bool {
     elapsed_ms > 3000 || empty || (elapsed_ms > 350 && !fg_matches)
+}
+
+pub(crate) fn activate_app_by_id(id: &str) {
+    if let Some(a) = apps::find_by_id(id) {
+        log!("gestos: três dedos -> {}", a.name);
+        if launchpad::is_open() {
+            launchpad::toggle();
+        }
+        shell::libera_frente();
+        apps::activate(a);
+    }
 }
 
 /// dir 1 = o próximo da lista (mais antigo), -1 = volta (com wrap-around nas pontas)
@@ -1011,12 +1285,28 @@ unsafe extern "system" fn proc_(h: HWND, m: u32, w_: WPARAM, l: LPARAM) -> LRESU
             st.frame_rem = 0;
             st.swipe.reset();
             st.down_swipe.reset();
-            if st.tracker.scrubbing {
+            if st.horiz_4.scrubbing {
+                let vel = st.horiz_4.vel_x;
+                st.horiz_4.reset();
+                st.horiz_3.reset();
+                st.tracker.reset();
+                flush_slide_end(vel);
+            } else if st.horiz_3.scrubbing {
+                let vel = st.horiz_3.vel_x;
+                st.horiz_3.reset();
+                st.horiz_4.reset();
+                st.tracker.reset();
+                flush_slide_end(vel);
+            } else if st.tracker.scrubbing {
                 let vel = st.tracker.vel_y;
                 st.tracker.reset();
+                st.horiz_3.reset();
+                st.horiz_4.reset();
                 flush_scrub_end(vel);
             } else {
                 st.tracker.reset();
+                st.horiz_3.reset();
+                st.horiz_4.reset();
             }
         });
         return LRESULT(0);
@@ -1171,5 +1461,29 @@ mod gestos_tests {
         assert!(should_reset_sequence(400, false, false));
         assert!(should_reset_sequence(3500, false, true));
         assert!(should_reset_sequence(50, true, true));
+    }
+
+    #[test]
+    fn horiz_tracker_locks_axis_tolerates_flicker_and_filters_peel_off() {
+        let mut ht = HorizTracker::default();
+        assert_eq!(ht.update(4, 0.50, 0.50, 4, 100.0), (false, 0.0, false));
+        // Vertical move should not start horizontal slide
+        assert_eq!(ht.update(4, 0.50, 0.53, 4, 115.0), (false, 0.0, false));
+        ht.reset();
+        assert_eq!(ht.update(4, 0.50, 0.50, 4, 200.0), (false, 0.0, false));
+        let (start, dx, ended) = ht.update(4, 0.47, 0.50, 4, 215.0);
+        assert!(start);
+        assert!(dx < -0.04);
+        assert!(!ended);
+        assert!(ht.vel_x < 0.0);
+        // Tiny positive peel-off tick preserves negative vel_x
+        let (_, _, ended_peel) = ht.update(4, 0.473, 0.50, 4, 225.0);
+        assert!(!ended_peel);
+        assert!(ht.vel_x < 0.0);
+        // Brief 3-finger flicker (<45ms) does not end slide
+        assert_eq!(ht.update(3, 0.47, 0.50, 4, 235.0), (false, 0.0, false));
+        assert!(!ht.update(4, 0.44, 0.50, 4, 245.0).2);
+        // Lifting all fingers ends slide
+        assert!(ht.update(0, 0.0, 0.0, 4, 260.0).2);
     }
 }

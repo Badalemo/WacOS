@@ -28,6 +28,7 @@ mod dica;
 mod dialogs;
 mod dock;
 mod encaixe;
+mod espaco_slide;
 mod espacos;
 mod foto;
 mod fotojanela;
