@@ -2659,3 +2659,15 @@ Compilado (tudo), instalado, Shell e reserva do Finder reiniciados às 23:07 sem
   barra de tarefas. Dock que já existia: uma vez só, no fim (dock_mapas=1 no ajustes.txt); tirado pela pessoa, não
   volta. Sem o WacOSMaps.exe ou no --foto, nada muda. Código: shell/src/apps.rs (mapas_no_dock).
   DESFAZER: git revert 7854f89 (ramo do Rust); para tirar do Dock, arrastar para fora (não volta).
+
+[2026-12-05 04:30] Barra de título do Mac e limites das janelas (Rust 0930b93, só a WacOSWindow.dll)
+  - Arrastar para um monitor em cima do outro: a trava da barra de menus usa o monitor do ponteiro (Giloca, zuno).
+  - Maximizada do Chromium arrastada (Snap ligado): sem a animação de ampliar no meio do arrasto (janela fantasma).
+  - Maximizada de verdade (Office, Firefox, Loja) arrasta para restaurar com o Snap do Windows desligado pelo WacOS.
+  - Gancho das abas: Chrome 158.0.8127.108 na tabela; a faixa só deixa de recusar depois que o Chrome chamou a função.
+  - Bloco cheio do app debaixo dos botões do Mac (aba do Brave maximizado) faz a faixa recusar.
+  - Discord: clique nos ícones levados (caixa de entrada, ajuda, setas) vai inteiro ao soltar.
+  - Janelas com Mica/Acrylic do DWM: sem recorte, quadro e cantos do DWM (a transparência sumia).
+  - Conferido: janela de teste com Mica (C:\Users\Public\tb-janela.py) com a DLL nova. Matriz em
+    rust-teste/janelas/MATRIZ-APPS.md. Nada instalado no PC por esta sessão.
+  DESFAZER: git revert 0930b93 (ramo do Rust) e reinstalar a build anterior.
