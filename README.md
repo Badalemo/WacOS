@@ -6,13 +6,15 @@
 
 **macOS on top of Windows 11: menu bar, Dock, Finder, Spotlight, Control Center and Liquid Glass, in native Rust.**
 
-[![Stars](https://img.shields.io/gitlab/stars/renzyx%2FWacOS?style=flat&logo=gitlab&label=Stars)](https://gitlab.com/renzyx/WacOS/-/starrers)
-[![Forks](https://img.shields.io/gitlab/forks/renzyx%2FWacOS?style=flat&logo=gitlab&label=Forks)](https://gitlab.com/renzyx/WacOS/-/forks)
-[![Latest build](https://img.shields.io/badge/dynamic/json?url=https%3A%2F%2Fgitlab.com%2Frenzyx%2FWacOS%2F-%2Fraw%2Fmain%2Fatualizacao.json&query=%24.tag_name&style=flat&label=Build)](https://gitlab.com/renzyx/WacOS/-/tree/downloads)
+[![Stars](https://img.shields.io/github/stars/renzyxreal/WacOS?style=flat&logo=github&label=Stars)](https://github.com/renzyxreal/WacOS/stargazers)
+[![Downloads](https://img.shields.io/github/downloads/renzyxreal/WacOS/total?style=flat&logo=github&label=Downloads)](https://github.com/renzyxreal/WacOS/releases)
+[![Forks](https://img.shields.io/github/forks/renzyxreal/WacOS?style=flat&logo=github&label=Forks)](https://github.com/renzyxreal/WacOS/forks)
+[![Latest build](https://img.shields.io/github/v/release/renzyxreal/WacOS?style=flat&label=Build)](https://github.com/renzyxreal/WacOS/releases/latest)
+[![Also on GitLab](https://img.shields.io/badge/also_on-GitLab-FC6D26?style=flat&logo=gitlab&logoColor=white)](https://gitlab.com/renzyx/WacOS)
 ![Windows 11](https://img.shields.io/badge/Windows-11-0078D4?style=flat&logo=windows11&logoColor=white)
 ![Rust](https://img.shields.io/badge/Rust-native-B7410E?style=flat&logo=rust&logoColor=white)
 
-[![Download WacOS](https://img.shields.io/badge/DOWNLOAD-WacOS_for_Windows_11-0A84FF?style=for-the-badge&logo=windows11&logoColor=white)](https://gitlab.com/renzyx/WacOS/-/tree/downloads)
+[![Download WacOS](https://img.shields.io/badge/DOWNLOAD-WacOS_for_Windows_11-0A84FF?style=for-the-badge&logo=windows11&logoColor=white)](https://github.com/renzyxreal/WacOS/releases/latest)
 [![Join the WacOS Discord](https://img.shields.io/badge/DISCORD-Join_us-5865F2?style=for-the-badge&logo=discord&logoColor=white)](https://discord.gg/bDVydgSKPv)
 [![Buy me a coffee](https://img.shields.io/badge/BUY_ME_A_COFFEE-renzyx-FFDD00?style=for-the-badge&logo=buymeacoffee&logoColor=black)](https://buymeacoffee.com/renzyx)
 
@@ -179,7 +181,7 @@ Gemini and Groq have free plans that are enough to get started.
 
 ## Install
 
-1. Download the `WacOS-<date>.zip` from the [latest release](https://gitlab.com/renzyx/WacOS/-/tree/downloads).
+1. Download the `WacOS-<date>.zip` from the [latest release](https://github.com/renzyxreal/WacOS/releases/latest).
 2. Extract it anywhere and open **`WacOSSetup.exe`**: one app that installs, updates, changes and uninstalls WacOS,
    in the style of the macOS Installer.
 
@@ -226,11 +228,11 @@ rounded corners) should no longer leave a square frame around them.
 ## Updates
 
 New versions are published as numbered releases (`build-N`). In **System Settings > General > Software Update**,
-WacOS checks GitLab on its own, shows the installed version, the latest one and the commits you don't have yet, and
+WacOS checks GitHub on its own (GitLab when GitHub can't be reached), shows the installed version, the latest one and the commits you don't have yet, and
 **Update Now** opens `WacOSSetup.exe`, which downloads the new package, checks its SHA-256 against the one published
-in `atualizacao.json` and installs it (only programs, icons and sounds are replaced; your settings stay).
-Since 2026-12-04 the project lives on GitLab (gitlab.com/renzyx/WacOS); the builds are on the
-[`downloads` branch](https://gitlab.com/renzyx/WacOS/-/tree/downloads).
+with the release and installs it (only programs, icons and sounds are replaced; your settings stay).
+The builds are on [GitHub Releases](https://github.com/renzyxreal/WacOS/releases) and, as a mirror, on GitLab
+(gitlab.com/renzyx/WacOS, [`downloads` branch](https://gitlab.com/renzyx/WacOS/-/tree/downloads)).
 
 ## Is it safe?
 
@@ -247,10 +249,12 @@ Fair question for anything that replaces your taskbar. You don't have to trust t
     and the country code from your Windows region.
   - `suggestqueries.google.com`: Spotlight suggestions. Receives what you type in Spotlight and your language, as
     you type. On by default; `spotlight_google=0` in `%APPDATA%\Shell\ajustes.txt` turns it off.
-  - `gitlab.com` (`atualizacao.json` on `main`): updates. The shell checks 90 seconds after it starts and every
+  - `api.github.com` (the latest release of renzyxreal/WacOS), or `gitlab.com` (`atualizacao.json` on `main`)
+    when GitHub can't be reached: updates. The shell checks 90 seconds after it starts and every
     6 hours (turning off the update notification doesn't stop the check), and so do the Software Update page and
     `WacOSSetup.exe` when you update. The check also sends the installed commit's ID, to list what changed.
-  - `gitlab.com` (the `downloads` branch): the package download, when you choose to update.
+  - `github.com` (the release), or `gitlab.com` (the `downloads` branch) for a GitLab update: the package
+    download, when you choose to update.
   - Only in the old `instalar.cmd`, for files missing from the package and only if you say yes:
     `devimages-cdn.apple.com` (fonts), `raw.githubusercontent.com` (sounds) and `winget`, which uses its own hosts
     (7-Zip, to unpack the fonts).
