@@ -887,6 +887,9 @@ struct Clock {
     pedido: std::sync::atomic::AtomicU64,
     ultimo: std::sync::atomic::AtomicU64,
     aviso: std::sync::atomic::AtomicU64,
+    // um WM_TIMER venceu enquanto a fila tinha quadros: o relógio pula uma atualização da tela para ele sair
+    yield_: AtomicBool,
+    yielded_at: AtomicU32,
 }
 fn ms_set(a: &std::sync::atomic::AtomicU64, v: f64) {
     a.store(v.to_bits(), Ordering::Relaxed);
@@ -908,7 +911,22 @@ pub fn frame_ack(hwnd: HWND, msg: u32) {
                 ms_set(&c.pedido, 0.0);
                 crate::desempenho::quadro(&c.nome, if ult > 0.0 { agora - ult } else { 0.0 }, (agora - ms_get(&c.aviso)).max(0.0), if ped > 0.0 { agora - ped } else { 0.0 });
             }
+            timer_vez(c);
             return;
+        }
+    }
+}
+/// WM_TIMER só sai quando a fila não tem mensagens postadas: com um quadro sempre na fila, os timers da thread
+/// (fim do gênio, esconder o Dock...) nunca vencem e a animação não termina. Se há um timer vencido, o próximo
+/// quadro espera uma atualização da tela (no máximo um a cada 250 ms)
+fn timer_vez(c: &Clock) {
+    unsafe {
+        if (GetQueueStatus(QS_TIMER) >> 16) & QS_TIMER.0 != 0 {
+            let now = GetTickCount();
+            if now.wrapping_sub(c.yielded_at.load(Ordering::Relaxed)) >= 250 {
+                c.yielded_at.store(now, Ordering::Relaxed);
+                c.yield_.store(true, Ordering::Relaxed);
+            }
         }
     }
 }
@@ -919,6 +937,7 @@ unsafe extern "system" fn quadro_saiu(code: i32, w: WPARAM, l: LPARAM) -> LRESUL
             for c in CLOCKS.get().iter() {
                 if c.hwnd == m.hwnd.0 as isize && c.msg == m.message {
                     c.pending.store(false, Ordering::Relaxed);
+                    timer_vez(c);
                     break;
                 }
             }
@@ -963,6 +982,8 @@ pub fn frame_clock(hwnd: HWND, msg: u32, on: bool) {
             pedido: std::sync::atomic::AtomicU64::new(crate::anim::now().to_bits()),
             ultimo: std::sync::atomic::AtomicU64::new(0),
             aviso: std::sync::atomic::AtomicU64::new(0),
+            yield_: AtomicBool::new(false),
+            yielded_at: AtomicU32::new(0),
         }));
         thread_local!(static GANCHO: std::cell::Cell<isize> = const { std::cell::Cell::new(0) });
         let me = GetCurrentThreadId();
@@ -1009,6 +1030,9 @@ pub fn frame_clock(hwnd: HWND, msg: u32, on: bool) {
                 let _ = DwmFlush();
                 if !c.on.load(Ordering::Relaxed) {
                     continue;
+                }
+                if c.yield_.swap(false, Ordering::Relaxed) {
+                    continue; // um timer da thread está esperando: esta atualização fica para ele
                 }
                 if passo > 1 {
                     vsync += 1;
