@@ -654,3 +654,4 @@
 { L"Rotas", L"Tuyến đường" },
 { L"Relatar um Problema", L"Báo cáo sự cố" },
 { L"Conta", L"Tài khoản" },
+{ L"Usar Ícone do App", L"Dùng biểu tượng gốc của ứng dụng" },
