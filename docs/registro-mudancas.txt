@@ -2521,3 +2521,18 @@ Compilado (tudo), instalado, Shell e reserva do Finder reiniciados às 23:07 sem
   - main local: merge da gitlab/main (c701642).
   DESFAZER: na main do GitLab, git revert -m 1 92c2479 83bbbc2 444aea1 e67af43 3238fbd 00fcb3d e push (as MRs continuam
   constando como merged).
+
+[2026-12-05 01:30] Safari: app novo WacOSSafari (Rust d93cb97, cd4b7a5, 91ce1cd, ad8181f), navegador de verdade com o
+  motor do WebView2 (Chromium) e a interface do Safari em três visuais pelo tema: Sequoia (Safari 18, botões soltos,
+  barra de abas separada), Tahoe (Safari 26, cápsulas de vidro, abas em pílulas numa canaleta, lateral flutuante) e
+  Golden Gate (macOS 27, medido nas capturas do 512 Pixels). Abas reais, Página Inicial (favoritos, frequentes,
+  relatório de privacidade, lista de leitura), lateral, Visão Geral das Abas com miniaturas, buscar na página, Leitor,
+  Destaques, zoom, downloads próprios, janela privada (InPrivate), perfis, histórico, favoritos, buscador padrão,
+  bloqueio de rastreadores e "Set Default…" (registra no HKCU e abre Aplicativos padrão). Menu da barra global pela
+  MacJanelaMenu e atalhos do Safari (Ctrl no lugar do ⌘). Integrado: Launchpad/Apps, Spotlight, Forçar Encerrar,
+  Setup, nome na barra, toolsecursos.ps1 (Safari.png). Textos traduzidos numa tabela do próprio app. Doc em
+  docs\safari-temas.md (ramo do Rust). Testado com --foto nos três temas (claro e escuro): Wikipedia, apple.com,
+  512pixels.net (barra tingida), três abas, Visão Geral, lateral, Ajustes e busca. Não instalado no PC, sem publicação.
+  DESFAZER: git revert ad8181f 91ce1cd cd4b7a5 d93cb97 (ramo do Rust); para tirar o registro de navegador:
+  WacOSSafari não deixa nada fora do HKCU (apagar HKCU\Software\Clients\StartMenuInternet\WacOSSafari,
+  HKCU\Software\Classes\WacOSSafariURL e WacOSSafariHTML e o valor WacOSSafari em RegisteredApplications).
