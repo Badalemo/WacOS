@@ -1376,14 +1376,17 @@ fn window_over_dock() -> bool {
         return false;
     }
     unsafe {
+        // só conta o monitor do Dock: um clique no outro monitor deixava a janela de lá por cima de todas e, como ela
+        // não cobre o Dock, o Dock oculto aparecia por cima da janela maximizada deste monitor
+        let hm = MonitorFromRect(&dk, MONITOR_DEFAULTTONEAREST);
         let fg = GetForegroundWindow();
         let mut fg_root = if fg.0.is_null() { HWND::default() } else { GetAncestor(fg, GA_ROOTOWNER) };
-        let mesa_na_frente = !fg_root.0.is_null() && mesa::is_desk_class(&shell::class_name(fg_root));
+        let mesa_na_frente = !fg_root.0.is_null() && mesa::is_desk_class(&shell::class_name(fg_root)) && MonitorFromWindow(fg_root, MONITOR_DEFAULTTONEAREST) == hm;
         let mut top = HWND::default();
         let mut h = GetTopWindow(None).unwrap_or_default();
         while !h.0.is_null() {
             let mut cl = 0u32;
-            let ok = IsWindowVisible(h).as_bool() && !IsIconic(h).as_bool() && !apps::is_shell_window(h) && !shell::nossa(h) && apps::is_app_window(h);
+            let ok = IsWindowVisible(h).as_bool() && !IsIconic(h).as_bool() && !apps::is_shell_window(h) && !shell::nossa(h) && apps::is_app_window(h) && MonitorFromWindow(h, MONITOR_DEFAULTTONEAREST) == hm;
             if ok {
                 let _ = DwmGetWindowAttribute(h, DWMWA_CLOAKED, &mut cl as *mut _ as *mut c_void, 4);
                 if cl == 0 && GetWindowLongPtrW(h, GWL_EXSTYLE) as u32 & WS_EX_TOPMOST.0 == 0 {
