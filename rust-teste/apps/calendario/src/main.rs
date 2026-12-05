@@ -990,6 +990,31 @@ fn ics_time(v: &str) -> (i64, bool) {
     }
     (to_min(&s), all_day)
 }
+fn ics_duration(value: &str) -> Option<(i64, i64)> {
+    let mut value = value.strip_prefix('+').unwrap_or(value).strip_prefix('P')?;
+    let (mut days, mut seconds) = (0i64, 0i64);
+    let mut time = false;
+    while !value.is_empty() {
+        if !time && value.starts_with('T') {
+            time = true;
+            value = &value[1..];
+            continue;
+        }
+        let i = value.find(|c: char| !c.is_ascii_digit())?;
+        let n: i64 = value[..i].parse().ok()?;
+        match (time, *value.as_bytes().get(i)?) {
+            (false, b'W') => days = days.checked_add(n.checked_mul(7)?)?,
+            (false, b'D') => days = days.checked_add(n)?,
+            (true, b'H') => seconds = seconds.checked_add(n.checked_mul(3600)?)?,
+            (true, b'M') => seconds = seconds.checked_add(n.checked_mul(60)?)?,
+            (true, b'S') => seconds = seconds.checked_add(n)?,
+            _ => return None,
+        }
+        value = &value[i + 1..];
+    }
+    Some((days, seconds / 60))
+}
+
 fn import_ics() {
     let Some(path) = pick_file(false, &[("iCalendar (.ics)", "*.ics")], None, None) else { return };
     let mut un: Vec<String> = Vec::new();
@@ -1002,6 +1027,7 @@ fn import_ics() {
     }
     let mut n = 0;
     let mut cur = Ev::default();
+    let mut duration = None;
     let mut dentro = false;
     for l in &un {
         let (key, val) = match l.find(':') {
@@ -1011,12 +1037,22 @@ fn import_ics() {
         let k = key.split(';').next().unwrap_or("");
         if l == "BEGIN:VEVENT" {
             cur = Ev { cal: 1, ..Default::default() };
+            duration = None;
             dentro = true;
         } else if l == "END:VEVENT" && dentro {
             dentro = false;
             if cur.start != 0 {
                 cur.id = a().next_id;
                 a().next_id += 1;
+                if cur.end == 0 {
+                    if let Some((days, minutes)) = duration {
+                        if days <= 365_000 && minutes <= 525_600_000 {
+                            let time = from_min(cur.start);
+                            let day = from_min(add_days(cur.start, days as i32));
+                            cur.end = to_min(&SYSTEMTIME { wHour: time.wHour, wMinute: time.wMinute, ..day }) + minutes;
+                        }
+                    }
+                }
                 if cur.end == 0 || cur.end <= cur.start {
                     cur.end = if cur.all_day { add_days(cur.start, 1) } else { cur.start + 60 };
                 }
@@ -1029,6 +1065,8 @@ fn import_ics() {
             cur.all_day = ad || key.contains("VALUE=DATE");
         } else if dentro && k == "DTEND" {
             cur.end = ics_time(val).0;
+        } else if dentro && k == "DURATION" {
+            duration = ics_duration(val);
         } else if dentro && k == "SUMMARY" {
             let mut t = String::new();
             let mut it = val.chars();
