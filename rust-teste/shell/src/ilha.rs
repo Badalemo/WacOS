@@ -397,6 +397,7 @@ struct Fonts {
     icon_s: IDWriteTextFormat,
     icon_l: IDWriteTextFormat,
     sub_c: IDWriteTextFormat, // #342: a letra centrada, no mesmo tipo e tamanho do resto do painel
+    letra: IDWriteTextFormat,
 }
 struct S {
     wnd: HWND,
@@ -3252,7 +3253,7 @@ unsafe fn draw_home(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, b: RectF
     if letra_h() > 0.0 {
         // #342: a linha da letra embaixo dos botões (na introdução já mostra a primeira frase)
         let lc = if st.theme == Theme::Leopard { accent() } else { WHITE };
-        text(dc, br, &crate::letra::texto(pos), &f.sub_c, rf(l + 4.0, cy + 9.0, r - 4.0, cy + 29.0), D2D1_COLOR_F { a: 0.86, ..lc });
+        text(dc, br, &crate::letra::texto(pos), &f.letra, rf(l + 4.0, cy + 19.0, r - 4.0, cy + 51.0), D2D1_COLOR_F { a: 0.95, ..lc });
     }
     for (id, x) in [(HitId::Shuf, cx - 100.0), (HitId::Prev, cx - 50.0), (HitId::Play, cx), (HitId::Next, cx + 50.0), (HitId::Out, cx + 100.0)] {
         let k = if id == HitId::Play { 32.0 } else { 28.0 };
@@ -5728,10 +5729,10 @@ unsafe fn draw_musica_grande(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush,
         add_hit(HitId::AppVol, rf(vr.left - 6.0, cy - 11.0, vr.right + 6.0, cy + 11.0), 0);
     }
     // a letra (se ligada) e o visualizador embaixo
-    let mut vt = cy + 32.0;
+    let mut vt = cy + 34.0;
     if has && letra_h() > 0.0 {
-        text(dc, br, &crate::letra::texto(pos), &f.sub_c, rf(l, vt, r, vt + 18.0), col(1.0, 1.0, 1.0, 0.86));
-        vt += 20.0;
+        text(dc, br, &crate::letra::texto(pos), &f.letra, rf(l, vt, r, vt + 32.0), col(1.0, 1.0, 1.0, 0.95));
+        vt += 34.0;
     }
     draw_visualizer(dc, br, rf(l, vt, r, ca.bottom));
 }
@@ -8118,6 +8119,13 @@ fn make_fonts() {
     use DWRITE_TEXT_ALIGNMENT_CENTER as C;
     use DWRITE_TEXT_ALIGNMENT_LEADING as L;
     use DWRITE_TEXT_ALIGNMENT_TRAILING as T;
+    let letra_tf = fmt(11.5, SB, C, false);
+    unsafe {
+        let _ = letra_tf.SetWordWrapping(DWRITE_WORD_WRAPPING_WRAP);
+        let sign = ui::dw().CreateEllipsisTrimmingSign(&letra_tf).ok();
+        let t = DWRITE_TRIMMING { granularity: DWRITE_TRIMMING_GRANULARITY_WORD, delimiter: 0, delimiterCount: 0 };
+        let _ = letra_tf.SetTrimming(&t, sign.as_ref());
+    }
     s().fonts = Some(Fonts {
         title: fmt(12.5, SB, L, false),
         sub: fmt(11.0, N, L, false),
@@ -8131,6 +8139,7 @@ fn make_fonts() {
         icon_s: fmt(12.0, N, C, true),
         icon_l: fmt(20.0, N, C, true),
         sub_c: fmt(11.0, N, C, false),
+        letra: letra_tf,
     });
     // a resposta da IA, com quebra de linha
     let tf = if s().theme == Theme::Leopard { ui::format_face("Lucida Sans Unicode", 12.0, N) } else { ui::format(12.5, N, false, L) };
@@ -8594,7 +8603,7 @@ pub fn assistente_texto(t: &str) {
 /// #342: a letra — o botão da ilha e o item da barra de menus usam estes
 fn letra_h() -> f32 {
     let st = s();
-    if st.letra_on && st.m.has && crate::letra::tem() { 24.0 } else { 0.0 }
+    if st.letra_on && st.m.has && crate::letra::tem() { 34.0 } else { 0.0 }
 }
 pub fn letra_toggle() {
     let st = s();
