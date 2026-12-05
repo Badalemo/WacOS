@@ -101,8 +101,12 @@ Os Cantos Ativos e a Nota Rápida não aparecem mais entre os despertares freque
 segundo.
 
 Próximos alvos, pelo que a medição mostrou:
-- **Equalizador da Ilha:** com música tocando, repinta a Ilha inteira ~21 vezes por segundo só para mexer 4 barras. Dá
-  para apresentar só o retângulo das barras.
+- **Equalizador da Ilha:** com música tocando, repinta a Ilha inteira ~21 vezes por segundo só para mexer 4 barras.
+  Feito em 914c1ef: com a forma da Ilha parada, cada quadro avisa ao DWM, pelo `Present1` com retângulo sujo, que só a
+  forma (mais 24 px para a sombra) mudou. Antes ele recompunha o buffer inteiro, de ~1000x650 px. O desenho continua
+  completo, então o buffer nunca fica com sobra. Instalado no PC às 03:24 (só o WacOSShell.exe, porque o Shell não mudou
+  até o HEAD 87eeba1). Conferido na tela: a Ilha compacta, aberta e fechando sem resto.
+  Não medido com música: na hora do teste nada tocava (a Ilha mostrava "Nothing playing").
 - **Vidro real (T_RG):** a rede de segurança de 250 ms pode ir para 1–2 s, porque os ganchos de janela já avisam as
   mudanças.
 - **Monitores do Dock:** o timer de 500 ms pode virar WM_DISPLAYCHANGE.

@@ -2730,3 +2730,14 @@ Compilado (tudo), instalado, Shell e reserva do Finder reiniciados às 23:07 sem
   - Instalado no PC: rust-6314a4d e depois rust-3d346f7 (WacOSSetup --teste instalar; Shell reaberto pelo WMI).
     Backup do ajustes em %LOCALAPPDATA%\WacOS-backups\ajustes-titlebar-20261205-0307.txt.
   DESFAZER: git revert 3d346f7 6314a4d (ramo do Rust) e reinstalar a build anterior.
+
+[2026-12-05 03:25] Ilha: com a forma parada (equalizador, relógio), o quadro vai ao DWM com retângulo sujo (Present1)
+  só da forma + 24 px, em vez do buffer inteiro de ~1000x650 (Rust 914c1ef; ui::gpu_end_sujo, ilha::rgn_alvo).
+  Instalado no PC: só o WacOSShell.exe (o Shell não mudou até o HEAD 87eeba1; o Safari instalado pela outra sessão
+  ficou), reiniciado pelo ShellReiniciar; o exe antigo (3d346f7) foi para %LOCALAPPDATA%\SequoiaBinariosAntigos.
+  Conferido com fotos da tela: Ilha compacta, aberta e fechando sem sobra. Não medido com música tocando.
+  Observado antes desta troca, na build 3d346f7: às 03:14:57 a interface parou >15 s dentro do D2D/D3D11 (esperando
+  um lock do dispositivo) ao montar o vidro real (WM_RG_FRAME em ShellVidroMsg) e o vigia da mesa reiniciou o Shell.
+  Não se repetiu; causa não achada (os PDB de release não têm nomes de função).
+  DESFAZER: git revert 914c1ef (ramo do Rust); para voltar o exe, copiar de volta o WacOSShell-3d346f7-*.exe de
+  %LOCALAPPDATA%\SequoiaBinariosAntigos para Programs\WacOS\bin\WacOSShell.exe e mandar ShellReiniciar.
