@@ -835,9 +835,9 @@ pub fn due_text(m: i64, with_time: bool) -> String {
     let s_ = from_min(m);
     let mut d = if day == today {
         tr("Hoje")
-    } else if day == today + 24 * 60 {
+    } else if day == to_min(&local_days(today, 1)) {
         tr("Amanhã")
-    } else if day == today - 24 * 60 {
+    } else if day == to_min(&local_days(today, -1)) {
         tr("Ontem")
     } else if idioma::pt() {
         format!("{:02}/{:02}/{:04}", s_.wDay, s_.wMonth, s_.wYear)
