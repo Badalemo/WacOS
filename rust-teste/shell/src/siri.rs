@@ -182,11 +182,12 @@ pub fn tem_claude() -> bool {
 }
 /// o comando do CLI com o modelo escolhido (siri_modelo): "--model" no Claude Code, "-m" no Codex; sem modelo (ou um
 /// que não é desse CLI), o padrão da conta do app
-fn comando_cli(pv: &sr::Provedor) -> String {
-    comando_cli_modelo(pv, None)
+fn comando_cli(pv: &sr::Provedor, ag: bool) -> String {
+    comando_cli_modelo(pv, None, ag)
 }
-/// o comando com outro modelo no lugar do escolhido (o rápido das perguntas simples)
-fn comando_cli_modelo(pv: &sr::Provedor, outro: Option<&str>) -> String {
+/// o comando com outro modelo no lugar do escolhido (o rápido das perguntas simples). ag: o modo agente vale para esta
+/// chamada (só a IA da Ilha; GitLab #4: a Siri herdava o CLI sem restrição do ajuste global, com o prompt dizendo o contrário)
+fn comando_cli_modelo(pv: &sr::Provedor, outro: Option<&str>, ag: bool) -> String {
     let m = outro.map(|x| x.to_string()).unwrap_or_else(|| shell::setting("siri_modelo", ""));
     let seguro = !m.is_empty() && m.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '.' | '_'));
     if let Some(resto) = pv.caminho.strip_prefix("codex ") {
@@ -197,7 +198,7 @@ fn comando_cli_modelo(pv: &sr::Provedor, outro: Option<&str>) -> String {
         // --search: a busca na web do Codex (sem ela, perguntas de agora ficavam sem resposta)
         let resto = resto.replacen("exec ", &format!("--search exec {modelo}"), 1);
         // o modo agente: o Codex pode agir no PC (sem a caixa de areia só de leitura)
-        let resto = if agente() { resto.replace("--sandbox read-only", "--sandbox danger-full-access") } else { resto };
+        let resto = if ag { resto.replace("--sandbox read-only", "--sandbox danger-full-access") } else { resto };
         let c = format!("{exe_q} {resto}");
         return if c.starts_with('"') { format!("\"{c}\"") } else { c };
     }
@@ -206,7 +207,7 @@ fn comando_cli_modelo(pv: &sr::Provedor, outro: Option<&str>) -> String {
         // "a permissão para a busca na web foi negada". Só a pesquisa e a leitura de páginas ficam liberadas (nada de
         // comandos nem arquivos)
         let modelo = if seguro && (m.starts_with("claude-") || matches!(m.as_str(), "opus" | "sonnet" | "haiku" | "fable")) { format!("--model {m} ") } else { String::new() };
-        if agente() {
+        if ag {
             // o modo agente (02/12/2026, "igual você faz aqui"): todas as ferramentas, sem pedir permissão a cada passo;
             // o que for destrutivo ele descreve e pede confirmação na conversa (instruções em pergunta_cli)
             return format!("claude {modelo}--permission-mode bypassPermissions -p");
@@ -235,13 +236,13 @@ fn pergunta_cli(pv: &sr::Provedor, q: &str, num: i32, proprio: Option<&str>) -> 
     // a Ilha com o Claude Code: ele fica aberto entre as perguntas (mais rápido; siri_claude_aberto.rs)
     if proprio.is_some() && pv.caminho.starts_with("claude ") {
         // as perguntas simples vão para o Haiku (bem mais rápido); pedidos ao PC e perguntas longas, para o escolhido
-        let cmd = comando_cli_modelo(pv, claude_modelo_para(q));
+        let cmd = comando_cli_modelo(pv, claude_modelo_para(q), ag);
         if let Some((r, erro)) = claude_pergunta(&cmd, &format!("{instr}{q}"), &cancel, if ag { 600 } else { 180 }) {
             return if r.is_empty() { (String::new(), true) } else { (limpa(&r), erro) };
         }
         log!("siri: o Claude Code aberto não respondeu; abre um só para esta pergunta");
     }
-    let (r, codigo, tempo) = sr::roda_cli(&comando_cli(pv), &(instr + q), Some(&cancel));
+    let (r, codigo, tempo) = sr::roda_cli(&comando_cli(pv, ag), &(instr + q), Some(&cancel));
     if codigo == ERROR_CANCELLED.0 {
         return (String::new(), true); // descartada
     }

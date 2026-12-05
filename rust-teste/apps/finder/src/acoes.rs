@@ -132,13 +132,13 @@ fn show_sidebar_menu(k: usize, screen: POINT) {
     }
     crate::invalidate();
 }
-fn stem_of(name: &str) -> (String, String) {
+pub(crate) fn stem_of(name: &str) -> (String, String) {
     match name.rfind('.') {
         Some(d) if d > 0 => (name[..d].to_string(), name[d..].to_string()),
         _ => (name.to_string(), String::new()),
     }
 }
-fn free_name(folder: &str, stem: &str, ext: &str) -> String {
+pub(crate) fn free_name(folder: &str, stem: &str, ext: &str) -> String {
     let mut n = format!("{stem}{ext}");
     let mut k = 2;
     while std::path::Path::new(&join(folder, &n)).exists() {
@@ -218,6 +218,42 @@ pub fn launch_archive(mode: &str, paths: &[String]) -> bool {
 pub fn is_zip(p: &str) -> bool {
     ext_lower(p) == ".zip" && !is_dir(p)
 }
+/// expande um .zip ao lado (pasta "x", ou o item único do topo); devolve o caminho criado. Bloqueia (tar.exe)
+pub fn expand_one(z: &str) -> Option<String> {
+    unsafe {
+        let sys = std::env::var("SystemRoot").unwrap_or("C:\\Windows".into()) + "\\System32";
+        let folder = parent(z);
+        let (stem, _) = stem_of(&file_name(z));
+        let tmp = join(&folder, &format!(".{stem}.expandindo-{}", GetCurrentProcessId()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir(&tmp).ok()?;
+        let code = run_hidden(&format!("\"{sys}\\tar.exe\" -x -f \"{z}\" -C \"{tmp}\""));
+        let itens: Vec<std::fs::DirEntry> = std::fs::read_dir(&tmp).map(|r| r.flatten().collect()).unwrap_or_default();
+        if code != 0 || itens.is_empty() {
+            let _ = std::fs::remove_dir_all(&tmp);
+            return None;
+        }
+        let destino = if itens.len() == 1 {
+            // um item só no topo: ele mesmo vai para o lado do zip
+            let nome = itens[0].file_name().to_string_lossy().to_string();
+            let (st, ex) = if itens[0].path().is_dir() { (nome.clone(), String::new()) } else { stem_of(&nome) };
+            let d = join(&folder, &free_name(&folder, &st, &ex));
+            let r = std::fs::rename(itens[0].path(), &d);
+            let _ = std::fs::remove_dir_all(&tmp);
+            r.map(|_| d)
+        } else {
+            let d = join(&folder, &free_name(&folder, &stem, ""));
+            std::fs::rename(&tmp, &d).map(|_| d)
+        };
+        match destino {
+            Ok(d) => Some(d),
+            Err(_) => {
+                let _ = std::fs::remove_dir_all(&tmp);
+                None
+            }
+        }
+    }
+}
 /// Expandir (issue #491), como o Utilitário de Compactação do Mac: "x.zip" vira a pasta "x" ao lado (ou, se o zip
 /// tem um item só no topo, esse item); nome em uso ganha " 2". Feito pelo tar.exe do Windows numa pasta temporária
 /// ao lado (nada pela metade fica com o nome final) e sem as janelas de progresso que travavam (WinRAR, Explorador).
@@ -228,44 +264,13 @@ fn expand_items(paths: &[String]) {
     }
     flash(&tr("Expandindo…"));
     let h = s().hwnd.0 as isize;
-    let sys = std::env::var("SystemRoot").unwrap_or("C:\\Windows".into()) + "\\System32";
     std::thread::spawn(move || unsafe {
         let mut ultimo = String::new();
         let mut ok = true;
         for z in &zips {
-            let folder = parent(z);
-            let (stem, _) = stem_of(&file_name(z));
-            let tmp = join(&folder, &format!(".{stem}.expandindo-{}", GetCurrentProcessId()));
-            let _ = std::fs::remove_dir_all(&tmp);
-            if std::fs::create_dir(&tmp).is_err() {
-                ok = false;
-                continue;
-            }
-            let code = run_hidden(&format!("\"{sys}\\tar.exe\" -x -f \"{z}\" -C \"{tmp}\""));
-            let itens: Vec<std::fs::DirEntry> = std::fs::read_dir(&tmp).map(|r| r.flatten().collect()).unwrap_or_default();
-            if code != 0 || itens.is_empty() {
-                let _ = std::fs::remove_dir_all(&tmp);
-                ok = false;
-                continue;
-            }
-            let destino = if itens.len() == 1 {
-                // um item só no topo: ele mesmo vai para o lado do zip
-                let nome = itens[0].file_name().to_string_lossy().to_string();
-                let (st, ex) = if itens[0].path().is_dir() { (nome.clone(), String::new()) } else { stem_of(&nome) };
-                let d = join(&folder, &free_name(&folder, &st, &ex));
-                let r = std::fs::rename(itens[0].path(), &d);
-                let _ = std::fs::remove_dir_all(&tmp);
-                r.map(|_| d)
-            } else {
-                let d = join(&folder, &free_name(&folder, &stem, ""));
-                std::fs::rename(&tmp, &d).map(|_| d)
-            };
-            match destino {
-                Ok(d) => ultimo = d,
-                Err(_) => {
-                    let _ = std::fs::remove_dir_all(&tmp);
-                    ok = false;
-                }
+            match expand_one(z) {
+                Some(d) => ultimo = d,
+                None => ok = false,
             }
         }
         let code = 2 | (ok && !ultimo.is_empty()) as usize;

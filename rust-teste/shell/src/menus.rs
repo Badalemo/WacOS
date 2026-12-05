@@ -543,43 +543,57 @@ fn close_last() {
         close_level(n - 1);
     }
 }
-/// fechando o menu inteiro (escolheu, Esc, clique fora): some em fade, como no Mac (~150 ms)
-fn fade_all() {
-    if s().levels.is_empty() || shell::setting("menus_fade", "1") != "1" {
-        return;
+/// níveis que estão sumindo pela Composição: as janelas morrem quando o fade acaba
+static MORRENDO: comum::Global<Vec<Box<Level>>> = comum::Global::new(Vec::new());
+unsafe extern "system" fn enterra(h: HWND, _: u32, id: usize, _: u32) {
+    let _ = KillTimer(h, id);
+    for mut l in std::mem::take(MORRENDO.get()) {
+        if l.glass && !l.back.0.is_null() {
+            backdrop::detach(l.back);
+        }
+        ui::gpu_free(&mut l.s);
+        if !l.wnd.0.is_null() {
+            let _ = DestroyWindow(l.wnd);
+        }
+        if !l.back.0.is_null() {
+            let _ = DestroyWindow(l.back);
+        }
     }
-    let dev = ui::comp();
-    let mut fx = Vec::new();
+}
+/// fechando o menu inteiro (escolheu, Esc, clique fora): some em fade, como no Mac (~150 ms). A curva vai para a
+/// Composição e as janelas saem da lista na hora: antes um laço de DwmFlush segurava a thread da interface (e todos os
+/// painéis) pelos 150 ms. true: os níveis já foram entregues ao fade
+fn fade_all() -> bool {
+    if s().levels.is_empty() || shell::setting("menus_fade", "1") != "1" || anim::reduce_motion() {
+        return false;
+    }
+    let Some(dev) = ui::comp() else { return false };
+    const F: usize = 8;
+    let curva: Vec<f32> = (0..F).map(|k| {
+        let p = k as f32 / (F - 1) as f32;
+        (1.0 - p) * (1.0 - p)
+    }).collect();
     unsafe {
         for l in &s().levels {
-            if let (Some(d), Some(v)) = (&dev, &l.s.visual) {
-                if let Ok(e) = d.CreateEffectGroup() {
+            if let Some(v) = &l.s.visual {
+                if let (Ok(e), Some(c)) = (dev.CreateEffectGroup(), ui::comp_curve(&curva, 0.15)) {
+                    let _ = e.SetOpacity(&c);
                     let _ = v.SetEffect(&e);
-                    fx.push(e);
                 }
             }
+            if l.glass && !l.back.0.is_null() {
+                backdrop::fade_out_anim(l.back, 150);
+            }
+            if !l.wnd.0.is_null() {
+                let _ = EnableWindow(l.wnd, false); // sumindo: não pega mais o mouse
+            }
         }
-        let t0 = anim::now();
-        loop {
-            let p = ((anim::now() - t0) / 150.0).min(1.0) as f32;
-            let a = (1.0 - p) * (1.0 - p);
-            for e in &fx {
-                let _ = e.SetOpacity2(a);
-            }
-            for l in &s().levels {
-                if l.glass && !l.back.0.is_null() {
-                    backdrop::fade(l.back, a, 1.0, 0.0, 0.0);
-                }
-            }
-            if let Some(d) = &dev {
-                let _ = d.Commit();
-            }
-            if p >= 1.0 {
-                break;
-            }
-            let _ = DwmFlush();
-        }
+        let _ = dev.Commit();
+        MORRENDO.get().extend(std::mem::take(&mut s().levels));
+        update_rects();
+        SetTimer(None, 0, 170, Some(enterra));
     }
+    true
 }
 fn close_all(fade: bool) {
     if fade {

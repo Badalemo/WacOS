@@ -945,6 +945,59 @@ struct Level {
     back_v: Option<SpriteVisual>,
     /// o Shell pôs o Liquid Glass do Dock atrás deste menu (menu_vidro=1): sem desfoque próprio
     ext: bool,
+    /// Discord (menus longos, MilkShape/Photoshop): px rolados quando o menu é mais alto que a tela
+    rol: f32,
+}
+/// Discord (Azeil, build-66): um menu mais alto que a tela era cortado embaixo e os últimos itens ficavam fora de
+/// alcance. Agora ele rola: roda do mouse, setas do teclado e o ponteiro parado na borda de cima/de baixo
+fn rolar(l: &mut Level, d: f32) -> bool {
+    let Some(last) = l.rects.last() else { return false };
+    let total = last.bottom + l.rol + pad_y() * l.scale;
+    let max = (total - l.mh).max(0.0);
+    let novo = (l.rol + d).clamp(0.0, max);
+    let dd = novo - l.rol;
+    if dd.abs() < 0.5 {
+        return false;
+    }
+    l.rol = novo;
+    for r in l.rects.iter_mut() {
+        r.top -= dd;
+        r.bottom -= dd;
+    }
+    invalidate(l);
+    true
+}
+/// o item em destaque (escolhido pelo teclado) fica dentro do menu
+fn mostra_hover(l: &mut Level) {
+    if l.hover < 0 || l.hover as usize >= l.rects.len() {
+        return;
+    }
+    let r = l.rects[l.hover as usize];
+    let pad = pad_y() * l.scale;
+    if r.top < pad {
+        rolar(l, r.top - pad);
+    } else if r.bottom > l.mh - pad {
+        rolar(l, r.bottom - (l.mh - pad));
+    }
+}
+/// o ponteiro na faixa de cima (-1) ou de baixo (1) de um menu que rola
+fn zona_rolagem(l: &Level, p: POINT) -> i32 {
+    let Some(last) = l.rects.last() else { return 0 };
+    let total = last.bottom + l.rol + pad_y() * l.scale;
+    if total <= l.mh + 0.5 {
+        return 0;
+    }
+    let r = menu_rect(l);
+    let z = (14.0 * l.scale) as i32;
+    if p.x < r.left || p.x >= r.right {
+        0
+    } else if p.y >= r.top && p.y < r.top + z && l.rol > 0.5 {
+        -1
+    } else if p.y >= r.bottom - z && p.y < r.bottom && l.rol < total - l.mh - 0.5 {
+        1
+    } else {
+        0
+    }
 }
 impl Level {
     fn items(&self) -> &'static mut Vec<MItem> {
@@ -1700,6 +1753,7 @@ fn on_key(vk: VIRTUAL_KEY) {
                 break;
             }
         }
+        mostra_hover(l);
         invalidate(l);
     };
     match vk {
@@ -2107,6 +2161,9 @@ unsafe extern "system" fn popup_proc(h: HWND, m: u32, w_: WPARAM, l: LPARAM) -> 
             let mut p = POINT { x: get_x_lparam(l), y: get_y_lparam(l) };
             let _ = ClientToScreen(h, &mut p);
             on_mouse_move(li as usize, p);
+            if zona_rolagem(&ses().unwrap().levels[li as usize], p) != 0 {
+                SetTimer(h, 3, 50, None);
+            }
             LRESULT(0)
         }
         WM_MOUSELEAVE => {
@@ -2126,6 +2183,24 @@ unsafe extern "system" fn popup_proc(h: HWND, m: u32, w_: WPARAM, l: LPARAM) -> 
             LRESULT(0)
         }
         WM_LBUTTONDOWN | WM_RBUTTONDOWN => LRESULT(0),
+        WM_TIMER if w_.0 == 3 => {
+            // o ponteiro parado na borda de um menu longo: rola um pouco a cada 50 ms
+            let mut c = POINT::default();
+            let _ = GetCursorPos(&mut c);
+            let mut parar = true;
+            if li >= 0 {
+                let lv = &mut ses().unwrap().levels[li as usize];
+                let z = zona_rolagem(lv, c);
+                if z != 0 {
+                    let passo = item_h() * lv.scale * 0.5;
+                    parar = !rolar(lv, z as f32 * passo);
+                }
+            }
+            if parar {
+                let _ = KillTimer(h, 3);
+            }
+            LRESULT(0)
+        }
         WM_TIMER => {
             if w_.0 == 2 {
                 let _ = KillTimer(h, 2);
@@ -2180,6 +2255,27 @@ fn run_menu(owner: HWND, items: &mut Vec<MItem>, p: POINT, t_show: u32) -> Optio
                     continue;
                 }
                 WM_KEYUP | WM_SYSKEYUP | WM_CHAR | WM_SYSCHAR => continue,
+                WM_MOUSEWHEEL => {
+                    // a roda rola o menu embaixo do ponteiro (ou o último aberto)
+                    let mut c = POINT::default();
+                    let _ = GetCursorPos(&mut c);
+                    let s = ses().unwrap();
+                    let n = s.levels.len();
+                    if n > 0 {
+                        let k = (0..n)
+                            .rev()
+                            .find(|&k| {
+                                let r = menu_rect(&s.levels[k]);
+                                c.x >= r.left && c.x < r.right && c.y >= r.top && c.y < r.bottom
+                            })
+                            .unwrap_or(n - 1);
+                        let d = ((msg.wParam.0 >> 16) as u16 as i16) as f32 / 120.0;
+                        let lv = &mut s.levels[k];
+                        let passo = item_h() * lv.scale * 3.0;
+                        rolar(lv, -d * passo);
+                    }
+                    continue;
+                }
                 WM_RBUTTONDOWN => {
                     // botão direito em outro ponto da mesma janela: fecha este e deixa o clique seguir (a janela abre o
                     // menu do novo item, como no macOS)

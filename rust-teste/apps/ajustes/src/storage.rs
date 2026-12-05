@@ -518,7 +518,7 @@ fn nav(label: &str, root: &str, open: fn(&str), icon: u16, size: String) -> Row 
     )
 }
 
-fn confirm(label: &str, prompt: &str) -> bool {
+pub(crate) fn confirm(label: &str, prompt: &str) -> bool {
     if crate::modo_foto() {
         return false;
     }
@@ -1228,7 +1228,9 @@ fn cleanup_files(root: &str, jobs: &Scan, kinds: &[CleanupKind]) -> (bool, Vec<P
                 downloads.push(file.path.clone());
             } else if std::fs::remove_file(&file.path).is_ok() {
                 removed.push(file.path.clone());
-            } else {
+            } else if !matches!(item.kind, CleanupKind::Temp | CleanupKind::Thumbnails | CleanupKind::DirectX) {
+                // caches e temporários presos por outro programa (o Explorador segura o thumbcache) ficam para a
+                // próxima vez, como na Limpeza de Disco do Windows; não é erro
                 ok = false;
             }
         }

@@ -263,7 +263,7 @@ fn motion() {
     }
     let k = sc();
     let (wpx, hpx) = ((pw() * k).round() as i32, (ph() * k).round() as i32);
-    let mo = if st.closing { anim::panel_out(anim::now() - st.close_at) } else { anim::panel_in(anim::now() - st.open_at) };
+    let mo = anim::painel(!st.closing, st.open_at, st.close_at, anim::now());
     let (cx, cy) = (grow_x(wpx, k), grow_y(hpx));
     if st.in_glass {
         backdrop::fade(st.back, mo.fade, mo.scale, cx, cy); // o desenho está dentro do vidro: vão juntos
@@ -491,6 +491,9 @@ fn fan_progress(i: usize) -> f32 {
     let st = s();
     if st.foto {
         return 1.0;
+    }
+    if anim::reduce_motion() {
+        return if st.closing { 0.0 } else { 1.0 }; // Reduzir movimento: o leque aparece e some sem subir
     }
     if st.closing {
         let u = (((anim::now() - st.close_at) / 160.0) as f32).min(1.0);

@@ -193,6 +193,8 @@ struct Entry {
     surf_w: i32,
     surf_h: i32,
     last_rect: RECT,
+    /// vidro real: a montagem do fundo usada no último desenho (0 = desenhar de novo)
+    rg_gen: u64,
 }
 struct Estado {
     dq: Option<DispatcherQueueController>,
@@ -691,6 +693,7 @@ pub fn attach(h: HWND) -> bool {
             surf_w: 0,
             surf_h: 0,
             last_rect: RECT::default(),
+            rg_gen: 0,
         };
         s.entries.insert(h.0 as isize, e);
         if STYLE.get().real && !rg::active() {
@@ -840,7 +843,7 @@ pub fn set(h: HWND, w: f32, hgt: f32, radius: f32, tint: Cor) {
     if e.has_set && e.w == w && e.h == hgt && e.radius == radius && same_tint {
         // vidro real: redesenha sempre com o fundo atual (o seletor do Alt+Tab reabre no mesmo lugar)
         if e.real {
-            rg::redraw(e);
+            rg::redraw_se_mudou(e);
         }
         return;
     }
@@ -869,7 +872,7 @@ pub fn set_pieces(h: HWND, w: f32, hgt: f32, pieces: &[Piece], tint: Cor, min_fr
         && e.pieces.iter().zip(pieces).all(|(a, b)| a.r.left == b.r.left && a.r.top == b.r.top && a.r.right == b.r.right && a.r.bottom == b.r.bottom && a.radius == b.radius && a.goo == b.goo && a.broken == b.broken && a.circ.len() == b.circ.len());
     if same {
         if e.real {
-            rg::redraw(e);
+            rg::redraw_se_mudou(e); // o Central, o Spotlight e a Ilha chamam a cada quadro da animação
         }
         return;
     }

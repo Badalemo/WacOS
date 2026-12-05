@@ -21,6 +21,7 @@ mod abrircom; // Sempre Abrir Com (issue #478)
 mod acoes;
 mod base;
 mod busca;
+mod conflito; // GitLab #6: o alerta de nome repetido do Finder
 mod cover;
 mod desenho;
 mod drop;
@@ -2251,7 +2252,7 @@ unsafe fn on_launch_request(cd: &COPYDATASTRUCT) -> LRESULT {
 /// devolver o mesmo código de saída. Custa só abrir e fechar este processo. None: sem reserva (segue normal)
 fn forward_to_reserve() -> Option<i32> {
     let cmd = unsafe { comum::windows::Win32::System::Environment::GetCommandLineW().to_string().unwrap_or_default() };
-    if ["--reserva", "--marcar", "--padrao", "--info-admin", "--foto", "--info-foto", "--teste-busca"].iter().any(|k| cmd.contains(k)) {
+    if ["--reserva", "--marcar", "--padrao", "--info-admin", "--info-arquivo", "--foto", "--info-foto", "--teste-busca"].iter().any(|k| cmd.contains(k)) {
         return None; // administrador: nunca a reserva (ela não é elevada); foto: sem janela
     }
     let escolher = cmd.contains("--escolher"); // Abrir/Salvar: sempre uma janela própria, sem fila nem repetição
@@ -2476,6 +2477,18 @@ fn resolve_start(l: &mut Launch) -> bool {
         *st = known_folder(&FOLDERID_Profile);
     }
     let p = std::path::PathBuf::from(&*st);
+    if p.is_file() && l.abrir && !modo_foto() && acoes::is_zip(st) {
+        // GitLab #6: "Abrir com > Finder" num .zip expande ao lado (pasta com o nome do zip) e abre o resultado, como o
+        // Finder do C++ (build-65 e antes); o porte em Rust mandava para o Explorador
+        if let Some(d) = acoes::expand_one(st) {
+            *st = d;
+            if std::path::Path::new(&*st).is_dir() {
+                return true;
+            }
+            l.abrir = false; // o zip tinha um arquivo só: abre a pasta com ele selecionado
+        }
+    }
+    let p = std::path::PathBuf::from(&*st);
     if p.is_file() {
         if l.abrir && !modo_foto() {
             if acoes::is_archive(st) && acoes::launch_archive("--open", std::slice::from_ref(st)) {
@@ -2522,6 +2535,11 @@ fn apply_launch(l: &Launch) {
         if !s().pick.owner.0.is_null() && !modo_foto() {
             unsafe {
                 SetWindowLongPtrW(s().hwnd, GWLP_HWNDPARENT, s().pick.owner.0 as isize); // fica na frente do programa
+                // Discord (Flying pig, recorte do QQ): quem pede é uma janela "sempre na frente" em tela cheia; sem
+                // isso o Salvar abria atrás dela e o programa parecia não reagir ao botão
+                if GetWindowLongW(s().pick.owner, GWL_EXSTYLE) as u32 & WS_EX_TOPMOST.0 != 0 {
+                    let _ = SetWindowPos(s().hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+                }
             }
         }
         if s().pick.mode == 1 {
@@ -2715,6 +2733,18 @@ fn main() {
         let y = args.get(i + 3).and_then(|v| v.parse().ok()).unwrap_or(0);
         let fam = pick_family(&["SF Pro Text", "Inter", "Segoe UI Variable Text", "Segoe UI"]);
         info::show(&path, HWND::default(), &fam, app2d::dark(), true, x, y);
+        app2d::run();
+        return;
+    }
+    if let Some(i) = args.iter().position(|a| a == "--info-arquivo") {
+        // só o Obter Informações de um item (o Shell, no lugar da folha Propriedades do Windows: propriedades_mac=1);
+        // o processo sai quando a janela fecha
+        let path = args.get(i + 1).cloned().unwrap_or_default();
+        let x = args.get(i + 2).and_then(|v| v.parse().ok()).unwrap_or(i32::MIN);
+        let y = args.get(i + 3).and_then(|v| v.parse().ok()).unwrap_or(0);
+        let fam = pick_family(&["SF Pro Text", "Inter", "Segoe UI Variable Text", "Segoe UI"]);
+        info::avulsa();
+        info::show(&path, HWND::default(), &fam, app2d::dark(), false, x, y);
         app2d::run();
         return;
     }

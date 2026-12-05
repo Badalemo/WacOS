@@ -153,6 +153,12 @@ pub struct Info {
     pub bar_h: i32,
     pub left_color: u32,
     pub right_color: u32,
+    /// estado (ativa 1, inativa 0) em que a cor da barra foi pedida à foto do app (-1: nenhum); a tela estava coberta
+    pub cor_foto_ativa: i32,
+    /// barra própria de um app que não é Chromium (WinUI 3, UWP, Terminal, Office, Firefox): não aceita mouse repassado,
+    /// então nada de grupo movido; com o lado esquerdo ocupado pelo app, os botões vão para a direita (direita)
+    pub cromo: bool,
+    pub direita: bool,
     /// tamanho com que o recorte arredondado foi feito (0 = sem recorte)
     pub rgn: SIZE,
     pub il: i32,
@@ -250,6 +256,9 @@ impl Info {
             bar_h: 0,
             left_color: rgb(32, 32, 32),
             right_color: rgb(32, 32, 32),
+            cor_foto_ativa: -1,
+            cromo: false,
+            direita: false,
             rgn: SIZE::default(),
             il: -1,
             it: 0,
@@ -504,7 +513,8 @@ pub fn mode(h: HWND, showing: bool) -> i32 {
     // barra própria (Chrome, Discord, Electron): os três botões do Mac à esquerda e a faixa da cor da barra por cima
     // dos botões do Windows, SEM converter o maximizar (o F11 continua o dele) e sem recorte. barra_mac_propria=1 liga.
     if (cap as f32) < 20.0 * sc && barra_propria() && st & WS_THICKFRAME.0 != 0 && st & WS_MAXIMIZEBOX.0 != 0 && ex & (WS_EX_TOOLWINDOW.0 | WS_EX_NOACTIVATE.0) == 0 && !fullscreen(h) {
-        if class_name(h) == "Chrome_WidgetWin_1" && processo_chromium() && wr.right - wr.left >= 300 && wr.bottom - wr.top >= 200 {
+        let cls = class_name(h);
+        if ((cls == "Chrome_WidgetWin_1" && processo_chromium()) || jogos::classe_barra_propria(&cls)) && wr.right - wr.left >= 300 && wr.bottom - wr.top >= 200 {
             return 2;
         }
     }
@@ -530,9 +540,20 @@ pub fn frame_rect(h: HWND) -> RECT {
         }
     }
 }
+/// a janela pediu ao DWM um fundo de sistema (DWMWA_SYSTEMBACKDROP_TYPE: 2 Mica, 3 Acrylic, 4 Mica com abas). O
+/// recorte e o quadro do DWM desligado (o caminho das janelas comuns) apagavam esse fundo: a janela perdia a
+/// transparência e ficava com uma borda escura (Yagämi, valenve). Nelas os cantos e a borda são os do DWM, como na barra
+/// própria
+pub fn fundo_dwm(h: HWND) -> bool {
+    let mut v = 0i32;
+    unsafe { DwmGetWindowAttribute(h, DWMWINDOWATTRIBUTE(38), &mut v as *mut _ as *mut _, 4) }.is_ok() && (2..=4).contains(&v)
+}
 /// GTK (GIMP 3, Inkscape) e quem desenha pela placa de vídeo (Windows Terminal, WinUI): a barra que o PaintNC pinta com
 /// GDI não aparece; a faixa pinta a cor dela (issues #20 e #26)
 pub fn pinta_barra_na_faixa(h: HWND) -> bool {
+    if fundo_dwm(h) {
+        return false; // a barra é a Mica/Acrylic que o DWM desenha: a faixa põe só os botões e o título
+    }
     if get_ex(h) as u32 & WS_EX_NOREDIRECTIONBITMAP.0 != 0 {
         return true;
     }
@@ -819,7 +840,7 @@ pub fn lights_layout(i: &Info) -> (f32, f32, f32) {
 /// estão
 pub fn lights_right(i: &Info) -> bool {
     tema_tahoe();
-    G_DIREITA.load(Ordering::SeqCst) && !i.custom && i.gr_w == 0 && i.seta_w == 0 && unified_bar(i.owner) == 0
+    (i.custom && i.direita) || (G_DIREITA.load(Ordering::SeqCst) && !i.custom && i.gr_w == 0 && i.seta_w == 0 && unified_bar(i.owner) == 0)
 }
 /// centro (pt) do botão k (0 vermelho, 1 amarelo, 2 verde) numa barra de ww pt; o desenho e o clique usam esta
 pub fn light_x(i: &Info, k: usize, ww: f32) -> f32 {
@@ -838,6 +859,9 @@ pub fn patch_l(i: &Info) -> f32 {
 }
 /// a faixa da esquerda pintada: os botões e, quando há, o grupo movido para depois deles
 pub fn patch_left(i: &Info) -> f32 {
+    if i.custom && i.direita {
+        return 0.0; // os botões estão na faixa da direita
+    }
     let sc = scale(i.owner);
     let mut w_ = patch_l(i);
     if i.chunk_w != 0 {
@@ -1110,8 +1134,23 @@ pub fn paint(i: &mut Info) {
             return;
         };
         let old = SelectObject(mem, bmp);
-        let props = D2D1_RENDER_TARGET_PROPERTIES { r#type: D2D1_RENDER_TARGET_TYPE_DEFAULT, pixelFormat: D2D1_PIXEL_FORMAT { format: DXGI_FORMAT_B8G8R8A8_UNORM, alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED }, dpiX: 96.0 * sc, dpiY: 96.0 * sc, ..Default::default() };
-        if let Ok(dcrt) = f.d2d.CreateDCRenderTarget(&props) {
+        // o alvo de desenho é reaproveitado (um por thread e escala): criar um a cada pintura custava mais que o desenho
+        thread_local! {
+            static ALVO: std::cell::RefCell<Option<(u32, ID2D1DCRenderTarget)>> = const { std::cell::RefCell::new(None) };
+        }
+        let alvo = ALVO.with(|a| {
+            let mut a = a.borrow_mut();
+            if let Some((k, t)) = a.as_ref() {
+                if *k == sc.to_bits() {
+                    return Some(t.clone());
+                }
+            }
+            let props = D2D1_RENDER_TARGET_PROPERTIES { r#type: D2D1_RENDER_TARGET_TYPE_DEFAULT, pixelFormat: D2D1_PIXEL_FORMAT { format: DXGI_FORMAT_B8G8R8A8_UNORM, alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED }, dpiX: 96.0 * sc, dpiY: 96.0 * sc, ..Default::default() };
+            let t = f.d2d.CreateDCRenderTarget(&props).ok()?;
+            *a = Some((sc.to_bits(), t.clone()));
+            Some(t)
+        });
+        if let Some(dcrt) = alvo {
             let brc = RECT { left: 0, top: 0, right: w_, bottom: h };
             let _ = dcrt.BindDC(mem, &brc);
             let rt: ID2D1RenderTarget = dcrt.cast().unwrap();
@@ -1120,7 +1159,9 @@ pub fn paint(i: &mut Info) {
             if let Ok(b) = rt.CreateSolidColorBrush(&col(1.0, 1.0, 1.0, 1.0), None) {
                 paint_conteudo(i, &rt, &b, &r, w_ as f32 / sc, h as f32 / sc, sc);
             }
-            let _ = rt.EndDraw(None, None);
+            if rt.EndDraw(None, None).is_err() {
+                ALVO.with(|a| *a.borrow_mut() = None); // (alvo perdido: outro na próxima pintura)
+            }
         }
         let (dst, src, sz) = (POINT { x: r.left, y: r.top }, POINT { x: 0, y: 0 }, SIZE { cx: w_, cy: h });
         let bf = BLENDFUNCTION { BlendOp: 0, BlendFlags: 0, SourceConstantAlpha: 255, AlphaFormat: 1 };
@@ -1248,7 +1289,9 @@ unsafe fn paint_conteudo(i: &mut Info, rt: &ID2D1RenderTarget, b: &ID2D1SolidCol
                 rt.FillGeometry(&g, b, None);
             }
         };
-        fill(i.left_color, rf(0.0, 0.0, patch_left(i), hh), true);
+        if patch_left(i) > 0.0 {
+            fill(i.left_color, rf(0.0, 0.0, patch_left(i), hh), true);
+        }
         fill(i.right_color, rf(ww - patch_r(i), 0.0, ww, hh), false);
         if i.filho {
             // o grupo movido e o ˅ (cópias da foto do app), no lugar deles na faixa

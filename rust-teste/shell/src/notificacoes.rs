@@ -1167,6 +1167,14 @@ fn icon_for(dc: &ID2D1DeviceContext, g: &Group) -> Option<ID2D1Bitmap> {
     if let Some(b) = st.icons.get(&g.aumid) {
         return b.clone();
     }
+    // logo ainda não lido da última vez: a procura inteira (arquivos, ícone do Shell) só de novo quando chegar logo novo;
+    // antes ela se repetia a cada quadro da animação do painel
+    static ESPERA: comum::Global<Option<std::collections::HashMap<String, usize>>> = comum::Global::new(None);
+    let n_logos = DADOS.lock().unwrap().logos.len();
+    let espera = ESPERA.get().get_or_insert_with(Default::default);
+    if st.foto.is_none() && espera.get(&g.aumid) == Some(&n_logos) {
+        return None;
+    }
     let exe = if g.aumid.contains('!') { String::new() } else { format!("\\{}.exe", g.aumid) };
     // issue #8: o ícone próprio escolhido no Dock vale também aqui
     let mut own = String::new();
@@ -1206,7 +1214,10 @@ fn icon_for(dc: &ID2D1DeviceContext, g: &Group) -> Option<ID2D1Bitmap> {
         let d = DADOS.lock().unwrap();
         match d.logos.get(&g.aumid) {
             Some(lg) if !lg.px.is_empty() => img = Some(ui::Img { w: lg.w, h: lg.h, px: lg.px.clone() }),
-            None if st.foto.is_none() => return None, // logo ainda não lido: tenta de novo depois
+            None if st.foto.is_none() => {
+                espera.insert(g.aumid.clone(), n_logos);
+                return None; // logo ainda não lido: tenta de novo quando chegar
+            }
             _ => {}
         }
     }
@@ -2892,6 +2903,7 @@ pub fn banner_visible() -> bool {
     ban_any_in()
 }
 pub fn toggle() {
+    let _m = crate::desempenho::Abrir::new("notificacoes");
     let st = n();
     if st.open {
         close("clique no relógio / canto ativo");
@@ -2917,6 +2929,7 @@ pub fn toggle() {
     wake();
     place();
     mede_fundo();
+    st.slide_at = anim::now(); // o deslize começa depois de montar e medir o fundo, não antes
     paint();
     unsafe {
         let _ = ShowWindow(st.wnd, SW_SHOWNOACTIVATE);

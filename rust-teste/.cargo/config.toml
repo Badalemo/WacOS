@@ -1,0 +1,7 @@
+# Runtime do Visual C++ embutido em cada .exe/.dll (sem depender do VC++ Redistributable no PC).
+# Vale para quem compila com "cargo build" direto; o build-rust.ps1 passa o mesmo pelo RUSTFLAGS.
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]
+
+[target.i686-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]

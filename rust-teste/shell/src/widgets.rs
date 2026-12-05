@@ -1698,6 +1698,14 @@ unsafe extern "system" fn timer_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) ->
             }
             // ordem das janelas: todo segundo, só pelo primeiro widget ligado (barato: para no primeiro achado)
             let below = (0..st.w.len()).find(|&i| st.w[i].on).is_some_and(below_desktop);
+            // a janela da frente cobre o widget inteiro (app maximizado ou em tela cheia): os ponteiros não são vistos,
+            // então não pinta a cada segundo; descoberto, o próximo tique pinta tudo
+            let frente = {
+                let fg = GetForegroundWindow();
+                let mut r = RECT::default();
+                if !fg.0.is_null() && !mesa::is_desk_class(&class_of(fg)) && IsWindowVisible(fg).as_bool() && !IsIconic(fg).as_bool() && GetWindowRect(fg, &mut r).is_ok() { Some(r) } else { None }
+            };
+            let mut pulou = false;
             for i in 0..st.w.len() {
                 if !st.w[i].on {
                     continue;
@@ -1707,8 +1715,17 @@ unsafe extern "system" fn timer_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) ->
                 }
                 // o digital sem segundos só muda na virada do minuto (all)
                 if all || st.w[i].kind == Kind::Clock || st.w[i].kind == Kind::World {
-                    paint(i);
+                    let mut wr = RECT::default();
+                    let coberto = frente.is_some_and(|f| GetWindowRect(st.w[i].wnd, &mut wr).is_ok() && f.left <= wr.left && f.top <= wr.top && f.right >= wr.right && f.bottom >= wr.bottom);
+                    if coberto {
+                        pulou = true;
+                    } else {
+                        paint(i);
+                    }
                 }
+            }
+            if pulou {
+                st.last_minute = -1; // descoberto: o próximo tique pinta todos
             }
             LRESULT(0)
         }

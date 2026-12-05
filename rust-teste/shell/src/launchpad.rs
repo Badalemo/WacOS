@@ -144,7 +144,7 @@ fn comp_animate(closing: bool) {
             (anim::ease((t * 1000.0 / ANIM_MS as f32).min(1.0)), anim::spring(t, 0.42, 0.86))
         };
         op[k] = ease;
-        z[k] = 1.10 - 0.10 * zoom_k;
+        z[k] = if anim::reduce_motion() { 1.0 } else { 1.10 - 0.10 * zoom_k }; // Reduzir movimento: só o fade
     }
     if !closing {
         op[K - 1] = 1.0;
@@ -340,13 +340,13 @@ fn loader() {
     // Launchpad. Os que faltam entram pelo exe da pasta do Shell.
     {
         let dir = std::env::current_exe().ok().and_then(|p| p.parent().map(|d| d.to_path_buf())).unwrap_or_default();
-        const NOSSOS: [(&str, &str); 19] = [
+        const NOSSOS: [(&str, &str); 21] = [
             ("WacOSFinder", "Finder"), ("WacOSSettings", "System Settings"), ("WacOSActivityMonitor", "Activity Monitor"),
             ("WacOSTerminal", "Terminal"), ("WacOSCalculator", "Calculator"), ("WacOSNotes", "Notes"),
             ("WacOSScreenshot", "Screenshot"), ("WacOSPreview", "Preview"), ("WacOSReminders", "Reminders"),
             ("WacOSArchiveUtility", "Archive Utility"),
             ("WacOSCalendar", "Calendar"), ("WacOSTextEdit", "TextEdit"), ("WacOSClock", "Clock"),
-            ("WacOSWeather", "Weather"), ("WacOSContacts", "Contacts"), ("WacOSPhotos", "Photos"),
+            ("WacOSWeather", "Weather"), ("WacOSMaps", "Maps"), ("WacOSSafari", "Safari"), ("WacOSContacts", "Contacts"), ("WacOSPhotos", "Photos"),
             ("WacOSTimeMachine", "Time Machine"), ("WacOSMusic", "Music"), ("WacOSQuickTime", "QuickTime Player"),
         ];
         for (exe, nome) in NOSSOS {
@@ -975,7 +975,7 @@ unsafe fn paint_on(dc: &ID2D1DeviceContext, g: &Geo) {
     }
     let lp = D2D1_LAYER_PARAMETERS1 { contentBounds: rf(-1e7, -1e7, 1e7, 1e7), geometricMask: std::mem::ManuallyDrop::new(None), maskAntialiasMode: D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, maskTransform: mat::ident(), opacity: ease, opacityBrush: std::mem::ManuallyDrop::new(None), layerOptions: D2D1_LAYER_OPTIONS1_NONE };
     dc.PushLayer(&lp, None);
-    let z = 1.10 - 0.10 * zoom_k; // os ícones chegam um pouco maiores e assentam
+    let z = if anim::reduce_motion() { 1.0 } else { 1.10 - 0.10 * zoom_k }; // os ícones chegam um pouco maiores e assentam
     dc.SetTransform(&mat::mul(&mat::scale(z, z, g.w / 2.0, g.h / 2.0), &base));
     let mut zb = Default::default();
     dc.GetTransform(&mut zb);
@@ -2019,6 +2019,7 @@ pub fn warm() {
     comp_backdrop(r.right - r.left, r.bottom - r.top);
 }
 pub fn toggle() {
+    let _m = crate::desempenho::Abrir::new("launchpad");
     let st = s();
     // Tahoe: o Launchpad virou "Apps", o Spotlight no modo Aplicativos
     if liquid::on() && !st.open {
@@ -2120,5 +2121,9 @@ pub fn foto(tela_w: f32, tela_h: f32, busca: &str, tremendo: bool) {
     st.jiggle = tremendo;
     st.jiggle_at = anim::now() - 130.0;
     st.s.foto_pos = (0.0, 0.0);
+    paint();
+}
+/// modo foto --medir: só repinta (o estado do foto() continua)
+pub fn foto_repinta() {
     paint();
 }

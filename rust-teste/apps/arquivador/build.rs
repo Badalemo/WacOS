@@ -22,13 +22,17 @@ fn main() {
         .filter(|rc| rc.is_file())
         .max();
     let rc = sdk.unwrap_or_else(|| "rc.exe".into());
-    let status = std::process::Command::new(rc)
+    // sem o rc.exe do Windows SDK o app compila sem ícone, como os outros apps
+    let ok = std::process::Command::new(rc)
         .args(["/nologo", "/fo"])
         .arg(&out)
         .arg("archive.rc")
         .status()
-        .expect("Windows SDK resource compiler (rc.exe)");
-    assert!(status.success(), "could not compile Archive Utility icon");
+        .is_ok_and(|s| s.success());
+    if !ok {
+        println!("cargo:warning=rc.exe indisponível: Archive Utility sem ícone");
+        return;
+    }
     println!(
         "cargo:rustc-link-arg-bin=WacOSArchiveUtility={}",
         out.display()

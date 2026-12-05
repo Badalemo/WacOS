@@ -1009,6 +1009,11 @@ pub fn teclado() -> Page {
         popup("Win+H", &["Ocultar o app", "Digitação por voz do Windows"], || (setting("atalho_win_h", "ocultar") == "voz") as i32, |i| set_setting("atalho_win_h", if i == 1 { "voz" } else { "ocultar" })),
         note("Win+Q encerra o app, Win+H oculta o app e Win+W fecha a janela, como Command no Mac. Desligado, esses atalhos voltam ao Windows."),
     ], "Atalhos", ""));
+    // pedido do Discord (JovanPlayzz): o histórico da área de transferência no Win+V, no visual do Spotlight
+    p.groups.push(g(vec![
+        flag1("Win+V abre o histórico do WacOS", "historico_copiar", "0"),
+        note("Guarda os textos e as imagens que você copia (até 100) e mostra no Win+V, no visual do Spotlight. Enter cola no app da frente, Ctrl+Enter só copia e Del apaga. Desligar apaga o histórico."),
+    ], "Histórico da Área de Transferência", ""));
     // issue #568: qualquer tecla para o Launchpad, o Spotlight e os outros recursos (pedido de 02/12/2026)
     {
         let mut rows = vec![popup("Tecla Windows sozinha", &["Launchpad", "Spotlight", "Mission Control", "Siri", "Assistente da Ilha", "Central de Controle", "Central de Notificações", "Nada", "Menu Iniciar do Windows"], || {
@@ -1192,17 +1197,6 @@ fn grava_atalho(id: &str) {
     }
     rebuild();
 }
-pub fn mouse() -> Page {
-    let mut p = Page::default();
-    p.groups.push(g0(vec![
-        slider("Velocidade de rastreamento", 1.0, 20.0, || sys::mouse_speed() as f32, |v| sys::set_mouse_speed(v.round() as i32), "Lenta", "Rápida"),
-        slider("Velocidade do clique duplo", 200.0, 900.0, || (1100 - sys::double_click_ms()) as f32, |v| sys::set_double_click_ms(1100 - v.round() as i32), "Lenta", "Rápida"),
-        slider("Velocidade de rolagem", 1.0, 20.0, || sys::wheel_lines() as f32, |v| sys::set_wheel_lines(v.round() as i32), "Lenta", "Rápida"),
-        popup("Clique secundário", &["Clicar no Lado Direito", "Clicar no Lado Esquerdo"], || sys::buttons_swapped() as i32, |i| sys::set_buttons_swapped(i == 1)),
-    ]));
-    p.groups.push(plain(buttons(vec![("Avançado…", f0(|| open_uri("ms-settings:mousetouchpad")))])));
-    p
-}
 pub fn trackpad() -> Page {
     let mut p = Page::default();
     p.groups.push(g0(vec![uri("Toque e Gestos", "ms-settings:devices-touchpad", 0xEFA5, C_GRAY)]));
@@ -1239,7 +1233,7 @@ pub fn impressoras() -> Page {
 // ================= Experimental: o que ainda está em teste, num lugar só (pedido do usuário, 23/11/2026)
 pub fn experimental() -> Page {
     let mut p = Page::default();
-    p.groups.push(plain(hero(0xE945, C_ORANGE, "Experimental", "Recursos que ainda estão em teste. Podem mudar ou ter falhas: ligue para experimentar e conte o que achou no GitHub do WacOS.")));
+    p.groups.push(plain(hero(0xE945, C_ORANGE, "Experimental", "Recursos que ainda estão em teste. Podem mudar ou ter falhas: ligue para experimentar e conte o que achou no GitLab do WacOS.")));
     // a barra de título do Mac nos programas do Windows (WacOSWindow.dll): ligada por padrão; desligar reinicia o Shell
     let tit = toggle("Barra de título do Mac em todos os apps", || setting("janelas_mac", "1") != "0", |v| {
         set_setting("janelas_mac", if v { "1" } else { "0" });
@@ -1358,7 +1352,7 @@ pub fn experimental() -> Page {
             }, ""),
             button("Voltar ao fundo padrão", "Usar o Padrão", || papel_bloqueio(None), ""),
         ];
-        p.groups.push(g(vec![lock, note(&atalhos_authux()), note(&tr("Feita sobre o AuthUX, projeto de código aberto da World Windows Federation e seus contribuidores (GPL-3.0), baseado no ConsoleLogon. O código-fonte vem junto de cada versão do WacOS no GitHub."))], "Tela de Bloqueio", ""));
+        p.groups.push(g(vec![lock, note(&atalhos_authux()), note(&tr("Feita sobre o AuthUX, projeto de código aberto da World Windows Federation e seus contribuidores (GPL-3.0), baseado no ConsoleLogon. O código-fonte vem junto de cada versão do WacOS no GitLab."))], "Tela de Bloqueio", ""));
         p.groups.push(g(fundo, "", ""));
     }
     // BETA-TEST (27/11/2026): trocar entre o WacOS do C++ e a edição em Rust (WacOSTroca.exe). Aqui é a edição em Rust:
@@ -1433,7 +1427,7 @@ pub fn sidebar_items() -> &'static mut Vec<SideItem> {
         it("Game Center", 0xE7FC, C_GREEN, jogos, 4, "jogos xbox", "jogos"),
         it("iCloud", 0xE753, C_CYAN, nuvem, 4, "onedrive nuvem backup", "nuvem"),
         it("Teclado", 0xE765, C_GRAY, teclado, 5, "repetição teclas digitação", "teclado"),
-        it("Mouse", 0xE962, C_GRAY, mouse, 5, "rastreamento clique rolagem", "mouse"),
+        it("Mouse", 0xE962, C_GRAY, crate::mouse::page, 5, "rastreamento clique rolagem", "mouse"),
         it("Trackpad", 0xEFA5, C_GRAY, trackpad, 5, "touchpad gestos", "trackpad"),
         it("Impressoras e Scanners", 0xE749, C_GRAY, impressoras, 5, "imprimir scanner", "impressoras"),
         it("Experimental", 0xE945, C_ORANGE, experimental, 6, "experimental teste beta barra de título botões shell login", "experimental"),

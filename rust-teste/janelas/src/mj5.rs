@@ -58,8 +58,14 @@ pub fn refaz_barra(h: HWND) {
 /// arrastando: a janela não sobe por cima da barra de menus (como no Mac)
 pub unsafe fn clamp_top_drag(h: HWND, r: *mut RECT) -> bool {
     let rr_ = &mut *r;
+    // o monitor do PONTEIRO (Giloca, zuno: o Brave e as outras janelas não passavam para um monitor em cima do outro).
+    // Pelo retângulo, enquanto a janela estava presa embaixo da barra de menus a maior parte dela continuava no monitor
+    // de baixo e a trava nunca soltava
+    let mut c = POINT::default();
+    let com_ponteiro = GetCursorPos(&mut c).is_ok();
+    let hm = if com_ponteiro { MonitorFromPoint(c, MONITOR_DEFAULTTONEAREST) } else { MonitorFromRect(rr_, MONITOR_DEFAULTTONEAREST) };
     let mut mi = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
-    if !GetMonitorInfoW(MonitorFromRect(rr_, MONITOR_DEFAULTTONEAREST), &mut mi).as_bool() {
+    if !GetMonitorInfoW(hm, &mut mi).as_bool() {
         return false;
     }
     if mi.rcWork.top <= mi.rcMonitor.top {
@@ -72,6 +78,11 @@ pub unsafe fn clamp_top_drag(h: HWND, r: *mut RECT) -> bool {
     }
     let top = rr_.top + (vis.top - wr.top); // topo visível (sem a borda invisível)
     if top >= mi.rcWork.top {
+        return false;
+    }
+    // o topo já passou da borda de cima deste monitor e lá em cima há outro monitor: a janela está indo (ou vindo) para
+    // ele, como no Mac (a barra de menus só segura a janela dentro da tela dela)
+    if com_ponteiro && top < mi.rcMonitor.top && MonitorFromPoint(POINT { x: c.x, y: top }, MONITOR_DEFAULTTONULL).0 as isize != 0 {
         return false;
     }
     let dy = mi.rcWork.top - top;
@@ -661,10 +672,11 @@ pub fn attach(h: HWND, mode: i32) {
             }
         } else {
             i.dark = dark(); // barra própria: os botões do Mac e a faixa por cima dos botões do app
+            i.cromo = class_name(h) == "Chrome_WidgetWin_1" && processo_chromium();
             let _ = SetPropW(h, w!("MacJanelaPropria"), HANDLE(1 as *mut _));
             i.patch_r = *G_ULTIMO_PATCH.get();
             lead_w_set(lead_w(i) - *G_SETA_AJUSTE.get());
-            if gancho_abas(true) {
+            if i.cromo && gancho_abas(true) {
                 let _ = SetPropW(h, w!("MacJanelaAbas"), HANDLE(1 as *mut _));
                 refaz_barra(h); // Chrome medido: as abas começam depois dos botões do Mac
             }
@@ -1002,7 +1014,14 @@ pub unsafe extern "system" fn leve_proc(h: HWND, m: u32, w_: WPARAM, l: LPARAM, 
             // compara com o estado guardado no último WM_WINDOWPOSCHANGED
             let z_now = if zoomed(h) { 2isize } else { 1 };
             let mut cloaked = 0i32;
+            // arrastando a janela maximizada pela barra, o Windows (Snap ligado) a restaura no meio do arrasto: sem a
+            // animação ali, senão a foto parada da janela maximizada ficava na tela enquanto a de verdade, escondida, ia
+            // junto com o ponteiro (a "janela fantasma" ao arrastar uma maximizada, Rahul / zuno)
+            let mut gi = GUITHREADINFO { cbSize: std::mem::size_of::<GUITHREADINFO>() as u32, ..Default::default() };
+            // (só o laço de mover do Windows: o botão do mouse apertado também é o duplo clique que maximiza)
+            let arrastando = GetGUIThreadInfo(GetCurrentThreadId(), &mut gi).is_ok() && gi.flags.0 & GUI_INMOVESIZE.0 != 0;
             let pegar = GetPropW(h, PROP_LEVE).0 as isize != z_now
+                && !arrastando
                 && wp.flags.0 & (SWP_NOSIZE.0 | SWP_HIDEWINDOW.0) == 0
                 && wp.x > -30000
                 && visible(h)

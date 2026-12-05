@@ -498,6 +498,42 @@ fn snap(h: HWND, show: bool) -> Option<(Vec<u32>, i32, i32)> {
             }
         }
         px.iter_mut().for_each(|c_| *c_ |= 0xFF00_0000);
+        // Discord (Mahdi, Ren, Giloca): os apps do WacOS no Tahoe/Golden Gate têm canto contínuo de 26 pt (16 no Golden
+        // Gate e no Notas), transparente fora da curva; com o recorte de 8 px do Windows a foto ficava com os cantos
+        // quadrados (e escuros) ao minimizar, fechar e restaurar. Nesses, o recorte segue o mesmo squircle
+        if !st.a.maxed && liquid::on() {
+            let mut pid = 0u32;
+            GetWindowThreadProcessId(h, Some(&mut pid));
+            let exe = apps::exe_of_pid(pid).to_lowercase();
+            let nome = exe.rsplit('\\').next().unwrap_or("").to_string();
+            if nome.starts_with("wacos") && !nome.contains("shell") {
+                let pt_ = if nome.contains("notes") || nome.contains("notas") || liquid::golden() { 16.0 } else { 26.0 };
+                let rq = pt_ * dpi as f32 / 96.0;
+                let sq = comum::squircle::perfil_sq(rq);
+                let p_ = sq.p.ceil() as i32;
+                let (wu, hu) = (w_ as usize, hh as usize);
+                for y in 0..p_.min(hh / 2) {
+                    for x in 0..p_.min(w_ / 2) {
+                        let a = ((y as f32 + 0.5) - sq.y_at(x as f32 + 0.5) + 0.5).clamp(0.0, 1.0);
+                        if a >= 1.0 {
+                            continue;
+                        }
+                        let fade = |c_: &mut u32| {
+                            let b = ((*c_ & 0xFF) as f32 * a) as u32;
+                            let g = (((*c_ >> 8) & 0xFF) as f32 * a) as u32;
+                            let rch = (((*c_ >> 16) & 0xFF) as f32 * a) as u32;
+                            *c_ = ((255.0 * a) as u32) << 24 | rch << 16 | g << 8 | b;
+                        };
+                        let (x, y) = (x as usize, y as usize);
+                        fade(&mut px[y * wu + x]);
+                        fade(&mut px[y * wu + (wu - 1 - x)]);
+                        fade(&mut px[(hu - 1 - y) * wu + x]);
+                        fade(&mut px[(hu - 1 - y) * wu + (wu - 1 - x)]);
+                    }
+                }
+                r = 0.0;
+            }
+        }
         if r > 0.0 {
             let rr = r.ceil() as i32;
             let (wu, hu) = (w_ as usize, hh as usize);
@@ -1132,11 +1168,12 @@ fn min_animate_salvo() -> Option<bool> {
 // o gênio liga e desliga pelo Ajustes na hora, sem reiniciar o Shell (#404, #448)
 static LIGADO: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 static COMP_INICIADO: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// Reduzir movimento: sem o gênio (a janela minimiza e volta como no Windows, sem deformar e deslizar até o Dock)
 fn ligado() -> bool {
-    LIGADO.load(std::sync::atomic::Ordering::Relaxed)
+    LIGADO.load(std::sync::atomic::Ordering::Relaxed) && !anim::reduce_motion()
 }
 pub fn create(hi: HINSTANCE) -> bool {
-    if ligado() {
+    if LIGADO.load(std::sync::atomic::Ordering::Relaxed) {
         return true;
     }
     let salvo = min_animate_salvo();

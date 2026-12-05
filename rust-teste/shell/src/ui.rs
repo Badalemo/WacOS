@@ -136,6 +136,18 @@ pub fn scale(h: HWND) -> f32 {
     }
     unsafe { GetDpiForWindow(h) as f32 / 96.0 }
 }
+/// a escala de um monitor. Um painel que vai abrir em outro monitor mede o tamanho por ela: a da janela ainda é a do
+/// monitor antigo (Discord: no monitor de 200 % o Spotlight e os alertas abriam cortados na 1ª vez)
+pub fn scale_mon(hm: HMONITOR) -> f32 {
+    use comum::windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
+    let (mut dx, mut dy) = (0u32, 0u32);
+    unsafe {
+        if !hm.is_invalid() && GetDpiForMonitor(hm, MDT_EFFECTIVE_DPI, &mut dx, &mut dy).is_ok() && dx > 0 {
+            return dx as f32 / 96.0;
+        }
+        comum::windows::Win32::UI::HiDpi::GetDpiForSystem() as f32 / 96.0
+    }
+}
 // ---------------------------------------------------------------------------
 // modo foto: um bitmap WIC no lugar da tela
 pub struct Foto {
@@ -411,6 +423,7 @@ pub fn gpu_begin(s: &mut GpuSurface, w: i32, h: i32, scale: f32) -> Option<ID2D1
             foto_place(&f.dc, s.foto_pos.0, s.foto_pos.1, scale);
             return Some(f.dc.clone());
         }
+        diag::quadro_comeca();
         let g = gpu_init()?;
         if s.swap.is_none() {
             let fac: IDXGIFactory2 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)).ok()?;
@@ -465,6 +478,33 @@ pub fn gpu_begin(s: &mut GpuSurface, w: i32, h: i32, scale: f32) -> Option<ID2D1
         Some(g.dc.clone())
     }
 }
+/// gpu_end avisando o DWM de que só `sujo` (px do buffer) mudou: o quadro inteiro foi desenhado (o buffer continua
+/// válido), mas a composição refaz só esse pedaço. None = o quadro inteiro
+pub fn gpu_end_sujo(s: &mut GpuSurface, sujo: Option<RECT>) {
+    let Some(mut r) = sujo else { return gpu_end(s) };
+    r.left = r.left.max(0);
+    r.top = r.top.max(0);
+    r.right = r.right.min(s.w);
+    r.bottom = r.bottom.min(s.h);
+    if r.right <= r.left || r.bottom <= r.top || foto().is_some() {
+        return gpu_end(s);
+    }
+    unsafe {
+        let Some(g) = GPU.get().as_ref() else { return };
+        if let Err(e) = g.dc.EndDraw(None, None) {
+            log!("erro: EndDraw {:08X}", e.code().0 as u32);
+        }
+        if let Some(sw) = &s.swap {
+            let p = DXGI_PRESENT_PARAMETERS { DirtyRectsCount: 1, pDirtyRects: &mut r, pScrollRect: std::ptr::null_mut(), pScrollOffset: std::ptr::null_mut() };
+            if sw.Present1(0, DXGI_PRESENT(0), &p).is_err() {
+                let _ = sw.Present(0, DXGI_PRESENT(0));
+            }
+        }
+        g.dc.SetTarget(None);
+        ULTIMO_DESENHO.store(GetTickCount() | 1, Ordering::Relaxed);
+        diag::quadro_termina(s.hwnd);
+    }
+}
 /// EndDraw + Present (sem esperar a tela: o ritmo vem do FrameClock)
 pub fn gpu_end(s: &mut GpuSurface) {
     unsafe {
@@ -480,11 +520,149 @@ pub fn gpu_end(s: &mut GpuSurface) {
             let _ = sw.Present(0, DXGI_PRESENT(0));
         }
         g.dc.SetTarget(None);
+        ULTIMO_DESENHO.store(GetTickCount() | 1, Ordering::Relaxed);
+        diag::quadro_termina(s.hwnd);
     }
 }
 pub fn gpu_free(s: &mut GpuSurface) {
     let h = s.hwnd;
     *s = GpuSurface { hwnd: h, ..Default::default() };
+}
+/// Diagnóstico do vazamento (diag_memoria=1 no ajustes.txt; desligado por padrão): mede a memória de vídeo e a privada
+/// antes e depois de cada quadro de cada janela da GPU (e da montagem do vidro real) e soma por classe de janela; o que
+/// cresce fora dos quadros vai para "fora dos quadros". memoria.rs escreve o relatório no shell.log a cada 10 s.
+pub mod diag {
+    use super::*;
+    use std::collections::HashMap;
+    static LIGADO: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(-1);
+    pub fn ligado() -> bool {
+        let v = LIGADO.load(Ordering::Relaxed);
+        if v >= 0 {
+            return v == 1;
+        }
+        let on = shell::setting("diag_memoria", "0") == "1";
+        LIGADO.store(on as i32, Ordering::Relaxed);
+        on
+    }
+    pub fn medir() -> (f64, f64) {
+        use comum::windows::Win32::System::ProcessStatus::*;
+        let mut pm = PROCESS_MEMORY_COUNTERS_EX::default();
+        let _ = unsafe { GetProcessMemoryInfo(GetCurrentProcess(), &mut pm as *mut _ as *mut PROCESS_MEMORY_COUNTERS, std::mem::size_of::<PROCESS_MEMORY_COUNTERS_EX>() as u32) };
+        (gpu_uso_mb().unwrap_or(0.0), pm.PrivateUsage as f64 / 1048576.0)
+    }
+    struct D {
+        ultimo: Option<(f64, f64)>,
+        antes: Option<(f64, f64)>,
+        soma: HashMap<String, (f64, f64, u32)>,
+    }
+    static ST: Global<Option<D>> = Global::new(None);
+    fn st() -> &'static mut D {
+        ST.get().get_or_insert_with(|| D { ultimo: None, antes: None, soma: HashMap::new() })
+    }
+    fn soma(nome: &str, d: (f64, f64)) {
+        let e = st().soma.entry(nome.to_string()).or_insert((0.0, 0.0, 0));
+        e.0 += d.0;
+        e.1 += d.1;
+        e.2 += 1;
+    }
+    pub fn quadro_comeca() {
+        if !ligado() {
+            return;
+        }
+        let m = medir();
+        if let Some(u) = st().ultimo {
+            soma("fora dos quadros", (m.0 - u.0, m.1 - u.1));
+        }
+        st().antes = Some(m);
+    }
+    pub fn quadro_termina(h: HWND) {
+        let Some(a) = st().antes.take() else { return };
+        let m = medir();
+        let mut buf = [0u16; 64];
+        let n = unsafe { GetClassNameW(h, &mut buf) } as usize;
+        soma(&String::from_utf16_lossy(&buf[..n]), (m.0 - a.0, m.1 - a.1));
+        st().ultimo = Some(m);
+    }
+    /// um trecho com nome (a montagem do vidro real)
+    pub fn trecho(nome: &str, f: impl FnOnce()) {
+        if !ligado() {
+            return f();
+        }
+        quadro_comeca();
+        let a = st().antes.take();
+        f();
+        if let Some(a) = a {
+            let m = medir();
+            soma(nome, (m.0 - a.0, m.1 - a.1));
+            st().ultimo = Some(m);
+        }
+    }
+    pub fn relatorio() {
+        if !ligado() {
+            return;
+        }
+        let mut v: Vec<(String, (f64, f64, u32))> = st().soma.drain().collect();
+        v.retain(|(_, x)| x.0.abs() >= 0.5 || x.1.abs() >= 0.5);
+        v.sort_by(|a, b| (b.1 .0.abs() + b.1 .1.abs()).total_cmp(&(a.1 .0.abs() + a.1 .1.abs())));
+        let m = medir();
+        let t: Vec<String> = v.iter().take(8).map(|(k, x)| format!("{k}: vídeo {:+.1} privada {:+.1} ({} quadros)", x.0, x.1, x.2)).collect();
+        log!("diag memória: vídeo {:.0} MB, privada {:.0} MB; 10 s: {}", m.0, m.1, if t.is_empty() { "nada mudou".into() } else { t.join("; ") });
+    }
+}
+/// quando a GPU desenhou pela última vez (GetTickCount | 1; 0 = nunca): memoria.rs só solta a memória com o Shell parado
+static ULTIMO_DESENHO: AtomicU32 = AtomicU32::new(0);
+pub fn ms_desde_o_ultimo_desenho() -> u32 {
+    match ULTIMO_DESENHO.load(Ordering::Relaxed) {
+        0 => u32::MAX,
+        t => unsafe { GetTickCount() }.wrapping_sub(t),
+    }
+}
+/// memória de vídeo local que o Shell usa agora (MB), pelo adaptador do dispositivo do processo
+pub fn gpu_uso_mb() -> Option<f64> {
+    let d = comum::gpu::compartilhado()?;
+    unsafe {
+        let ad: IDXGIAdapter3 = d.cast::<IDXGIDevice>().ok()?.GetAdapter().ok()?.cast().ok()?;
+        let mut vi = DXGI_QUERY_VIDEO_MEMORY_INFO::default();
+        ad.QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &mut vi).ok()?;
+        Some(vi.CurrentUsage as f64 / 1048576.0)
+    }
+}
+/// Vazamento de memória (Discord, Blitz, 04/12/2026: 212 MB -> 1,1 GB que só voltava reabrindo o WacOS). Cada painel que
+/// abre, fecha ou muda de tamanho (a Ilha, a Central, menus, o vidro real das janelas) cria e solta texturas de tamanhos
+/// diferentes. O D3D só destrói o que foi solto no próximo Flush, e o driver (NVIDIA: blocos zerados de 32 MB na memória
+/// privada) guarda as alocações soltas para reusar até alguém chamar IDXGIDevice3::Trim; o D2D guarda as texturas
+/// intermediárias (camadas, efeitos) até ClearResources. Medido num teste à parte (ferramentas d2dcache): 600 alvos de
+/// tamanhos variados deixavam 944 MB na GPU e 1,3 GB de memória privada; Flush + ClearResources + Trim voltava a 7 MB / 60
+/// MB. O Shell nunca chamava nenhum dos três (o Trim só na pressão de memória, e só para os apps em soneca).
+/// Chamar na thread da interface, fora de um BeginDraw (os D2D do Shell e do vidro real são desta thread).
+pub fn soltar_gpu() {
+    if em_foto() {
+        return;
+    }
+    let Some(d) = comum::gpu::compartilhado() else { return };
+    unsafe {
+        let trava = d.cast::<ID3D11Multithread>().ok(); // a captura das janelas usa o dispositivo de outras threads
+        if let Some(t) = &trava {
+            t.Enter();
+        }
+        if let Ok(ctx) = d.GetImmediateContext() {
+            ctx.Flush(); // destrói de vez o que já foi solto
+        }
+        if let Some(g) = GPU.get().as_ref() {
+            if let Ok(dev) = g.dc.GetDevice() {
+                dev.ClearResources(0);
+            }
+        }
+        if let Some(dev) = crate::backdrop::rg::d2d_device() {
+            dev.ClearResources(0);
+        }
+        if let Ok(dx) = d.cast::<IDXGIDevice3>() {
+            dx.Trim(); // o driver devolve as alocações que guardava para reusar
+        }
+        if let Some(t) = &trava {
+            t.Leave();
+        }
+    }
 }
 /// superfície do compositor desenhada uma vez com Direct2D (pixels, 96 dpi)
 pub fn comp_surface(w: i32, h: i32, draw: &dyn Fn(&ID2D1DeviceContext)) -> Option<IDCompositionSurface> {
@@ -678,6 +856,17 @@ struct Clock {
     pending: AtomicBool,
     acks: AtomicBool,
     posted_at: AtomicU32,
+    // medições (desempenho.rs): classe da janela, pedido desta corrida, último quadro tratado e último aviso (ms, QPC)
+    nome: String,
+    pedido: std::sync::atomic::AtomicU64,
+    ultimo: std::sync::atomic::AtomicU64,
+    aviso: std::sync::atomic::AtomicU64,
+}
+fn ms_set(a: &std::sync::atomic::AtomicU64, v: f64) {
+    a.store(v.to_bits(), Ordering::Relaxed);
+}
+fn ms_get(a: &std::sync::atomic::AtomicU64) -> f64 {
+    f64::from_bits(a.load(Ordering::Relaxed))
 }
 static CLOCKS: Global<Vec<&'static Clock>> = Global::new(Vec::new());
 /// no começo do tratamento do quadro: o próximo só vem depois deste (sem fila)
@@ -686,6 +875,13 @@ pub fn frame_ack(hwnd: HWND, msg: u32) {
         if c.hwnd == hwnd.0 as isize && c.msg == msg {
             c.acks.store(true, Ordering::Relaxed);
             c.pending.store(false, Ordering::Relaxed);
+            if crate::desempenho::ligado() {
+                let agora = crate::anim::now();
+                let (ult, ped) = (ms_get(&c.ultimo), ms_get(&c.pedido));
+                ms_set(&c.ultimo, agora);
+                ms_set(&c.pedido, 0.0);
+                crate::desempenho::quadro(&c.nome, if ult > 0.0 { agora - ult } else { 0.0 }, (agora - ms_get(&c.aviso)).max(0.0), if ped > 0.0 { agora - ped } else { 0.0 });
+            }
             return;
         }
     }
@@ -712,6 +908,8 @@ pub fn frame_clock(hwnd: HWND, msg: u32, on: bool) {
     for c in CLOCKS.get().iter() {
         if c.hwnd == hwnd.0 as isize && c.msg == msg {
             if on && !c.on.load(Ordering::Relaxed) {
+                ms_set(&c.pedido, crate::anim::now());
+                ms_set(&c.ultimo, 0.0);
                 c.on.store(true, Ordering::Relaxed);
                 unsafe {
                     let _ = SetEvent(HANDLE(c.wake as *mut c_void));
@@ -727,7 +925,19 @@ pub fn frame_clock(hwnd: HWND, msg: u32, on: bool) {
     }
     unsafe {
         let wake = CreateEventW(None, false, false, PCWSTR::null()).unwrap_or_default();
-        let c: &'static Clock = Box::leak(Box::new(Clock { hwnd: hwnd.0 as isize, msg, on: AtomicBool::new(true), wake: wake.0 as isize, pending: AtomicBool::new(false), acks: AtomicBool::new(false), posted_at: AtomicU32::new(0) }));
+        let c: &'static Clock = Box::leak(Box::new(Clock {
+            hwnd: hwnd.0 as isize,
+            msg,
+            on: AtomicBool::new(true),
+            wake: wake.0 as isize,
+            pending: AtomicBool::new(false),
+            acks: AtomicBool::new(false),
+            posted_at: AtomicU32::new(0),
+            nome: crate::desempenho::nome_janela(hwnd),
+            pedido: std::sync::atomic::AtomicU64::new(crate::anim::now().to_bits()),
+            ultimo: std::sync::atomic::AtomicU64::new(0),
+            aviso: std::sync::atomic::AtomicU64::new(0),
+        }));
         thread_local!(static GANCHO: std::cell::Cell<isize> = const { std::cell::Cell::new(0) });
         let me = GetCurrentThreadId();
         if GetWindowThreadProcessId(hwnd, None) == me {
@@ -790,8 +1000,10 @@ pub fn frame_clock(hwnd: HWND, msg: u32, on: bool) {
                     continue;
                 }
                 if c.acks.load(Ordering::Relaxed) && c.pending.load(Ordering::Relaxed) && GetTickCount().wrapping_sub(c.posted_at.load(Ordering::Relaxed)) < 250 {
+                    crate::desempenho::perdido(&c.nome);
                     continue; // o anterior ainda não foi tratado
                 }
+                ms_set(&c.aviso, crate::anim::now());
                 c.pending.store(true, Ordering::Relaxed);
                 c.posted_at.store(GetTickCount(), Ordering::Relaxed);
                 let _ = PostMessageW(h, c.msg, WPARAM(0), LPARAM(0));
@@ -812,9 +1024,28 @@ pub fn accent() -> Cor {
     let c = ACCENTS.iter().find(|(n, _)| *n == d).map(|x| x.1).unwrap_or(0x007AFF);
     col(((c >> 16) & 255) as f32 / 255.0, ((c >> 8) & 255) as f32 / 255.0, (c & 255) as f32 / 255.0, 1.0)
 }
-/// estilo + cor de destaque (para os caches: trocar a cor refaz os ícones Tingidos)
+/// icon_style e icon_style_key memorizados por (geração dos ajustes, modo escuro): eram 2 a 4 leituras de ajuste e um
+/// format! por ícone por quadro no Dock, no Launchpad e no Spotlight
+fn estilo_memo() -> (String, String) {
+    // o Liquid Glass vem do estilo do backdrop (relido depois do ajuste): entra na chave também
+    static M: Mutex<Option<(u64, bool, bool, String, String)>> = Mutex::new(None);
+    let (g, d, lq) = (shell::geracao(), dark(), crate::liquid::on());
+    if let Some(m) = M.lock().unwrap().as_ref().filter(|m| m.0 == g && m.1 == d && m.2 == lq) {
+        return (m.3.clone(), m.4.clone());
+    }
+    let (st, k) = (icon_style_calc(), icon_style_key_calc());
+    *M.lock().unwrap() = Some((g, d, lq, st.clone(), k.clone()));
+    (st, k)
+}
 pub fn icon_style_key() -> String {
-    let st = icon_style();
+    estilo_memo().1
+}
+pub fn icon_style() -> String {
+    estilo_memo().0
+}
+/// estilo + cor de destaque (para os caches: trocar a cor refaz os ícones Tingidos)
+fn icon_style_key_calc() -> String {
+    let st = icon_style_calc();
     if st == "padrao" {
         st
     } else {
@@ -822,7 +1053,7 @@ pub fn icon_style_key() -> String {
     }
 }
 /// padrao | escuro | transparente | tingido (só com o Liquid Glass)
-pub fn icon_style() -> String {
+fn icon_style_calc() -> String {
     if !crate::liquid::on() {
         return "padrao".into();
     }

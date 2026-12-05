@@ -414,8 +414,10 @@ fn candidate(h: HWND) -> i32 {
         if st.contains(WS_CAPTION) && c.y - wr.top >= 18 {
             return 1; // barra de título do Windows (a DLL confere de novo, com o DPI do programa)
         }
-        // barra própria (Chrome, Discord, Electron): só a janela do Chromium
-        if class_of(h) != "Chrome_WidgetWin_1" {
+        // barra própria (Chrome, Discord, Electron; e as famílias de jogos::classe_barra_propria: WinUI 3, UWP, Terminal,
+        // Bloco de Notas, Office, Firefox)
+        let cls = class_of(h);
+        if cls != "Chrome_WidgetWin_1" && !jogos::classe_barra_propria(&cls) {
             return 0;
         }
         if st.contains(WS_THICKFRAME) && st.contains(WS_MAXIMIZEBOX) && !ex.contains(WS_EX_NOACTIVATE) && wr.right - wr.left >= 300 && wr.bottom - wr.top >= 200 {
@@ -482,10 +484,29 @@ fn consider(h: HWND) {
     }
     let mut is32 = false;
     let pm = allowed(h, pid, &mut is32);
-    if !pm.ok || (tipo == 2 && !pm.chromium) {
+    if !propria_ok(h, tipo, &pm) {
         return;
     }
     hook(h, tid, is32, "ao mostrar");
+}
+/// pode pôr o gancho: barra do Windows (tipo 1) no programa permitido; barra própria (tipo 2) no Chromium ou nas classes
+/// de jogos::classe_barra_propria. O ApplicationFrameHost (quadro de todos os apps UWP) fica fora da DLL por padrão e
+/// só entra para a barra própria com os botões Mac experimentais ligados (barra_mac_propria=1)
+fn propria_ok(h: HWND, tipo: i32, pm: &Permissao) -> bool {
+    if tipo != 2 {
+        return pm.ok;
+    }
+    let cls = class_of(h);
+    if cls == "Chrome_WidgetWin_1" {
+        return pm.ok && pm.chromium;
+    }
+    if !jogos::classe_barra_propria(&cls) || shell::setting("barra_mac_propria", "0") != "1" {
+        return false;
+    }
+    if cls == "ApplicationFrameWindow" {
+        return pm.exe == "applicationframehost.exe" && !pm.full.is_empty();
+    }
+    pm.ok
 }
 unsafe extern "system" fn on_event(_: HWINEVENTHOOK, _: u32, h: HWND, obj: i32, _: i32, _: u32, _: u32) {
     if obj == OBJID_WINDOW.0 && !h.0.is_null() {
@@ -509,7 +530,7 @@ unsafe extern "system" fn on_create(_: HWINEVENTHOOK, _: u32, h: HWND, obj: i32,
     if tid == 0 || pid == GetCurrentProcessId() || ja_tem(tid) || tela_cheia_exclusiva() || st.cheio {
         return;
     }
-    // sem a barra do Windows: só a janela do Chromium/Electron
+    // sem a barra do Windows: só a janela do Chromium/Electron (as outras barras próprias entram ao aparecer)
     let propria = !sty.contains(WS_CAPTION);
     if propria && class_of(h) != "Chrome_WidgetWin_1" {
         return;

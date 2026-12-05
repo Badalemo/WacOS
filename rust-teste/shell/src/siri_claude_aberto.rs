@@ -96,7 +96,9 @@ pub fn claude_prepara() {
     if !pv.caminho.starts_with("claude ") {
         return;
     }
-    let cmds = vec![comando_cli(pv), comando_cli_modelo(pv, Some(MODELO_RAPIDO))];
+    // só a Ilha prepara: o modo agente dela vale aqui
+    let ag = agente();
+    let cmds = vec![comando_cli(pv, ag), comando_cli_modelo(pv, Some(MODELO_RAPIDO), ag)];
     std::thread::spawn(move || {
         let mut v = CLAUDES.lock().unwrap();
         for c in cmds {

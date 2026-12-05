@@ -305,6 +305,7 @@ pub unsafe fn fundo_borrado(rt: &ID2D1RenderTarget, src: HWND, scr: RECT, sc: f3
             layerOptions: D2D1_LAYER_OPTIONS_NONE,
         };
         rt.PushLayer(&lp, None);
+        drop(std::mem::ManuallyDrop::into_inner(lp.geometricMask)); // o D2D guarda a própria referência
     }
     let mut ok = false;
     if let Ok(dc) = rt.cast::<ID2D1DeviceContext>() {

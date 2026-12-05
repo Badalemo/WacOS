@@ -2039,7 +2039,7 @@ fn app_menu(a: Option<&App>) -> Vec<Item> {
     let n = a.map(|a| a.name.clone()).unwrap_or_else(|| s().app_name.clone());
     vec![it(&format!("{}{n}", tr("Sobre ")), 200), sep(), kc(1051), sep(), it(&format!("{}{n}", tr("Ocultar ")), 201), it(&tr("Ocultar Outros"), 202), it(&tr("Mostrar Tudo"), 203), sep(), it(&format!("{}{n}", tr("Encerrar ")), 204)]
 }
-fn shutdown(how: EXIT_WINDOWS_FLAGS) {
+pub(crate) fn shutdown(how: EXIT_WINDOWS_FLAGS) {
     unsafe {
         let mut tok = HANDLE::default();
         if OpenProcessToken(GetCurrentProcess(), TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY, &mut tok).is_ok() {
@@ -2064,7 +2064,7 @@ fn open_finder(args: &str) {
         shell::abrir(Some("open"), &a.launch, args, "", SW_SHOWNORMAL);
     }
 }
-fn icone_pc() -> &'static str {
+pub(crate) fn icone_pc() -> &'static str {
     if shell::setting("sobre_mac", "pc") == "macstudio" {
         "pack:macstudio"
     } else {

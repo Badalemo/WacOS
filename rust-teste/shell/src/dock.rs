@@ -2085,6 +2085,8 @@ unsafe fn paint_on(rt: &ID2D1RenderTarget, k: f32, lbox: Option<LabelBox>) {
         let Some(lb) = gradient(rt, pt(0.0, base_y), pt(0.0, base_y + tile * 0.42), &[(0.0, col(1.0, 1.0, 1.0, 0.30)), (1.0, col(1.0, 1.0, 1.0, 0.0))]) else { return };
         let lp = D2D1_LAYER_PARAMETERS { contentBounds: rf(-1e7, -1e7, 1e7, 1e7), geometricMask: std::mem::ManuallyDrop::new(Some(sh.cast().unwrap())), maskAntialiasMode: D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, maskTransform: mat::ident(), opacity: 1.0, opacityBrush: std::mem::ManuallyDrop::new(Some(lb.cast().unwrap())), layerOptions: D2D1_LAYER_OPTIONS_NONE };
         rt.PushLayer(&lp, None);
+        drop(std::mem::ManuallyDrop::into_inner(lp.geometricMask)); // o D2D guarda a própria referência
+        drop(std::mem::ManuallyDrop::into_inner(lp.opacityBrush));
         let mut old = Matrix3x2::default();
         rt.GetTransform(&mut old);
         rt.SetTransform(&mat::mul(&mat::scale(1.0, -1.0, 0.0, base_y), &old));
@@ -3080,7 +3082,7 @@ unsafe fn icons_proc_v(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT {
             if st.dragging {
                 st.drag_out = y < st.bg.top - st.tile * 1.2;
                 st.mouse_x = x;
-                paint();
+                ui::frame_clock(st.icons, WM_DOCKFRAME, true); // arrastando, o relógio está ligado: pinta no quadro
                 return LRESULT(0);
             }
             // acima dos ícones (fora da ampliação) já é fora do Dock: solta a faixa na hora
@@ -3110,8 +3112,10 @@ unsafe fn icons_proc_v(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT {
                 atualiza_previa(hv);
             }
             if hv != st.hover || st.magnify {
+                // no próximo quadro da tela, não a cada movimento: um mouse de 1000 Hz pintava o Dock várias vezes por
+                // quadro (e o relógio pintava de novo). O quadro pinta e desliga o relógio se nada mais anima
                 st.hover = hv;
-                paint();
+                ui::frame_clock(st.icons, WM_DOCKFRAME, true);
             }
             return LRESULT(0);
         }
@@ -3299,7 +3303,11 @@ unsafe fn icons_proc_v(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT {
             }
             if st.autohide {
                 st.hidden = want_hidden();
-                st.reveal = (st.reveal + if st.hidden { -dt } else { dt } / 0.32).clamp(0.0, 1.0);
+                st.reveal = if anim::reduce_motion() {
+                    if st.hidden { 0.0 } else { 1.0 } // Reduzir movimento: aparece e some sem deslizar
+                } else {
+                    (st.reveal + if st.hidden { -dt } else { dt } / 0.32).clamp(0.0, 1.0)
+                };
             } else {
                 st.reveal = 1.0;
             }

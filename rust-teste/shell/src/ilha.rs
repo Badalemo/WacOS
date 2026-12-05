@@ -18,7 +18,7 @@ use comum::windows::Win32::Graphics::Direct2D::Common::*;
 use comum::windows::Win32::Graphics::Direct2D::*;
 use comum::windows::Win32::Graphics::DirectWrite::*;
 use comum::windows::Win32::Graphics::Dwm::*;
-use comum::windows::Win32::Graphics::Gdi::{BeginPaint, CreateRectRgn, EndPaint, GetMonitorInfoW, IntersectRect, MonitorFromPoint, SetWindowRgn, MONITORINFO, MONITOR_DEFAULTTOPRIMARY, PAINTSTRUCT};
+use comum::windows::Win32::Graphics::Gdi::{BeginPaint, CreateRectRgn, EndPaint, GetMonitorInfoW, IntersectRect, MonitorFromPoint, SetWindowRgn, HMONITOR, MONITORINFO, MONITOR_DEFAULTTONEAREST, MONITOR_DEFAULTTOPRIMARY, PAINTSTRUCT};
 use comum::windows::Win32::Media::Audio::Endpoints::IAudioMeterInformation;
 use comum::windows::Win32::Media::Audio::*;
 use comum::windows::Win32::NetworkManagement::IpHelper::*;
@@ -34,7 +34,7 @@ use comum::windows::Win32::System::SystemInformation::*;
 use comum::windows::Win32::System::SystemServices::MODIFIERKEYS_FLAGS;
 use comum::windows::Win32::System::Threading::*;
 use comum::windows::Win32::UI::Controls::WM_MOUSELEAVE;
-use comum::windows::Win32::UI::HiDpi::GetDpiForWindow;
+use comum::windows::Win32::UI::HiDpi::{GetDpiForMonitor, GetDpiForWindow, MDT_EFFECTIVE_DPI};
 use comum::windows::Win32::UI::Input::KeyboardAndMouse::*;
 use comum::windows::Win32::UI::Shell::*;
 use comum::windows::Win32::UI::WindowsAndMessaging::*;
@@ -433,6 +433,9 @@ struct S {
     a: Spr,
     running: bool,
     rgn: RECT,
+    /// tamanho do buffer no último quadro apresentado (mudou: apresenta inteiro)
+    ultimo_w: i32,
+    ultimo_h: i32,
     fonts: Option<Fonts>,
     tf_ola: Option<IDWriteTextFormat>,
     open_on: bool,
@@ -529,6 +532,8 @@ fn s() -> &'static mut S {
         a: Spr::default(),
         running: false,
         rgn: RECT::default(),
+        ultimo_w: 0,
+        ultimo_h: 0,
         fonts: None,
         tf_ola: None,
         open_on: false,
@@ -603,9 +608,104 @@ fn sc() -> f32 {
     if s().foto.is_some() {
         ui::foto_scale()
     } else {
-        ui::scale(s().wnd)
+        ui::scale(s().wnd) * escala_ilha()
     }
 }
+/// Discord (3mk, 05/12/2026: "make it scaleable from settings"): ilha_escala em % (70-150, padrão 100 = como sempre).
+/// Entra no fator de escala da janela (sc), então tudo é desenhado em vetor no tamanho novo, sem esticar bitmap; o
+/// place() usa o mesmo fator para a janela e para a altura da barra (o notch continua do tamanho exato da barra)
+static ESCALA: AtomicI32 = AtomicI32::new(100);
+fn escala_ilha() -> f32 {
+    ESCALA.load(Ordering::Relaxed) as f32 / 100.0
+}
+/// Discord (3mk): o fio claro em volta da ilha (ilha_contorno, desligado por padrão)
+static CONTORNO: AtomicBool = AtomicBool::new(false);
+/// Discord (3mk: "make the notch shows in the both monitors"): ilha_monitor=todos (padrão principal). A ilha é uma só e
+/// acompanha o monitor do ponteiro (o caminho de menor risco: nada de duas cópias com mídia, timer e IA para manter em
+/// sincronia). Ela só troca de monitor parada (nunca aberta, com o ponteiro em cima ou arrastando). MON guarda o monitor
+/// atual (0 = o principal)
+static TODOS: AtomicBool = AtomicBool::new(false);
+static MON: AtomicIsize = AtomicIsize::new(0);
+/// o monitor onde a ilha fica: o principal ou, com ilha_monitor=todos, o último em que o ponteiro esteve
+fn mon_ilha() -> HMONITOR {
+    unsafe {
+        let prim = MonitorFromPoint(POINT::default(), MONITOR_DEFAULTTOPRIMARY);
+        let m = MON.load(Ordering::Relaxed);
+        if !TODOS.load(Ordering::Relaxed) || m == 0 {
+            return prim;
+        }
+        let h = HMONITOR(m as *mut std::ffi::c_void);
+        let mut mi = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
+        // o monitor pode ter sido desligado: volta ao principal
+        if GetMonitorInfoW(h, &mut mi).as_bool() { h } else { prim }
+    }
+}
+/// com ilha_monitor=todos e mais de um monitor: olha o monitor do ponteiro (2 vezes por segundo, só neste caso)
+const TM_MONITOR: usize = 147;
+fn monitor_vigia() {
+    let st = s();
+    if st.wnd.0.is_null() || st.foto.is_some() {
+        return;
+    }
+    unsafe {
+        if TODOS.load(Ordering::Relaxed) && st.on && GetSystemMetrics(SM_CMONITORS) > 1 {
+            SetTimer(st.wnd, TM_MONITOR, 500, None);
+        } else {
+            let _ = KillTimer(st.wnd, TM_MONITOR);
+            MON.store(0, Ordering::Relaxed);
+        }
+    }
+}
+fn monitor_segue() {
+    let st = s();
+    unsafe {
+        let mut c = POINT::default();
+        if GetCursorPos(&mut c).is_err() {
+            return;
+        }
+        let m = MonitorFromPoint(c, MONITOR_DEFAULTTONEAREST);
+        let atual = mon_ilha();
+        if m == atual || st.open_on || st.hover_in || st.drag_in || st.peek_on || ia().fase != IaFase::Nada {
+            return;
+        }
+        MON.store(m.0 as isize, Ordering::Relaxed);
+        log!("ilha: segue o ponteiro para outro monitor");
+        place();
+        if st.shown {
+            update();
+            if !st.running {
+                st.rgn = RECT::default();
+                paint();
+            }
+        }
+    }
+}
+/// Discord (12951, 05/12/2026: "make jarvis microphone not showing as privacy dot"): com privacidade_sem_wacos=1
+/// (desligado por padrão), o microfone aberto pelo próprio WacOS só para escutar o nome do assistente não acende a
+/// bolinha laranja; ouvindo um comando de verdade, acende (como a Siri no Mac). A vigia do registro manda o uso do
+/// WacOS no bit 4 (o 1 é o de outros apps)
+static PRIV_SEM_WACOS: AtomicBool = AtomicBool::new(false);
+/// o assistente está ouvindo um comando agora (não só a palavra de ativação)
+fn ouvindo_comando() -> bool {
+    crate::voz::ouvindo() || ia().fase == IaFase::Ouvindo
+}
+/// microfone (1) e câmera (2) que valem para a bolinha, a partir dos bits da vigia (4 = microfone só do WacOS)
+fn priv_efetivo(reg: i32) -> i32 {
+    let filtra = PRIV_SEM_WACOS.load(Ordering::Relaxed) && !ouvindo_comando();
+    let mut v = reg & 3;
+    if reg & 4 != 0 && !filtra {
+        v |= 1;
+    }
+    let mut t = tray::privacy_bits();
+    // o ícone de privacidade do Windows diz o nome do app no texto: só o WacOS usando, ignora com o filtro
+    if filtra && t & 1 != 0 && tray::privacy_so_wacos() {
+        t &= !1;
+    }
+    v | t
+}
+/// TM_PRIVSEM: com o filtro ligado e o WacOS usando o microfone, relê a cada meio segundo (o comando começa e acaba sem
+/// mexer no registro, porque o microfone continua aberto pela escuta do nome)
+const TM_PRIVSEM: usize = 148;
 
 // ================= mídia (thread própria, por eventos)
 struct MediaShared {
@@ -979,8 +1079,11 @@ fn media_cmd(c: i32, v: f64) {
 
 // ================= microfone e câmera em uso (o registro que o Windows usa para o ícone da bandeja): em uso enquanto
 // LastUsedTimeStart > 0 e LastUsedTimeStop = 0 ou menor; avisado por RegNotifyChangeKeyValue
-fn in_use(k: HKEY) -> bool {
-    let mut uso = false;
+/// (outros apps, o próprio WacOS) usando agora. Os apps não empacotados ficam em NonPackaged com o caminho do .exe no
+/// nome da chave (as barras viram '#'): o Shell e os ajudantes de voz (whisper-server, Piper) moram em pastas "WacOS"
+/// (Programs\WacOS, %LOCALAPPDATA%\WacOS), então o nome com "wacos" separa o uso do WacOS (privacidade_sem_wacos)
+fn in_use(k: HKEY) -> (bool, bool) {
+    let (mut outros, mut wacos) = (false, false);
     unsafe {
         for i in 0.. {
             let mut name = [0u16; 512];
@@ -992,8 +1095,11 @@ fn in_use(k: HKEY) -> bool {
             if RegOpenKeyExW(k, PCWSTR(name.as_ptr()), 0, KEY_READ, &mut sk).is_err() {
                 continue;
             }
-            if String::from_utf16_lossy(&name[..n as usize]).eq_ignore_ascii_case("NonPackaged") {
-                uso |= in_use(sk);
+            let nome = String::from_utf16_lossy(&name[..n as usize]);
+            if nome.eq_ignore_ascii_case("NonPackaged") {
+                let (o, w_) = in_use(sk);
+                outros |= o;
+                wacos |= w_;
             } else {
                 let q = |v: PCWSTR| {
                     let mut x = 0u64;
@@ -1003,16 +1109,21 @@ fn in_use(k: HKEY) -> bool {
                 };
                 let (a, b) = (q(w!("LastUsedTimeStart")), q(w!("LastUsedTimeStop")));
                 if a != 0 && (b == 0 || b < a) {
-                    uso = true;
+                    if nome.to_lowercase().contains("wacos") {
+                        wacos = true;
+                    } else {
+                        outros = true;
+                    }
                 }
             }
             let _ = RegCloseKey(sk);
-            if uso {
+            // outro app usando já decide a bolinha; o uso do WacOS ainda deixa procurar os outros
+            if outros {
                 break;
             }
         }
     }
-    uso
+    (outros, wacos)
 }
 fn privacy_thread() {
     unsafe {
@@ -1035,8 +1146,16 @@ fn privacy_thread() {
                     continue;
                 }
                 let _ = RegNotifyChangeKeyValue(k[i], true, REG_NOTIFY_CHANGE_LAST_SET | REG_NOTIFY_CHANGE_NAME, ev[i], true);
-                if in_use(k[i]) {
-                    bits |= if i == 1 { 2 } else { 1 };
+                let (outros, wacos) = in_use(k[i]);
+                if i == 1 {
+                    // câmera: o WacOS não usa; qualquer uso conta
+                    if outros || wacos {
+                        bits |= 2;
+                    }
+                } else if outros {
+                    bits |= 1;
+                } else if wacos {
+                    bits |= 4; // só o WacOS (a escuta do nome): o priv_efetivo decide se acende
                 }
             }
             if bits != last {
@@ -1384,7 +1503,8 @@ fn poe_faixa() {
     let st = s();
     unsafe {
         let mut mi = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
-        if st.faixa.0.is_null() || !GetMonitorInfoW(MonitorFromPoint(POINT::default(), MONITOR_DEFAULTTOPRIMARY), &mut mi).as_bool() {
+        // o monitor da ilha (o principal, ou o do ponteiro com ilha_monitor=todos)
+        if st.faixa.0.is_null() || !GetMonitorInfoW(mon_ilha(), &mut mi).as_bool() {
             return;
         }
         let k = ui::scale(st.faixa);
@@ -1694,6 +1814,8 @@ fn size_of(m: Mode) -> Size {
         Mode::Hidden | Mode::Ia => sz(90.0, 14.0, 7.0, 7.0),
     }
 }
+/// o período armado do TM_IA (0 = desligado)
+static RITMO_IA: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 fn update_timers() {
     let st = s();
     if st.foto.is_some() {
@@ -1729,11 +1851,18 @@ fn update_timers() {
         // o painel: a memória viva, o anel do timer correndo, a resposta letra a letra e o Início (o mascote respira)
         // o painel: o fundo de manchas anda em todas as páginas (ilha_fundo_animado); sem ele, só a memória viva, o anel do
         // timer correndo, a resposta letra a letra e o Início (o mascote e o tempo animados)
-        tick = tick || (st.shown && st.mode == Mode::Open && a.grande && (px_fundo_animado() || (st.tab == TAB_IA && matches!(a.sub, SUB_MEMORIA | SUB_INICIO | 0)) || (st.tab == TAB_TIMER && st.t_run && !st.t_paused)));
+        tick = tick || (st.shown && st.mode == Mode::Open && a.grande && ((st.tab == TAB_IA && matches!(a.sub, SUB_MEMORIA | SUB_INICIO | 0)) || (st.tab == TAB_TIMER && st.t_run && !st.t_paused)));
+        // só o fundo de manchas anda (~0,1 rad/s): 15 quadros por segundo bastam, metade do trabalho de repintar o painel
+        let so_fundo = !tick && st.shown && st.mode == Mode::Open && a.grande && px_fundo_animado();
         crate::espectro::liga(st.shown && st.mode == Mode::Open && a.grande && (st.tab == TAB_HOME || (st.tab == TAB_IA && a.sub == SUB_INICIO)) && st.m.has && st.m.playing);
-        if tick && !crate::leve::tela_apagada() {
-            SetTimer(st.wnd, TM_IA, if crate::leve::economia() { 66 } else { 33 }, None);
+        // re-armar a cada chamada (o TM_EQ chama a 33 ms) adiaria um relógio mais lento para sempre: só quando muda
+        if (tick || so_fundo) && !crate::leve::tela_apagada() {
+            let ms = if so_fundo { if crate::leve::economia() { 132 } else { 66 } } else if crate::leve::economia() { 66 } else { 33 };
+            if RITMO_IA.swap(ms, Ordering::Relaxed) != ms {
+                SetTimer(st.wnd, TM_IA, ms, None);
+            }
         } else {
+            RITMO_IA.store(0, Ordering::Relaxed);
             let _ = KillTimer(st.wnd, TM_IA);
         }
     }
@@ -1744,17 +1873,29 @@ fn place() {
         return;
     }
     unsafe {
-        let mon = MonitorFromPoint(POINT::default(), MONITOR_DEFAULTTOPRIMARY);
+        // o principal ou, com ilha_monitor=todos, o do ponteiro (mon_ilha)
+        let mon = mon_ilha();
         let mut mi = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
         let _ = GetMonitorInfoW(mon, &mut mi);
         let mb = menubar::hwnd();
-        let k = if mb.0.is_null() { 1.0 } else { GetDpiForWindow(mb) as f32 / 96.0 };
+        // a escala daquele monitor (outro monitor pode ter outra); se o Windows não disser, a da barra de menus
+        let (mut dx, mut dy) = (0u32, 0u32);
+        let k0 = if GetDpiForMonitor(mon, MDT_EFFECTIVE_DPI, &mut dx, &mut dy).is_ok() && dx > 0 {
+            dx as f32 / 96.0
+        } else if mb.0.is_null() {
+            1.0
+        } else {
+            GetDpiForWindow(mb) as f32 / 96.0
+        };
+        // ilha_escala: o pt da ilha vale k0 * escala pixels; a altura da barra (bar_pt) fica na mesma unidade, então o notch
+        // continua exatamente da altura da barra de menus
+        let k = k0 * escala_ilha();
         st.bar_pt = (menubar::height_on(mon) as f32 / k).max(18.0);
         let (w, h) = ((wmax() * k).round() as i32, (hmax() * k).round() as i32);
         let x = mi.rcMonitor.left + (mi.rcMonitor.right - mi.rcMonitor.left - w) / 2;
         // Discord (Grizzly, 04/12/2026): a ilha ficava atrás da barra do monitor dele; ilha_desvio_y desce a ilha (em pt;
         // 0 = grudada no topo, como sempre foi)
-        let y = mi.rcMonitor.top + (DESVIO_Y.load(Ordering::Relaxed) as f32 * k).round() as i32;
+        let y = mi.rcMonitor.top + (DESVIO_Y.load(Ordering::Relaxed) as f32 * k0).round() as i32;
         let _ = SetWindowPos(st.wnd, HWND_TOPMOST, x, y, w, h, SWP_NOACTIVATE | if st.shown { SET_WINDOW_POS_FLAGS(0) } else { SWP_NOREDRAW });
     }
 }
@@ -2112,6 +2253,7 @@ fn ia_fecha() {
     }
     unsafe {
         let _ = KillTimer(s().wnd, TM_IA);
+        RITMO_IA.store(0, Ordering::Relaxed);
         let _ = KillTimer(s().wnd, TM_IAFIM);
     }
     log!("ilha: IA fechou");
@@ -2311,7 +2453,8 @@ fn ia_sistema() -> String {
          @music play | pause | next | previous\n\
          @volume <0-100> | up | down | mute | unmute\n\
          @timer <minutes>\n\
-         @music search <song or artist>   (finds and plays it in Spotify, or YouTube Music)\n\
+         @music search <song or artist>   (opens the search for it in Spotify, or YouTube Music; it does not start playing by itself, so say you searched for it, not that it is playing)\n\
+         To play a YouTube video, write @web with the exact watch URL only if your web search returned it; otherwise use @web https://www.youtube.com/results?search_query=<words> and say you searched for it.\n\
          @folder documents|downloads|desktop|pictures|music|videos|home   (opens it in Finder)\n\
          @system lock|sleep|screenshot|dark|light\n\
          @close <open app name>   |   @copy <text to put in the clipboard>\n\
@@ -2329,6 +2472,10 @@ fn ia_sistema() -> String {
     let cli = matches!(shell::setting("siri_provedor", "0").as_str(), "11" | "12");
     if cli && shell::setting("ilha_ia_agente", "0") == "1" {
         t += " AGENT MODE IS ON: besides the @ commands above, you can do anything else the user asks on this PC yourself, with your own tools (run PowerShell or other commands, read and edit files, control apps and windows, for example close a Chrome tab or change a setting). Do it instead of saying you can't; keep the @ commands for the simple things they cover. Before anything destructive or hard to undo, ask first.";
+    } else if shell::setting("ilha_ia_agente", "0") == "1" {
+        // GitLab #5: o modo agente ligado com Groq/Gemini/... (só o Claude Code e o Codex têm ferramentas próprias); antes
+        // o texto mandava ligar um modo que já estava ligado
+        t += " The agent mode is turned on, but it only works when the AI is Claude Code or Codex, and you are not one of them. If the user asks for something these commands can't do (editing files, closing a browser tab, changing a setting...), say briefly that you can't, and that for that the AI in Apple Intelligence & Siri settings must be Claude Code or Codex.";
     } else {
         t += " If the user asks for something these commands can't do (editing files, closing a browser tab, changing a setting...), say briefly that it needs the agent mode, which can be turned on in the Island settings (with Claude Code or Codex as the AI).";
     }
@@ -2458,6 +2605,29 @@ fn ia_separa(f: &mut IaFim) {
         }
     }
     f.texto = fala;
+}
+/// GitLab #4 (B) e #5 (04/12/2026): @remember, @forget e @routine mudam a memória que vai em toda pergunta seguinte;
+/// só valem quando as palavras da própria pessoa pediram isso. Sem isso o modelo guardava a própria resposta, e um
+/// texto lido na web podia gravar uma "rotina" permanente. O resto dos comandos (abrir, música...) segue igual.
+fn pedido_de_memoria(cmd: &str, q: &str) -> bool {
+    let q = format!(" {} ", simples(q));
+    let tem = |l: &[&str]| l.iter().any(|w| q.contains(w));
+    match cmd {
+        "remember" => tem(&[
+            "lembr", "remember", "memor", "anot", "guard", "salv", " save", " note", "nao esquec", "don t forget", "dont forget", "keep in mind", "hatirla", "hatırla", "aklinda", "aklında", "kaydet",
+            "not al", "unutma", "recuerd", "record", "apunt", "souvien", "retien", "merk", "ricord", "запомн", "記住", "覚え",
+        ]),
+        "forget" => tem(&["esquec", "forget", "apag", "delet", "remov", "tira", "unut", "sil", "olvid", "borr", "oubli", "efface", "vergiss", "losch", "dimentic", "забуд", "удал"]),
+        "routine" => tem(&["rotin", "routine", "when i say", "whenever i say", "quando eu disser", "quando eu falar", "rutin", "dedigimde", "dediğimde", "cuando diga", "quand je dis", "wenn ich sage", "quando dico"]),
+        _ => true,
+    }
+}
+fn ia_so_memoria_pedida(f: &mut IaFim, q: &str) {
+    let antes = f.acoes.len();
+    f.acoes.retain(|(c, _)| pedido_de_memoria(c, q));
+    if f.acoes.len() != antes {
+        log!("ilha: IA tentou mudar a memória sem a pessoa pedir ({} comando(s) ignorados)", antes - f.acoes.len());
+    }
 }
 fn url_codifica(t: &str) -> String {
     let mut o = String::new();
@@ -2772,6 +2942,7 @@ fn ia_pergunta(q: String) {
         let mut f = IaFim { texto: r.clone(), bruto: r, erro, acoes: Vec::new() };
         if !erro {
             ia_separa(&mut f);
+            ia_so_memoria_pedida(&mut f, &q);
         }
         let p = Box::into_raw(Box::new(f));
         unsafe {
@@ -2838,6 +3009,9 @@ fn hover(id: HitId, arg: i32) -> bool {
 fn layer_op(dc: &ID2D1DeviceContext, op: f32, mask: Option<ID2D1Geometry>, opb: Option<ID2D1Brush>, bounds: RectF) {
     let lp = D2D1_LAYER_PARAMETERS1 { contentBounds: bounds, geometricMask: std::mem::ManuallyDrop::new(mask), maskAntialiasMode: D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, maskTransform: mat::ident(), opacity: op, opacityBrush: std::mem::ManuallyDrop::new(opb), layerOptions: D2D1_LAYER_OPTIONS1_NONE };
     unsafe { dc.PushLayer(&lp, None) };
+    // o D2D guarda a própria referência: sem soltar, a máscara e o pincel de cada quadro ficavam para sempre
+    drop(std::mem::ManuallyDrop::into_inner(lp.geometricMask));
+    drop(std::mem::ManuallyDrop::into_inner(lp.opacityBrush));
 }
 const INF: RectF = RectF { left: -1e7, top: -1e7, right: 1e7, bottom: 1e7 };
 unsafe fn draw_art(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, r: RectF, rad: f32) {
@@ -6435,6 +6609,10 @@ unsafe fn draw_content(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, m: Mo
 }
 /// a forma: no notch, o entalhe com as orelhas côncavas em cima e cantos redondos embaixo; senão, a pílula/cartão
 fn shape(p: RectF, rt: f32, rb: f32) -> Option<ID2D1Geometry> {
+    shape_ex(p, rt, rb, false)
+}
+/// `aberto`: o notch sem a borda de cima (que fica colada no topo da tela), para o contorno (ilha_contorno)
+fn shape_ex(p: RectF, rt: f32, rb: f32, aberto: bool) -> Option<ID2D1Geometry> {
     unsafe {
         if !notch() {
             let r = rb.min((p.bottom - p.top) / 2.0).min((p.right - p.left) / 2.0);
@@ -6446,7 +6624,7 @@ fn shape(p: RectF, rt: f32, rb: f32) -> Option<ID2D1Geometry> {
         let rt = rt.clamp(0.0, (r - l) / 4.0);
         let rb = rb.clamp(0.0, (bt - p.top - rt).min((r - l - 2.0 * rt) / 2.0).max(0.0));
         let qb = |a: Ponto, b: Ponto| D2D1_QUADRATIC_BEZIER_SEGMENT { point1: a, point2: b };
-        sk.BeginFigure(pt(l, p.top), D2D1_FIGURE_BEGIN_FILLED);
+        sk.BeginFigure(pt(l, p.top), if aberto { D2D1_FIGURE_BEGIN_HOLLOW } else { D2D1_FIGURE_BEGIN_FILLED });
         sk.AddQuadraticBezier(&qb(pt(l + rt, p.top), pt(l + rt, p.top + rt)));
         sk.AddLine(pt(l + rt, bt - rb));
         sk.AddQuadraticBezier(&qb(pt(l + rt, bt), pt(l + rt + rb, bt)));
@@ -6454,7 +6632,7 @@ fn shape(p: RectF, rt: f32, rb: f32) -> Option<ID2D1Geometry> {
         sk.AddQuadraticBezier(&qb(pt(r - rt, bt), pt(r - rt, bt - rb)));
         sk.AddLine(pt(r - rt, p.top + rt));
         sk.AddQuadraticBezier(&qb(pt(r - rt, p.top), pt(r, p.top)));
-        sk.EndFigure(D2D1_FIGURE_END_CLOSED);
+        sk.EndFigure(if aberto { D2D1_FIGURE_END_OPEN } else { D2D1_FIGURE_END_CLOSED });
         sk.Close().ok()?;
         Some(g.cast().unwrap())
     }
@@ -6482,18 +6660,24 @@ fn shape_rect() -> RectF {
     let (w, h, top) = (st.w.x.max(1.0), st.h.x.max(1.0), top_off());
     rf((wmax() - w) / 2.0, top, (wmax() + w) / 2.0, top + h)
 }
+/// o recorte da janela para a forma atual (px da janela)
+fn rgn_alvo() -> RECT {
+    let st = s();
+    let k = sc();
+    let p = shape_rect();
+    let m = if notch() && st.theme != Theme::Leopard { 1.0 } else { 4.0 };
+    let r = RECT { left: ((p.left - m) * k).floor() as i32, top: ((p.top - m).max(0.0) * k).floor() as i32, right: ((p.right + m) * k).ceil() as i32, bottom: ((p.bottom + m) * k).ceil() as i32 };
+    if st.a.x < 0.05 && st.a.t == 0.0 {
+        return RECT::default(); // sumindo: o clique já passa
+    }
+    r
+}
 fn set_region() {
     let st = s();
     if st.foto.is_some() {
         return;
     }
-    let k = sc();
-    let p = shape_rect();
-    let m = if notch() && st.theme != Theme::Leopard { 1.0 } else { 4.0 };
-    let mut r = RECT { left: ((p.left - m) * k).floor() as i32, top: ((p.top - m).max(0.0) * k).floor() as i32, right: ((p.right + m) * k).ceil() as i32, bottom: ((p.bottom + m) * k).ceil() as i32 };
-    if st.a.x < 0.05 && st.a.t == 0.0 {
-        r = RECT::default(); // sumindo: o clique já passa
-    }
+    let r = rgn_alvo();
     if r == st.rgn {
         return;
     }
@@ -6517,7 +6701,18 @@ fn paint() {
         st.art = if st.m.art.is_empty() { None } else { ui::bitmap(&dc.cast().unwrap(), st.m.aw, st.m.ah, &st.m.art) };
     }
     unsafe { paint_on(&dc) };
-    ui::gpu_end(&mut st.s);
+    // o buffer tem o tamanho máximo da Ilha (~1000x650 px), mas só a forma aparece: com a forma parada (o equalizador e
+    // o relógio repintam ~20x/s com música), o DWM recompõe só ela e uma folga para a sombra, não o buffer inteiro
+    let alvo = rgn_alvo();
+    let sujo = if alvo == st.rgn && alvo.right > alvo.left && st.s.w == st.ultimo_w && st.s.h == st.ultimo_h {
+        let f = (24.0 * k).round() as i32;
+        Some(RECT { left: alvo.left - f, top: alvo.top - f, right: alvo.right + f, bottom: alvo.bottom + f })
+    } else {
+        None
+    };
+    st.ultimo_w = st.s.w;
+    st.ultimo_h = st.s.h;
+    ui::gpu_end_sujo(&mut st.s, sujo);
     set_region();
     vidro_pinta();
 }
@@ -6667,6 +6862,17 @@ unsafe fn paint_on(dc: &ID2D1DeviceContext) {
             br.SetColor(&tinta(&col(1.0, 1.0, 1.0, if st.theme == Theme::Leopard { 0.32 } else { 0.13 } * alpha)));
             let r2 = (rad - 0.5).max(0.0);
             dc.DrawRoundedRectangle(&comum::rr(rf(p.left + 0.5, p.top + 0.5, p.right - 0.5, p.bottom - 0.5), r2, r2), &br, 1.0, None);
+        }
+    }
+    // Discord (3mk, 05/12/2026: "make the notch outlined with white line"): ilha_contorno, desligado por padrão. Um fio
+    // de 1 px claro que segue a forma em todos os estados (a mesma geometria animada do corpo); no notch, sem a borda de
+    // cima, que fica colada no topo da tela. Meio pixel para dentro, para não ser cortado pela região da janela
+    if CONTORNO.load(Ordering::Relaxed) && alpha > 0.01 {
+        let px1 = 1.0 / sc().max(0.5);
+        let q = rf(p.left + px1 / 2.0, p.top, p.right - px1 / 2.0, p.bottom - px1 / 2.0);
+        if let Some(g) = shape_ex(q, st.rt.x.max(0.0), (st.rb.x - px1 / 2.0).max(0.0), true) {
+            br.SetColor(&tinta(&col(1.0, 1.0, 1.0, 0.55 * alpha)));
+            dc.DrawGeometry(&g, &br, px1, None);
         }
     }
 }
@@ -7085,7 +7291,13 @@ unsafe extern "system" fn proc_(h: HWND, m: u32, wp: WPARAM, l: LPARAM) -> LRESU
             if l.0 == 0 {
                 st.priv_reg = wp.0 as i32;
             }
-            let v = st.priv_reg | tray::privacy_bits();
+            // privacidade_sem_wacos: com o WacOS usando o microfone, relê a cada meio segundo (ver TM_PRIVSEM)
+            if PRIV_SEM_WACOS.load(Ordering::Relaxed) && (st.priv_reg & 4 != 0 || tray::privacy_so_wacos()) {
+                SetTimer(h, TM_PRIVSEM, 500, None);
+            } else {
+                let _ = KillTimer(h, TM_PRIVSEM);
+            }
+            let v = priv_efetivo(st.priv_reg);
             if v != st.priv_ {
                 st.priv_ = v;
                 log!("ilha: microfone {} câmera {}", v & 1, (v >> 1) & 1);
@@ -7421,6 +7633,12 @@ unsafe extern "system" fn proc_(h: HWND, m: u32, wp: WPARAM, l: LPARAM) -> LRESU
                             }
                         }
                     }
+                }
+                TM_MONITOR => monitor_segue(),
+                TM_PRIVSEM => {
+                    // o comando começou ou acabou sem o registro mudar: recalcula a bolinha (o WM_IL_PRIV decide se
+                    // o relógio continua)
+                    post(WM_IL_PRIV, 0, 1);
                 }
                 TM_PALAVRA => {
                     let a = ia();
@@ -8118,6 +8336,13 @@ pub fn reload() {
     NO_TOPO.store(shell::setting("ilha_no_topo", "0") == "1" && shell::setting("barra_ocultar", "0") == "1", Ordering::Relaxed);
     let dy = shell::setting("ilha_desvio_y", "0").trim().parse::<f32>().unwrap_or(0.0).clamp(0.0, 200.0).round() as i32;
     DESVIO_Y.store(dy, Ordering::Relaxed);
+    // Discord, rodada 2 (05/12/2026): tamanho, contorno, monitor e a bolinha sem a escuta do WacOS; ver ESCALA, CONTORNO,
+    // TODOS e PRIV_SEM_WACOS. Lidos aqui (o Setting tem cache) e guardados em atômicos para o desenho
+    let pct = shell::setting("ilha_escala", "100").trim().parse::<f32>().unwrap_or(100.0).clamp(70.0, 150.0).round() as i32;
+    ESCALA.store(pct, Ordering::Relaxed);
+    CONTORNO.store(shell::setting("ilha_contorno", "0") == "1", Ordering::Relaxed);
+    TODOS.store(shell::setting("ilha_monitor", "principal") == "todos", Ordering::Relaxed);
+    PRIV_SEM_WACOS.store(shell::setting("privacidade_sem_wacos", "0") == "1", Ordering::Relaxed);
     let th = theme_now();
     if th != st.theme || st.fonts.is_none() {
         st.theme = th;
@@ -8158,6 +8383,11 @@ pub fn reload() {
     if !st.notes_on {
         st.peek_on = false;
     }
+    monitor_vigia();
+    // o filtro da bolinha pode ter mudado: recalcula já
+    if st.foto.is_none() {
+        post(WM_IL_PRIV, 0, 1);
+    }
     place();
     update();
     // o vidro (ou o tema) pode ter mudado sem a ilha mudar de tamanho: redesenha já (01/12/2026: desligado o vidro, o corpo
@@ -8178,7 +8408,8 @@ fn full_on_primary() -> bool {
             }
         }
         let mut mi = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
-        if !GetMonitorInfoW(MonitorFromPoint(POINT::default(), MONITOR_DEFAULTTOPRIMARY), &mut mi).as_bool() {
+        // o monitor onde a ilha está (com ilha_monitor=todos pode não ser o principal)
+        if !GetMonitorInfoW(mon_ilha(), &mut mi).as_bool() {
             return false;
         }
         let m = mi.rcMonitor;
@@ -8389,7 +8620,8 @@ pub fn letra_texto() -> String {
 /// microfone/câmera em uso (1 microfone, 2 câmera) para a barra de menus; a 1ª chamada começa a vigiar o registro
 pub fn privacidade() -> i32 {
     start_privacy();
-    s().priv_ | tray::privacy_bits()
+    // com privacidade_sem_wacos, a escuta do nome pelo próprio WacOS fica de fora (priv_efetivo)
+    priv_efetivo(s().priv_reg)
 }
 /// modo foto: a Ilha no topo da tela com dados de exemplo (nunca lê a mídia, a área de transferência nem o registro).
 /// `estilo` notch|ilha|aviso; `modo` parada|musica|aberta|timer|volume|aviso|ola|sistema

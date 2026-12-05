@@ -735,7 +735,7 @@ pub fn atualizacao() -> Page {
     } else if u.state == 2 && u.erro.is_empty() {
         rows.push(note(&tr("O WacOS está atualizado.")));
     }
-    rows.push(button("Confere de novo no GitHub.", "Procurar Atualizações", || {
+    rows.push(button("Confere de novo no GitLab.", "Procurar Atualizações", || {
         if let Some(u) = UPD.lock().unwrap().as_mut() {
             u.state = 0;
         }
@@ -745,8 +745,8 @@ pub fn atualizacao() -> Page {
     let (a, b) = set_toggle("avisar_atualizacao", "1");
     let (a2, b2) = set_toggle("atualizacao_automatica", "0");
     p.groups.push(g0(vec![
-        toggle("Avisar quando houver atualização", a, b, "O WacOS confere o GitHub ao entrar e a cada 6 horas e mostra uma notificação quando sai uma versão nova."),
-        toggle("Instalar atualizações automaticamente", a2, b2, "Quando sai uma versão nova no GitHub, o WacOS baixa e instala sozinho, mantendo seus ajustes. Ele fecha e abre de novo para aplicar."),
+        toggle("Avisar quando houver atualização", a, b, "O WacOS confere o GitLab ao entrar e a cada 6 horas e mostra uma notificação quando sai uma versão nova."),
+        toggle("Instalar atualizações automaticamente", a2, b2, "Quando sai uma versão nova no GitLab, o WacOS baixa e instala sozinho, mantendo seus ajustes. Ele fecha e abre de novo para aplicar."),
     ]));
     if tem && !u.faltam.is_empty() {
         let mut ch: Vec<Row> = u.faltam.iter().take(15).map(|f| note(&format!("• {f}"))).collect();
@@ -1015,22 +1015,7 @@ pub fn geral() -> Page {
 
 // ================= Acessibilidade
 pub fn acessibilidade() -> Page {
-    let mut p = Page::default();
-    p.groups.push(g(vec![
-        uri("Narrador", "ms-settings:easeofaccess-narrator", 0xE7F5, C_DARK),
-        uri("Lupa", "ms-settings:easeofaccess-magnifier", 0xE71E, C_DARK),
-        uri("Tela", "ms-settings:easeofaccess-display", 0xE7F4, C_BLUE),
-        uri("Tamanho do Texto", "ms-settings:easeofaccess-display", 0xE8D2, C_BLUE),
-        uri("Filtros de Cor", "ms-settings:easeofaccess-colorfilter", 0xE790, C_ORANGE),
-    ], "Visão", ""));
-    p.groups.push(g(vec![uri("Áudio", "ms-settings:easeofaccess-audio", 0xE767, C_PINK), uri("Legendas", "ms-settings:easeofaccess-closedcaptioning", 0xE7F0, C_GRAY)], "Audição", ""));
-    p.groups.push(g(vec![uri("Controle por Voz", "ms-settings:easeofaccess-speechrecognition", 0xE720, C_BLUE), uri("Teclado", "ms-settings:easeofaccess-keyboard", 0xE765, C_GRAY), uri("Ponteiro do Mouse", "ms-settings:easeofaccess-mousepointer", 0xE962, C_GRAY)], "Motor", ""));
-    // Reduzir Movimento do Mac (Acessibilidade > Tela)
-    p.groups.push(g(vec![toggle("Reduzir movimento", || setting("reduzir_movimento", "0") == "1", |v| {
-        set_setting("reduzir_movimento", if v { "1" } else { "0" });
-        rebuild();
-    }, "Troca os movimentos e as mudanças de tamanho por cortes secos ou fades curtos.")], "Movimento", ""));
-    p
+    crate::acessibilidade::page()
 }
 
 // ================= Aparência

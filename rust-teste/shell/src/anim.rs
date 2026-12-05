@@ -141,8 +141,9 @@ pub fn panel_out(ms: f64) -> Panel {
         return Panel { fade: 1.0 - u, scale: 1.0, done: ms >= 120.0 };
     }
     if crate::liquid::on() {
-        let u = (ms / 100.0).min(1.0) as f32;
-        return Panel { fade: 1.0 - out_expo(u), scale: 0.98 + 0.02 * (1.0 - u), done: ms >= 100.0 };
+        // o out-expo da opacidade sumia em ~10 ms (parecia um corte): agora a curva de saída do sistema em 120 ms
+        let u = (ms / 120.0).min(1.0) as f32;
+        return Panel { fade: 1.0 - ease_out(u), scale: 0.98 + 0.02 * (1.0 - ease(u)), done: ms >= 120.0 };
     }
     let t = 1.0 - (ms / PANEL_OUT_MS).min(1.0) as f32;
     let fade = t * t;
@@ -157,11 +158,31 @@ pub fn cc_in(ms: f64) -> Panel {
         done: ms >= 260.0,
     }
 }
-/// fechando: fade linear de ~220 ms, encolhendo para ~88 %
+/// fechando: fade de ~220 ms na curva do sistema (era linear), encolhendo para ~88 %; Reduzir movimento: fade de 150 ms
 pub fn cc_out(ms: f64) -> Panel {
-    let d = if reduce_motion() { 270.0 } else { 220.0 };
+    let d = if reduce_motion() { 150.0 } else { 220.0 };
     let u = (ms / d).min(1.0) as f32;
-    Panel { fade: 1.0 - u, scale: if reduce_motion() { 1.0 } else { 1.0 - 0.12 * ease_in_out(u) }, done: ms >= d }
+    Panel { fade: 1.0 - ease(u), scale: if reduce_motion() { 1.0 } else { 1.0 - 0.12 * ease_in_out(u) }, done: ms >= d }
+}
+/// a saída partindo de onde a entrada estava (fechar no meio da abertura não pula para opaco antes de sumir)
+pub fn de_onde_estava(saida: Panel, de: Panel) -> Panel {
+    Panel { fade: saida.fade * de.fade, scale: saida.scale * de.scale, done: saida.done }
+}
+/// abrir e fechar de um painel com panel_in/panel_out, contínuo quando fecha durante a abertura
+pub fn painel(aberto: bool, aberto_em: f64, fechado_em: f64, agora: f64) -> Panel {
+    if aberto {
+        return panel_in(agora - aberto_em);
+    }
+    let de = if fechado_em > aberto_em { panel_in(fechado_em - aberto_em) } else { Panel::default() };
+    de_onde_estava(panel_out(agora - fechado_em), de)
+}
+/// o mesmo com as curvas da Central do Tahoe
+pub fn painel_cc(aberto: bool, aberto_em: f64, fechado_em: f64, agora: f64) -> Panel {
+    if aberto {
+        return cc_in(agora - aberto_em);
+    }
+    let de = if fechado_em > aberto_em { cc_in(fechado_em - aberto_em) } else { Panel::default() };
+    de_onde_estava(cc_out(agora - fechado_em), de)
 }
 /// quanto tempo a mola leva para assentar (|1 - x| < 0,1%)
 pub fn spring_duration(response: f32, damping: f32) -> f32 {

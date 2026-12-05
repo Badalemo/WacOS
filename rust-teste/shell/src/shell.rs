@@ -131,6 +131,11 @@ struct Grav {
 }
 static GRAV: Mutex<Grav> = Mutex::new(Grav { mapa: None, ocupado: false });
 static GRAV_CV: Condvar = Condvar::new();
+/// muda a cada troca de ajuste (set_setting, releitura do arquivo, foto): para memorizar o que deriva dos ajustes
+pub static GERACAO: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+pub fn geracao() -> u64 {
+    GERACAO.load(std::sync::atomic::Ordering::Relaxed)
+}
 pub fn setting(key: &str, def: &str) -> String {
     SETTINGS.read().unwrap().get(key).cloned().unwrap_or_else(|| def.to_string())
 }
@@ -145,6 +150,7 @@ pub fn espera_ajustes() {
 /// o valor vale na hora; o arquivo segue logo depois, numa thread (várias mudanças seguidas viram uma gravação só)
 pub fn set_setting(key: &str, value: &str) {
     SETTINGS.write().unwrap().insert(key.to_string(), value.to_string());
+    GERACAO.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     if foto() {
         return; // a foto nunca grava o ajustes.txt da pessoa
     }
@@ -177,6 +183,7 @@ pub fn load_settings() {
     espera_ajustes();
     let Ok(novo) = ajustes::ler(&settings_path()) else { return };
     *SETTINGS.write().unwrap() = novo;
+    GERACAO.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     crate::backdrop::reload();
     crate::anim::REDUCE_MOTION.store(setting("reduzir_movimento", "0") == "1", Ordering::Relaxed);
 }
@@ -187,6 +194,7 @@ pub fn settings_foto(trocas: &[(&str, &str)]) {
         m.insert(k.to_string(), v.to_string());
     }
     *SETTINGS.write().unwrap() = m;
+    GERACAO.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     crate::backdrop::reload();
 }
 // ---------------------------------------------------------------------------

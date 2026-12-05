@@ -245,6 +245,8 @@ pub fn our_name(exe: &str) -> String {
         ("wacostextedit.exe", "TextEdit", "TextEdit"),
         ("wacosclock.exe", "Relógio", "Clock"),
         ("wacosweather.exe", "Clima", "Weather"),
+        ("wacosmaps.exe", "Mapas", "Maps"),
+        ("wacossafari.exe", "Safari", "Safari"),
         ("wacoscontacts.exe", "Contatos", "Contacts"),
         ("wacosphotos.exe", "Fotos", "Photos"),
         ("wacostimemachine.exe", "Time Machine", "Time Machine"),
@@ -570,6 +572,9 @@ pub fn load(finder_exe: &str) {
         for a in l.iter_mut() {
             healed |= heal(a);
         }
+        if mapas_no_dock() {
+            healed = true;
+        }
         if healed {
             save();
         }
@@ -593,7 +598,27 @@ pub fn load(finder_exe: &str) {
         }
     }
     log!("dock: importados {} apps fixos da barra de tarefas", l.len() - 1);
+    mapas_no_dock();
     save();
+}
+/// O Mapas entra no Dock por padrão: numa instalação nova junto com o que veio da barra de tarefas, e num Dock que já
+/// existia uma vez só, no fim (dock_mapas=1 no ajustes.txt); se a pessoa tirar, não volta. true: entrou agora
+fn mapas_no_dock() -> bool {
+    if shell::foto() || shell::setting("dock_mapas", "0") == "1" {
+        return false;
+    }
+    let exe = format!("{}\\{}", shell::dir(), comum::nomes::EXE_MAPS);
+    if !std::path::Path::new(&exe).exists() {
+        return false;
+    }
+    shell::set_setting("dock_mapas", "1");
+    let low = lower(&exe);
+    if list().iter().any(|a| a.id == low || lower(&a.exe) == low) {
+        return false;
+    }
+    list().push(App { id: low.clone(), exe: low, launch: exe.clone(), name: our_name(&exe), pinned: true, ..Default::default() });
+    log!("dock: Mapas fixado (padrão)");
+    true
 }
 /// issue #49: um .exe que é um app só (não navegador Chromium, não app da Loja nem o hospedeiro UWP)
 fn exe_de_um_app(exe_lower: &str) -> bool {
@@ -829,6 +854,17 @@ pub fn custom_icon_dir() -> String {
 fn custom_keys(name: &str, exe: &str) -> Vec<String> {
     let mut k = Vec::new();
     let e = base_name(exe);
+    // Discord (ILYAS): os apps instalados pelo Chrome/Edge/Brave (Gmail, YouTube...) são todos chrome.exe; com a chave
+    // do .exe, trocar o ícone (ou o nome) de um trocava o de todos. Num navegador que hospeda um app de nome próprio,
+    // a chave é só o nome do app; o próprio navegador ("Google Chrome") continua pelo .exe
+    let host = ["chrome.exe", "chrome_proxy.exe", "msedge.exe", "msedge_proxy.exe", "brave.exe", "brave_proxy.exe", "vivaldi.exe", "opera.exe"].iter().any(|h| e.eq_ignore_ascii_case(h));
+    let do_navegador = ["chrome", "edge", "brave", "vivaldi", "opera"].iter().any(|b| name.to_lowercase().contains(b));
+    if host && !name.trim().is_empty() && !do_navegador {
+        let n = icon_key(name);
+        if !n.is_empty() {
+            return vec![n];
+        }
+    }
     if e.len() > 4 && e.to_lowercase().ends_with(".exe") && !e.contains(':') {
         let e = icon_key(&e[..e.len() - 4]);
         if !e.is_empty() {

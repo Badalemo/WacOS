@@ -428,6 +428,8 @@ pub fn central_controle() -> Page {
         show_hide("Spotlight", "barra_spotlight", "1", 0xE721, C_GRAY),
         show_hide("Siri", "barra_siri", "1", 0xE720, C_PURPLE),
     ], "Módulos da Central de Controle", "Estes módulos ficam na Central de Controle. Você pode escolher quando eles também aparecem na barra de menus."));
+    // pedido do Discord (alipp): um controle de brilho para cada tela no detalhe da Tela; desligado por padrão
+    p.groups.push(g(vec![with_icon(toggle("Brilho de cada tela", is1("cc_brilho_por_monitor", "0"), flag_set("cc_brilho_por_monitor"), "Com mais de uma tela, o módulo Tela da Central de Controle mostra um controle de brilho para cada uma (as que aceitam DDC/CI e a tela do notebook)."), 0xE706, C_BLUE)], "Tela", ""));
     // ícones da bandeja: guardados, na setinha » ou todos na barra
     let tray = with_icon(popup("Ícones dos aplicativos", &["Guardados (botão direito na Central de Controle)", "Agrupados no menu »", "Sempre na barra de menus"], || {
         if setting("barra_icones_todos", "0") == "1" {
@@ -519,7 +521,9 @@ pub fn central_controle() -> Page {
     );
     // issue #179 (PR #187): tira a barra de menus de vez (para usar outra, como a YASB); volta desligando aqui
     let desligar = with_icon(toggle("Desligar a barra de menus", is1("barra_desligada", "0"), flag_set("barra_desligada"), "A barra de menus não aparece e as janelas usam o topo da tela. Para ela voltar, desligue esta opção aqui (abra o Ajustes pelo Spotlight ou por Win+I)."), 0xE8A7, C_GRAY);
-    p.groups.push(g0(vec![clock, formato, segundos, temp, desligar, ocultar, tela_cheia, altura, logo, baixo, todos, priv_]));
+    // Discord (12951, 05/12/2026): a escuta do nome do assistente (o próprio WacOS) não acende a bolinha laranja
+    let priv_wacos = with_icon(toggle("Não mostrar a escuta do assistente", is1("privacidade_sem_wacos", "0"), flag_set("privacidade_sem_wacos"), "Enquanto o assistente da Ilha só espera ouvir o nome dele, a bolinha laranja não aparece. Ao ouvir um comando, ela acende, como no Mac."), 0xE720, C_ORANGE);
+    p.groups.push(g0(vec![clock, formato, segundos, temp, desligar, ocultar, tela_cheia, altura, logo, baixo, todos, priv_, priv_wacos]));
     p
 }
 
@@ -546,6 +550,12 @@ pub fn ilha_dinamica() -> Page {
         ilha.push(toggle("Abrir ao passar o ponteiro", is1("ilha_passar", "1"), flag_set_rb("ilha_passar"), ""));
         // Discord (Grizzly, 04/12/2026): a ilha ficava escondida atrás da barra do monitor; desce a ilha (0 = no topo)
         ilha.push(slider("Distância do topo", 0.0, 120.0, || num("ilha_desvio_y", "0"), |v| set_setting("ilha_desvio_y", &format!("{}", v.round() as i32)), "No topo", "Mais abaixo"));
+        // Discord (3mk, 05/12/2026): o tamanho da ilha (100 % = o de sempre), um fio claro em volta e em qual monitor
+        ilha.push(slider("Tamanho da ilha", 70.0, 150.0, || num("ilha_escala", "100"), |v| set_setting("ilha_escala", &format!("{}", (v / 5.0).round() as i32 * 5)), "Menor", "Maior"));
+        ilha.push(toggle("Contorno claro", is1("ilha_contorno", "0"), flag_set_rb("ilha_contorno"), "Um fio branco fino em volta da ilha, para ela não sumir em papéis de parede escuros."));
+        ilha.push(popup("Monitor", &["Principal", "Todos (segue o ponteiro)"], || if setting("ilha_monitor", "principal") == "todos" { 1 } else { 0 }, |i| {
+            set_setting("ilha_monitor", if i == 1 { "todos" } else { "principal" })
+        }));
         // Discord (Hades, 04/12/2026): no estilo "Só quando houver algo" com a barra de menus oculta, aparece com a barra
         if setting("ilha_estilo", "notch") == "notificacao" {
             ilha.push(toggle("Mostrar com a barra de menus oculta", is1("ilha_no_topo", "0"), flag_set_rb("ilha_no_topo"), "Com a barra de menus oculta (em Central de Controle), leve o ponteiro ao topo da tela: a ilha aparece junto com a barra, e some quando ela some."));

@@ -244,19 +244,18 @@ fn choose_disk(scr: POINT) {
             return;
         }
         let root = roots[c as usize - 1].clone();
-        let a = a();
-        let cfg = a.cfg.clone().unwrap();
-        if !a.has_config {
+        let cfg = a().cfg.clone().unwrap();
+        if !a().has_config {
             if cfg.CreateDefaultConfiguration(true).is_err() {
-                a.msg = tr("Não foi possível criar a configuração do Histórico de Arquivos.");
+                a().msg = tr("Não foi possível criar a configuração do Histórico de Arquivos.");
                 return;
             }
-            a.has_config = true;
+            a().has_config = true;
         }
         let url = BSTR::from(root.as_str());
         let vr = cfg.ValidateTarget(&url).unwrap_or(FH_INVALID_DRIVE_TYPE);
         if vr != FH_VALID_TARGET && vr != FH_CURRENT_DEFAULT {
-            a.msg = if vr == FH_TARGET_PART_OF_LIBRARY { tr("Esse disco faz parte das pastas protegidas; escolha outro.") } else { tr("Esse disco não pode ser usado para backup.") };
+            a().msg = if vr == FH_TARGET_PART_OF_LIBRARY { tr("Esse disco faz parte das pastas protegidas; escolha outro.") } else { tr("Esse disco não pode ser usado para backup.") };
             return;
         }
         let rw = wz(&root);
@@ -265,14 +264,18 @@ fn choose_disk(scr: POINT) {
         let lb = from_w(&label);
         let name = BSTR::from(if lb.is_empty() { root.as_str() } else { lb.as_str() });
         if cfg.ProvisionAndSetNewTarget(&url, &name).is_ok() {
-            let _ = cfg.SetBackupStatus(FH_STATUS_ENABLED);
-            let _ = cfg.SaveConfiguration();
+            let ativou = cfg.SetBackupStatus(FH_STATUS_ENABLED).is_ok();
+            let salvou = cfg.SaveConfiguration().is_ok();
             reload();
-            a.msg = tr("Disco escolhido. O primeiro backup começa em instantes.");
+            refresh();
+            if ativou && salvou && a().status == FH_STATUS_ENABLED && a().has_config {
+                a().msg = tr("Disco escolhido. O primeiro backup começa em instantes.");
+            } else {
+                a().msg = tr("Não foi possível ativar ou salvar a configuração do backup.");
+            }
         } else {
-            a.msg = tr("Não foi possível usar esse disco.");
+            a().msg = tr("Não foi possível usar esse disco.");
         }
-        refresh();
     }
 }
 

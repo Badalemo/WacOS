@@ -514,6 +514,15 @@ unsafe extern "system" fn key_hook(code: i32, w: WPARAM, l: LPARAM) -> LRESULT {
         crate::ilha::assistente(); // Win+J: a IA da Ilha ouve (pedido de 01/12/2026, "estilo Jarvis"); de novo enquanto ouve, desiste
         return LRESULT(1);
     }
+    if st.win_down && down && vk == 'V' as u32 && !shift && !ctrl && !alt && crate::copiados::ligado() {
+        // Win+V: o histórico da área de transferência do WacOS (pedido do Discord; historico_copiar=1). A repetição da
+        // tecla segurada também fica aqui: passando, abriria o histórico do Windows junto
+        if !st.win_combo {
+            crate::copiados::pedir();
+        }
+        eat(st);
+        return LRESULT(1);
+    }
     if st.win_down && down && !st.win_combo && vk == 'I' as u32 {
         eat(st);
         post(WM_APP_SETTINGS, 0, 0); // Win+I: o nosso Ajustes do Sistema
@@ -1121,6 +1130,7 @@ fn restore() {
     barras::stop();
     sombras::stop();
     alertas::stop();
+    crate::executar::stop();
     progresso::stop();
     bloqueio::stop();
     mesa::stop(!CRASHED.load(Ordering::Relaxed) && !SESSION_ENDING.load(Ordering::Relaxed)); // sem Explorador: ele volta
@@ -1308,7 +1318,10 @@ fn is_fullscreen(mut fg: HWND) -> bool {
         if DwmGetWindowAttribute(fg, DWMWA_CLOAKED, &mut cloak as *mut _ as *mut _, 4).is_ok() && cloak != 0 {
             return false;
         }
-        if !GetPropW(fg, w!("MacJanelaAmpliada")).0.is_null() {
+        // ampliada pela nossa barra só enquanto tem barra de título: o mpv ampliado pelo botão verde e depois posto em
+        // tela cheia (tira a barra de título, a marca fica) deixava a barra de menus por cima do vídeo (Discord)
+        let com_titulo = (GetWindowLongW(fg, GWL_STYLE) as u32 & WS_CAPTION.0) == WS_CAPTION.0;
+        if com_titulo && !GetPropW(fg, w!("MacJanelaAmpliada")).0.is_null() {
             return false;
         }
         let hm = MonitorFromWindow(fg, MONITOR_DEFAULTTONEAREST);
@@ -1423,6 +1436,39 @@ fn auto_appearance() {
 }
 fn reg_msg(n: &str) -> u32 {
     unsafe { RegisterWindowMessageW(pc(&wz(n))) }
+}
+/// ajustes que mudam o que a IA pode fazer ou de onde vem a atualização (GitLab #4, item D)
+fn ajuste_sensivel(k: &str) -> bool {
+    let k = k.to_ascii_lowercase();
+    matches!(k.as_str(), "ilha_ia_agente" | "siri_provedor" | "siri_web" | "siri_modelo") || k.starts_with("atualiza")
+}
+/// o WM_COPYDATA veio de uma janela de um exe da pasta do WacOS (o wParam é a janela de quem mandou: Ajustes, app2d)
+unsafe fn remetente_wacos(w_: WPARAM) -> bool {
+    let hw = HWND(w_.0 as *mut _);
+    if hw.0.is_null() || !IsWindow(hw).as_bool() {
+        return false;
+    }
+    let mut pid = 0u32;
+    GetWindowThreadProcessId(hw, Some(&mut pid));
+    if pid == 0 {
+        return false;
+    }
+    if pid == GetCurrentProcessId() {
+        return true;
+    }
+    let Ok(ph) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) else { return false };
+    let mut nome = [0u16; 1024];
+    let mut n = nome.len() as u32;
+    let ok = QueryFullProcessImageNameW(ph, PROCESS_NAME_WIN32, PWSTR(nome.as_mut_ptr()), &mut n).is_ok();
+    let _ = CloseHandle(ph);
+    if !ok {
+        return false;
+    }
+    let exe = String::from_utf16_lossy(&nome[..n as usize]);
+    let Some((pasta, _)) = exe.rsplit_once('\\') else { return false };
+    let pasta = pasta.to_lowercase();
+    let minha = std::env::current_exe().ok().and_then(|p| p.parent().map(|d| d.to_string_lossy().to_lowercase())).unwrap_or_default();
+    pasta == minha || pasta == shell::dir().to_lowercase()
 }
 fn copydata_text(cd: &COPYDATASTRUCT, max: u32) -> Option<String> {
     if cd.lpData.is_null() || cd.cbData < 2 || cd.cbData > max {
@@ -1566,6 +1612,7 @@ fn ajustes_mudaram() {
     jogo::reload();
     palco::sync();
     gestos::sync();
+    crate::copiados::sync();
     if !shell::so_dock() && !jogo::ativo() {
         revelar::start();
     }
@@ -1747,6 +1794,11 @@ unsafe extern "system" fn msg_proc(h: HWND, m: u32, w_: WPARAM, l: LPARAM) -> LR
                 if let Some(kv) = copydata_text(cd, 65536) {
                     if let Some((k, v)) = kv.split_once('=') {
                         if !k.is_empty() && k.len() < 128 && !kv.contains('\n') {
+                            if ajuste_sensivel(k) && !remetente_wacos(w_) {
+                                // GitLab #4 (D): o modo agente, o serviço da IA e as atualizações só pelos apps do WacOS
+                                log!("SJST: {k} recusado (quem mandou não é um app do WacOS)");
+                                return LRESULT(0);
+                            }
                             shell::set_setting(k, v);
                             let _ = PostMessageW(h, reload, WPARAM(0), LPARAM(0));
                         }
@@ -2136,6 +2188,9 @@ pub fn rodar(args: &[String]) -> i32 {
             restore();
             return 1;
         }
+        if !crate::executar::create(hi) {
+            log!("executar: janela não criada");
+        }
         if !crate::novidades::create(hi) {
             log!("novidades: janela não criada");
         }
@@ -2159,6 +2214,7 @@ pub fn rodar(args: &[String]) -> i32 {
         }
         notificacoes::create(hi);
         ilha::create(hi);
+        crate::copiados::create(hi);
         if !so_dock {
             notarapida::create(hi);
             progresso::create(hi);
@@ -2176,6 +2232,7 @@ pub fn rodar(args: &[String]) -> i32 {
             dialogs::start();
             janelas::start();
             encaixe::start();
+            crate::desempenho::iniciar();
             memoria::start();
             pastas::start();
         }

@@ -1,0 +1,15 @@
+[package]
+name = "wacos-mapas"
+version = "0.1.0"
+edition = "2021"
+description = "Mapas: o Apple Maps da web (maps.apple.com) num WebView2, com a barra do macOS"
+publish = false
+build = "../../recursos/build.rs"
+
+[[bin]]
+name = "WacOSMaps"
+path = "src/main.rs"
+
+[dependencies]
+comum = { package = "wacos-comum", path = "../../comum" }
+webview2-com = "0.33"

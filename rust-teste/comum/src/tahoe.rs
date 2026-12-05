@@ -144,7 +144,30 @@ impl Gfx {
         unsafe {
             self.dc.SetTarget(None);
             self.backbuffer = None;
-            let _ = self.swap.ResizeBuffers(2, w, h, DXGI_FORMAT_UNKNOWN, DXGI_SWAP_CHAIN_FLAG(0));
+            // Discord (Notas, build-67): com alguma referência ao buffer ainda viva (o D2D só solta no Flush) o
+            // ResizeBuffers falhava calado; o desenho ficava do tamanho antigo e o acrílico do DWM cobria a janela nova
+            // (um retângulo desfocado maior que o conteúdo). Agora: Flush antes e, se falhar, uma swap chain nova
+            let _ = self.dc.Flush(None, None);
+            if let Ok(ctx) = self.d3d.GetImmediateContext() {
+                ctx.ClearState();
+                ctx.Flush();
+            }
+            if let Err(e) = self.swap.ResizeBuffers(2, w, h, DXGI_FORMAT_UNKNOWN, DXGI_SWAP_CHAIN_FLAG(0)) {
+                log(&format!("tahoe: ResizeBuffers falhou ({:08X}); swap chain nova {w}x{h}", e.code().0 as u32));
+                let nova = (|| -> Option<IDXGISwapChain1> {
+                    let factory: IDXGIFactory2 = self.swap.GetParent().ok()?;
+                    let mut desc = self.swap.GetDesc1().ok()?;
+                    desc.Width = w;
+                    desc.Height = h;
+                    let s = factory.CreateSwapChainForComposition(&self.d3d, &desc, None).ok()?;
+                    self.visual.SetContent(&s).ok()?;
+                    self.dcomp.Commit().ok()?;
+                    Some(s)
+                })();
+                if let Some(s) = nova {
+                    self.swap = s;
+                }
+            }
         }
         self.bind();
     }
@@ -729,15 +752,21 @@ impl Shadow {
             // Tahoe: sombra de retângulo arredondado (distância até a forma, perfil erfc)
             let rad = self.radius_dip * scale;
             let (cxl, cxr, cyt, cyb) = (l + rad, r - rad, t + rad, b - rad);
-            let (wr, wl, wt, wb, ir) = (win.right as f32, win.left as f32, win.top as f32, win.bottom as f32, rad);
+            let (wr, wl, wt, wb) = (win.right as f32, win.left as f32, win.top as f32, win.bottom as f32);
+            // Discord (Ajustes/Calendário/Terminal no Tahoe): a janela é desenhada com o canto contínuo (squircle, curva
+            // até 1,6 × R da quina) e o buraco da sombra era um arco de raio R: entre os dois sobrava uma faixa sem
+            // sombra e sem conteúdo, mais clara e "menos redonda" nos cantos. O buraco agora segue o mesmo squircle
+            let sq = crate::squircle::perfil_sq(rad);
             for y in 0..h {
                 for x in 0..w {
                     let (fx, fy) = (x as f32 + 0.5, y as f32 + 0.5);
                     // dentro da janela (arredondada) não escurece
-                    let ix = (wl + ir - fx).max(fx - (wr - ir)).max(0.0);
-                    let iy = (wt + ir - fy).max(fy - (wb - ir)).max(0.0);
                     let i = (y * w + x) as usize;
-                    if fx >= wl && fx < wr && fy >= wt && fy < wb && ix * ix + iy * iy <= ir * ir {
+                    let dentro = fx >= wl && fx < wr && fy >= wt && fy < wb && {
+                        let (dx, dy) = ((fx - wl).min(wr - fx), (fy - wt).min(wb - fy));
+                        dx >= sq.p || dy >= sq.p || dy >= sq.y_at(dx)
+                    };
+                    if dentro {
                         px[i] = 0;
                         continue;
                     }

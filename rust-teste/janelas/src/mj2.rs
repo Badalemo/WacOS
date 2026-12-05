@@ -15,6 +15,18 @@ pub fn apply_region(i: &mut Info) {
             }
             return;
         }
+        if fundo_dwm(h) && !fullscreen(h) {
+            // Mica/Acrylic do DWM: sem recorte e com o quadro do DWM (senão o fundo some), cantos redondos do DWM
+            if i.rgn.cx != 0 {
+                i.rgn = SIZE::default();
+                let _ = SetWindowRgn(h, None, true);
+            }
+            let on = DWMNCRP_USEWINDOWSTYLE;
+            let _ = DwmSetWindowAttribute(h, DWMWA_NCRENDERING_POLICY, &on as *const _ as *const _, 4);
+            let round: u32 = if zoomed(h) { 1 } else if leopard::on() { 3 } else { 2 };
+            let _ = DwmSetWindowAttribute(h, DWMWINDOWATTRIBUTE(33), &round as *const _ as *const _, 4);
+            return;
+        }
         if zoomed(h) || iconic(h) || fullscreen(h) {
             // maximizada de verdade ou tela cheia: sem cantos
             if i.rgn.cx != 0 {
@@ -500,12 +512,15 @@ pub fn repassa_grupo(i: &mut Info, p: POINT, msg: u32) -> bool {
     }
     let mut a = real;
     unsafe {
-        let _ = ScreenToClient(i.owner, &mut a);
+        // Chromium: a janela de cima recebe o mouse; nos outros (WinUI, Win32 com filhas) vai para a filha mais funda
+        // naquele ponto, que é quem trata o mouse ali (sem a nossa faixa)
+        let alvo = if i.cromo { i.owner } else { filha_no_ponto(i.owner, i.overlay, real) };
+        let _ = ScreenToClient(alvo, &mut a);
         let lp = makelparam(a.x, a.y);
         if msg == WM_LBUTTONDOWN {
-            let _ = PostMessageW(i.owner, WM_MOUSEMOVE, WPARAM(0), lp);
+            let _ = PostMessageW(alvo, WM_MOUSEMOVE, WPARAM(0), lp);
         }
-        let _ = PostMessageW(i.owner, msg, WPARAM(if msg == WM_LBUTTONDOWN { 1 } else { 0 }), lp); // MK_LBUTTON
+        let _ = PostMessageW(alvo, msg, WPARAM(if msg == WM_LBUTTONDOWN { 1 } else { 0 }), lp); // MK_LBUTTON
     }
     true
 }
@@ -536,4 +551,21 @@ pub fn arrasta_janela(h: HWND, pt_: POINT) {
         }
         SendMessageW(h, WM_SYSCOMMAND, WPARAM((SC_MOVE | HTCAPTION as u32) as usize), makelparam(c.x, c.y)); // o arrasto continua
     }
+}
+
+/// a filha visível mais funda de `dono` no ponto `p` (tela), sem a faixa da DLL
+pub fn filha_no_ponto(dono: HWND, faixa: HWND, p: POINT) -> HWND {
+    let mut h = dono;
+    unsafe {
+        for _ in 0..8 {
+            let mut c = p;
+            let _ = ScreenToClient(h, &mut c);
+            let f = ChildWindowFromPointEx(h, c, CWP_SKIPINVISIBLE | CWP_SKIPTRANSPARENT);
+            if f.0.is_null() || f == h || f == faixa {
+                break;
+            }
+            h = f;
+        }
+    }
+    h
 }

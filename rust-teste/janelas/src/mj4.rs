@@ -75,6 +75,11 @@ pub fn medir_barra(i: &mut Info) {
     if !visible(h) || iconic(h) || fullscreen(h) || i.moving || i.transit {
         return;
     }
+    // barra própria toda coberta por outras janelas: o Chromium para de desenhar e a foto viria cinza (medida e cores
+    // erradas); mede quando ela aparecer (o relógio tenta de novo)
+    if i.custom && pontos_a_mostra(i) == (false, false) {
+        return;
+    }
     let wr = win_rect(h);
     let f = frame_rect(h);
     let sc = scale(h);
@@ -217,10 +222,46 @@ fn medir_desenho(i: &mut Info, px: &[u32], ww: i32, hh: i32, at: &dyn Fn(i32, i3
             }
         }
     }
+    // WinUI 3: os três botões do Windows são uma filha (ReunionWindowingCaptionControls); a faixa vai até a borda
+    // esquerda dela, sem depender do desenho
+    if let Some(c) = filha_classe(h, "ReunionWindowingCaptionControls") {
+        let cr = win_rect(c);
+        let f = frame_rect(h);
+        if cr.right > cr.left && cr.left > f.left {
+            pr = (f.right - cr.left) as f32 / sc + 2.0;
+        }
+    }
     if pr > 0.0 && (pr - i.patch_r).abs() >= 1.0 {
         i.patch_r = pr;
         *G_ULTIMO_PATCH.get() = pr;
         place_overlay(i);
+    }
+    // as cores das duas faixas pela foto do próprio app (vale mesmo com outra janela por cima, ver sample_bar): os mesmos
+    // pontos que a leitura da tela usa, 5 pt abaixo do topo
+    {
+        let yy = (y0 + (5.0 * sc) as i32).clamp(0, hh - 1);
+        let comum_em = |a: i32, b: i32| -> Option<u32> {
+            let (a, b) = (a.clamp(0, ww - 1), b.clamp(0, ww - 1));
+            if b <= a {
+                return None;
+            }
+            let v: Vec<u32> = (a..b).map(|x| px[(yy * ww + x) as usize] & 0xFFFFFF).collect();
+            mais_comum(&v)
+        };
+        let lx = x0 + (patch_left(i) * sc) as i32 + 4;
+        let xr = x1 - ((patch_r(i) + 4.0) * sc) as i32;
+        let esq = comum_em(lx, lx + (24.0 * sc) as i32);
+        let dir = comum_em(xr - (30.0 * sc) as i32, xr);
+        // o lado à mostra fica com a leitura da tela (sample_bar), que é a cor de agora
+        let (ve, vd) = pontos_a_mostra(i);
+        let lc = if ve { i.left_color } else { esq.map(bgr_to_cor).unwrap_or(i.left_color) };
+        let rc = if vd { i.right_color } else { dir.map(bgr_to_cor).unwrap_or(i.right_color) };
+        if lc != i.left_color || rc != i.right_color {
+            i.left_color = lc;
+            i.right_color = rc;
+            i.dark = luma_escura(lc);
+            place_overlay(i);
+        }
     }
     // (3) sem o gancho (a barra é a página do app): o grupo de ícones que começa debaixo dos botões do Mac e termina num
     // vão de 24 pt anda para depois deles, se lá estiver vazio
@@ -232,7 +273,7 @@ fn medir_desenho(i: &mut Info, px: &[u32], ww: i32, hh: i32, at: &dyn Fn(i32, i3
     // sem os três botões do app medidos, a faixa da direita cobriria uma largura chutada: também recusa
     let mut recusa = i.patch_r <= 0.0;
     let mut porque: i32 = if recusa { 1 } else { 0 }; // 1 botões do app não medidos, 2 desenho do app debaixo dos botões do Mac
-    if G_LP_SLOT.load(Ordering::SeqCst) != 0 {
+    if gancho_vivo() {
         medir_seta(i, at, &dist3, bg, x0, x1, y0, ya, yb, sc);
     } else {
         // só numa faixa de ±10 pt em volta do centro dos botões
@@ -243,33 +284,55 @@ fn medir_desenho(i: &mut Info, px: &[u32], ww: i32, hh: i32, at: &dyn Fn(i32, i3
         let s0 = (x0 + 1..x1.min(x0 + lights)).find(|&x| ink(x)).unwrap_or(-1);
         if s0 >= 0 {
             let need = (24.0 * sc) as i32;
-            let (mut e0, mut gap) = (s0, 0);
-            let mut x = s0;
-            while x < x1.min(x0 + (220.0 * sc) as i32) {
-                if ink(x) {
-                    e0 = x;
-                    gap = 0;
-                } else {
-                    gap += 1;
-                    if gap >= need {
-                        break;
+            // o fim de um grupo que começa em `de`: o último ponto com desenho antes de um vão de 24 pt (e o vão achado)
+            let fim = |de: i32, ate: i32| -> (i32, i32) {
+                let (mut e, mut gap) = (de, 0);
+                let mut x = de;
+                while x < x1.min(ate) {
+                    if ink(x) {
+                        e = x;
+                        gap = 0;
+                    } else {
+                        gap += 1;
+                        if gap >= need {
+                            break;
+                        }
                     }
+                    x += 1;
                 }
-                x += 1;
-            }
-            let cw = e0 - s0 + 1 + (4.0 * sc) as i32; // com uma folga em volta
-            // como no Mac (medido no Chrome do Mac): o 1º item da barra ~16 pt depois do verde
+                (e, gap)
+            };
             let (lx0, lp, lr) = lights_layout(i);
             let src = x0.max(s0 - (2.0 * sc) as i32);
+            // como no Mac (medido no Chrome do Mac): o 1º item da barra ~16 pt depois do verde
             let dst = x0 + ((lx0 + 2.0 * lp + lr + 16.0) * sc) as i32 - (s0 - src);
-            // vazio só precisa estar o que fica além do fim do grupo
-            let mut livre = gap >= need && dst + cw + need / 2 < x1;
-            let mut xx = dst.max(e0 + 1);
-            while livre && xx < dst + cw + need / 2 {
-                if ink(xx) {
-                    livre = false;
+            let (mut e0, mut gap) = fim(s0, x0 + (220.0 * sc) as i32);
+            let mut livre;
+            let mut cw;
+            loop {
+                cw = e0 - s0 + 1 + (4.0 * sc) as i32; // com uma folga em volta
+                // vazio só precisa estar o que fica além do fim do grupo
+                livre = gap >= need && dst + cw + need / 2 < x1;
+                let mut xx = dst.max(e0 + 1);
+                while livre && xx < dst + cw + need / 2 {
+                    if ink(xx) {
+                        livre = false;
+                    }
+                    xx += 1;
                 }
-                xx += 1;
+                // sem espaço logo depois: o grupo leva junto o grupo seguinte (ChatGPT: barra lateral e setas, e logo
+                // depois os menus File/Edit/View/Help), até 420 pt; o conjunto anda inteiro se depois dele há vão
+                if livre || gap < need {
+                    break;
+                }
+                let prox = (e0 + 1..x1.min(x0 + (420.0 * sc) as i32)).find(|&x| ink(x));
+                let Some(p) = prox else { break };
+                let (e, g) = fim(p, x0 + (420.0 * sc) as i32);
+                if g < need {
+                    break; // o conjunto não acaba antes dos 420 pt
+                }
+                e0 = e;
+                gap = g;
             }
             // a altura de verdade do grupo dentro da barra; e ele tem de acabar dentro da barra (o sino do TeamSpeak)
             let (mut gt, mut gb) = (i32::MAX, -1);
@@ -296,6 +359,10 @@ fn medir_desenho(i: &mut Info, px: &[u32], ww: i32, hh: i32, at: &dyn Fn(i32, i3
         let pl = x1.min(x0 + lights);
         let sw = pl - (x0 + 2);
         let (mut px1, mut py1, mut sobra) = (0, 0, false);
+        // várias linhas cheias seguidas não são traço: é um bloco do app (a 1ª aba do Brave maximizado, Mahdi: os botões
+        // do Mac ficavam em cima dela, e só restaurada a janela recusava). Uma faixa que atravessa a barra inteira
+        // (degradê, fundo de outra cor) continua não contando
+        let (mut cheias, bloco) = (0, ((4.0 * sc) as i32).max(3));
         let mut y = ya;
         while y < yb && !sobra && sw > 0 {
             let (mut n, mut fora) = (0, 0);
@@ -314,11 +381,28 @@ fn medir_desenho(i: &mut Info, px: &[u32], ww: i32, hh: i32, at: &dyn Fn(i32, i3
             }
             if fora > 0 && n * 10 < sw * 8 {
                 sobra = true;
+            } else if fora > 0 && i.chunk_w == 0 {
+                // linha cheia debaixo dos botões: atravessa a barra toda (faixa de fundo) ou só este pedaço (bloco)?
+                let (mut tot, mut tinta) = (0, 0);
+                let mut x = x0;
+                while x < x1 {
+                    tot += 1;
+                    if dist3(at(x, y), bg) > 40 {
+                        tinta += 1;
+                    }
+                    x += 4;
+                }
+                cheias = if tinta * 10 < tot * 8 { cheias + 1 } else { 0 };
+                if cheias >= bloco {
+                    sobra = true;
+                }
+            } else {
+                cheias = 0;
             }
             y += 1;
         }
         // (5) o grupo do app logo antes dos botões do Windows vai para a borda direita (só com a faixa filha)
-        if i.filho && i.patch_r > 0.0 {
+        if i.filho && i.cromo && i.patch_r > 0.0 {
             let pr0 = x1 - (i.patch_r * sc) as i32;
             let need = (24.0 * sc) as i32;
             let mut e1 = -1;
@@ -369,6 +453,16 @@ fn medir_desenho(i: &mut Info, px: &[u32], ww: i32, hh: i32, at: &dyn Fn(i32, i3
                 }
             }
         }
+        // fora do Chromium os botões ficam à esquerda como no Mac, com o que o app desenha ali (ícone e título do
+        // WhatsApp) levado para depois deles; só quando não há como levar (uma fileira de abas longa) eles vão para a
+        // faixa da direita, no lugar dos do Windows, em vez de a janela ficar sem os botões do Mac
+        if !i.cromo && !recusa {
+            if sobra != i.direita {
+                i.direita = sobra;
+                place_overlay(i);
+            }
+            sobra = false;
+        }
         if sobra && !recusa {
             recusa = true;
             porque = 2 | px1.min(4095) << 4 | py1.min(4095) << 16 | if i.chunk_w != 0 { 1 << 30 } else { 0 }; // e onde
@@ -416,7 +510,7 @@ fn medir_desenho(i: &mut Info, px: &[u32], ww: i32, hh: i32, at: &dyn Fn(i32, i3
         img_mudou |= copia(&mut i.img_seta, x0 + i.seta_x, y0 + i.seta_y, i.seta_w, i.seta_h);
         img_mudou |= copia(&mut i.img_grupo_r, x0 + i.gr_src, y0 + i.gr_top, i.gr_w, i.gr_h);
     }
-    if G_LP_SLOT.load(Ordering::SeqCst) != 0 {
+    if gancho_vivo() {
         recusa = false; // Chrome com o gancho: o espaço é aberto pelo próprio Chrome
         porque = 0;
     }
@@ -462,14 +556,25 @@ struct GanchoChromium {
     func: u32,
     sig: [u8; 16],
 }
-const G_GANCHOS: [GanchoChromium; 2] = [
+const G_GANCHOS: [GanchoChromium; 3] = [
     // Chrome 157.0.8103.79 (chrome.dll.pdb 57DD8BAFFD89996F4C4C44205044422E1): vftable 0x100845a0, slot 123
     GanchoChromium { dll: "chrome.dll", vt: 0x100845a0, slot: 123, func: 0x371cb40, sig: [0x48, 0x89, 0xd0, 0x0f, 0x57, 0xc0, 0x0f, 0x11, 0x42, 0x20, 0x0f, 0x11, 0x42, 0x10, 0x0f, 0x10] },
     // Chrome 158.0.8127.37, medido sem o .pdb (27/11/2026): a única função do chrome.dll com os 16 bytes da 157 está em
     // 0x3706430 e o único ponteiro para ela fica numa tabela de 144 entradas que começa em 0x103506d8, no slot 123 (o
     // mesmo da 157)
     GanchoChromium { dll: "chrome.dll", vt: 0x103506d8, slot: 123, func: 0x3706430, sig: [0x48, 0x89, 0xd0, 0x0f, 0x57, 0xc0, 0x0f, 0x11, 0x42, 0x20, 0x0f, 0x11, 0x42, 0x10, 0x0f, 0x10] },
+    // Chrome 158.0.8127.108 (05/12/2026, o do PC: sem a linha a faixa recusava e voltavam os botões do Windows), medido
+    // como a 158.0.8127.37 no arquivo do disco: uma única função com os 16 bytes (0x363ce60) e um único ponteiro para
+    // ela (0x1054c218), precedido de 123 ponteiros de código: slot 123 da tabela que começa em 0x1054be40
+    GanchoChromium { dll: "chrome.dll", vt: 0x1054be40, slot: 123, func: 0x363ce60, sig: [0x48, 0x89, 0xd0, 0x0f, 0x57, 0xc0, 0x0f, 0x11, 0x42, 0x20, 0x0f, 0x11, 0x42, 0x10, 0x0f, 0x10] },
 ];
+/// o Chrome já chamou a função trocada (o gancho funciona de verdade nesta versão): só então a faixa deixa de recusar
+/// e a medida das abas passa a valer. Se a linha da tabela apontasse para uma função que o Chrome não usa, a faixa
+/// cobriria a 1ª aba sem recusar (as regressões da build-63)
+pub static G_LP_CHAMADO: AtomicBool = AtomicBool::new(false);
+pub fn gancho_vivo() -> bool {
+    G_LP_SLOT.load(Ordering::SeqCst) != 0 && G_LP_CHAMADO.load(Ordering::SeqCst)
+}
 #[cfg(target_arch = "x86_64")]
 type LayoutParamsFn = unsafe extern "system" fn(*mut core::ffi::c_void, *mut core::ffi::c_void) -> *mut core::ffi::c_void;
 #[cfg(target_arch = "x86")]
@@ -480,6 +585,7 @@ static G_LP_ORIG: AtomicIsize = AtomicIsize::new(0);
 unsafe fn layout_params_corpo(self_: *mut core::ffi::c_void, out: *mut core::ffi::c_void) -> *mut core::ffi::c_void {
     let orig: LayoutParamsFn = std::mem::transmute(G_LP_ORIG.load(Ordering::SeqCst));
     let r = orig(self_, out);
+    G_LP_CHAMADO.store(true, Ordering::SeqCst);
     let need = lead_w_get();
     if !out.is_null() && need > 0.0 {
         let p = out as *mut f32;
@@ -558,4 +664,27 @@ pub fn gancho_abas(on: bool) -> bool {
         // no slot 124): só versões conferidas ao vivo entram na tabela; nas outras a faixa recusa como antes
     }
     false
+}
+
+/// a primeira filha visível desta classe (direta ou não)
+pub fn filha_classe(h: HWND, classe: &str) -> Option<HWND> {
+    struct B<'a> {
+        classe: &'a str,
+        achou: HWND,
+    }
+    unsafe extern "system" fn cb(c: HWND, l: LPARAM) -> BOOL {
+        crate::guarda(FALSE, || {
+            let b = &mut *(l.0 as *mut B);
+            if IsWindowVisible(c).as_bool() && class_name(c) == b.classe {
+                b.achou = c;
+                return FALSE;
+            }
+            TRUE
+        })
+    }
+    let mut b = B { classe, achou: HWND::default() };
+    unsafe {
+        let _ = EnumChildWindows(h, Some(cb), LPARAM(&mut b as *mut _ as isize));
+    }
+    (!b.achou.0.is_null()).then_some(b.achou)
 }

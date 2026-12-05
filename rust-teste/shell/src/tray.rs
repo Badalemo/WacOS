@@ -142,6 +142,11 @@ pub fn privacy_bits() -> i32 {
     }
     bits
 }
+/// o ícone de privacidade do Windows diz que o microfone está com o WacOS ("WacOSShell is using your microphone"), sem
+/// outro app (com 2 ou mais apps o texto não diz quais, e aí conta). Para ilha::priv_efetivo (privacidade_sem_wacos)
+pub fn privacy_so_wacos() -> bool {
+    s().icons.iter().any(|t| is_privacy(t) && !t.hidden && t.tip.to_lowercase().contains("wacos"))
+}
 fn apply(c: &mut TrayIcon, n: &NotifyIconData32) {
     let fl = n.flags;
     unsafe {

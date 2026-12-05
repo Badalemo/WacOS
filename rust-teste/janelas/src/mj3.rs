@@ -156,7 +156,9 @@ pub unsafe extern "system" fn overlay_proc(h: HWND, m: u32, w_: WPARAM, l: LPARA
                         }
                     }
                     // os símbolos (× − +) só em cima dos botões do Mac, como no Mac
-                    let luzes = alvo == 0 && (!i.custom || (p.x as f32 / scale(i.owner)) < patch_l(i));
+                    let sc_ = scale(i.owner);
+                    let luzes = alvo == 0
+                        && (!i.custom || if i.direita { (bar_rect(i).right - bar_rect(i).left - p.x) as f32 / sc_ < patch_l(i) } else { (p.x as f32 / sc_) < patch_l(i) });
                     if luzes != i.hover_lights {
                         i.hover_lights = luzes;
                         paint(i);
@@ -195,14 +197,24 @@ pub unsafe extern "system" fn overlay_proc(h: HWND, m: u32, w_: WPARAM, l: LPARA
                 let _ = KillTimer(h, 7);
                 if let Some(i) = inf {
                     let p = pt_l;
-                    let (alvo, _) = alvo_movido(i, p);
+                    let (mut alvo, _) = alvo_movido(i, p);
+                    // WinUI 3 e UWP: o que anda para depois dos botões é o ícone e o título do app; o clique ali é da
+                    // barra (arrastar, duplo clique)
+                    if alvo == 1 && !i.cromo && matches!(class_name(i.owner).as_str(), "WinUIDesktopWin32WindowClass" | "ApplicationFrameWindow") {
+                        alvo = 0;
+                    }
                     if alvo == 2 {
                         i.press = 101; // o ˅: o clique inteiro vai quando o botão solta
                         SetCapture(h);
                         return LRESULT(0);
                     }
-                    if repassa_grupo(i, p, WM_LBUTTONDOWN) {
-                        i.press = 100;
+                    if alvo == 1 || alvo == 3 {
+                        // o grupo movido (setas do Discord) e o levado para a direita (caixa de entrada e ajuda do
+                        // Discord, sinawwaf): o clique inteiro vai quando o botão solta, como no ˅. Apertar repassado na
+                        // hora fazia o Chromium prender o mouse, e o soltar de verdade caía no ponto da cópia, longe do
+                        // botão: o app nunca via um clique completo e os ícones do canto não respondiam
+                        i.press = 102 + alvo;
+                        SetCapture(h);
                         return LRESULT(0);
                     }
                     i.press = hit_light(i, p);
@@ -236,9 +248,14 @@ pub unsafe extern "system" fn overlay_proc(h: HWND, m: u32, w_: WPARAM, l: LPARA
                 let _ = ReleaseCapture();
                 let Some(i) = inf else { return LRESULT(0) };
                 let p = pt_l;
-                if i.press == 100 {
-                    repassa_grupo(i, p, WM_LBUTTONUP);
+                if i.press == 103 || i.press == 105 {
+                    // soltou no mesmo grupo em que apertou: mover, apertar e soltar de uma vez no botão de verdade
+                    let alvo = i.press - 102;
                     i.press = -1;
+                    if alvo_movido(i, p).0 == alvo {
+                        repassa_grupo(i, p, WM_LBUTTONDOWN);
+                        repassa_grupo(i, p, WM_LBUTTONUP);
+                    }
                     return LRESULT(0);
                 }
                 if i.press == 101 {
@@ -343,6 +360,18 @@ fn luma_escura(c: u32) -> bool {
 pub fn apply_colors(i: &mut Info) {
     if i.custom {
         return; // barra própria: a cor, a borda e o escuro são do app
+    }
+    if fundo_dwm(i.owner) {
+        // Mica/Acrylic: a barra é o fundo do DWM (sem a cor por cima) e o claro/escuro é o que o app escolheu
+        let mut dk = 0i32;
+        unsafe {
+            let _ = DwmGetWindowAttribute(i.owner, DWMWINDOWATTRIBUTE(20), &mut dk as *mut _ as *mut _, 4);
+            let def = 0xFFFF_FFFFu32; // DWMWA_COLOR_DEFAULT
+            let _ = DwmSetWindowAttribute(i.owner, DWMWINDOWATTRIBUTE(35), &def as *const _ as *const _, 4);
+            let _ = DwmSetWindowAttribute(i.owner, DWMWINDOWATTRIBUTE(34), &def as *const _ as *const _, 4);
+        }
+        i.dark = dk != 0;
+        return;
     }
     let mut cap = i.cap;
     if cap == CLR_INVALID {
@@ -491,6 +520,26 @@ fn mais_comum(v: &[u32]) -> Option<u32> {
     }
     best.map(|b| b.0)
 }
+/// os dois pontos onde a cor da barra é lida (à esquerda depois dos botões do Mac e à direita antes da faixa) estão à
+/// mostra? A janela da frente está sempre
+pub fn pontos_a_mostra(i: &Info) -> (bool, bool) {
+    unsafe {
+        if GetForegroundWindow() == i.owner {
+            return (true, true);
+        }
+        let f = frame_rect(i.owner);
+        let sc = scale(i.owner);
+        let mostra = |p: POINT| {
+            let at = WindowFromPoint(p);
+            let root = if at.0.is_null() { HWND::default() } else { GetAncestor(at, GA_ROOT) };
+            root == i.owner || root == i.overlay
+        };
+        (
+            mostra(POINT { x: f.left + ((patch_left(i) + 12.0) * sc) as i32, y: f.top + (5.0 * sc) as i32 }),
+            mostra(POINT { x: f.right - ((patch_r(i) + 12.0) * sc) as i32, y: f.top + (5.0 * sc) as i32 }),
+        )
+    }
+}
 /// modo barra própria: lê a cor da barra do app ao lado dos botões dele e na esquerda, e a altura da barra
 pub fn sample_bar(i: &mut Info) {
     if iconic(i.owner) || !visible(i.owner) || i.transit {
@@ -502,15 +551,26 @@ pub fn sample_bar(i: &mut Info) {
     let f = frame_rect(i.owner);
     let sc = scale(i.owner);
     unsafe {
-        // inativa também (o Chrome clareia a barra ao perder o foco): só lê se os pontos lidos estão à mostra
-        if GetForegroundWindow() != i.owner {
-            let pts = [POINT { x: f.right - ((patch_r(i) + 12.0) * sc) as i32, y: f.top + (5.0 * sc) as i32 }, POINT { x: f.left + ((PATCH_L + 12.0) * sc) as i32, y: f.top + (5.0 * sc) as i32 }];
-            for p in pts {
-                let at = WindowFromPoint(p);
-                let root = if at.0.is_null() { HWND::default() } else { GetAncestor(at, GA_ROOT) };
-                if root != i.owner && root != i.overlay {
-                    return;
-                }
+        // inativa também (o Chrome clareia a barra ao perder o foco): cada lado só é lido da tela se o ponto dele está à
+        // mostra. Coberto (o Claude ao lado do Chrome maximizado): a cor vem da foto do próprio app (medir_barra), que
+        // não depende do que está por cima. Antes desistia dos dois lados e a faixa ficava na cor inicial (#202020),
+        // um retângulo escuro atrás dos botões até o app ser ativado de novo
+        let (ver_esq, ver_dir) = pontos_a_mostra(i);
+        // toda coberta (o ChatGPT atrás do Chrome maximizado): o Chromium nem desenha, a foto do app sai cinza; ficam
+        // as cores da última vez em que ela estava à mostra
+        if !ver_esq && !ver_dir {
+            return;
+        }
+        if !(ver_esq && ver_dir) {
+            let estado = i.active as i32;
+            // (200 ms depois de ativar/desativar: o app ainda repinta a barra na cor nova)
+            let desde = tick().wrapping_sub(i.fast_until.wrapping_sub(700));
+            if i.cor_foto_ativa != estado && i.layout_at != 0 && desde > 200 {
+                i.cor_foto_ativa = estado;
+                i.layout_at = 0; // a próxima volta do relógio mede pela foto do app, e as cores vêm junto
+            }
+            if !ver_esq && !ver_dir {
+                return;
             }
         }
         let (w_, h) = (f.right - f.left, ((64.0 * sc) as i32).min(f.bottom - f.top));
@@ -561,11 +621,15 @@ pub fn sample_bar(i: &mut Info) {
         ReleaseDC(None, screen);
         let left = mais_comum(&linha).unwrap_or(right);
         bar_h = bar_h.clamp((30.0 * sc) as i32, (48.0 * sc) as i32); // mínimo 30 pt (o Discord media 20)
+        if !ver_dir {
+            bar_h = if i.bar_cor > 0 { i.bar_cor } else { (32.0 * sc) as i32 }; // medida do lado direito: coberto, fica a de antes
+        }
         i.bar_cor = bar_h;
         if i.bar_glyph != 0 {
             bar_h = i.bar_glyph; // a medida pelos botões do app vale mais (medir_barra)
         }
-        let (lc, rc) = (bgr_to_cor(left), bgr_to_cor(right));
+        let lc = if ver_esq { bgr_to_cor(left) } else { i.left_color };
+        let rc = if ver_dir { bgr_to_cor(right) } else { i.right_color };
         if lc == i.left_color && rc == i.right_color && bar_h == i.bar_h {
             return;
         }

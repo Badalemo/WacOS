@@ -1076,6 +1076,10 @@ unsafe extern "system" fn proc_(h: HWND, m: u32, w_: WPARAM, l: LPARAM) -> LRESU
 }
 /// Abre (ou traz para a frente) a janela de informações de `path`, ao lado da janela `anchor`. px = i32::MIN: posição
 /// automática.
+/// processo só com o Obter Informações (--info-arquivo, no lugar das Propriedades do Windows): sai com a última janela
+pub fn avulsa() {
+    *STANDALONE.get() = true;
+}
 pub fn show(path: &str, anchor: HWND, family: &str, dark: bool, admin: bool, px: i32, py: i32) {
     static REG: Global<bool> = Global::new(false);
     unsafe {

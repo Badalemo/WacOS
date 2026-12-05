@@ -94,6 +94,8 @@ pub fn rodar(out: &str, args: &[String]) -> Result<()> {
         crate::widgets::foto(w, h, 25.0, 80.0, p == "widgets:todos");
     }
     apps::load(&format!("{}\\{}", shell::dir(), nomes::EXE_FINDER));
+    // --medir=N: desenha a cena mais N vezes e grava o tempo de cada desenho (CPU + Flush do D2D) em <png>.medir.txt
+    let desenhar = || {
     let tela = RECT { left: 0, top: 0, right: (w * sc) as i32, bottom: (h * sc) as i32 };
     let mouse = val(args, "--mouse=").and_then(|v| v.parse().ok());
     // o Launchpad cobre a tela inteira (a barra some) e o Dock fica por cima: --painel=launchpad[:tremendo|<texto>]
@@ -146,8 +148,10 @@ pub fn rodar(out: &str, args: &[String]) -> Result<()> {
             crate::missioncontrol::foto(w, h, extra == "aberta");
         } else if nome == "bloqueio" {
             crate::bloqueio::foto(w, h, extra);
+        } else if nome == "executar" {
+            crate::executar::foto(w, h, extra); // --painel=executar[:<texto digitado>]
         } else if nome == "alerta" {
-            crate::alertas::foto(w, h, extra == "tres");
+            crate::alertas::foto_de(w, h, extra); // --painel=alerta[:tres|desligar|conflito]
         } else if nome == "menu" {
             crate::menus::foto(w, h);
         } else if nome == "progresso" {
@@ -190,6 +194,48 @@ pub fn rodar(out: &str, args: &[String]) -> Result<()> {
         let estilo = partes.next().unwrap_or("notch");
         let modo = partes.next().unwrap_or("musica");
         crate::ilha::foto(w, estilo, modo);
+    }
+    };
+    desenhar();
+    if let Some(n) = val(args, "--medir=").and_then(|v| v.parse::<usize>().ok()) {
+        let dc = ui::foto().unwrap().dc.clone();
+        let mut v: Vec<f64> = Vec::new();
+        for _ in 0..n.max(1) {
+            let t = crate::anim::now();
+            desenhar();
+            unsafe {
+                let _ = dc.Flush(None, None);
+            }
+            v.push(crate::anim::now() - t);
+        }
+        v.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        let q = |f: f64| v[((v.len() - 1) as f64 * f).round() as usize];
+        let painel = val(args, "--painel=").unwrap_or("(só barra e Dock)");
+        let mut linha = format!("{painel}\t{}\tmin {:.2} ms\tmediana {:.2} ms\tp95 {:.2} ms", v.len(), q(0.0), q(0.5), q(0.95));
+        // só o desenho de novo (sem refazer a lista de apps, a busca etc.), nos painéis que sabem
+        let repinta: Option<fn()> = match painel.split(':').next().unwrap_or("") {
+            "central" => Some(crate::central::foto_repinta),
+            "missioncontrol" => Some(crate::missioncontrol::foto_repinta),
+            "launchpad" => Some(crate::launchpad::foto_repinta),
+            "spotlight" => Some(crate::spotlight::foto_repinta),
+            _ => None,
+        };
+        if let Some(f) = repinta {
+            let mut r: Vec<f64> = Vec::new();
+            for _ in 0..n.max(1) {
+                let t = crate::anim::now();
+                f();
+                unsafe {
+                    let _ = dc.Flush(None, None);
+                }
+                r.push(crate::anim::now() - t);
+            }
+            r.sort_by(|a, b| a.partial_cmp(b).unwrap());
+            let q = |f: f64| r[((r.len() - 1) as f64 * f).round() as usize];
+            linha += &format!("\trepintar: min {:.2} ms\tmediana {:.2} ms\tp95 {:.2} ms", q(0.0), q(0.5), q(0.95));
+        }
+        linha += "\r\n";
+        let _ = std::fs::write(format!("{out}.medir.txt"), linha);
     }
     ui::foto_end(out)
 }

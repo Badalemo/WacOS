@@ -17,7 +17,9 @@ $tgt = Join-Path $aqui $(if ($Unica) { 'target-unica' } else { 'target' })
 $env:PATH = "$env:USERPROFILE\.cargo\bin;$env:PATH"
 # os caminhos do código (C:\Users\<conta>\...) ficam dentro dos .exe nas mensagens de pânico: trocados por um
 # genérico, o nome da conta do Windows não vai no pacote (o tools\empacotar.ps1 recusa o pacote se achar)
-$env:RUSTFLAGS = "--remap-path-prefix=$($env:USERPROFILE)=C:\Users\user"
+# +crt-static: o runtime do Visual C++ (VCRUNTIME140.dll) vai dentro de cada .exe/.dll; num Windows recém-formatado,
+# sem o Visual C++ Redistributable, nem o instalador abria. (O UCRT, api-ms-win-crt-*, já vem no Windows 10/11.)
+$env:RUSTFLAGS = "--remap-path-prefix=$($env:USERPROFILE)=C:\Users\user -C target-feature=+crt-static"
 if ($Unica) { $env:WACOS_EDICAO_UNICA = '1'; $env:CARGO_TARGET_DIR = $tgt }
 else { Remove-Item Env:WACOS_EDICAO_UNICA -ErrorAction SilentlyContinue; Remove-Item Env:CARGO_TARGET_DIR -ErrorAction SilentlyContinue }
 

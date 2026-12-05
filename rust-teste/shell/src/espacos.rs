@@ -252,7 +252,8 @@ fn prog() -> f32 {
     if st.foto {
         return 1.0;
     }
-    let k = anim::ease(((anim::now() - st.at) / 320.0).clamp(0.0, 1.0) as f32);
+    // Reduzir movimento: corte seco (as janelas e as mesas não deslizam)
+    let k = if anim::reduce_motion() { 1.0 } else { anim::ease(((anim::now() - st.at) / 320.0).clamp(0.0, 1.0) as f32) };
     if st.closing {
         1.0 - k
     } else {

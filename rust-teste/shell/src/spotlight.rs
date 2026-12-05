@@ -872,6 +872,8 @@ const OWN: &[(&str, &str, &str)] = &[
     (nomes::EXE_TEXTEDIT, "TextEdit", "editor de texto bloco de notas notepad wordpad rtf documento"),
     (nomes::EXE_CLOCK, "Relógio", "clock alarme alarm cronometro stopwatch timer temporizador relogio mundial"),
     (nomes::EXE_WEATHER, "Clima", "weather tempo previsao temperatura chuva"),
+    (nomes::EXE_SAFARI, "Safari", "safari browser navegador internet web chrome edge sites pesquisar"),
+    (nomes::EXE_MAPS, "Mapas", "maps apple maps mapa rotas direcoes endereco gps satelite navegacao trajeto"),
     (nomes::EXE_CONTACTS, "Contatos", "contacts agenda telefones pessoas vcard"),
     (nomes::EXE_PHOTOS, "Fotos", "photos imagens galeria fotografias"),
     (nomes::EXE_QUICKTIME, "QuickTime Player", "quicktime video filme player assistir mp4 mov"),
@@ -910,8 +912,10 @@ fn load_apps() {
             continue;
         }
         let le = exe.to_lowercase();
-        found.retain(|a| a.parsing.to_lowercase() != le);
         let nm = tr(name);
+        // o app do Windows com o mesmo nome (Relógio, Terminal) sai: ficava duas vezes no Apps (Discord, Saar)
+        let ln = fold(&nm);
+        found.retain(|a| a.parsing.to_lowercase() != le && a.lower != ln);
         found.push(LApp { lower: fold(&nm), name: nm, parsing: exe, words: fold(&format!("{words} {name}")), ..Default::default() });
     }
     let selfp = format!("{dir}\\{}", nomes::EXE_SHELL).to_lowercase();
@@ -2260,7 +2264,7 @@ fn transition() -> (f32, f32) {
         return (1.0, 1.0);
     }
     let now = anim::now();
-    let p = if st.open { anim::panel_in(now - st.open_at) } else { anim::panel_out(now - st.close_at) };
+    let p = anim::painel(st.open, st.open_at, st.close_at, now); // fechar no meio da abertura: sai de onde estava
     (p.fade, p.scale)
 }
 fn push_op(dc: &ID2D1DeviceContext, op: f32, mask: Option<&ID2D1Brush>) {
@@ -3017,13 +3021,15 @@ fn inside(r: &RectF, p: Ponto) -> bool {
 /// as janelas ficam sempre do tamanho máximo; o que cresce e encolhe é o recorte do vidro e o desenho
 fn place_rect() -> RECT {
     let st = s();
-    let k = sc();
-    let (wpx, hpx) = ((st.w * k).round() as i32, (st.win_h * k).round() as i32);
     unsafe {
         let mut c = POINT::default();
         let _ = GetCursorPos(&mut c);
         let mut mi = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
-        let _ = GetMonitorInfoW(MonitorFromPoint(c, MONITOR_DEFAULTTOPRIMARY), &mut mi);
+        let hm = MonitorFromPoint(c, MONITOR_DEFAULTTOPRIMARY);
+        let _ = GetMonitorInfoW(hm, &mut mi);
+        // a escala do monitor onde vai abrir (a da janela pode ser a de outro monitor ainda)
+        let k = if st.foto.is_some() { sc() } else { ui::scale_mon(hm) };
+        let (wpx, hpx) = ((st.w * k).round() as i32, (st.win_h * k).round() as i32);
         let m = mi.rcMonitor;
         // Sequoia: o campo a ~22 % da altura da tela; Tahoe a 30 % (seção 39)
         let (mut x, mut y) = (m.left + (m.right - m.left - wpx) / 2, m.top + ((m.bottom - m.top) as f32 * if liquid::on() { 0.30 } else { 0.22 }) as i32);
@@ -4405,6 +4411,7 @@ pub fn open_mode(mode: i32) {
     open_with(mode);
 }
 fn open_with(mode: i32) {
+    let _m = crate::desempenho::Abrir::new("spotlight");
     let st = s();
     st.open = true;
     menubar::sound_changed(false);
@@ -4459,6 +4466,8 @@ fn open_with(mode: i32) {
         GEN.fetch_add(1, Ordering::Relaxed);
         unsafe { SetTimer(st.wnd, T_SEARCH, 10, None) };
     }
+    // o relógio da abertura começa agora, depois de medir e montar a lista: antes o 1º quadro já saía no meio da mola
+    st.open_at = anim::now();
     place();
     animate();
     paint();
@@ -4516,3 +4525,7 @@ pub fn foto(tela_w: f32, tela_h: f32, busca: &str, modo: i32, circulos: bool) {
 #[allow(unused)]
 fn _tipos(_: MODIFIERKEYS_FLAGS, _: RegistryValue) {}
 type RegistryValue = u32;
+/// modo foto --medir: só repinta (o estado do foto() continua)
+pub fn foto_repinta() {
+    paint();
+}
