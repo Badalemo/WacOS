@@ -244,8 +244,7 @@ pub unsafe fn draw_path_bar(rt: &ID2D1RenderTarget, pal: &Palette, b: &ID2D1Soli
         if i + 1 < n {
             b.SetColor(&pal.text2);
             let cx = x + sep / 2.0;
-            line(rt, &bb, cx - 1.5, cy - 3.0, cx + 1.5, cy, 1.2);
-            line(rt, &bb, cx + 1.5, cy, cx - 1.5, cy + 3.0, 1.2);
+            polyline(rt, &bb, &[pt(cx - 1.5, cy - 3.0), pt(cx + 1.5, cy), pt(cx - 1.5, cy + 3.0)], 1.2, false);
             x += sep;
         }
     }

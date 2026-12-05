@@ -419,8 +419,7 @@ pub unsafe fn draw_view_options(rt: &ID2D1RenderTarget, pal: &Palette, b: &ID2D1
         text(rt, value, &row_f, rf(bx.left + 8.0, bx.top, bx.right - 20.0, bx.bottom), &bb);
         let (cx, cy) = (bx.right - 11.0, (bx.top + bx.bottom) / 2.0);
         b.SetColor(&pal.text2);
-        line(rt, &bb, cx - 3.0, cy - 1.5, cx, cy + 1.5, 1.3);
-        line(rt, &bb, cx, cy + 1.5, cx + 3.0, cy - 1.5, 1.3);
+        polyline(rt, &bb, &[pt(cx - 3.0, cy - 1.5), pt(cx, cy + 1.5), pt(cx + 3.0, cy - 1.5)], 1.3, false);
         ctls.push(OptCtl { r: bx, id });
         *y += row_h;
     };
@@ -431,8 +430,7 @@ pub unsafe fn draw_view_options(rt: &ID2D1RenderTarget, pal: &Palette, b: &ID2D1
             stroke_rr(rt, b, bx, 3.5, pal.text2, 1.0);
         } else {
             b.SetColor(&col(1.0, 1.0, 1.0, 1.0));
-            line(rt, &bb, bx.left + 3.5, bx.top + 7.0, bx.left + 6.0, bx.top + 10.0, 1.6);
-            line(rt, &bb, bx.left + 6.0, bx.top + 10.0, bx.left + 10.5, bx.top + 4.0, 1.6);
+            polyline(rt, &bb, &[pt(bx.left + 3.5, bx.top + 7.0), pt(bx.left + 6.0, bx.top + 10.0), pt(bx.left + 10.5, bx.top + 4.0)], 1.6, false);
         }
         label(title, indent + 22.0, *y);
         ctls.push(OptCtl { r: rf(x0 + indent, *y, x1, *y + row_h), id });
@@ -459,8 +457,7 @@ pub unsafe fn draw_view_options(rt: &ID2D1RenderTarget, pal: &Palette, b: &ID2D1
     let close = rf(r.left + 10.0, y + 6.0, r.left + 28.0, y + 24.0);
     let (ccx, ccy) = ((close.left + close.right) / 2.0, (close.top + close.bottom) / 2.0);
     b.SetColor(&pal.text2);
-    line(rt, &bb, ccx - 3.5, ccy - 3.5, ccx + 3.5, ccy + 3.5, 1.4);
-    line(rt, &bb, ccx - 3.5, ccy + 3.5, ccx + 3.5, ccy - 3.5, 1.4);
+    strokes(rt, &bb, &[(pt(ccx - 3.5, ccy - 3.5), pt(ccx + 3.5, ccy + 3.5)), (pt(ccx - 3.5, ccy + 3.5), pt(ccx + 3.5, ccy - 3.5))], 1.4);
     ctls.push(OptCtl { r: inflate(close, 4.0), id: OPT_CLOSE });
     y += row_h;
     let view_name = tr(match s().view {

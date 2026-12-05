@@ -501,8 +501,7 @@ unsafe fn txt(rt: &ID2D1RenderTarget, b: &ID2D1SolidColorBrush, t: &str, tf: &Op
 }
 unsafe fn chevron(rt: &ID2D1RenderTarget, b: &ID2D1SolidColorBrush, cx: f32, cy: f32, open: bool) {
     let (a, m, c) = if open { (pt(cx - 3.5, cy - 1.8), pt(cx, cy + 1.8), pt(cx + 3.5, cy - 1.8)) } else { (pt(cx - 1.8, cy - 3.5), pt(cx + 1.8, cy), pt(cx - 1.8, cy + 3.5)) };
-    rt.DrawLine(a, m, b, 1.4, None);
-    rt.DrawLine(m, c, b, 1.4, None);
+    crate::desenho::polyline(rt, b, &[a, m, c], 1.4, false);
 }
 unsafe fn checkbox(rt: &ID2D1RenderTarget, b: &ID2D1SolidColorBrush, x: f32, cy: f32, on: bool, enabled: bool, dark: bool) {
     let r = rf(x, cy - 7.0, x + 14.0, cy + 7.0);
@@ -510,8 +509,7 @@ unsafe fn checkbox(rt: &ID2D1RenderTarget, b: &ID2D1SolidColorBrush, x: f32, cy:
         b.SetColor(&if enabled { col(0.04, 0.47, 1.0, 1.0) } else { col(0.5, 0.5, 0.5, 0.5) });
         rt.FillRoundedRectangle(&rr(r, 3.5, 3.5), b);
         b.SetColor(&col(1.0, 1.0, 1.0, 1.0));
-        rt.DrawLine(pt(x + 3.5, cy), pt(x + 6.0, cy + 3.0), b, 1.6, None);
-        rt.DrawLine(pt(x + 6.0, cy + 3.0), pt(x + 10.5, cy - 3.5), b, 1.6, None);
+        crate::desenho::polyline(rt, b, &[pt(x + 3.5, cy), pt(x + 6.0, cy + 3.0), pt(x + 10.5, cy - 3.5)], 1.6, false);
     } else {
         b.SetColor(&if dark { col(1.0, 1.0, 1.0, if enabled { 0.12 } else { 0.06 }) } else { col(1.0, 1.0, 1.0, 1.0) });
         rt.FillRoundedRectangle(&rr(r, 3.5, 3.5), b);
@@ -559,8 +557,7 @@ unsafe fn paint(inf: &mut Info, rt: &ID2D1RenderTarget) {
         if inf.hover_lights && k < 2 {
             b.SetColor(&if semaforo::grafite() { col(0.20, 0.20, 0.21, 1.0) } else if k == 0 { col(0.302, 0.0, 0.0, 1.0) } else { col(0.6, 0.341, 0.0, 1.0) });
             if k == 0 {
-                rt.DrawLine(pt(c.x - 2.5, c.y - 2.5), pt(c.x + 2.5, c.y + 2.5), &b, 1.1, None);
-                rt.DrawLine(pt(c.x - 2.5, c.y + 2.5), pt(c.x + 2.5, c.y - 2.5), &b, 1.1, None);
+                crate::desenho::strokes(rt, &crate::desenho::br(&b), &[(pt(c.x - 2.5, c.y - 2.5), pt(c.x + 2.5, c.y + 2.5)), (pt(c.x - 2.5, c.y + 2.5), pt(c.x + 2.5, c.y - 2.5))], 1.1);
             } else {
                 rt.DrawLine(pt(c.x - 3.3, c.y), pt(c.x + 3.3, c.y), &b, 1.2, None);
             }
@@ -740,10 +737,9 @@ unsafe fn paint(inf: &mut Info, rt: &ID2D1RenderTarget) {
                     if editable {
                         b.SetColor(&text2); // setinhas do menu de privilégio
                         let (ax, ay) = (pr.right - 6.0, ry + 9.5);
-                        rt.DrawLine(pt(ax - 2.5, ay - 1.0), pt(ax, ay - 3.5), &b, 1.1, None);
-                        rt.DrawLine(pt(ax, ay - 3.5), pt(ax + 2.5, ay - 1.0), &b, 1.1, None);
-                        rt.DrawLine(pt(ax - 2.5, ay + 1.0), pt(ax, ay + 3.5), &b, 1.1, None);
-                        rt.DrawLine(pt(ax, ay + 3.5), pt(ax + 2.5, ay + 1.0), &b, 1.1, None);
+                        let bb = crate::desenho::br(&b);
+                        crate::desenho::polyline(rt, &bb, &[pt(ax - 2.5, ay - 1.0), pt(ax, ay - 3.5), pt(ax + 2.5, ay - 1.0)], 1.1, false);
+                        crate::desenho::polyline(rt, &bb, &[pt(ax - 2.5, ay + 1.0), pt(ax, ay + 3.5), pt(ax + 2.5, ay + 1.0)], 1.1, false);
                     }
                 }
                 // cadeado embaixo à direita: fechado = pede a senha; aberto = pode alterar
