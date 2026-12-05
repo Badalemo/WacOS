@@ -2741,3 +2741,11 @@ Compilado (tudo), instalado, Shell e reserva do Finder reiniciados às 23:07 sem
   Não se repetiu; causa não achada (os PDB de release não têm nomes de função).
   DESFAZER: git revert 914c1ef (ramo do Rust); para voltar o exe, copiar de volta o WacOSShell-3d346f7-*.exe de
   %LOCALAPPDATA%\SequoiaBinariosAntigos para Programs\WacOS\bin\WacOSShell.exe e mandar ShellReiniciar.
+
+[2026-12-05 03:27] Safari: clique nas sugestões e efeito da borda de rolagem (Rust 2e132f6)
+  - Clicar numa sugestão do campo de endereço não fazia nada: fechar o campo apagava a lista antes do clique.
+  - Tahoe/Golden Gate: o efeito da borda de rolagem do Safari 26. Uma faixa de 22 px no alto da página com
+    backdrop-filter (desfoque do próprio Chromium), injetada por AddScriptToExecuteOnDocumentCreated, sem cliques,
+    que aparece ao rolar. O motor não deixa a página correr por baixo da barra; isto é o que dá para fazer dentro dela.
+  - Instalado no PC só o WacOSSafari.exe (o Safari aberto continua no antigo até fechar).
+  DESFAZER: git revert 2e132f6 (ramo do Rust) e devolver o exe de %LOCALAPPDATA%\WacOS-backups\safari-20261205-0326.
