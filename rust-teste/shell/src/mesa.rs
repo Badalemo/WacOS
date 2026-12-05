@@ -2090,7 +2090,49 @@ unsafe extern "system" fn edit_proc(h: HWND, m: u32, wp: WPARAM, l: LPARAM) -> L
             let _ = PostMessageW(p.h, WM_MS_ENDEDIT, WPARAM(1), LPARAM(0));
         }
     }
-    CallWindowProcW(std::mem::transmute::<isize, WNDPROC>(s().edit_old), h, m, wp, l)
+    let r = CallWindowProcW(std::mem::transmute::<isize, WNDPROC>(s().edit_old), h, m, wp, l);
+    if matches!(m, WM_CHAR | WM_KEYDOWN | WM_PASTE | WM_CUT | WM_CLEAR | WM_UNDO | WM_SETTEXT) {
+        ajusta_campo(); // o campo cresce e encolhe com o nome, como no Finder do Mac
+    }
+    r
+}
+/// (centro x, topo, largura máxima) do campo de renomear, em px do pai
+static CAMPO: Mutex<(i32, i32, i32)> = Mutex::new((0, 0, 0));
+/// o campo do tamanho do texto (mais um respiro), centrado embaixo do ícone: no Mac ele não ocupa a célula inteira
+fn ajusta_campo() {
+    let st = s();
+    if st.edit.0.is_null() {
+        return;
+    }
+    let (cx, top, maxw) = *CAMPO.lock().unwrap();
+    let k = sc();
+    unsafe {
+        let n = GetWindowTextLengthW(st.edit).max(0) as usize;
+        let mut buf = vec![0u16; n + 1];
+        let n = GetWindowTextW(st.edit, &mut buf) as usize;
+        let dc = GetDC(st.edit);
+        let old = SelectObject(dc, st.edit_font);
+        let mut sz = SIZE::default();
+        let txt: Vec<u16> = if n == 0 { vec![b' ' as u16] } else { buf[..n].to_vec() };
+        let _ = GetTextExtentPoint32W(dc, &txt, &mut sz);
+        SelectObject(dc, old);
+        ReleaseDC(st.edit, dc);
+        let ww = (sz.cx + (14.0 * k) as i32).clamp((36.0 * k) as i32, maxw.max((36.0 * k) as i32));
+        let hh = (sz.cy + (3.0 * k) as i32).max((16.0 * k) as i32);
+        // onde o campo estava (no pai): encolhendo, a área que ele deixa precisa ser redesenhada, senão sobravam pontos
+        let mut antes = RECT::default();
+        let _ = GetWindowRect(st.edit, &mut antes);
+        let pai = GetParent(st.edit).unwrap_or_default();
+        let mut pts = [POINT { x: antes.left, y: antes.top }, POINT { x: antes.right, y: antes.bottom }];
+        MapWindowPoints(None, pai, &mut pts);
+        let antes = RECT { left: pts[0].x - 2, top: pts[0].y - 2, right: pts[1].x + 2, bottom: pts[1].y + 2 };
+        let _ = SetWindowPos(st.edit, None, cx - ww / 2, top, ww, hh, SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOCOPYBITS);
+        let rad = (5.0 * k).round() as i32;
+        let _ = SetWindowRgn(st.edit, CreateRoundRectRgn(0, 0, ww + 1, hh + 1, rad, rad), true);
+        let _ = InvalidateRect(pai, Some(&antes), false);
+        let _ = RedrawWindow(st.edit, None, None, RDW_INVALIDATE | RDW_ERASE | RDW_FRAME);
+    }
+    redraw();
 }
 fn begin_edit_at(idx: i32) {
     let st = s();
@@ -2117,8 +2159,10 @@ fn begin_edit_at(idx: i32) {
         }
         st.edit_idx = idx;
         SendMessageW(st.edit, WM_SETFONT, WPARAM(st.edit_font.0 as usize), LPARAM(1));
-        let rad = (8.0 * k).round() as i32;
-        let _ = SetWindowRgn(st.edit, CreateRoundRectRgn(0, 0, ww + 1, hh + 1, rad, rad), true);
+        // do tamanho do nome (ajusta_campo), não da célula inteira; no máximo a largura da célula com folga
+        *CAMPO.lock().unwrap() = (x + ww / 2, lb.top as i32 - (1.0 * k) as i32, ww + (24.0 * k) as i32);
+        let _ = hh;
+        ajusta_campo();
         st.edit_old = SetWindowLongPtrW(st.edit, GWLP_WNDPROC, edit_proc as *const () as usize as isize);
         let n = it.name.encode_utf16().count();
         let dot = if it.dir { None } else { it.name.rfind('.').map(|d| it.name[..d].encode_utf16().count()) };
