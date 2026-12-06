@@ -191,5 +191,6 @@ pub fn rodar(out: &str, args: &[String]) -> Result<()> {
         let modo = partes.next().unwrap_or("musica");
         crate::ilha::foto(w, estilo, modo);
     }
+    crate::telacantos::foto(w, h);
     ui::foto_end(out)
 }

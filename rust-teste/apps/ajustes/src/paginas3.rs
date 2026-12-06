@@ -1236,6 +1236,10 @@ pub fn impressoras() -> Page {
     p
 }
 
+/// "20", "20px" ou "20 px", de 1 a 100
+fn le_px(s: &str) -> Option<i32> {
+    s.trim().trim_end_matches(['p', 'x', 'P', 'X']).trim().parse::<i32>().ok().map(|v| v.clamp(1, 100))
+}
 // ================= Experimental: o que ainda está em teste, num lugar só (pedido do usuário, 23/11/2026)
 pub fn experimental() -> Page {
     let mut p = Page::default();
@@ -1257,6 +1261,20 @@ pub fn experimental() -> Page {
     direita.detail = "Para quem vem do Windows: minimizar, ampliar e fechar ficam no canto direito da barra de título, com o fechar na ponta. Não vale nos apps com barra própria.".into();
     // pedido no Discord (IggY): escolher os apps que ficam sem os botões do Mac (janelas-excluidas.txt)
     p.groups.push(g(vec![tit, propria, direita, crate::excluidas::linha()], "Janelas", ""));
+    // pedido do Discord: os cantos pretos dos MacBooks (o Shell desenha: telacantos.rs). O raio vai no controle ou digitado
+    let raio = || num_setting("tela_cantos_raio", 12.0);
+    p.groups.push(g(vec![
+        flag("Cantos arredondados na tela", "tela_cantos", "0", "Como a tela dos MacBooks. Somem com um app em tela cheia e não aparecem nas capturas de tela."),
+        def(slider("Raio dos cantos", 1.0, 100.0, raio, set_num("tela_cantos_raio"), "1 px", "100 px"), 12.0),
+        link_v("Valor exato", move || {
+            crate::ask_text(&tr("Raio dos cantos em px (de 1 a 100)"), "", "OK", false, Rc::new(|v: String| {
+                if let Some(px) = le_px(&v) {
+                    set_setting("tela_cantos_raio", &px.to_string());
+                    rebuild();
+                }
+            }), &raio().to_string());
+        }, 0, 0, move || format!("{} px", raio())),
+    ], "Tela", ""));
     let shell_win = toggle("Abrir no lugar da área de trabalho do Windows", crate::paginas::shell_do_windows, |on| {
         crate::paginas::set_shell_do_windows(on);
         rebuild();
@@ -1436,7 +1454,7 @@ pub fn sidebar_items() -> &'static mut Vec<SideItem> {
         it("Mouse", 0xE962, C_GRAY, mouse, 5, "rastreamento clique rolagem", "mouse"),
         it("Trackpad", 0xEFA5, C_GRAY, trackpad, 5, "touchpad gestos", "trackpad"),
         it("Impressoras e Scanners", 0xE749, C_GRAY, impressoras, 5, "imprimir scanner", "impressoras"),
-        it("Experimental", 0xE945, C_ORANGE, experimental, 6, "experimental teste beta barra de título botões shell login", "experimental"),
+        it("Experimental", 0xE945, C_ORANGE, experimental, 6, "experimental teste beta barra de título botões shell login cantos arredondados tela raio", "experimental"),
         it("Conta", 0xE77B, C_GRAY, conta, 9, "conta usuário perfil", "conta"),
     ];
     items
@@ -1562,4 +1580,13 @@ fn runas_powershell(args: String, mostrar: SHOW_WINDOW_CMD) {
         let _ = comum::windows::Win32::UI::Shell::ShellExecuteW(None, w!("runas"), w!("powershell.exe"), pc(&a), None, mostrar);
         crate::rebuild(); // a opção mostra o estado novo
     });
+}
+
+#[cfg(test)]
+mod testes {
+    #[test]
+    fn raio_digitado() {
+        let v = ["20", " 8 px ", "500", "0", "abc", ""].map(super::le_px);
+        assert_eq!(v, [Some(20), Some(8), Some(100), Some(1), None, None]);
+    }
 }

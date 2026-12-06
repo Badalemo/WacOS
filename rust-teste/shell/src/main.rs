@@ -73,6 +73,7 @@ mod siri;
 mod som;
 mod sombras;
 mod spotlight;
+mod telacantos;
 mod tempo;
 mod ui;
 mod vidro;

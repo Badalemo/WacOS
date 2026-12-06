@@ -1381,6 +1381,7 @@ fn check_fullscreen() {
         dock::set_fullscreen_mon(locked, fs, fm); // PR #355: some só o Dock do monitor da tela cheia
         menubar::set_fullscreen(locked || fs, fm, if fs { fg } else { HWND::default() });
         ilha::set_fullscreen(locked);
+        crate::telacantos::tela_cheia(locked, fs, fm);
     }
 }
 unsafe extern "system" fn on_win_event(_: HWINEVENTHOOK, ev: u32, h: HWND, obj: i32, _: i32, _: u32, _: u32) {
@@ -1563,6 +1564,7 @@ fn ajustes_mudaram() {
     apply_work_area();
     mesa::settings_changed();
     widgets::settings_changed();
+    crate::telacantos::sync();
     jogo::reload();
     palco::sync();
     gestos::sync();
@@ -1864,6 +1866,7 @@ unsafe extern "system" fn msg_proc(h: HWND, m: u32, w_: WPARAM, l: LPARAM) -> LR
                     }
                     changed();
                     check_fullscreen();
+                    crate::telacantos::confere();
                     hide_taskbars();
                     apply_work_area();
                     if shell::setting("finder_reserva", "1") == "1" {
