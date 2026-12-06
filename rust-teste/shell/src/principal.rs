@@ -1440,6 +1440,10 @@ pub fn nao_incomodar(mon: HMONITOR) -> bool {
 /// issue #126 (PR #177): a janela em tela cheia continua em tela cheia quando o usuário clica num app de outro
 /// monitor; o monitor dela fica sem a barra (e sem o Dock, se ele estiver lá) até algo nele vir para a frente
 static FS_JANELA: AtomicIsize = AtomicIsize::new(0);
+/// um app em tela cheia na frente (em algum monitor)
+pub fn tela_cheia() -> bool {
+    FS_JANELA.load(Ordering::Relaxed) != 0
+}
 fn check_fullscreen() {
     static VISTO: AtomicIsize = AtomicIsize::new(0);
     unsafe {
@@ -2342,6 +2346,7 @@ pub fn rodar(args: &[String]) -> i32 {
         }
         jogo::start();
         leve::start();
+        crate::neve::start(); // a thread confere o ajuste sozinha; desligado, a janela fica escondida
         brilho::start();
         gestos::sync();
         boot::progress(0.7);
