@@ -1518,7 +1518,7 @@ unsafe fn imagem_do_item(f: &IShellItemImageFactory, px: i32, icon_only: bool, n
         // quase invisível em volta, que não conta): aí o ícone vem do próprio arquivo (fonte_do_icone) ou, sem ele, do
         // pedido antigo (o Windows amplia o ícone até px). Senão o ícone ficava minúsculo no Dock
         if pequeno_na_tela(&img) {
-            if let Some((arq, idx, i)) = nome.and_then(fonte_do_icone).and_then(|(arq, idx)| icone_do_arquivo(&arq, idx).map(|i| (arq, idx, i))) {
+            if let Some((arq, idx, i)) = nome.map(fontes_do_icone).unwrap_or_default().into_iter().find_map(|(arq, idx)| icone_do_arquivo(&arq, idx).map(|i| (arq, idx, i))) {
                 log!("ícone: {} pequeno no Windows, tirado de {arq},{idx}", nome.unwrap_or_default());
                 return Some(reduz(i, px as u32));
             }
@@ -1548,51 +1548,151 @@ fn pequeno_na_tela(img: &Img) -> bool {
     }
     x1 > x0 && (x1 - x0).max(y1 - y0) * 2 < w.max(h)
 }
-/// de onde o ícone de um item vem de verdade: o ícone escolhido no atalho (ou o programa dele) e, nos jogos da Unreal
-/// (`Jogo-Win64-Shipping.exe`, só com o ícone de 48), o `Jogo.exe` da pasta do jogo, que traz o de 256
-fn fonte_do_icone(nome: &str) -> Option<(String, i32)> {
+/// de onde o ícone de um item pode vir de verdade, na ordem de tentar: o ícone escolhido no atalho (ou o programa dele);
+/// o próprio programa; nos jogos da Unreal (`Jogo-Win64-Shipping.exe`), o `Jogo.exe` da pasta do jogo; e o atalho do
+/// menu Iniciar com o mesmo nome, que muitas vezes traz um .ico grande à parte (o do VALORANT está nos dados da Riot)
+fn fontes_do_icone(nome: &str) -> Vec<(String, i32)> {
+    let mut v: Vec<(String, i32)> = Vec::new();
     let baixo = nome.to_lowercase();
     if baixo.ends_with(".lnk") {
-        unsafe {
-            let sl: IShellLinkW = CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER).ok()?;
-            let pf: IPersistFile = sl.cast().ok()?;
-            let ln = wz(nome);
-            pf.Load(pc(&ln), STGM_READ).ok()?;
-            let mut p = [0u16; 260];
-            let mut idx = 0i32;
-            if sl.GetIconLocation(&mut p, &mut idx).is_ok() && p[0] != 0 {
-                let mut e = [0u16; 520];
-                let n = comum::windows::Win32::System::Environment::ExpandEnvironmentStringsW(PCWSTR(p.as_ptr()), Some(&mut e));
-                let caminho = if n > 1 { from_w(&e) } else { from_w(&p) };
-                return Some((caminho, idx));
-            }
-            let mut t = [0u16; 260];
-            sl.GetPath(&mut t, std::ptr::null_mut(), 0).ok()?;
-            let alvo = from_w(&t);
-            return if alvo.is_empty() { None } else { fonte_do_icone(&alvo) };
+        let (icone, alvo) = icone_do_atalho(nome);
+        if let Some(i) = icone {
+            v.push(i);
         }
+        if let Some(a) = alvo.filter(|a| a.to_lowercase().ends_with(".exe")) {
+            v.extend(fontes_do_icone(&a));
+        }
+        return v;
     }
     if !baixo.ends_with(".exe") {
-        return None;
+        return v;
     }
+    v.push((nome.to_string(), 0));
     let arq = std::path::Path::new(nome);
-    let base = arq.file_stem()?.to_string_lossy().to_string();
-    if let Some(jogo) = base.strip_suffix("-Win64-Shipping").or_else(|| base.strip_suffix("-Win64-Shipping".to_lowercase().as_str())) {
+    let Some(base) = arq.file_stem().map(|b| b.to_string_lossy().to_string()) else { return v };
+    let jogo = base.strip_suffix("-Win64-Shipping").or_else(|| base.strip_suffix("-win64-shipping")).map(str::to_string);
+    if let Some(jogo) = &jogo {
         let mut pasta = arq.parent();
         for _ in 0..5 {
             let Some(d) = pasta else { break };
             let lancador = d.join(format!("{jogo}.exe"));
             if lancador.is_file() {
-                return Some((lancador.to_string_lossy().to_string(), 0));
+                v.push((lancador.to_string_lossy().to_string(), 0));
+                break;
             }
             pasta = d.parent();
         }
     }
-    Some((nome.to_string(), 0))
+    let chave = so_letras(jogo.as_deref().unwrap_or(&base));
+    if !chave.is_empty() {
+        for lnk in atalhos_do_iniciar().iter().filter(|(k, _)| *k == chave).map(|(_, l)| l.clone()).collect::<Vec<_>>() {
+            if let (Some(i), _) = icone_do_atalho(&lnk) {
+                v.push(i);
+            }
+        }
+    }
+    v
+}
+/// o ícone escolhido num atalho (com as variáveis de ambiente expandidas) e o programa que ele abre
+fn icone_do_atalho(lnk: &str) -> (Option<(String, i32)>, Option<String>) {
+    unsafe {
+        let Ok(sl) = CoCreateInstance::<_, IShellLinkW>(&ShellLink, None, CLSCTX_INPROC_SERVER) else { return (None, None) };
+        let Ok(pf) = sl.cast::<IPersistFile>() else { return (None, None) };
+        let ln = wz(lnk);
+        if pf.Load(pc(&ln), STGM_READ).is_err() {
+            return (None, None);
+        }
+        let mut icone = None;
+        let mut p = [0u16; 260];
+        let mut idx = 0i32;
+        if sl.GetIconLocation(&mut p, &mut idx).is_ok() && p[0] != 0 {
+            let mut e = [0u16; 520];
+            let n = comum::windows::Win32::System::Environment::ExpandEnvironmentStringsW(PCWSTR(p.as_ptr()), Some(&mut e));
+            icone = Some((if n > 1 { from_w(&e) } else { from_w(&p) }, idx));
+        }
+        let mut t = [0u16; 260];
+        let alvo = if sl.GetPath(&mut t, std::ptr::null_mut(), 0).is_ok() && t[0] != 0 { Some(from_w(&t)) } else { None };
+        (icone, alvo)
+    }
+}
+/// só as letras e os números, em minúsculas ("VALORANT-Win64" e "Valorant" viram "valorant...")
+fn so_letras(s: &str) -> String {
+    s.chars().filter(|c| c.is_alphanumeric()).flat_map(char::to_lowercase).collect()
+}
+/// os atalhos do menu Iniciar (do PC e do usuário) pelo nome, lidos uma vez
+fn atalhos_do_iniciar() -> &'static Vec<(String, String)> {
+    static LISTA: std::sync::OnceLock<Vec<(String, String)>> = std::sync::OnceLock::new();
+    LISTA.get_or_init(|| {
+        fn varre(d: &std::path::Path, nivel: u32, v: &mut Vec<(String, String)>) {
+            let Ok(rd) = std::fs::read_dir(d) else { return };
+            for e in rd.flatten() {
+                let p = e.path();
+                if p.is_dir() {
+                    if nivel < 4 {
+                        varre(&p, nivel + 1, v);
+                    }
+                } else if p.extension().is_some_and(|x| x.eq_ignore_ascii_case("lnk")) {
+                    if let Some(st) = p.file_stem() {
+                        v.push((so_letras(&st.to_string_lossy()), p.to_string_lossy().to_string()));
+                    }
+                }
+            }
+        }
+        let mut v = Vec::new();
+        for raiz in ["ProgramData", "APPDATA"] {
+            if let Ok(r) = std::env::var(raiz) {
+                varre(&std::path::Path::new(&r).join("Microsoft\\Windows\\Start Menu\\Programs"), 0, &mut v);
+            }
+        }
+        v
+    })
+}
+/// o maior quadro do ícone no arquivo (.ico, ou o grupo `idx` de um .exe/.dll: >= 0 é a posição, < 0 o número do
+/// recurso), lido do cabeçalho; None se não der para saber
+fn maior_quadro(arq: &str, idx: i32) -> Option<u32> {
+    let lado = |b: u8| if b == 0 { 256 } else { b as u32 };
+    if arq.to_lowercase().ends_with(".ico") {
+        let b = std::fs::read(arq).ok()?;
+        let n = u16::from_le_bytes([*b.get(4)?, *b.get(5)?]) as usize;
+        return (0..n).filter_map(|i| b.get(6 + 16 * i).map(|w| lado(*w))).max();
+    }
+    unsafe {
+        use comum::windows::Win32::System::LibraryLoader::*;
+        let an = wz(arq);
+        let m = LoadLibraryExW(pc(&an), None, LOAD_LIBRARY_AS_DATAFILE | LOAD_LIBRARY_AS_IMAGE_RESOURCE).ok()?;
+        unsafe extern "system" fn junta(_: HMODULE, _: PCWSTR, nome: PCWSTR, l: isize) -> BOOL {
+            let v = &mut *(l as *mut Vec<usize>);
+            v.push(nome.0 as usize); // só os números servem de volta; os nomes em texto valem só durante a enumeração
+            BOOL(1)
+        }
+        let mut nomes: Vec<usize> = Vec::new();
+        let _ = EnumResourceNamesW(m, RT_GROUP_ICON, Some(junta), &mut nomes as *mut _ as isize);
+        let alvo = if idx >= 0 { nomes.get(idx as usize).copied() } else { Some((-idx) as usize) };
+        let mut r = None;
+        if let Some(n) = alvo.filter(|n| *n >> 16 == 0) {
+            let h = FindResourceW(m, PCWSTR(n as *const u16), RT_GROUP_ICON);
+            if !h.is_invalid() {
+                if let Ok(g) = LoadResource(m, h) {
+                    let (dados, tam) = (LockResource(g) as *const u8, SizeofResource(m, h) as usize);
+                    if !dados.is_null() && tam >= 6 {
+                        let b = std::slice::from_raw_parts(dados, tam);
+                        let n = u16::from_le_bytes([b[4], b[5]]) as usize;
+                        r = (0..n).filter_map(|i| b.get(6 + 14 * i).map(|w| lado(*w))).max();
+                    }
+                }
+            }
+        }
+        let _ = FreeLibrary(m);
+        r
+    }
 }
 /// o ícone tirado direto do arquivo (.ico, .exe, .dll) em 256 px, o maior quadro dele reduzido pelo próprio Windows;
 /// só vale se o desenho encher a imagem (um ícone que só existe pequeno fica com o pedido antigo)
 fn icone_do_arquivo(arq: &str, idx: i32) -> Option<Img> {
+    // um ícone que só existe em 48 o Windows amplia até 256 sem avisar: o cabeçalho diz o tamanho de verdade
+    if maior_quadro(arq, idx).is_some_and(|m| m < 128) {
+        return None;
+    }
     let mut nome = [0u16; 260];
     for (i, c) in arq.encode_utf16().take(259).enumerate() {
         nome[i] = c;
