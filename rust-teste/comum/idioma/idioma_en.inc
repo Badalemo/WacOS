@@ -798,3 +798,5 @@
 { L"Já existe um item com este nome neste local.", L"An item with this name already exists in this location." },
 { L"Deseja substituí-lo pelo que você está copiando?", L"Do you want to replace it with the one you’re copying?" },
 { L"Deseja substituí-lo pelo que você está movendo?", L"Do you want to replace it with the one you’re moving?" },
+{ L"Neve na barra de menus e no Dock", L"Snow on the menu bar and the Dock" },
+{ L"Flocos caem pela barra de menus e um monte de neve fica na borda do Dock: passe o ponteiro para empurrá-lo. Para sozinho com um jogo ou um app em tela cheia.", L"Snowflakes fall through the menu bar and a pile of snow sits on the Dock's edge: move the pointer over it to push it. It stops by itself while a game or a full-screen app is open." },
