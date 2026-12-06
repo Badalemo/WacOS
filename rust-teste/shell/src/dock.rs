@@ -1326,9 +1326,26 @@ fn icon_bitmap(rt: &ID2D1RenderTarget, a: &mut App) -> Option<ID2D1Bitmap> {
             }
         }
     }
-    // o App pode ser novo (fechou e abriu de novo): ensure_icon antes acerta o a.mac (issue #8)
-    if a.icon.is_empty() {
-        apps::ensure_icon(a, (d().large * sc()).min(256.0).round() as i32);
+    // o App pode ser novo (fechou e abriu de novo): ensure_icon antes acerta o a.mac (issue #8). Também quando o ícone
+    // guardado é menor que o Dock precisa: outra parte (notificações, Alt+Tab, Palco) pode ter lido o ícone em 64 px e o
+    // Dock ampliava esse
+    let precisa = (d().large * sc()).min(256.0).round() as i32;
+    // uma tentativa por app e tamanho: o app que só tem ícone de 48 px não é relido a cada quadro
+    static TENTOU: std::sync::Mutex<Vec<(String, i32)>> = std::sync::Mutex::new(Vec::new());
+    let pequeno = !a.mac && (a.iw.max(a.ih) as i32) < precisa && {
+        let mut t = TENTOU.lock().unwrap();
+        let novo = !t.iter().any(|(id, px)| id == &a.id && *px == precisa);
+        if novo {
+            t.push((a.id.clone(), precisa));
+        }
+        novo
+    };
+    if a.icon.is_empty() || pequeno {
+        let antes = a.iw;
+        apps::ensure_icon(a, precisa);
+        if a.iw != antes {
+            d().bmps.retain(|k, _| !k.ends_with(&format!(":{}", a.id))); // o bitmap do ícone pequeno sai do cache
+        }
     }
     let jail_on = tahoe() && !a.mac && !a.finder && shell::setting("dock_icones_cinza", "1") == "1";
     let st = ui::icon_style();
