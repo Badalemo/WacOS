@@ -3783,9 +3783,15 @@ pub fn apps_changed(clear_icons: bool) {
     }
 }
 
+/// os testes rodam em threads paralelas, mas apps::list() e o estado do Dock são globais da thread da interface
+/// (comum::Global): quem mexe neles segura esta trava
+#[cfg(test)]
+static TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 #[cfg(test)]
 #[test]
 fn refresh_rebuilds_all_docks_after_an_app_disappears() {
+    let _trava = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let id = "wacos-test:closed-profile-picker";
     apps::list().push(App { id: id.into(), ..Default::default() });
     EXTRA.get().push(Box::new(new_d()));
@@ -3809,6 +3815,7 @@ fn refresh_rebuilds_all_docks_after_an_app_disappears() {
 #[cfg(test)]
 #[test]
 fn label_of_an_app_index_outside_the_list_is_empty() {
+    let _trava = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let fora = apps::list().len() as i32 + 5;
     assert_eq!(label(&It::new(Kind::App, fora)), "");
     assert_eq!(label(&It::new(Kind::App, -1)), "");
