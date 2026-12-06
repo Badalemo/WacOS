@@ -1891,6 +1891,9 @@ fn label_geom(lab: i32) -> Option<LabelBox> {
     let it = st.items[lab as usize];
     let tf = st.tf_label.clone()?;
     let mut t = label(&it);
+    if t.is_empty() {
+        return None; // sem nome (ex.: índice de uma lista de apps antiga): sem balão vazio
+    }
     let mut tw = ui::text_width(&tf, &t) + 22.0;
     let th = 26.0;
     let baseline = st.bg.top + pad_top() + st.tile;
@@ -3801,6 +3804,15 @@ fn refresh_rebuilds_all_docks_after_an_app_disappears() {
         let actual: Vec<_> = d().prev_apps.iter().map(|(app_id, _)| app_id.as_str()).collect();
         assert_eq!(actual, expected);
     });
+}
+
+#[cfg(test)]
+#[test]
+fn label_of_an_app_index_outside_the_list_is_empty() {
+    let fora = apps::list().len() as i32 + 5;
+    assert_eq!(label(&It::new(Kind::App, fora)), "");
+    assert_eq!(label(&It::new(Kind::App, -1)), "");
+    assert_eq!(label(&It::new(Kind::MinWin, fora)), "");
 }
 
 fn update_v() {
