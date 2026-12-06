@@ -1505,8 +1505,39 @@ pub struct Img {
     pub px: Vec<u8>,
 }
 unsafe fn imagem_do_item(f: &IShellItemImageFactory, px: i32, icon_only: bool) -> Option<Img> {
-    let flags = SIIGBF_RESIZETOFIT | if icon_only { SIIGBF_ICONONLY } else { SIIGBF(0) };
-    let hb = f.GetImage(SIZE { cx: px, cy: px }, flags).ok()?;
+    // acima de 48 px: o quadro grande do ícone (256) como está e a redução aqui, uma vez só e com filtro bom (reduz). Com
+    // RESIZETOFIT num tamanho quebrado (128 × escala = 160) o próprio Windows reduzia o 256 e o ícone do Dock saía mole
+    let grande = px > 48;
+    let pedido = if grande { px.max(256) } else { px };
+    let flags = (if grande { SIIGBF_BIGGERSIZEOK } else { SIIGBF_RESIZETOFIT }) | if icon_only { SIIGBF_ICONONLY } else { SIIGBF(0) };
+    let hb = f.GetImage(SIZE { cx: pedido, cy: pedido }, flags).ok()?;
+    let img = bitmap_em_img(hb)?;
+    let (w, h) = (img.w, img.h);
+    if grande && (w as i32 > px || h as i32 > px) {
+        // sem o quadro de 256 o Windows põe o ícone de 48 no meio de uma tela de 256, quase toda vazia: aí vale o pedido
+        // antigo (o Windows amplia o ícone até px), senão o ícone ficava minúsculo no Dock
+        let (mut x0, mut y0, mut x1, mut y1) = (w, h, 0u32, 0u32);
+        for y in 0..h {
+            for x in 0..w {
+                if img.px[((y * w + x) * 4 + 3) as usize] > 16 {
+                    (x0, y0, x1, y1) = (x0.min(x), y0.min(y), x1.max(x + 1), y1.max(y + 1));
+                }
+            }
+        }
+        if x1 > x0 && (x1 - x0).max(y1 - y0) * 2 < w.max(h) {
+            let flags = SIIGBF_RESIZETOFIT | if icon_only { SIIGBF_ICONONLY } else { SIIGBF(0) };
+            if let Ok(hb) = f.GetImage(SIZE { cx: px, cy: px }, flags) {
+                if let Some(i) = bitmap_em_img(hb) {
+                    return Some(i);
+                }
+            }
+        }
+        return Some(reduz(img, px as u32));
+    }
+    Some(img)
+}
+/// o HBITMAP de 32 bits do shell em BGRA pré-multiplicado (e o bitmap apagado)
+unsafe fn bitmap_em_img(hb: HBITMAP) -> Option<Img> {
     let mut bm = BITMAP::default();
     GetObjectW(hb, std::mem::size_of::<BITMAP>() as i32, Some(&mut bm as *mut _ as *mut c_void));
     let (w, h) = (bm.bmWidth as u32, bm.bmHeight.unsigned_abs());
@@ -1517,7 +1548,11 @@ unsafe fn imagem_do_item(f: &IShellItemImageFactory, px: i32, icon_only: bool) -
     ReleaseDC(None, screen);
     let _ = DeleteObject(hb);
     let any_alpha = v.chunks_exact(4).any(|p| p[3] != 0);
-    let straight = v.chunks_exact(4).any(|p| p[0] > p[3] || p[1] > p[3] || p[2] > p[3]);
+    // alfa "reto" só quando muitos pixels passam do alfa: um ícone já pré-multiplicado com uns poucos arredondamentos
+    // para cima era pré-multiplicado de novo e as bordas escureciam (ficavam sujas e moles); esses só são aparados
+    let semi = v.chunks_exact(4).filter(|p| p[3] > 0 && p[3] < 255).count();
+    let acima = v.chunks_exact(4).filter(|p| p[0] > p[3] || p[1] > p[3] || p[2] > p[3]).count();
+    let straight = acima > (semi / 50).max(8);
     if !any_alpha {
         v.chunks_exact_mut(4).for_each(|p| p[3] = 255);
     } else if straight {
@@ -1527,8 +1562,30 @@ unsafe fn imagem_do_item(f: &IShellItemImageFactory, px: i32, icon_only: bool) -
                 p[c] = (p[c] as u32 * p[3] as u32 / 255) as u8;
             }
         }
+    } else {
+        for p in v.chunks_exact_mut(4) {
+            for c in 0..3 {
+                p[c] = p[c].min(p[3]);
+            }
+        }
     }
     Some(Img { w, h, px: v })
+}
+/// reduz a imagem (BGRA pré-multiplicado) para caber em lado × lado com o cúbico de alta qualidade do WIC, numa
+/// passada só; sem o WIC, fica como veio
+fn reduz(img: Img, lado: u32) -> Img {
+    let k = lado as f64 / img.w.max(img.h) as f64;
+    let (nw, nh) = (((img.w as f64 * k).round() as u32).max(1), ((img.h as f64 * k).round() as u32).max(1));
+    let r = (|| unsafe {
+        let wic: IWICImagingFactory = CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER).ok()?;
+        let src = wic.CreateBitmapFromMemory(img.w, img.h, &GUID_WICPixelFormat32bppPBGRA, img.w * 4, &img.px).ok()?;
+        let sc = wic.CreateBitmapScaler().ok()?;
+        sc.Initialize(&src, nw, nh, WICBitmapInterpolationModeHighQualityCubic).ok()?;
+        let mut out = vec![0u8; (nw * nh * 4) as usize];
+        sc.CopyPixels(std::ptr::null(), nw * 4, &mut out).ok()?;
+        Some(Img { w: nw, h: nh, px: out })
+    })();
+    r.unwrap_or(img)
 }
 /// issue #499: app da Loja com fundo "transparent" (WhatsApp): o Windows entrega o ícone "com placa", o logo pequeno num
 /// quadrado da cor de destaque (vermelho no PC de quem relatou). A barra de tarefas usa o logo sem placa do pacote
