@@ -1550,7 +1550,7 @@ fn pequeno_na_tela(img: &Img) -> bool {
 }
 /// de onde o ícone de um item pode vir de verdade, na ordem de tentar: o ícone escolhido no atalho (ou o programa dele);
 /// o próprio programa; nos jogos da Unreal (`Jogo-Win64-Shipping.exe`), o `Jogo.exe` da pasta do jogo; e o atalho do
-/// menu Iniciar com o mesmo nome, que muitas vezes traz um .ico grande à parte (o do VALORANT está nos dados da Riot)
+/// menu Iniciar com o mesmo nome, que muitas vezes traz um .ico grande à parte (os lançadores de jogos fazem isso)
 fn fontes_do_icone(nome: &str) -> Vec<(String, i32)> {
     let mut v: Vec<(String, i32)> = Vec::new();
     let baixo = nome.to_lowercase();
@@ -1615,7 +1615,7 @@ fn icone_do_atalho(lnk: &str) -> (Option<(String, i32)>, Option<String>) {
         (icone, alvo)
     }
 }
-/// só as letras e os números, em minúsculas ("VALORANT-Win64" e "Valorant" viram "valorant...")
+/// só as letras e os números, em minúsculas ("Meu-Jogo" e "Meu Jogo" viram "meujogo")
 fn so_letras(s: &str) -> String {
     s.chars().filter(|c| c.is_alphanumeric()).flat_map(char::to_lowercase).collect()
 }
