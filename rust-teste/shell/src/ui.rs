@@ -1504,7 +1504,7 @@ pub struct Img {
     pub h: u32,
     pub px: Vec<u8>,
 }
-unsafe fn imagem_do_item(f: &IShellItemImageFactory, px: i32, icon_only: bool) -> Option<Img> {
+unsafe fn imagem_do_item(f: &IShellItemImageFactory, px: i32, icon_only: bool, nome: Option<&str>) -> Option<Img> {
     // acima de 48 px: o quadro grande do ícone (256) como está e a redução aqui, uma vez só e com filtro bom (reduz). Com
     // RESIZETOFIT num tamanho quebrado (128 × escala = 160) o próprio Windows reduzia o 256 e o ícone do Dock saía mole
     let grande = px > 48;
@@ -1514,17 +1514,14 @@ unsafe fn imagem_do_item(f: &IShellItemImageFactory, px: i32, icon_only: bool) -
     let img = bitmap_em_img(hb)?;
     let (w, h) = (img.w, img.h);
     if grande && (w as i32 > px || h as i32 > px) {
-        // sem o quadro de 256 o Windows põe o ícone de 48 no meio de uma tela de 256, quase toda vazia: aí vale o pedido
-        // antigo (o Windows amplia o ícone até px), senão o ícone ficava minúsculo no Dock
-        let (mut x0, mut y0, mut x1, mut y1) = (w, h, 0u32, 0u32);
-        for y in 0..h {
-            for x in 0..w {
-                if img.px[((y * w + x) * 4 + 3) as usize] > 16 {
-                    (x0, y0, x1, y1) = (x0.min(x), y0.min(y), x1.max(x + 1), y1.max(y + 1));
-                }
+        // sem o quadro de 256 o Windows põe o ícone de 48 no meio de uma tela de 256, quase toda vazia (com uma moldura
+        // quase invisível em volta, que não conta): aí o ícone vem do próprio arquivo (fonte_do_icone) ou, sem ele, do
+        // pedido antigo (o Windows amplia o ícone até px). Senão o ícone ficava minúsculo no Dock
+        if pequeno_na_tela(&img) {
+            if let Some((arq, idx, i)) = nome.and_then(fonte_do_icone).and_then(|(arq, idx)| icone_do_arquivo(&arq, idx).map(|i| (arq, idx, i))) {
+                log!("ícone: {} pequeno no Windows, tirado de {arq},{idx}", nome.unwrap_or_default());
+                return Some(reduz(i, px as u32));
             }
-        }
-        if x1 > x0 && (x1 - x0).max(y1 - y0) * 2 < w.max(h) {
             let flags = SIIGBF_RESIZETOFIT | if icon_only { SIIGBF_ICONONLY } else { SIIGBF(0) };
             if let Ok(hb) = f.GetImage(SIZE { cx: px, cy: px }, flags) {
                 if let Some(i) = bitmap_em_img(hb) {
@@ -1535,6 +1532,94 @@ unsafe fn imagem_do_item(f: &IShellItemImageFactory, px: i32, icon_only: bool) -
         return Some(reduz(img, px as u32));
     }
     Some(img)
+}
+/// o desenho ocupa menos da metade da imagem: um ícone pequeno no meio de uma tela grande. A moldura fina que o Windows
+/// desenha rente às bordas nesse caso (e os pixels quase transparentes) não conta
+fn pequeno_na_tela(img: &Img) -> bool {
+    let (w, h) = (img.w, img.h);
+    let (mx, my) = (w / 16, h / 16);
+    let (mut x0, mut y0, mut x1, mut y1) = (w, h, 0u32, 0u32);
+    for y in my..h - my {
+        for x in mx..w - mx {
+            if img.px[((y * w + x) * 4 + 3) as usize] > 64 {
+                (x0, y0, x1, y1) = (x0.min(x), y0.min(y), x1.max(x + 1), y1.max(y + 1));
+            }
+        }
+    }
+    x1 > x0 && (x1 - x0).max(y1 - y0) * 2 < w.max(h)
+}
+/// de onde o ícone de um item vem de verdade: o ícone escolhido no atalho (ou o programa dele) e, nos jogos da Unreal
+/// (`Jogo-Win64-Shipping.exe`, só com o ícone de 48), o `Jogo.exe` da pasta do jogo, que traz o de 256
+fn fonte_do_icone(nome: &str) -> Option<(String, i32)> {
+    let baixo = nome.to_lowercase();
+    if baixo.ends_with(".lnk") {
+        unsafe {
+            let sl: IShellLinkW = CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER).ok()?;
+            let pf: IPersistFile = sl.cast().ok()?;
+            let ln = wz(nome);
+            pf.Load(pc(&ln), STGM_READ).ok()?;
+            let mut p = [0u16; 260];
+            let mut idx = 0i32;
+            if sl.GetIconLocation(&mut p, &mut idx).is_ok() && p[0] != 0 {
+                let mut e = [0u16; 520];
+                let n = comum::windows::Win32::System::Environment::ExpandEnvironmentStringsW(PCWSTR(p.as_ptr()), Some(&mut e));
+                let caminho = if n > 1 { from_w(&e) } else { from_w(&p) };
+                return Some((caminho, idx));
+            }
+            let mut t = [0u16; 260];
+            sl.GetPath(&mut t, std::ptr::null_mut(), 0).ok()?;
+            let alvo = from_w(&t);
+            return if alvo.is_empty() { None } else { fonte_do_icone(&alvo) };
+        }
+    }
+    if !baixo.ends_with(".exe") {
+        return None;
+    }
+    let arq = std::path::Path::new(nome);
+    let base = arq.file_stem()?.to_string_lossy().to_string();
+    if let Some(jogo) = base.strip_suffix("-Win64-Shipping").or_else(|| base.strip_suffix("-Win64-Shipping".to_lowercase().as_str())) {
+        let mut pasta = arq.parent();
+        for _ in 0..5 {
+            let Some(d) = pasta else { break };
+            let lancador = d.join(format!("{jogo}.exe"));
+            if lancador.is_file() {
+                return Some((lancador.to_string_lossy().to_string(), 0));
+            }
+            pasta = d.parent();
+        }
+    }
+    Some((nome.to_string(), 0))
+}
+/// o ícone tirado direto do arquivo (.ico, .exe, .dll) em 256 px, o maior quadro dele reduzido pelo próprio Windows;
+/// só vale se o desenho encher a imagem (um ícone que só existe pequeno fica com o pedido antigo)
+fn icone_do_arquivo(arq: &str, idx: i32) -> Option<Img> {
+    let mut nome = [0u16; 260];
+    for (i, c) in arq.encode_utf16().take(259).enumerate() {
+        nome[i] = c;
+    }
+    unsafe {
+        let mut hi = [HICON::default()];
+        if PrivateExtractIconsW(&nome, idx, 256, 256, Some(&mut hi), None, 0) != 1 || hi[0].is_invalid() {
+            return None;
+        }
+        let mut info = ICONINFO::default();
+        let ok = GetIconInfo(hi[0], &mut info).is_ok();
+        let _ = DestroyIcon(hi[0]);
+        if !ok {
+            return None;
+        }
+        if !info.hbmMask.is_invalid() {
+            let _ = DeleteObject(info.hbmMask);
+        }
+        if info.hbmColor.is_invalid() {
+            return None;
+        }
+        let img = bitmap_em_img(info.hbmColor)?;
+        if img.w < 128 || pequeno_na_tela(&img) {
+            return None;
+        }
+        Some(img)
+    }
 }
 /// o HBITMAP de 32 bits do shell em BGRA pré-multiplicado (e o bitmap apagado)
 unsafe fn bitmap_em_img(hb: HBITMAP) -> Option<Img> {
@@ -1649,7 +1734,7 @@ pub fn shell_image(name: &str, px: i32, icon_only: bool) -> Option<Img> {
     unsafe {
         let wn = wz(name);
         let f: IShellItemImageFactory = SHCreateItemFromParsingName(pc(&wn), None).ok()?;
-        imagem_do_item(&f, px, icon_only)
+        imagem_do_item(&f, px, icon_only, Some(name))
     }
 }
 /// o mesmo pelos bytes do PIDL (itens cujo nome não volta a virar item)
@@ -1659,7 +1744,7 @@ pub fn shell_image_id(id_list: &[u8], px: i32) -> Option<Img> {
     }
     unsafe {
         let f: IShellItemImageFactory = SHCreateItemFromIDList(id_list.as_ptr() as *const comum::windows::Win32::UI::Shell::Common::ITEMIDLIST).ok()?;
-        imagem_do_item(&f, px, true)
+        imagem_do_item(&f, px, true, None)
     }
 }
 pub fn doc_ext(name: &str) -> String {
