@@ -55,8 +55,14 @@ fn show_recent_apps() -> bool {
 fn one_at_a_time() -> bool {
     shell::setting("palco_janelas", "todas") == "uma"
 }
+fn parse_gpu_mode(v: &str) -> bool {
+    v == "macos"
+}
 fn gpu_mode() -> bool {
-    shell::setting("palco_visual", "classico") == "macos"
+    parse_gpu_mode(&shell::setting("palco_visual", "classico"))
+}
+fn classic_slide_dir(right: bool) -> f32 {
+    if right { -1.0 } else { 1.0 }
 }
 fn strip_on_right() -> bool {
     dock::posicao() == 1
@@ -1053,8 +1059,9 @@ fn ensure_strip_clock() {
     if st.strip.0.is_null() || !st.on {
         return;
     }
-    let needs = !st.slide.is_settled()
-        || st.tile_anim.values().any(|ta| !ta.y.is_settled() || !ta.hover.is_settled());
+    let needs = gpu_mode()
+        && (!st.slide.is_settled()
+            || st.tile_anim.values().any(|ta| !ta.y.is_settled() || !ta.hover.is_settled()));
     if needs && !st.clock_on {
         st.clock_on = true;
         st.last_frame_ms = anim::now();
@@ -1544,6 +1551,7 @@ fn pinta_classic() {
     } else {
         1.0
     };
+    let slide_dir = classic_slide_dir(strip_on_right());
     for t in st.tiles.iter() {
         let alvo = t.thumb.top;
         let rec = match st.mov.get(&hk(t.win)) {
@@ -1561,13 +1569,13 @@ fn pinta_classic() {
             let p = anim::spring((el / 1000.0) as f32, 0.42, 0.9).min(1.0);
             let pe = anim::ease_out((el / ENTRA_MS).min(1.0) as f32);
             let dy = (rec.0 - rec.1) * (1.0 - p);
-            let (dx, a) = if rec.3 { (-ENTRA_DX * (1.0 - pe), pe) } else { (0.0, 1.0) };
+            let (dx, a) = if rec.3 { (-ENTRA_DX * slide_dir * (1.0 - pe), pe) } else { (0.0, 1.0) };
             if p < 0.999 || (rec.3 && el < ENTRA_MS) {
                 vivo = true;
             }
             (dx, dy, a)
         };
-        desl.push((dx - SOBE_DX * (1.0 - sobe), dy, a * sobe));
+        desl.push((dx - SOBE_DX * slide_dir * (1.0 - sobe), dy, a * sobe));
         mov.insert(hk(t.win), rec);
     }
     st.mov = mov;
@@ -1647,6 +1655,10 @@ fn pinta() {
     let right = strip_on_right();
 
     if gpu_mode() && palco_gpu::available() {
+        if st.animando {
+            st.animando = false;
+            ui::frame_clock(st.strip, WM_PALCO_FRAME, false);
+        }
         clear_thumbs();
         ui::gpu_free(&mut st.s);
         ensure_tile_icons(k);
@@ -2280,5 +2292,14 @@ mod palco_tests {
         assert!(split_stage_list(&mut palco, &mut g2, "Y"));
         assert_eq!(palco, vec!["Y".to_string()]);
         assert_eq!(g2, vec![vec!["X".to_string()], vec!["Z".to_string()]]);
+    }
+
+    #[test]
+    fn classic_mode_is_default_and_slide_direction_follows_strip_side() {
+        assert!(!parse_gpu_mode("classico"));
+        assert!(!parse_gpu_mode(""));
+        assert!(parse_gpu_mode("macos"));
+        assert_eq!(classic_slide_dir(false), 1.0);
+        assert_eq!(classic_slide_dir(true), -1.0);
     }
 }
