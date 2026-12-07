@@ -1237,8 +1237,12 @@ pub fn trackpad() -> Page {
     // pedido do Discord: três dedos trocam de app direto, sem a tela do Alt+Tab (shell/src/gestos.rs); desligado por padrão
     let mut tres = flag1("Três dedos como no Mac", "gesto_tres_dedos", "0");
     tres.detail = "Deslizar três dedos para os lados troca de app sem abrir a tela do Windows; para cima abre o Mission Control e para baixo o Exposé do app. Enquanto estiver ligado, o gesto de três dedos do Windows fica desligado (volta ao desligar).".into();
+    // opt-in: deslize 1:1 entre Espaços (4 dedos) e apps (3 dedos) em shell/src/espaco_slide.rs; desligado por padrão
+    let mut slide = flag1("Deslizar entre Espaços e apps com o gesto", "espaco_slide", "0");
+    slide.detail = "O gesto de quatro dedos para os lados desliza entre os Espaços acompanhando os dedos, e o de três dedos (com \"Três dedos como no Mac\") desliza entre os apps. Desligado, a troca é instantânea como antes.".into();
     p.groups.push(g(vec![
         tres,
+        slide,
         toggle(
             &tr_pick("Gestos 1:1 no trackpad para o Mission Control", "1:1 touchpad gestures for Mission Control"),
             || setting("gestos_trackpad", "0") == "1",

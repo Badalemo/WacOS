@@ -48,6 +48,7 @@ static CFG_3_HORIZ: AtomicBool = AtomicBool::new(false);
 static CFG_SCRUB: AtomicBool = AtomicBool::new(false);
 static CFG_TARGET_FINGERS: AtomicUsize = AtomicUsize::new(3);
 static CFG_REDUCE_MOTION: AtomicBool = AtomicBool::new(false);
+static CFG_SLIDE: AtomicBool = AtomicBool::new(false);
 static SCRUB_DY: Mutex<f32> = Mutex::new(0.0);
 static SCRUB_QUEUED: AtomicBool = AtomicBool::new(false);
 static SLIDE_DX: Mutex<f32> = Mutex::new(0.0);
@@ -711,18 +712,30 @@ fn ensure_input_thread(need: bool) {
     }
 }
 
+/// Returns `(need_3_ptp_suppress, need_4_ptp_suppress, want_input)`.
+fn sync_config(quer_3_horiz: bool, quer_scrub: bool, quer_slide: bool, reduce_motion: bool, target: usize) -> (bool, bool, bool) {
+    let slide_active = quer_slide && !reduce_motion;
+    let need_3 = quer_3_horiz || (quer_scrub && target == 3);
+    let need_4 = quer_scrub || slide_active;
+    let want = quer_3_horiz || quer_scrub || slide_active;
+    (need_3, need_4, want)
+}
+
 /// liga/desliga conforme o ajuste (na abertura do Shell e a cada ShellAjustesMudaram); thread da interface
 pub fn sync() {
     let quer_3_horiz = ligado();
     let quer_scrub = scrub_ligado();
     let target = dedos_alvo();
+    let reduce_motion = anim::reduce_motion();
+    let quer_slide = shell::setting("espaco_slide", "0") == "1";
     CFG_3_HORIZ.store(quer_3_horiz, Ordering::Release);
     CFG_SCRUB.store(quer_scrub, Ordering::Release);
     CFG_TARGET_FINGERS.store(target, Ordering::Release);
-    CFG_REDUCE_MOTION.store(anim::reduce_motion(), Ordering::Release);
-    let need_3_ptp_suppress = quer_3_horiz || (quer_scrub && target == 3);
-    let quer = (quer_3_horiz || quer_scrub) && tem_touchpad();
-    let need_4_ptp_suppress = quer;
+    CFG_REDUCE_MOTION.store(reduce_motion, Ordering::Release);
+    CFG_SLIDE.store(quer_slide, Ordering::Release);
+    let (need_3_ptp_suppress, need_4_ptp_suppress, want_input) =
+        sync_config(quer_3_horiz, quer_scrub, quer_slide, reduce_motion, target);
+    let quer = want_input && tem_touchpad();
     if quer {
         if need_3_ptp_suppress {
             desliga_gesto_do_windows();
@@ -742,7 +755,7 @@ pub fn sync() {
     let was = LAST_ON.swap(quer, Ordering::AcqRel);
     if quer != was {
         if quer {
-            log!("gestos: touchpad ligado (thread dedicada, 3-dedos={}, scrub={}, slide-1:1=true)", quer_3_horiz, quer_scrub);
+            log!("gestos: touchpad ligado (thread dedicada, 3-dedos={}, scrub={}, slide-1:1={})", quer_3_horiz, quer_scrub, quer_slide && !reduce_motion);
         } else {
             log!("gestos: touchpad desligado");
         }
@@ -965,6 +978,8 @@ unsafe fn relatorio(st: &mut InputState, dev_key: isize, rep: &[u8]) {
     let quer_3_horiz = CFG_3_HORIZ.load(Ordering::Acquire);
     let quer_scrub = CFG_SCRUB.load(Ordering::Acquire);
     let reduce_motion = CFG_REDUCE_MOTION.load(Ordering::Acquire);
+    // Opt-in (espaco_slide): 1:1 Space/App slide. Off keeps the old instant swipe.
+    let slide_on = !reduce_motion && CFG_SLIDE.load(Ordering::Acquire);
     let now_ms = anim::now();
     let (sx, sy) = st.contatos.values().fold((0.0, 0.0), |a, p| (a.0 + p.0, a.1 + p.1));
     let c = if n > 0 { (sx / n as f32, sy / n as f32) } else { (0.0, 0.0) };
@@ -1042,7 +1057,7 @@ unsafe fn relatorio(st: &mut InputState, dev_key: isize, rep: &[u8]) {
     }
 
     // Idle arbitration: 4-finger Spaces 1:1 horizontal slide
-    if !mc_open && !reduce_motion {
+    if !mc_open && slide_on {
         let (start4, dx4, ended4) = st.horiz_4.update(n, c.0, c.1, 4, now_ms);
         if start4 {
             st.horiz_3.reset();
@@ -1060,9 +1075,9 @@ unsafe fn relatorio(st: &mut InputState, dev_key: isize, rep: &[u8]) {
         }
     }
 
-    // Idle arbitration: 3-finger Apps 1:1 horizontal slide (or instant SwipeDetector when reduce_motion is on)
+    // Idle arbitration: 3-finger Apps 1:1 horizontal slide (or instant SwipeDetector when the slide is off)
     if quer_3_horiz && !mc_open {
-        if !reduce_motion {
+        if slide_on {
             let (start3, dx3, ended3) = st.horiz_3.update(n, c.0, c.1, 3, now_ms);
             if start3 {
                 st.horiz_4.reset();
@@ -1078,18 +1093,24 @@ unsafe fn relatorio(st: &mut InputState, dev_key: isize, rep: &[u8]) {
             if ended3 {
                 st.horiz_3.reset();
             }
-        } else if let SwipeAction::Horiz(dir) = st.swipe.feed(n, c, false, now_ms) {
-            st.tracker.reset();
-            st.down_swipe.reset();
-            if !st.wnd.0.is_null() {
-                let _ = KillTimer(st.wnd, T_SCRUB_END);
+        } else if quer_scrub {
+            if let SwipeAction::Horiz(dir) = st.swipe.feed(n, c, false, now_ms) {
+                st.tracker.reset();
+                st.down_swipe.reset();
+                if !st.wnd.0.is_null() {
+                    let _ = KillTimer(st.wnd, T_SCRUB_END);
+                }
+                shell::na_interface(Box::new(move || troca(dir)));
+                return;
             }
-            shell::na_interface(Box::new(move || troca(dir)));
-            return;
         }
     }
 
-    let horiz_dom = !mc_open && ((n == 3 && quer_3_horiz && (st.horiz_3.is_horiz_leaning(c.0, c.1) || st.swipe.horiz_dominant(c))) || (n == 4 && st.horiz_4.is_horiz_leaning(c.0, c.1)));
+    let horiz_dom = if !slide_on {
+        quer_3_horiz && n == 3 && !st.tracker.scrubbing && !mc_open && st.swipe.horiz_dominant(c)
+    } else {
+        !mc_open && ((n == 3 && quer_3_horiz && (st.horiz_3.is_horiz_leaning(c.0, c.1) || st.swipe.horiz_dominant(c))) || (n == 4 && st.horiz_4.is_horiz_leaning(c.0, c.1)))
+    };
 
     if quer_scrub {
         let target_fingers = CFG_TARGET_FINGERS.load(Ordering::Acquire);
@@ -1143,8 +1164,16 @@ unsafe fn relatorio(st: &mut InputState, dev_key: isize, rep: &[u8]) {
     } else if n == 0 && !st.wnd.0.is_null() {
         let _ = KillTimer(st.wnd, T_SCRUB_END);
     }
-    if let SwipeAction::Vert(cima) = st.swipe.feed(n, c, reduce_motion || mc_open, now_ms) {
-        shell::na_interface(Box::new(move || vertical(cima)));
+    if slide_on {
+        if let SwipeAction::Vert(cima) = st.swipe.feed(n, c, true, now_ms) {
+            shell::na_interface(Box::new(move || vertical(cima)));
+        }
+    } else {
+        match st.swipe.feed(n, c, true, now_ms) {
+            SwipeAction::Horiz(dir) if !mc_open => shell::na_interface(Box::new(move || troca(dir))),
+            SwipeAction::Vert(cima) => shell::na_interface(Box::new(move || vertical(cima))),
+            _ => {}
+        }
     }
 }
 
@@ -1485,5 +1514,24 @@ mod gestos_tests {
         assert!(!ht.update(4, 0.44, 0.50, 4, 245.0).2);
         // Lifting all fingers ends slide
         assert!(ht.update(0, 0.0, 0.0, 4, 260.0).2);
+    }
+
+    #[test]
+    fn sync_config_leaves_4_finger_native_when_slide_off_and_enables_standalone_slide() {
+        assert_eq!(sync_config(true, false, false, false, 3), (true, false, true));
+        assert_eq!(sync_config(false, false, true, false, 3), (false, true, true));
+        assert_eq!(sync_config(false, false, true, true, 3), (false, false, false));
+        assert_eq!(sync_config(false, true, false, false, 4), (false, true, true));
+        assert_eq!(sync_config(false, false, false, false, 3), (false, false, false));
+    }
+
+    #[test]
+    fn swipe_detector_allows_vertical_when_slide_off() {
+        let mut sd = SwipeDetector::default();
+        assert_eq!(sd.feed(3, (0.50, 0.50), true, 100.0), SwipeAction::None);
+        assert_eq!(sd.feed(3, (0.50, 0.35), true, 130.0), SwipeAction::Vert(true));
+        sd.reset();
+        assert_eq!(sd.feed(3, (0.50, 0.50), true, 200.0), SwipeAction::None);
+        assert_eq!(sd.feed(3, (0.50, 0.65), true, 230.0), SwipeAction::Vert(false));
     }
 }
