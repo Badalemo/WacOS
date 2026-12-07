@@ -120,6 +120,8 @@ pub fn personalizar_dock() -> Page {
         flag("Mostrar indicadores de aplicativos abertos", "indicadores", "1", ""),
         flag("Animar aplicativos ao abrir", "animar_abertura", "1", ""),
         flag("Pular quando chega uma notificação", "pulo_notificacao", "1", ""),
+        // opt-in: curva de ampliação suave (smoothstep com espaçamento pela integral exata) e saltos que terminam no chão
+        flag("Física do Dock como no Mac", "dock_fisica", "0", "Ampliação mais suave e saltos que sempre terminam no chão."),
     ], "Itens e Animações", ""));
     p.groups.push(g(vec![button("Ícones próprios", "Abrir a Pasta…", || {
         let d = icones_dock_dir();

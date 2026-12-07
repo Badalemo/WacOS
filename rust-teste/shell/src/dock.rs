@@ -251,6 +251,7 @@ struct D {
     built_once: bool,
     poof: Poof,
     nudge: HashMap<String, u32>,
+    bounce_tail: HashMap<String, (f64, f64, f32)>,
     last_badge: HashMap<String, i32>,
     sb: ui::Surface,
     gi: ui::GpuSurface,
@@ -399,6 +400,7 @@ fn new_d() -> D {
         built_once: false,
         poof: Poof::default(),
         nudge: HashMap::new(),
+        bounce_tail: HashMap::new(),
         last_badge: HashMap::new(),
         sb: ui::Surface::default(),
         gi: ui::GpuSurface::default(),
@@ -444,6 +446,10 @@ fn tahoe() -> bool {
 }
 fn leo() -> bool {
     liquid::leopard()
+}
+/// opt-in (dock_fisica=1): smoothstep magnification with exact-integral spacing and bounces that land on the ground
+fn physics_on() -> bool {
+    shell::setting("dock_fisica", "0") == "1"
 }
 fn pad_top() -> f32 {
     d().tile * if tahoe() { 0.156 } else if leo() { 0.06 } else { 0.099 }
@@ -869,7 +875,7 @@ fn layout() {
     }
     base += pad_x();
     let left0 = (w - base) / 2.0;
-    // Tahoe: curva cos² com alcance de ~3,5 ícones para cada lado
+    // Continuous-integral elastic magnification (smoothstep falloff + exact antiderivative shift)
     let (m, r) = (st.large / st.tile, if tahoe() { 3.5 } else { 2.6 });
     let mut wv = Vec::new();
     let mut total = pad_x() * 2.0;
@@ -877,26 +883,27 @@ fn layout() {
     // entrada da ampliação ele já nasce do tamanho final e os ícones crescem por dentro dele, sem sair pela borda)
     let mut total_cheio = pad_x() * 2.0;
     let mx = if st.mouse_x >= 0.0 { st.mouse_x } else { st.last_mouse_x };
+    let mag_on = st.magnify && mx >= 0.0 && st.mag_amt > 0.001 && !st.dragging;
     for i in 0..st.items.len() {
         let mut s = 1.0;
         let mut s_cheio = 1.0;
         let kind = st.items[i].kind;
-        if st.magnify && mx >= 0.0 && st.mag_amt > 0.001 && kind != Kind::Sep && !st.dragging {
+        if mag_on && kind != Kind::Sep {
             let dd = (mx - (left0 + c0[i])).abs() / slot;
             if dd < r {
-                let k = (dd / r * std::f32::consts::PI / 2.0).cos();
-                s = 1.0 + (m - 1.0) * k * k * st.mag_amt;
-                s_cheio = 1.0 + (m - 1.0) * k * k;
+                let f = mag_curve(dd / r);
+                s = 1.0 + (m - 1.0) * f * st.mag_amt;
+                s_cheio = 1.0 + (m - 1.0) * f;
             }
         }
         let mut sep_s = 1.0;
         let mut sep_cheio = 1.0;
-        if tahoe() && st.magnify && mx >= 0.0 && st.mag_amt > 0.001 && kind == Kind::Sep && !st.dragging {
+        if tahoe() && mag_on && kind == Kind::Sep {
             let dd = (mx - (left0 + c0[i])).abs() / slot;
             if dd < r {
-                let k = (dd / r * std::f32::consts::PI / 2.0).cos();
-                sep_s = 1.0 + (40.0 / 31.0 - 1.0) * k * k * st.mag_amt;
-                sep_cheio = 1.0 + (40.0 / 31.0 - 1.0) * k * k;
+                let f = mag_curve(dd / r);
+                sep_s = 1.0 + (40.0 / 31.0 - 1.0) * f * st.mag_amt;
+                sep_cheio = 1.0 + (40.0 / 31.0 - 1.0) * f;
             }
         }
         st.items[i].size = if kind == Kind::Sep { 0.0 } else { st.tile * s };
@@ -975,12 +982,32 @@ fn layout() {
             };
         }
     }
-    let mut x = (w - total) / 2.0 + pad_x();
-    for &i in &order {
-        let target = x + wv[i] / 2.0;
-        let it = &mut st.items[i];
-        it.cx = if st.dragging && it.cx > 0.0 { it.cx + (target - it.cx) * 0.35 } else { target };
-        x += wv[i];
+    let has_anim_slot = st.items.iter().any(|it| {
+        let f = if it.kind == Kind::MinWin { slot_factor(it) } else { app_factor(it) };
+        f < 0.999
+    });
+    if mag_on && drag < 0 && !has_anim_slot && physics_on() {
+        let range = (r * slot).max(1.0);
+        let strength = (m - 1.0) * st.mag_amt;
+        let cur_rel = mx - left0 - pad_x();
+        let rest_w = (base - pad_x() * 2.0).max(0.0);
+        let shift_of = |rx: f32| strength * range * mag_integral((rx - cur_rel) / range);
+        let (sl, sr) = (shift_of(0.0), shift_of(rest_w));
+        let centering = -(sl + sr) * 0.5;
+        let elastic_total = rest_w + (sr - sl) + pad_x() * 2.0;
+        total = elastic_total;
+        for &i in &order {
+            let rx = c0[i] - pad_x();
+            st.items[i].cx = left0 + pad_x() + rx + shift_of(rx) + centering;
+        }
+    } else {
+        let mut x = (w - total) / 2.0 + pad_x();
+        for &i in &order {
+            let target = x + wv[i] / 2.0;
+            let it = &mut st.items[i];
+            it.cx = if st.dragging && it.cx > 0.0 { it.cx + (target - it.cx) * 0.35 } else { target };
+            x += wv[i];
+        }
     }
     if drag >= 0 && st.drag_out {
         st.items[drag as usize].cx = -1000.0;
@@ -1358,8 +1385,36 @@ fn icon_bitmap(rt: &ID2D1RenderTarget, a: &mut App) -> Option<ID2D1Bitmap> {
     d().bmps.insert(key, b.clone());
     b
 }
+/// magnification weight for distance d (in units of the reach): smoothstep when physics=true, else classic cos²
+fn mag_curve_with(d: f32, physics: bool) -> f32 {
+    if physics {
+        mag_falloff(d)
+    } else {
+        let k = (d.abs().min(1.0) * std::f32::consts::PI / 2.0).cos();
+        k * k
+    }
+}
+fn mag_curve(d: f32) -> f32 {
+    mag_curve_with(d, physics_on())
+}
+/// Inverted smoothstep magnification falloff: 1 at cursor, 0 at d >= 1.
+fn mag_falloff(d: f32) -> f32 {
+    let d = d.abs().min(1.0);
+    1.0 - 3.0 * d * d + 2.0 * d * d * d
+}
+/// Exact antiderivative of `mag_falloff` from 0 to u (clamped at +/-0.5).
+fn mag_integral(u: f32) -> f32 {
+    let d = u.abs().min(1.0);
+    (d - d * d * d + 0.5 * d * d * d * d).copysign(u)
+}
+/// Next ground-touch landing timestamp so a bounce never cuts off mid-air.
+fn bounce_end_of_hop(origin_ms: f64, now_ms: f64, period_ms: f64) -> f64 {
+    let hops = ((now_ms - origin_ms).max(0.0) / period_ms).floor() + 1.0;
+    origin_ms + hops * period_ms
+}
 /// pulo do Mac: cada salto é uma parábola (sobe freando e desce acelerando)
 fn bounce_offset(a: &App) -> f32 {
+    const HOP_MS: f64 = 620.0;
     let now = anim::tick();
     let hop = |ms: f64, period: f32| {
         let u = (ms / period as f64).rem_euclid(1.0) as f32;
@@ -1367,14 +1422,30 @@ fn bounce_offset(a: &App) -> f32 {
     };
     let t = d().tile;
     if a.launched_at != 0 && now - (a.launched_at as f64) < 8000.0 && shell::setting("animar_abertura", "1") == "1" {
-        return -hop(now - a.launched_at as f64, 620.0) * t * 0.5;
+        let orig = a.launched_at as f64;
+        let end = bounce_end_of_hop(orig, now, HOP_MS);
+        if physics_on() {
+            d().bounce_tail.insert(a.id.clone(), (orig, end, 0.5));
+        }
+        return -hop(now - orig, HOP_MS as f32) * t * 0.5;
     }
     if a.attention_at != 0 && now - (a.attention_at as f64) < 1860.0 {
-        return -hop(now - a.attention_at as f64, 620.0) * t * 0.65;
+        let orig = a.attention_at as f64;
+        let end = bounce_end_of_hop(orig, now, HOP_MS);
+        if physics_on() {
+            d().bounce_tail.insert(a.id.clone(), (orig, end, 0.65));
+        }
+        return -hop(now - orig, HOP_MS as f32) * t * 0.65;
+    }
+    if let Some(&(orig, end, amp)) = d().bounce_tail.get(&a.id) {
+        if now < end {
+            return -hop(now - orig, HOP_MS as f32) * t * amp;
+        }
+        d().bounce_tail.remove(&a.id);
     }
     if let Some(&n) = d().nudge.get(&a.id) {
-        if now - (n as f64) < 620.0 {
-            return -hop(now - n as f64, 620.0) * t * 0.45;
+        if now - (n as f64) < HOP_MS {
+            return -hop(now - n as f64, HOP_MS as f32) * t * 0.45;
         }
     }
     0.0
@@ -1487,6 +1558,10 @@ fn animating() -> bool {
         }
     }
     if d().nudge.values().any(|t| now.wrapping_sub(*t) < 640) {
+        return true;
+    }
+    let tick_now = anim::tick();
+    if d().bounce_tail.values().any(|&(_, end, _)| tick_now < end) {
         return true;
     }
     let nw = anim::now();
@@ -3926,4 +4001,47 @@ pub fn foto(tela: RECT, escala: f32, mouse_no_app: Option<usize>) {
         }
     }
     paint();
+}
+
+#[cfg(test)]
+mod dock_physics_tests {
+    use super::*;
+
+    #[test]
+    fn end_of_hop_lands_cleanly_at_ground() {
+        let orig = 1000.0;
+        let period = 620.0;
+        assert!((bounce_end_of_hop(orig, 1000.0, period) - 1620.0).abs() < 1e-6);
+        assert!((bounce_end_of_hop(orig, 1310.0, period) - 1620.0).abs() < 1e-6);
+        assert!((bounce_end_of_hop(orig, 1625.0, period) - 2240.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn mag_falloff_boundaries_and_symmetry() {
+        assert!((mag_falloff(0.0) - 1.0).abs() < 1e-6);
+        assert!(mag_falloff(1.0).abs() < 1e-6);
+        assert!(mag_falloff(1.5).abs() < 1e-6);
+        assert!((mag_falloff(-0.4) - mag_falloff(0.4)).abs() < 1e-6);
+    }
+
+    #[test]
+    fn mag_integral_matches_numerical_antiderivative() {
+        let h = 1e-4f32;
+        for i in -12..=12 {
+            let u = i as f32 * 0.1;
+            let deriv = (mag_integral(u + h) - mag_integral(u - h)) / (2.0 * h);
+            let expected = mag_falloff(u);
+            assert!((deriv - expected).abs() < 1e-3, "u={u}: {deriv} vs {expected}");
+        }
+    }
+
+    #[test]
+    fn classic_mag_curve_matches_cos_squared_when_physics_off() {
+        assert!((mag_curve_with(0.0, false) - 1.0).abs() < 1e-6);
+        assert!((mag_curve_with(0.5, false) - 0.5).abs() < 1e-6);
+        assert!(mag_curve_with(1.0, false).abs() < 1e-6);
+        assert!(mag_curve_with(1.5, false).abs() < 1e-6);
+        assert!((mag_curve_with(-0.3, false) - mag_curve_with(0.3, false)).abs() < 1e-6);
+        assert!((mag_curve_with(0.25, true) - mag_falloff(0.25)).abs() < 1e-6);
+    }
 }
