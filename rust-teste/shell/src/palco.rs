@@ -56,7 +56,7 @@ fn one_at_a_time() -> bool {
     shell::setting("palco_janelas", "todas") == "uma"
 }
 fn gpu_mode() -> bool {
-    shell::setting("palco_visual", "macos") != "classico"
+    shell::setting("palco_visual", "classico") == "macos"
 }
 fn strip_on_right() -> bool {
     dock::posicao() == 1

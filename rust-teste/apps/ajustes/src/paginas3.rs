@@ -155,7 +155,7 @@ pub fn personalizar_palco() -> Page {
     ], &tr_pick("Faixa e Área de Trabalho", "Strip & Desktop"), ""));
     p.groups.push(g(vec![
         popup_v(&tr_pick("Mostrar janelas de um aplicativo", "Show windows from an application"), vec![tr_pick("Todas de Uma Vez", "All at Once"), tr_pick("Uma de Cada Vez", "One at a Time")], || if setting("palco_janelas", "todas") == "uma" { 1 } else { 0 }, |i| set_setting("palco_janelas", if i == 1 { "uma" } else { "todas" })),
-        popup_v(&tr_pick("Visual e animações", "Visuals & animations"), vec![tr_pick("macOS 3D e voo (GPU)", "macOS 3D & Fly (GPU)"), tr_pick("Clássico 2D (DWM)", "Classic 2D (DWM)")], || if setting("palco_visual", "macos") == "classico" { 1 } else { 0 }, |i| set_setting("palco_visual", if i == 1 { "classico" } else { "macos" })),
+        popup_v(&tr_pick("Visual e animações", "Visuals & animations"), vec![tr_pick("macOS 3D e voo (GPU)", "macOS 3D & Fly (GPU)"), tr_pick("Clássico 2D (DWM)", "Classic 2D (DWM)")], || if setting("palco_visual", "classico") == "classico" { 1 } else { 0 }, |i| set_setting("palco_visual", if i == 1 { "classico" } else { "macos" })),
         note(&tr_pick("Arraste um cartão para o palco (ou use Shift+Clique) para agrupar apps; clique com o botão direito num cartão para separar grupos.", "Drag a card onto the stage (or Shift+Click) to group apps; right-click any card to split groups.")),
     ], &tr_pick("Janelas e Visual", "Windows & Visuals"), ""));
     p
