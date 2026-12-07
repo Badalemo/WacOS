@@ -51,6 +51,53 @@ pub mod rg {
     fn papel_gap() -> f64 {
         if papel_vivo() { *PAPEL_GAP.get() } else { 33.0 }
     }
+    // Ritmo sob carga: um vídeo ou app ocupado atrás da barra pedia ~40-70 montagens/s e a montagem custava 10-18 ms,
+    // quase metade da thread da interface. Quando a carga estimada (quadros pedidos/s x custo médio da montagem) passa de
+    // 100 ms/s por 2 s seguidos, as montagens por quadro de janela ficam em até 10/s; abaixo de 60 ms/s por 3 s, volta
+    // ao ritmo cheio. Só vale para o conteúdo das janelas: mover/abrir/fechar janela e as próprias peças não mudam.
+    static LIMITADO: AtomicBool = AtomicBool::new(false);
+    static PEDIDOS: AtomicI32 = AtomicI32::new(0); // quadros de janela pedidos neste segundo (sem o papel de parede)
+    static SEG_MS: Global<f64> = Global::new(0.0);
+    static SEG_N: Global<i32> = Global::new(0);
+    static MEDIA_MS: Global<f64> = Global::new(3.0);
+    static SEG_ACIMA: Global<i32> = Global::new(0);
+    static SEG_ABAIXO: Global<i32> = Global::new(0);
+    const LIM_GAP: f64 = 100.0;
+    /// a cada 1 s (thread da interface): liga ou desliga o ritmo sob carga
+    fn avalia_ritmo() {
+        let n = std::mem::replace(SEG_N.get(), 0);
+        let ms = std::mem::replace(SEG_MS.get(), 0.0);
+        if n > 0 {
+            *MEDIA_MS.get() = ms / n as f64;
+        }
+        let pedidos = PEDIDOS.swap(0, Ordering::SeqCst);
+        let carga = pedidos as f64 * *MEDIA_MS.get();
+        if !LIMITADO.load(Ordering::Relaxed) {
+            *SEG_ABAIXO.get() = 0;
+            if carga > 100.0 {
+                *SEG_ACIMA.get() += 1;
+            } else {
+                *SEG_ACIMA.get() = 0;
+            }
+            if *SEG_ACIMA.get() >= 2 {
+                *SEG_ACIMA.get() = 0;
+                LIMITADO.store(true, Ordering::Relaxed);
+                log!("vidro real: ritmo sob carga ({pedidos} quadros/s x {:.1} ms = ~{carga:.0} ms/s): até 10 montagens/s por quadro de janela", *MEDIA_MS.get());
+            }
+        } else {
+            *SEG_ACIMA.get() = 0;
+            if carga < 60.0 {
+                *SEG_ABAIXO.get() += 1;
+            } else {
+                *SEG_ABAIXO.get() = 0;
+            }
+            if *SEG_ABAIXO.get() >= 3 {
+                *SEG_ABAIXO.get() = 0;
+                LIMITADO.store(false, Ordering::Relaxed);
+                log!("vidro real: ritmo cheio de novo (~{carga:.0} ms/s)");
+            }
+        }
+    }
     static ST_FRAMES: AtomicI32 = AtomicI32::new(0);
     static ST_SKIPPED: AtomicI32 = AtomicI32::new(0);
     static ST_FORA: AtomicI32 = AtomicI32::new(0);
@@ -331,6 +378,9 @@ pub mod rg {
             static LAST: Global<f64> = Global::new(0.0);
             // só o papel de parede animado mudando: 30 por segundo
             let so_papel = w.0 == 1 && !CAP_DIRTY.load(Ordering::SeqCst) && !ST_NON_DESK.load(Ordering::SeqCst);
+            if w.0 == 1 && !so_papel {
+                PEDIDOS.fetch_add(1, Ordering::Relaxed);
+            }
             // issue #490: na bateria, até 30 montagens por segundo
             let gap = if so_papel { papel_gap() } else if crate::leve::economia() { 32.0 } else { 15.5 };
             if crate::anim::now() - *LAST.get() >= gap {
@@ -349,9 +399,13 @@ pub mod rg {
             POLL_SO_PAPEL.store(so, Ordering::SeqCst);
             ST_NON_DESK.store(false, Ordering::SeqCst);
             poll(false);
-            if FRAME_DIRTY.load(Ordering::SeqCst) || CAP_DIRTY.load(Ordering::SeqCst) {
-                let lento = so && !CAP_DIRTY.load(Ordering::SeqCst);
-                SetTimer(h, T_RG + 1, if lento { papel_gap() as u32 } else { passo_ms() }, None);
+            let cap = CAP_DIRTY.load(Ordering::SeqCst);
+            if FRAME_DIRTY.load(Ordering::SeqCst) || cap {
+                let lento = so && !cap;
+                // ritmo sob carga: o poll já marcou este temporizador para quando a próxima montagem puder sair
+                if cap || lento || !LIMITADO.load(Ordering::Relaxed) {
+                    SetTimer(h, T_RG + 1, if lento { papel_gap() as u32 } else { passo_ms() }, None);
+                }
             }
             return LRESULT(0);
         }
@@ -367,6 +421,9 @@ pub mod rg {
                 return LRESULT(0);
             }
             r.tick += 1;
+            if r.tick % 4 == 0 {
+                avalia_ritmo(); // ~1 s
+            }
             if r.tick % 8 == 0 {
                 apply_affinity(); // ~2 s
             }
@@ -1142,9 +1199,18 @@ pub mod rg {
         }
         let mut go = CAP_DIRTY.swap(false, Ordering::SeqCst);
         let so_papel = !go && POLL_SO_PAPEL.load(Ordering::SeqCst);
-        let lim = if so_papel { papel_gap() - 1.0 } else { 15.0 };
-        if !go && FRAME_DIRTY.load(Ordering::SeqCst) && crate::anim::now() - r.last_frame_compose >= lim {
-            go = true;
+        let limitado = !so_papel && LIMITADO.load(Ordering::Relaxed);
+        let lim = if so_papel { papel_gap() - 1.0 } else if limitado { LIM_GAP - 1.0 } else { 15.0 };
+        if !go && FRAME_DIRTY.load(Ordering::SeqCst) {
+            let passou = crate::anim::now() - r.last_frame_compose;
+            if passou >= lim {
+                go = true;
+            } else if limitado {
+                // ritmo sob carga: o último quadro não fica para trás quando a janela parar de mudar
+                unsafe {
+                    SetTimer(r.msg_wnd, T_RG + 1, (lim - passou).max(1.0) as u32, None);
+                }
+            }
         }
         if go {
             FRAME_DIRTY.store(false, Ordering::SeqCst);
@@ -1164,6 +1230,8 @@ pub mod rg {
                 }
             }
             let ms_ = crate::anim::now() - t0;
+            *SEG_MS.get() += ms_;
+            *SEG_N.get() += 1;
             r.ms_soma += ms_;
             r.ms_max = r.ms_max.max(ms_);
             static SLOW: Global<i32> = Global::new(0);
