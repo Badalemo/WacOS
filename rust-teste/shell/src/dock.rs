@@ -447,6 +447,10 @@ fn tahoe() -> bool {
 fn leo() -> bool {
     liquid::leopard()
 }
+/// opt-in (dock_fisica=1): smoothstep magnification with exact-integral spacing and bounces that land on the ground
+fn physics_on() -> bool {
+    shell::setting("dock_fisica", "0") == "1"
+}
 fn pad_top() -> f32 {
     d().tile * if tahoe() { 0.156 } else if leo() { 0.06 } else { 0.099 }
 }
@@ -864,6 +868,8 @@ fn layout() {
     let (m, r) = (st.large / st.tile, if tahoe() { 3.5 } else { 2.6 });
     let mut wv = Vec::new();
     let mut total = pad_x() * 2.0;
+    // issue #532: a largura com a ampliação inteira (o fundo é outra janela e chega um quadro depois dos ícones: na
+    // entrada da ampliação ele já nasce do tamanho final e os ícones crescem por dentro dele, sem sair pela borda)
     let mut total_cheio = pad_x() * 2.0;
     let mx = if st.mouse_x >= 0.0 { st.mouse_x } else { st.last_mouse_x };
     let mag_on = st.magnify && mx >= 0.0 && st.mag_amt > 0.001 && !st.dragging;
@@ -874,7 +880,7 @@ fn layout() {
         if mag_on && kind != Kind::Sep {
             let dd = (mx - (left0 + c0[i])).abs() / slot;
             if dd < r {
-                let f = mag_falloff(dd / r);
+                let f = mag_curve(dd / r);
                 s = 1.0 + (m - 1.0) * f * st.mag_amt;
                 s_cheio = 1.0 + (m - 1.0) * f;
             }
@@ -884,7 +890,7 @@ fn layout() {
         if tahoe() && mag_on && kind == Kind::Sep {
             let dd = (mx - (left0 + c0[i])).abs() / slot;
             if dd < r {
-                let f = mag_falloff(dd / r);
+                let f = mag_curve(dd / r);
                 sep_s = 1.0 + (40.0 / 31.0 - 1.0) * f * st.mag_amt;
                 sep_cheio = 1.0 + (40.0 / 31.0 - 1.0) * f;
             }
@@ -969,7 +975,7 @@ fn layout() {
         let f = if it.kind == Kind::MinWin { slot_factor(it) } else { app_factor(it) };
         f < 0.999
     });
-    if mag_on && drag < 0 && !has_anim_slot {
+    if mag_on && drag < 0 && !has_anim_slot && physics_on() {
         let range = (r * slot).max(1.0);
         let strength = (m - 1.0) * st.mag_amt;
         let cur_rel = mx - left0 - pad_x();
@@ -1368,6 +1374,15 @@ fn icon_bitmap(rt: &ID2D1RenderTarget, a: &mut App) -> Option<ID2D1Bitmap> {
     d().bmps.insert(key, b.clone());
     b
 }
+/// magnification weight for distance d (in units of the reach): smoothstep with dock_fisica, else the classic cos² curve
+fn mag_curve(d: f32) -> f32 {
+    if physics_on() {
+        mag_falloff(d)
+    } else {
+        let k = (d.abs().min(1.0) * std::f32::consts::PI / 2.0).cos();
+        k * k
+    }
+}
 /// Inverted smoothstep magnification falloff: 1 at cursor, 0 at d >= 1.
 fn mag_falloff(d: f32) -> f32 {
     let d = d.abs().min(1.0);
@@ -1395,13 +1410,17 @@ fn bounce_offset(a: &App) -> f32 {
     if a.launched_at != 0 && now - (a.launched_at as f64) < 8000.0 && shell::setting("animar_abertura", "1") == "1" {
         let orig = a.launched_at as f64;
         let end = bounce_end_of_hop(orig, now, HOP_MS);
-        d().bounce_tail.insert(a.id.clone(), (orig, end, 0.5));
+        if physics_on() {
+            d().bounce_tail.insert(a.id.clone(), (orig, end, 0.5));
+        }
         return -hop(now - orig, HOP_MS as f32) * t * 0.5;
     }
     if a.attention_at != 0 && now - (a.attention_at as f64) < 1860.0 {
         let orig = a.attention_at as f64;
         let end = bounce_end_of_hop(orig, now, HOP_MS);
-        d().bounce_tail.insert(a.id.clone(), (orig, end, 0.65));
+        if physics_on() {
+            d().bounce_tail.insert(a.id.clone(), (orig, end, 0.65));
+        }
         return -hop(now - orig, HOP_MS as f32) * t * 0.65;
     }
     if let Some(&(orig, end, amp)) = d().bounce_tail.get(&a.id) {
