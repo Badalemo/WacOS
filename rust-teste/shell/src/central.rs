@@ -2410,6 +2410,7 @@ struct Gal {
     cat: String,
     query: String,
     scroll: f32,
+    scroll_m: anim::MomentumScroll,
     content_h: f32,
     hits: Vec<(i32, i32, RectF)>,
     cats: Vec<&'static str>,
@@ -2417,7 +2418,7 @@ struct Gal {
 }
 static GAL: Global<Option<Gal>> = Global::new(None);
 fn gal() -> &'static mut Gal {
-    GAL.get().get_or_insert_with(|| Gal { w: HWND::default(), back: HWND::default(), press_item: -1, press_pt: pt(0.0, 0.0), dragging: false, s: ui::GpuSurface::default(), glass: false, open: false, cat: String::new(), query: String::new(), scroll: 0.0, content_h: 0.0, hits: Vec::new(), cats: Vec::new(), tf: None })
+    GAL.get().get_or_insert_with(|| Gal { w: HWND::default(), back: HWND::default(), press_item: -1, press_pt: pt(0.0, 0.0), dragging: false, s: ui::GpuSurface::default(), glass: false, open: false, cat: String::new(), query: String::new(), scroll: 0.0, scroll_m: anim::MomentumScroll::new(), content_h: 0.0, hits: Vec::new(), cats: Vec::new(), tf: None })
 }
 const GW: f32 = 600.0;
 const GH: f32 = 520.0;
@@ -2553,6 +2554,12 @@ fn gal_show() {
     g.cat.clear();
     g.query.clear();
     g.scroll = 0.0;
+    g.scroll_m.reset(0.0);
+    if !g.w.0.is_null() {
+        unsafe {
+            let _ = KillTimer(g.w, 0x4741);
+        }
+    }
     g.open = true;
     let k = ui::scale(g.w);
     let (wpx, hpx) = ((GW * k).round() as i32, (GH * k).round() as i32);
@@ -2579,8 +2586,10 @@ fn gal_hide() {
         return;
     }
     g.open = false;
+    g.scroll_m.reset(0.0);
     unsafe {
         if !g.w.0.is_null() {
+            let _ = KillTimer(g.w, 0x4741);
             let _ = ShowWindow(g.w, SW_HIDE);
         }
         if !g.back.0.is_null() {
@@ -2612,6 +2621,8 @@ unsafe extern "system" fn gal_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> L
                     0 => {
                         g.cat = if v < 0 { String::new() } else { g.cats[v as usize].into() };
                         g.scroll = 0.0;
+                        g.scroll_m.reset(0.0);
+                        let _ = KillTimer(h, 0x4741);
                         gal_paint();
                     }
                     1 => {
@@ -2663,8 +2674,30 @@ unsafe extern "system" fn gal_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> L
         WM_MOUSEWHEEL => {
             let view = GH - FOOT - 16.0;
             let dz = ((wp.0 >> 16) as u16 as i16) as f32 / 120.0;
-            g.scroll = (g.scroll - dz * 60.0).clamp(0.0, (g.content_h - view).max(0.0));
+            if !anim::springs_on() {
+                g.scroll = (g.scroll - dz * 60.0).clamp(0.0, (g.content_h - view).max(0.0));
+                g.scroll_m.set_max((g.content_h - view).max(0.0));
+                g.scroll_m.reset(g.scroll);
+                let _ = KillTimer(h, 0x4741);
+                gal_paint();
+                return LRESULT(0);
+            }
+            g.scroll_m.impulse(-dz * 72.0, (g.content_h - view).max(0.0));
+            if anim::reduce_motion() {
+                g.scroll = g.scroll_m.pos();
+                gal_paint();
+            } else {
+                let _ = SetTimer(h, 0x4741, 16, None);
+            }
+            return LRESULT(0);
+        }
+        WM_TIMER if wp.0 == 0x4741 => {
+            let moving = g.scroll_m.step(0.016);
+            g.scroll = g.scroll_m.pos();
             gal_paint();
+            if !moving {
+                let _ = KillTimer(h, 0x4741);
+            }
             return LRESULT(0);
         }
         WM_CHAR => {
@@ -2678,6 +2711,8 @@ unsafe extern "system" fn gal_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> L
                 return LRESULT(0);
             }
             g.scroll = 0.0;
+            g.scroll_m.reset(0.0);
+            let _ = KillTimer(h, 0x4741);
             gal_paint();
             return LRESULT(0);
         }

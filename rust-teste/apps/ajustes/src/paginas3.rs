@@ -122,6 +122,8 @@ pub fn personalizar_dock() -> Page {
         flag("Pular quando chega uma notificação", "pulo_notificacao", "1", ""),
         // opt-in: curva de ampliação suave (smoothstep com espaçamento pela integral exata) e saltos que terminam no chão
         flag("Física do Dock como no Mac", "dock_fisica", "0", "Ampliação mais suave e saltos que sempre terminam no chão."),
+        // opt-in: mola interrompível na ampliação e no ocultar automático, rolagem com inércia na galeria de widgets
+        flag("Animações com mola", "animacao_molas", "0", "A ampliação e o ocultar automático seguem uma mola que pode ser interrompida; a rolagem da galeria de widgets desliza com inércia."),
     ], "Itens e Animações", ""));
     p.groups.push(g(vec![button("Ícones próprios", "Abrir a Pasta…", || {
         let d = icones_dock_dir();
