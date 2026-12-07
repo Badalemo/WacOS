@@ -102,9 +102,9 @@ fn f(size: f32, bold: bool, center: bool) -> IDWriteTextFormat {
     }
     let tf = ui::format_face("Lucida Sans Unicode", size, if bold { DWRITE_FONT_WEIGHT_BOLD } else { DWRITE_FONT_WEIGHT_NORMAL });
     unsafe {
-        let _ = tf.SetTextAlignment(if center { DWRITE_TEXT_ALIGNMENT_CENTER } else { DWRITE_TEXT_ALIGNMENT_TRAILING });
+        let _ = comum::cjk::alinhar(&tf, if center { DWRITE_TEXT_ALIGNMENT_CENTER } else { DWRITE_TEXT_ALIGNMENT_TRAILING });
         let _ = tf.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
-        let _ = tf.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
+        let _ = comum::cjk::quebrar(&tf, DWRITE_WORD_WRAPPING_NO_WRAP);
     }
     st.fonts.push((key, bold, center, tf.clone()));
     tf
@@ -417,7 +417,7 @@ fn progress() -> f32 {
     if st.foto {
         return 1.0;
     }
-    let k = anim::ease(((anim::now() - st.at) / 260.0).clamp(0.0, 1.0) as f32);
+    let k = if anim::reduce_motion() { 1.0 } else { anim::ease(((anim::now() - st.at) / 260.0).clamp(0.0, 1.0) as f32) }; // Reduzir movimento: corte seco
     if st.closing {
         1.0 - k
     } else {

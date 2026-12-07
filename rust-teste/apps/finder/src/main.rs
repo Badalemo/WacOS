@@ -8,7 +8,7 @@
 //! e embutido (MacDialogo.dll) do C++ ficaram com a barra nativa, abandonada (não entram no build).
 //!
 //!   WacOSFinder.exe [pasta|arquivo] [--lista|--colunas|--galeria] [--grupos] [--opcoes] [--info] [--aba <pasta>]
-//!                   [--ql <arquivo>] [--buscar <texto>] [--buscar-aqui <texto>] [--spotlight] [--etiqueta <n>]
+//!                   [--new-instance] [--ql <arquivo>] [--buscar <texto>] [--buscar-aqui <texto>] [--spotlight] [--etiqueta <n>]
 //!                   [--escolher abrir|salvar|pasta --tipos "Texto|*.txt||Todos|*.*" --nome x --resultado arq --pai hwnd]
 //!                   [--marcar <arquivo> <cor>] [--padrao on|off|status [--quieto]] [--info-admin <caminho> x y]
 //!   foto (sem abrir janela e sem gravar nada da pessoa):
@@ -21,6 +21,7 @@ mod abrircom; // Sempre Abrir Com (issue #478)
 mod acoes;
 mod base;
 mod busca;
+mod conflito; // GitLab #6: o alerta de nome repetido do Finder
 mod cover;
 mod desenho;
 mod drop;
@@ -41,6 +42,7 @@ mod shellmenu;
 mod tags;
 mod thumbs;
 mod vistas;
+mod zipar; // GitLab #11: Comprimir/Expandir sem o tar.exe
 
 use std::collections::BTreeMap;
 use std::ffi::c_void;
@@ -242,9 +244,9 @@ pub unsafe fn push_round_clip(rt: &ID2D1RenderTarget, r: RectF, rad: f32) -> boo
 fn format(fam: &str, size: f32, weight: DWRITE_FONT_WEIGHT, align: DWRITE_TEXT_ALIGNMENT, para: DWRITE_PARAGRAPH_ALIGNMENT, wrap: bool) -> IDWriteTextFormat {
     let tf = cjk::format(app2d::dw(), fam, weight, DWRITE_FONT_STYLE_NORMAL, size, "pt-br").or_else(|| cjk::format(app2d::dw(), "Segoe UI", weight, DWRITE_FONT_STYLE_NORMAL, size, "pt-br")).expect("fonte");
     unsafe {
-        let _ = tf.SetTextAlignment(align);
+        let _ = comum::cjk::alinhar(&tf, align);
         let _ = tf.SetParagraphAlignment(para);
-        let _ = tf.SetWordWrapping(if wrap { DWRITE_WORD_WRAPPING_EMERGENCY_BREAK } else { DWRITE_WORD_WRAPPING_NO_WRAP });
+        let _ = comum::cjk::quebrar(&tf, if wrap { DWRITE_WORD_WRAPPING_EMERGENCY_BREAK } else { DWRITE_WORD_WRAPPING_NO_WRAP });
         if let Ok(el) = app2d::dw().CreateEllipsisTrimmingSign(&tf) {
             let t = DWRITE_TRIMMING { granularity: DWRITE_TRIMMING_GRANULARITY_CHARACTER, delimiter: 0, delimiterCount: 0 };
             let _ = tf.SetTrimming(&t, &el);
@@ -398,7 +400,23 @@ fn apply_window_theme() {
             let backdrop = 3i32;
             let _ = DwmSetWindowAttribute(h, DWMWINDOWATTRIBUTE(38), &backdrop as *const _ as *const c_void, 4);
         }
+        if !comum::squircle::win11() {
+            // Windows 10: sem o quadro do DWM quando a janela desenha os próprios cantos (senão ele pinta o retângulo
+            // inteiro por trás dos cantos transparentes); a sombra própria acompanha o raio
+            let w10 = cantos_win10();
+            let p = if w10 { DWMNCRP_DISABLED } else { DWMNCRP_USEWINDOWSTYLE };
+            let _ = DwmSetWindowAttribute(h, DWMWA_NCRENDERING_POLICY, &p as *const _ as *const c_void, 4);
+            if let Some(sh) = SOMBRA.get().as_mut() {
+                sh.set_radius(if w10 { 10.0 } else { 0.0 });
+            }
+        }
     }
+}
+/// Windows 10 no Sequoia: o DWMWCP_ROUND acima só existe no Windows 11 e a janela ficava com cantos retos. Com a
+/// Composição ela mesma recorta o conteúdo no canto contínuo de 10 pt, com borda suavizada, e desenha o contorno do Mac
+/// (tahoe::sequoia_rim), como o Tahoe já fazia. No Windows 11 nada muda.
+fn cantos_win10() -> bool {
+    !comum::squircle::win11() && !s().tahoe && GFX.get().is_some() && !leopard_theme() && !modo_foto()
 }
 // ---------------------------------------------------------------------------
 // desenho
@@ -428,8 +446,15 @@ unsafe fn render_gfx(dc: &ID2D1DeviceContext) {
     let dpi = s().scale * 96.0;
     // barra lateral transparente (acrílico do DWM); barras de cima e de baixo sólidas, como no Finder
     rt.Clear(Some(&col(0.0, 0.0, 0.0, 0.0)));
-    let win_r = if tahoe { comum::tahoe::radius(hw, golden()) } else { 0.0 };
-    let win_clip = tahoe && comum::tahoe::push_window_clip(dc, w_, h, win_r);
+    let w10 = cantos_win10();
+    let win_r = if tahoe {
+        comum::tahoe::radius(hw, golden())
+    } else if w10 && !IsZoomed(hw).as_bool() {
+        10.0 // Sequoia no Windows 10
+    } else {
+        0.0
+    };
+    let win_clip = comum::tahoe::push_window_clip(dc, w_, h, win_r); // raio 0 (sem recorte): false
     if golden() {
         pal.bar = pal.content;
         comum::tahoe::set_panel(hw, rf(0.0, 0.0, 0.0, 0.0), 0.0);
@@ -458,6 +483,12 @@ unsafe fn render_gfx(dc: &ID2D1DeviceContext) {
             rt.FillGeometry(hole, &b, None);
         }
     } else {
+        if w10 {
+            // Windows 10: sem o quadro do DWM não há acrílico atrás da lateral translúcida; o fundo chapado do desenho
+            // sem a Composição por baixo
+            b.SetColor(&if dark { col(0.16, 0.16, 0.17, 1.0) } else { app2d::tinted(col(0.925, 0.925, 0.93, 1.0)) });
+            rt.FillRectangle(&rf(0.0, 0.0, sw, h), &b);
+        }
         b.SetColor(&pal.side);
         rt.FillRectangle(&rf(0.0, 0.0, sw, h), &b);
         b.SetColor(&pal.content);
@@ -541,7 +572,11 @@ unsafe fn render_gfx(dc: &ID2D1DeviceContext) {
     painel::draw_go_to(&rt, &pal, &b);
     if win_clip {
         dc.PopLayer();
-        comum::tahoe::window_rim(&rt, &b, w_, h, win_r, dark);
+        if tahoe {
+            comum::tahoe::window_rim(&rt, &b, w_, h, win_r, dark);
+        } else {
+            comum::tahoe::sequoia_rim(&rt, &b, w_, h, win_r, dark);
+        }
     }
 }
 /// PR #345: divisas finas, alinhadas ao pixel, embaixo da barra de ferramentas (Tahoe e Leopard) e em cima do rodapé
@@ -787,8 +822,29 @@ fn profile_or_folder() -> String {
         s().folder.clone()
     }
 }
-fn handle_key(vk: u16) -> bool {
+fn is_toggle_hidden_key(v: VIRTUAL_KEY, lparam: isize, ctrl: bool, shift: bool) -> bool {
+    if !ctrl {
+        return false;
+    }
+    if shift && (v == VK_OEM_PERIOD || v == VK_DECIMAL) {
+        return true;
+    }
+    // porte: só com NumLock ligado (sem isso, Ctrl+Shift+Del do bloco numérico com NumLock desligado disparava)
+    // Com NumLock ligado, Shift + Numpad '.' no Windows solta Shift sinteticamente e envia VK_DELETE sem bit estendido (KF_EXTENDED)
+    if v == VK_DELETE && lparam != 0 && (lparam & (1 << 24)) == 0 && unsafe { GetKeyState(VK_NUMLOCK.0 as i32) } & 1 != 0 {
+        return true;
+    }
+    false
+}
+fn handle_key(mut vk: u16, lparam: isize) -> bool {
     let (ctrl, shift, alt) = (key(VK_CONTROL), key(VK_SHIFT), key(VK_MENU));
+    if VIRTUAL_KEY(vk) == VK_PROCESSKEY && ctrl && lparam != 0 {
+        let sc = ((lparam >> 16) & 0xFF) as u32;
+        let mapped = unsafe { MapVirtualKeyW(sc, MAPVK_VSC_TO_VK) } as u16;
+        if mapped != 0 {
+            vk = mapped;
+        }
+    }
     s().caret_on = true;
     let v = VIRTUAL_KEY(vk);
     if s().rename_idx >= 0 {
@@ -850,6 +906,11 @@ fn handle_key(vk: u16) -> bool {
     }
     if ctrl && shift && vk == b'G' as u16 {
         painel::go_open(true);
+        return true;
+    }
+    if is_toggle_hidden_key(v, lparam, ctrl, shift) {
+        // Mostrar/Ocultar arquivos ocultos (Cmd+Shift+. no Mac)
+        toggle_show_hidden(true);
         return true;
     }
     if s().pick.on && !s().search_focus && v == VK_RETURN {
@@ -960,14 +1021,6 @@ fn handle_key(vk: u16) -> bool {
     }
     if ctrl && !shift && v == VK_OEM_COMMA {
         lateral::finder_settings();
-        return true;
-    }
-    if ctrl && shift && v == VK_OEM_PERIOD {
-        // Mostrar/Ocultar arquivos ocultos (Cmd+Shift+. no Mac)
-        s().show_hidden = !s().show_hidden;
-        opcoes::save_options();
-        reload();
-        flash(&tr(if s().show_hidden { "Arquivos ocultos à mostra" } else { "Arquivos ocultos escondidos" }));
         return true;
     }
     if ctrl && alt && ch(b'P') {
@@ -1409,7 +1462,7 @@ unsafe extern "system" fn wnd_proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRE
             if w.0 == 0x12 {
                 rodape::alt_path_down(); // VK_MENU
             }
-            if handle_key(w.0 as u16) {
+            if handle_key(w.0 as u16, l.0) {
                 return LRESULT(0);
             }
         }
@@ -2251,8 +2304,9 @@ unsafe fn on_launch_request(cd: &COPYDATASTRUCT) -> LRESULT {
 /// devolver o mesmo código de saída. Custa só abrir e fechar este processo. None: sem reserva (segue normal)
 fn forward_to_reserve() -> Option<i32> {
     let cmd = unsafe { comum::windows::Win32::System::Environment::GetCommandLineW().to_string().unwrap_or_default() };
-    if ["--reserva", "--marcar", "--padrao", "--info-admin", "--foto", "--info-foto", "--teste-busca"].iter().any(|k| cmd.contains(k)) {
-        return None; // administrador: nunca a reserva (ela não é elevada); foto: sem janela
+    // --teste-comprimir também: repassado, a reserva abria uma janela do Finder com a pasta do teste em vez de comprimir
+    if ["--reserva", "--marcar", "--padrao", "--info-admin", "--info-arquivo", "--foto", "--info-foto", "--teste-busca", "--teste-comprimir"].iter().any(|k| cmd.contains(k)) {
+        return None; // administrador: nunca a reserva (ela não é elevada); foto e testes: sem janela
     }
     let escolher = cmd.contains("--escolher"); // Abrir/Salvar: sempre uma janela própria, sem fila nem repetição
     unsafe {
@@ -2299,6 +2353,7 @@ fn forward_to_reserve() -> Option<i32> {
 // mesmo pedido acabou de ser atendido (DEDUP_MS) e, se sim, só traz aquela janela para a frente e sai.
 const COPY_REPETIDO: usize = 0x4152_5144; // 'ARQD'
 const DEDUP_MS: u32 = 1500;
+static STANDALONE: AtomicBool = AtomicBool::new(false);
 /// o último pedido que esta janela atendeu: (argumentos normalizados, hora)
 static ULTIMO: Global<(String, u32)> = Global::new((String::new(), 0));
 /// o mutex "abrindo" deste processo, enquanto ele o tem
@@ -2314,7 +2369,7 @@ fn marcar_pedido(args: &[String]) {
 unsafe fn pedido_repetido(cmd: &str) -> bool {
     let h = s().hwnd;
     let (k, t) = ULTIMO.get().clone();
-    if em_reserva() || s().pick.on || h.0.is_null() || t == 0 || GetTickCount().wrapping_sub(t) > DEDUP_MS || !IsWindowVisible(h).as_bool() {
+    if STANDALONE.load(Ordering::Relaxed) || em_reserva() || s().pick.on || h.0.is_null() || t == 0 || GetTickCount().wrapping_sub(t) > DEDUP_MS || !IsWindowVisible(h).as_bool() {
         return false;
     }
     if chave_pedido(&args_da_linha(cmd)) != k {
@@ -2409,6 +2464,7 @@ fn parse_launch(args: &[String]) -> Launch {
                 };
             }
             "--multi" => s().pick.multi = true,
+            "--pasta-fixa" => s().pick.fixed = true,
             "--sem-confirmar" => s().pick.overwrite = false,
             "--tipos" => {
                 // "Texto|*.txt||Todos|*.*"
@@ -2475,8 +2531,23 @@ fn resolve_start(l: &mut Launch) -> bool {
         *st = known_folder(&FOLDERID_Profile);
     }
     let p = std::path::PathBuf::from(&*st);
+    if p.is_file() && l.abrir && !modo_foto() && acoes::is_zip(st) {
+        // GitLab #6: "Abrir com > Finder" num .zip expande ao lado (pasta com o nome do zip) e abre o resultado, como o
+        // Finder do C++ (build-65 e antes); o porte em Rust mandava para o Explorador
+        if let Some(d) = acoes::expand_one(st) {
+            *st = d;
+            if std::path::Path::new(&*st).is_dir() {
+                return true;
+            }
+            l.abrir = false; // o zip tinha um arquivo só: abre a pasta com ele selecionado
+        }
+    }
+    let p = std::path::PathBuf::from(&*st);
     if p.is_file() {
         if l.abrir && !modo_foto() {
+            if acoes::is_archive(st) && acoes::launch_archive("--open", std::slice::from_ref(st)) {
+                return false;
+            }
             // "abrir" um arquivo que o Windows trata como pasta (.zip, .cab, .iso...): o Explorador abre
             shell_open("explorer.exe", Some(&format!("\"{st}\"")));
             return false;
@@ -2518,6 +2589,11 @@ fn apply_launch(l: &Launch) {
         if !s().pick.owner.0.is_null() && !modo_foto() {
             unsafe {
                 SetWindowLongPtrW(s().hwnd, GWLP_HWNDPARENT, s().pick.owner.0 as isize); // fica na frente do programa
+                // Discord (Flying pig, recorte do QQ): quem pede é uma janela "sempre na frente" em tela cheia; sem
+                // isso o Salvar abria atrás dela e o programa parecia não reagir ao botão
+                if GetWindowLongW(s().pick.owner, GWL_EXSTYLE) as u32 & WS_EX_TOPMOST.0 != 0 {
+                    let _ = SetWindowPos(s().hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+                }
             }
         }
         if s().pick.mode == 1 {
@@ -2685,10 +2761,14 @@ unsafe fn foto_gfx(out: &str, fw: f32, fh: f32) -> Result<()> {
     app2d::salvar_png(&bmp, out)
 }
 fn main() {
-    if let Some(code) = forward_to_reserve() {
-        std::process::exit(code); // a reserva assumiu
-    }
     let args: Vec<String> = std::env::args().skip(1).collect();
+    let standalone = args.iter().any(|arg| arg == "--new-instance");
+    STANDALONE.store(standalone, Ordering::Relaxed);
+    if !standalone {
+        if let Some(code) = forward_to_reserve() {
+            std::process::exit(code); // a reserva assumiu
+        }
+    }
     let val = |k: &str| args.iter().find_map(|x| x.strip_prefix(k).map(|v| v.to_string()));
     let tem = |k: &str| args.iter().any(|x| x == k);
     RESERVA.store(tem("--reserva"), Ordering::Relaxed);
@@ -2707,6 +2787,18 @@ fn main() {
         let y = args.get(i + 3).and_then(|v| v.parse().ok()).unwrap_or(0);
         let fam = pick_family(&["SF Pro Text", "Inter", "Segoe UI Variable Text", "Segoe UI"]);
         info::show(&path, HWND::default(), &fam, app2d::dark(), true, x, y);
+        app2d::run();
+        return;
+    }
+    if let Some(i) = args.iter().position(|a| a == "--info-arquivo") {
+        // só o Obter Informações de um item (o Shell, no lugar da folha Propriedades do Windows: propriedades_mac=1);
+        // o processo sai quando a janela fecha
+        let path = args.get(i + 1).cloned().unwrap_or_default();
+        let x = args.get(i + 2).and_then(|v| v.parse().ok()).unwrap_or(i32::MIN);
+        let y = args.get(i + 3).and_then(|v| v.parse().ok()).unwrap_or(0);
+        let fam = pick_family(&["SF Pro Text", "Inter", "Segoe UI Variable Text", "Segoe UI"]);
+        info::avulsa();
+        info::show(&path, HWND::default(), &fam, app2d::dark(), false, x, y);
         app2d::run();
         return;
     }
@@ -2729,6 +2821,17 @@ fn main() {
             app2d::message_box(&st, "Finder", MB_ICONINFORMATION);
         }
         std::process::exit(if ok { 0 } else { 1 });
+    }
+    if let Some(i) = args.iter().position(|a| a == "--teste-comprimir") {
+        // teste do zipar.rs (GitLab #11): --teste-comprimir <saida.zip> <itens...>; depois expande numa pasta ao lado
+        let zip = args.get(i + 1).cloned().unwrap_or_default();
+        let itens: Vec<String> = args.iter().skip(i + 2).cloned().collect();
+        let r = zipar::comprime(&itens, &zip);
+        println!("comprimir: {r:?}");
+        let dest = format!("{zip}.expandido");
+        let _ = std::fs::create_dir_all(&dest);
+        println!("expandir: {:?}", zipar::extrai(&zip, &dest));
+        return;
     }
     // modo foto
     if let Some(q) = val("--teste-busca=") {

@@ -676,9 +676,9 @@ fn font(size: f32, wt: DWRITE_FONT_WEIGHT, serif: bool, fam: i32) -> IDWriteText
     };
     let tf = cjk::format(dw(), &family, wt, if serif { DWRITE_FONT_STYLE_ITALIC } else { DWRITE_FONT_STYLE_NORMAL }, size, "pt-br").unwrap();
     unsafe {
-        let _ = tf.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
+        let _ = comum::cjk::quebrar(&tf, DWRITE_WORD_WRAPPING_NO_WRAP);
         let _ = tf.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_NEAR);
-        let _ = tf.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
+        let _ = comum::cjk::alinhar(&tf, DWRITE_TEXT_ALIGNMENT_LEADING);
         let mut b = size * 0.8;
         if let Ok(l) = dw().CreateTextLayout(&w("0"), &tf, 1000.0, 1000.0) {
             let mut lm = [DWRITE_LINE_METRICS::default()];
@@ -947,6 +947,46 @@ fn side() -> f32 {
     } else {
         0.0
     }
+}
+/// o histórico abrindo e fechando: a janela muda de tamanho uma vez só (abrindo: no começo; fechando: no fim) e só a
+/// lateral desliza (~220 ms). Redimensionar a janela a cada quadro fazia ela inteira tremer.
+struct AnimLateral {
+    on: bool,
+    de: f32,
+    para: f32,
+    t0: u32,
+}
+static ANIM_LATERAL: Global<AnimLateral> = Global::new(AnimLateral { on: false, de: 1.0, para: 1.0, t0: 0 });
+const T_LATERAL: usize = 9;
+const LATERAL_MS: f32 = 220.0;
+/// quanto da lateral está à vista: 0 = escondida à esquerda, 1 = no lugar
+fn side_k() -> f32 {
+    let an = ANIM_LATERAL.get();
+    if !an.on {
+        return 1.0;
+    }
+    let t = (unsafe { GetTickCount() }.wrapping_sub(an.t0) as f32 / LATERAL_MS).min(1.0);
+    let e = 1.0 - (1.0 - t).powi(3); // sai rápido e assenta devagar
+    an.de + (an.para - an.de) * e
+}
+fn passo_lateral() {
+    let an = ANIM_LATERAL.get();
+    if !an.on {
+        return;
+    }
+    if unsafe { GetTickCount() }.wrapping_sub(an.t0) as f32 >= LATERAL_MS {
+        an.on = false;
+        unsafe {
+            let _ = KillTimer(a().hwnd, T_LATERAL);
+        }
+        if an.para <= 0.0 {
+            // fechou: agora sim a janela encolhe
+            a().sidebar = false;
+            apply_layout(-(SBW as i32));
+            return;
+        }
+    }
+    invalidate();
 }
 fn conv_on() -> bool {
     a().convert && a().mode != Mode::Prog
@@ -2557,6 +2597,14 @@ unsafe fn draw_sidebar(rt: &ID2D1RenderTarget, br: &ID2D1SolidColorBrush, pal: &
     if !a().sidebar {
         return;
     }
+    // abrindo/fechando: a lateral desliza da esquerda (a janela já está no tamanho com ela)
+    let mut old = mat::ident();
+    rt.GetTransform(&mut old);
+    rt.SetTransform(&mat::mul(&mat::trans((side_k() - 1.0) * SBW, 0.0), &old));
+    draw_sidebar_in(rt, br, pal);
+    rt.SetTransform(&old);
+}
+unsafe fn draw_sidebar_in(rt: &ID2D1RenderTarget, br: &ID2D1SolidColorBrush, pal: &Pal) {
     let (_, ch) = client();
     br.SetColor(&pal.sidebar);
     rt.FillRectangle(&rf(0.0, 0.0, SBW, ch), br);
@@ -2596,7 +2644,7 @@ unsafe fn render_into(rt: &ID2D1RenderTarget) {
         }
         leopard::metal(rt, rf(0.0, 0.0, cw, 22.0), a().active, false, true, 0.0);
         let tt = cjk::format(dw(), "Lucida Sans Unicode", DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_STYLE_NORMAL, 13.0, "pt-br").unwrap();
-        let _ = tt.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
+        let _ = comum::cjk::alinhar(&tt, DWRITE_TEXT_ALIGNMENT_CENTER);
         let _ = tt.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
         br.SetColor(&rgb(0, 0, 0, if a().active { 0.85 } else { 0.45 }));
         rt.DrawText(&w(&tr("Calculadora")), &tt, &rf(80.0, 0.0, cw - 80.0, 22.0), &br, D2D1_DRAW_TEXT_OPTIONS_NONE, DWRITE_MEASURING_MODE_NATURAL);
@@ -2644,6 +2692,12 @@ fn render() {
         let r = a().rt.clone().unwrap();
         r.BeginDraw();
         render_into(&r.cast().unwrap());
+        if cantos_win10() > 0 {
+            let (cw, ch) = client();
+            if let Ok(br) = r.CreateSolidColorBrush(&col(0.0, 0.0, 0.0, 1.0), None) {
+                comum::tahoe::sequoia_rim(&r.cast().unwrap(), &br, cw, ch, 10.0, a().dark);
+            }
+        }
         if let Err(e) = r.EndDraw(None, None) {
             if e.code() == D2DERR_RECREATE_TARGET {
                 a().rt = None;
@@ -2652,6 +2706,12 @@ fn render() {
         if !a().shown {
             a().shown = true;
             ampliacao::revelar(h);
+            if !comum::squircle::win11() && !leo() {
+                let mut sh = comum::tahoe::Shadow::create(h);
+                sh.set_radius(10.0);
+                *SOMBRA.get() = Some(sh);
+                sombra_update();
+            }
         }
     }
 }
@@ -2979,9 +3039,30 @@ fn history_menu(i: i32, scr: POINT) {
     invalidate();
 }
 fn toggle_sidebar() {
-    a().sidebar = !a().sidebar;
     a().hist_scroll = 0.0;
-    apply_layout(if a().sidebar { SBW as i32 } else { -(SBW as i32) });
+    // Reduzir movimento (Ajustes > Acessibilidade): abre e fecha na hora, como antes da animação
+    let foto = a().foto_size.is_some() || a().hwnd.0.is_null()
+        || comum::ajustes::ler_padrao().get("reduzir_movimento").map(|v| v == "1").unwrap_or(false);
+    let an = ANIM_LATERAL.get();
+    let abrir = !a().sidebar || (an.on && an.para <= 0.0);
+    if foto {
+        a().sidebar = abrir;
+        apply_layout(if abrir { SBW as i32 } else { -(SBW as i32) });
+        return;
+    }
+    let k = if a().sidebar { side_k() } else { 0.0 };
+    if abrir && !a().sidebar {
+        a().sidebar = true;
+        apply_layout(SBW as i32); // a janela cresce para a esquerda de uma vez; as teclas ficam no mesmo lugar da tela
+    }
+    an.on = true;
+    an.de = k;
+    an.para = if abrir { 1.0 } else { 0.0 };
+    an.t0 = unsafe { GetTickCount() };
+    unsafe {
+        SetTimer(a().hwnd, T_LATERAL, 15, None);
+    }
+    invalidate();
 }
 fn hit_test_nc(h: HWND, l: LPARAM) -> LRESULT {
     let p = screen_to_client(h, l);
@@ -3043,12 +3124,38 @@ fn set_dwm_theme(h: HWND) {
     }
 }
 
+/// Windows 10: o DWMWCP_ROUND não existe e a janela ficava com cantos retos e sem o contorno do Mac. O raio do recorte
+/// em px (10 pt; 0 = sem recorte: Windows 11, Leopard, maximizada, minimizada)
+fn cantos_win10() -> i32 {
+    let h = a().hwnd;
+    if comum::squircle::win11() || leo() || h.0.is_null() || unsafe { IsZoomed(h).as_bool() || IsIconic(h).as_bool() } {
+        return 0;
+    }
+    (10.0 * unsafe { GetDpiForWindow(h) } as f32 / 96.0).round() as i32
+}
+static CANTOS: Global<(i32, i32, i32)> = Global::new((0, 0, 0));
+/// Windows 10: com o recorte o DWM tira a sombra da janela; a sombra própria do Mac (a mesma do Finder) no lugar dela
+static SOMBRA: Global<Option<comum::tahoe::Shadow>> = Global::new(None);
+fn sombra_update() {
+    if let Some(sh) = SOMBRA.get().as_mut() {
+        sh.set_active(a().active);
+        sh.update();
+    }
+}
+
 extern "system" fn wnd_proc(h: HWND, m: u32, w_: WPARAM, l: LPARAM) -> LRESULT {
     unsafe {
         let sc = scale();
         let p_cli = || pt(get_x_lparam(l) as f32 / sc, get_y_lparam(l) as f32 / sc);
         match m {
             WM_NCCALCSIZE if w_.0 != 0 => return LRESULT(0),
+            // o tema do Windows desenha a barra clássica por estas duas (WM_NCUAHDRAWCAPTION/FRAME, sem documentação)
+            // quando a janela está sem o quadro do DWM: também no arrastar, por fora do WM_NCPAINT
+            0x00AE | 0x00AF if CANTOS.get().2 != 0 => return LRESULT(0),
+            // Windows 10 com o recorte de cantos (cantos_win10): sem o quadro do DWM o Windows pintava por cima, no
+            // arrastar e ao ativar, a barra clássica (os três botões do Windows 95)
+            WM_NCPAINT if CANTOS.get().2 != 0 => return LRESULT(0),
+            WM_NCACTIVATE if CANTOS.get().2 != 0 => return DefWindowProcW(h, m, w_, LPARAM(-1)),
             WM_NCHITTEST => return hit_test_nc(h, l),
             WM_GETMINMAXINFO => {
                 if a().hwnd.0.is_null() {
@@ -3073,6 +3180,7 @@ extern "system" fn wnd_proc(h: HWND, m: u32, w_: WPARAM, l: LPARAM) -> LRESULT {
                 if let Some(r) = &a().rt {
                     let _ = r.Resize(&D2D_SIZE_U { width: loword(l.0 as usize), height: hiword(l.0 as usize) });
                 }
+                comum::squircle::recorte_win10(h, cantos_win10(), &mut *CANTOS.get());
                 if a().user_sizing && a().mode == Mode::Sci {
                     let (cw, ch) = client();
                     a().sci_w = cw - side();
@@ -3095,6 +3203,11 @@ extern "system" fn wnd_proc(h: HWND, m: u32, w_: WPARAM, l: LPARAM) -> LRESULT {
             WM_ACTIVATE => {
                 a().active = loword(w_.0) != WA_INACTIVE;
                 invalidate();
+                sombra_update();
+            }
+            WM_WINDOWPOSCHANGED => {
+                sombra_update();
+                return DefWindowProcW(h, m, w_, l); // WM_SIZE e WM_MOVE
             }
             WM_SETTINGCHANGE => {
                 a().dark = read_dark();
@@ -3102,7 +3215,9 @@ extern "system" fn wnd_proc(h: HWND, m: u32, w_: WPARAM, l: LPARAM) -> LRESULT {
                 invalidate();
             }
             WM_TIMER => {
-                if w_.0 == 1 {
+                if w_.0 == T_LATERAL {
+                    passo_lateral();
+                } else if w_.0 == 1 {
                     tick();
                 } else if w_.0 == 2 && read_dark() != a().dark {
                     SendMessageW(h, WM_SETTINGCHANGE, WPARAM(0), LPARAM(0));

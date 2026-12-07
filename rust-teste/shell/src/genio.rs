@@ -6,6 +6,8 @@
 //! PrintWindow) vira superfícies do DirectComposition em vários níveis de detalhe, cada faixa um trapézio exato com o
 //! caminho entregue de uma vez ao compositor (o DWM anima na GPU, sem passar pela thread do Shell); e o antigo, quadro a
 //! quadro, com uma miniatura viva do DWM por faixa (se o do compositor falhar).
+//! Efeito escala (minimizar_efeito=escala, como "Minimizar janelas usando: Efeito escala" do Mac): o mesmo caminho, só
+//! que as faixas não se deformam: a janela inteira encolhe, sem distorcer, até o lugar no Dock e some aos poucos.
 #![allow(dead_code)]
 
 use std::collections::HashMap;
@@ -59,6 +61,10 @@ struct Anim {
     replica: Vec<isize>,
     /// restaurar: esperando a janela redesenhar antes de tirar a camada
     settle_at: f64,
+    /// Efeito escala em vez do gênio (minimizar_efeito=escala)
+    escala: bool,
+    /// s: DURATION vezes a velocidade das animações (anim_velocidade), fixa durante a animação
+    dur: f32,
 }
 #[derive(Clone, Copy)]
 struct Lembrada {
@@ -181,9 +187,35 @@ fn end_common() {
     apps::refresh();
     dock::update(); // a miniatura entra (ou sai) do Dock só agora
 }
+/// opacidade da janela inteira no instante p: some de todo ao entrar no Dock (issue #16); a escala some mais cedo
+fn fade_of(p: f32) -> f32 {
+    if s().a.escala {
+        1.0 - smooth(0.55, 1.0, p)
+    } else {
+        1.0 - smooth(0.75, 1.0, p)
+    }
+}
+/// Efeito escala: o retângulo da janela no instante p, do lugar dela até o lugar no Dock (no tamanho que cabe nele, sem
+/// distorcer), com o centro e o tamanho andando juntos
+fn scale_rect(p: f32) -> (f32, f32, f32, f32) {
+    let a = &s().a;
+    let (w_, sl) = (a.win, a.slot);
+    let (ww, wh) = ((w_.right - w_.left).max(1) as f32, (w_.bottom - w_.top).max(1) as f32);
+    let (sw, sh) = ((sl.right - sl.left).max(1) as f32, (sl.bottom - sl.top).max(1) as f32);
+    let k = (sw / ww).min(sh / wh);
+    let (tw, th) = (ww * k, wh * k);
+    let (tx, ty) = ((sl.left + sl.right) as f32 / 2.0 - tw / 2.0, (sl.top + sl.bottom) as f32 / 2.0 - th / 2.0);
+    let l = w_.left as f32 + (tx - w_.left as f32) * p;
+    let t = w_.top as f32 + (ty - w_.top as f32) * p;
+    (l, t, ww + (tw - ww) * p, wh + (th - wh) * p)
+}
 /// onde fica a faixa [v0, v1] da janela (v = 0 no alto, 1 no pé) no instante p (0 = janela na tela, 1 = no Dock)
 fn strip_at(p: f32, v0: f32, v1: f32) -> (f32, f32, f32, f32) {
     let a = &s().a;
+    if a.escala {
+        let (l, t, w_, h) = scale_rect(p);
+        return (l, l + w_, t + v0 * h, t + v1 * h);
+    }
     let (w_, sl) = (a.win, a.slot);
     let (wh, sh) = ((w_.bottom - w_.top) as f32, (sl.bottom - sl.top) as f32);
     let down = sl.top as f32 - w_.top as f32;
@@ -498,6 +530,42 @@ fn snap(h: HWND, show: bool) -> Option<(Vec<u32>, i32, i32)> {
             }
         }
         px.iter_mut().for_each(|c_| *c_ |= 0xFF00_0000);
+        // Discord (Mahdi, Ren, Giloca): os apps do WacOS no Tahoe/Golden Gate têm canto contínuo de 26 pt (16 no Golden
+        // Gate e no Notas), transparente fora da curva; com o recorte de 8 px do Windows a foto ficava com os cantos
+        // quadrados (e escuros) ao minimizar, fechar e restaurar. Nesses, o recorte segue o mesmo squircle
+        if !st.a.maxed && liquid::on() {
+            let mut pid = 0u32;
+            GetWindowThreadProcessId(h, Some(&mut pid));
+            let exe = apps::exe_of_pid(pid).to_lowercase();
+            let nome = exe.rsplit('\\').next().unwrap_or("").to_string();
+            if nome.starts_with("wacos") && !nome.contains("shell") {
+                let pt_ = if nome.contains("notes") || nome.contains("notas") || liquid::golden() { 16.0 } else { 26.0 };
+                let rq = pt_ * dpi as f32 / 96.0;
+                let sq = comum::squircle::perfil_sq(rq);
+                let p_ = sq.p.ceil() as i32;
+                let (wu, hu) = (w_ as usize, hh as usize);
+                for y in 0..p_.min(hh / 2) {
+                    for x in 0..p_.min(w_ / 2) {
+                        let a = ((y as f32 + 0.5) - sq.y_at(x as f32 + 0.5) + 0.5).clamp(0.0, 1.0);
+                        if a >= 1.0 {
+                            continue;
+                        }
+                        let fade = |c_: &mut u32| {
+                            let b = ((*c_ & 0xFF) as f32 * a) as u32;
+                            let g = (((*c_ >> 8) & 0xFF) as f32 * a) as u32;
+                            let rch = (((*c_ >> 16) & 0xFF) as f32 * a) as u32;
+                            *c_ = ((255.0 * a) as u32) << 24 | rch << 16 | g << 8 | b;
+                        };
+                        let (x, y) = (x as usize, y as usize);
+                        fade(&mut px[y * wu + x]);
+                        fade(&mut px[y * wu + (wu - 1 - x)]);
+                        fade(&mut px[(hu - 1 - y) * wu + x]);
+                        fade(&mut px[(hu - 1 - y) * wu + (wu - 1 - x)]);
+                    }
+                }
+                r = 0.0;
+            }
+        }
         if r > 0.0 {
             let rr = r.ceil() as i32;
             let (wu, hu) = (w_ as usize, hh as usize);
@@ -594,7 +662,7 @@ fn comp_start(h: HWND) -> bool {
         let ovr = st.ov_rect;
         let _ = SetWindowPos(cm.wnd, HWND_TOPMOST, ovr.left, ovr.top, ovr.right - ovr.left, ovr.bottom - ovr.top, SWP_NOACTIVATE);
     }
-    let d = DURATION;
+    let d = st.a.dur;
     const K: usize = 20; // pontos por curva (Hermite entre eles)
     let mut total = 0;
     let restore = st.a.restore;
@@ -715,7 +783,7 @@ fn comp_start(h: HWND) -> bool {
             .map(|k| {
                 let t = k as f32 / (K - 1) as f32;
                 let pp = if restore { 1.0 - anim::ease(t) } else { anim::ease(t) };
-                1.0 - smooth(0.75, 1.0, pp)
+                fade_of(pp)
             })
             .collect();
         if let Some(ao) = curve(&op, d) {
@@ -850,7 +918,7 @@ fn frame() {
         }
         return;
     }
-    let t = (((anim::now() - st.a.t0) / 1000.0) as f32 / DURATION).min(1.0);
+    let t = (((anim::now() - st.a.t0) / 1000.0) as f32 / st.a.dur.max(0.05)).min(1.0);
     let p = if st.a.restore { 1.0 - anim::ease(t) } else { anim::ease(t) }; // 0 = janela na tela, 1 = no Dock
     if st.a.restore && t >= 0.4 {
         real_back(); // volta cedo, escondida: tem tempo de redesenhar
@@ -866,7 +934,7 @@ fn frame() {
             rcSource: RECT { left: st.a.src.left, top: st.a.src.top + (v0 * shs as f32).round() as i32, right: st.a.src.right, bottom: st.a.src.top + (v1 * shs as f32).round() as i32 },
             rcDestination: RECT { left: l.round() as i32 - ovr.left, top: ya.floor() as i32 - ovr.top, right: r.round() as i32 - ovr.left, bottom: yb.ceil() as i32 - ovr.top },
             fVisible: (yb - ya >= 0.2 && r - l >= 1.0).into(),
-            opacity: (255.0 * (1.0 - smooth(0.75, 1.0, p))).round() as u8, // some de todo ao entrar no Dock
+            opacity: (255.0 * fade_of(p)).round() as u8, // some de todo ao entrar no Dock
             fSourceClientAreaOnly: false.into(),
             ..Default::default()
         };
@@ -1044,7 +1112,8 @@ fn start(h: HWND, slot: RECT, restore: bool) {
         st.ov_rect = RECT { left: o.left.min(ms.left), top: o.top.min(ms.top), right: o.right.max(ms.right), bottom: o.bottom.max(ms.bottom) };
     }
     let (inset, maxed) = (st.a.inset, st.a.maxed); // calculados pelo window_area
-    st.a = Anim { target: h, win: vis, slot, src, restore, inset, maxed, n: ((vis.bottom - vis.top) / 5).clamp(24, MAX_STRIPS), ..Default::default() };
+    let escala = shell::setting("minimizar_efeito", "genio") == "escala";
+    st.a = Anim { target: h, win: vis, slot, src, restore, inset, maxed, escala, dur: DURATION * anim::velocidade(), n: ((vis.bottom - vis.top) / 5).clamp(24, MAX_STRIPS), ..Default::default() };
     if shell::setting("genio_motor", "composicao") == "composicao" && comp_start(h) {
         return;
     }
@@ -1093,7 +1162,9 @@ fn wanted(h: HWND) -> bool {
         }
         let st = WINDOW_STYLE(GetWindowLongW(h, GWL_STYLE) as u32);
         let ex = WINDOW_EX_STYLE(GetWindowLongW(h, GWL_EXSTYLE) as u32);
-        !ex.contains(WS_EX_TOOLWINDOW) && st.0 & WS_CAPTION.0 != 0
+        // janelas de moldura própria (Chromium maximizado, ChatGPT, Spotify...) vêm sem WS_CAPTION: o gênio as recusava e
+        // elas sumiam sem animação. Quem tem o botão de minimizar também vale (como no #494 da edição C++)
+        !ex.contains(WS_EX_TOOLWINDOW) && st.0 & (WS_CAPTION.0 | WS_MINIMIZEBOX.0) != 0
     }
 }
 fn paused() -> bool {
@@ -1132,11 +1203,12 @@ fn min_animate_salvo() -> Option<bool> {
 // o gênio liga e desliga pelo Ajustes na hora, sem reiniciar o Shell (#404, #448)
 static LIGADO: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 static COMP_INICIADO: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// Reduzir movimento: sem o gênio (a janela minimiza e volta como no Windows, sem deformar e deslizar até o Dock)
 fn ligado() -> bool {
-    LIGADO.load(std::sync::atomic::Ordering::Relaxed)
+    LIGADO.load(std::sync::atomic::Ordering::Relaxed) && !anim::reduce_motion()
 }
 pub fn create(hi: HINSTANCE) -> bool {
-    if ligado() {
+    if LIGADO.load(std::sync::atomic::Ordering::Relaxed) {
         return true;
     }
     let salvo = min_animate_salvo();
@@ -1205,6 +1277,21 @@ pub fn stop() {
             let _ = SystemParametersInfoW(SPI_SETANIMATION, ai.cbSize, Some(&mut ai as *mut _ as *mut _), SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0));
         }
         st.changed_anim = false;
+    }
+}
+/// rede de segurança (GitHub PR #67, Badalemo): se o fim do gênio (T_END/T_SETTLE) não chegou muito depois da hora,
+/// termina aqui. Chamado pelo Dock a cada quadro; sem isto um timer perdido deixa o Dock animando para sempre.
+/// Porte: o limite usa a duração real (`a.dur`, já com a Velocidade das animações), não a constante
+pub fn vigia() {
+    let (cm, st) = (c(), s());
+    if !cm.active || !st.running {
+        return;
+    }
+    let limite = (st.a.dur as f64) * 1000.0 + 20.0 + 320.0 + 1500.0;
+    let passou = anim::now() - st.a.t0;
+    if passou > limite {
+        log!("gênio (compositor): fim atrasado ({:.0} ms), terminando", passou);
+        finish_comp(); // end_common devolve a janela se for restaurar
     }
 }
 pub fn busy(h: HWND) -> bool {

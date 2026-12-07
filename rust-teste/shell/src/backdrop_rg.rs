@@ -229,6 +229,10 @@ pub mod rg {
     pub fn d3d() -> Option<ID3D11Device> {
         rg().d3d.clone()
     }
+    /// o dispositivo D2D do vidro real (ui::soltar_gpu esvazia o cache de texturas dele)
+    pub fn d2d_device() -> Option<ID2D1Device> {
+        rg().util.as_ref().and_then(|u| unsafe { u.GetDevice() }.ok())
+    }
     pub fn sem_captura() -> bool {
         rg().sem_captura
     }
@@ -978,7 +982,10 @@ pub mod rg {
     }
 
     /// Monta o fundo em tex: o papel de parede, a mesa e as janelas na ordem (só na área das peças)
+    /// muda a cada montagem do fundo (e quando a tela montada é recriada): o desenho de uma peça só muda com ela
+    static MONTAGEM: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
     fn compose() {
+        MONTAGEM.fetch_add(1, Ordering::SeqCst);
         let r = rg();
         let (Some(target), Some(util)) = (r.target.clone(), r.util.clone()) else { return };
         let areas = glass_areas();
@@ -1216,7 +1223,7 @@ pub mod rg {
             FRAME_DIRTY.store(false, Ordering::SeqCst);
             r.last_frame_compose = crate::anim::now();
             ST_COMPOSES.fetch_add(1, Ordering::Relaxed);
-            compose();
+            crate::ui::diag::trecho("vidro real: montagem", compose);
             let mon = r.mon;
             let dirty = r.last_dirty.clone();
             let ks: Vec<isize> = st().entries.iter().filter(|(_, e)| e.real && unsafe { IsWindowVisible(e.hwnd).as_bool() }).map(|(k, _)| *k).collect();
@@ -1358,6 +1365,7 @@ pub mod rg {
                 let sf: IDXGISurface = tex.cast()?;
                 let util = r.util.as_ref().unwrap();
                 let mk = |opt, alpha| D2D1_BITMAP_PROPERTIES1 { pixelFormat: D2D1_PIXEL_FORMAT { format: DXGI_FORMAT_B8G8R8A8_UNORM, alphaMode: alpha }, dpiX: 96.0, dpiY: 96.0, bitmapOptions: opt, colorContext: std::mem::ManuallyDrop::new(None) };
+                MONTAGEM.fetch_add(1, Ordering::SeqCst);
                 r.screen = Some(util.CreateBitmapFromDxgiSurface(&sf, Some(&mk(D2D1_BITMAP_OPTIONS_NONE, D2D1_ALPHA_MODE_IGNORE)))?);
                 r.target = Some(util.CreateBitmapFromDxgiSurface(&sf, Some(&mk(D2D1_BITMAP_OPTIONS_TARGET, D2D1_ALPHA_MODE_PREMULTIPLIED)))?);
                 r.tex = Some(tex);
@@ -1474,7 +1482,8 @@ pub mod rg {
     /// Brilho especular da borda (o "rim" do Liquid Glass): a luz vem de cima; um fio nítido na beirada e um brilho
     /// suave que entra um pouco no vidro. Branco pré-multiplicado, desenhado por cima da peça.
     fn spec_for(w: i32, h: i32, rad: f32, px: f32, dark: bool) -> Option<ID2D1Bitmap> {
-        let key = format!("{w}|{h}|{rad:.1}|{px:.2}|{}", dark as i32);
+        let fio = comum::vidro::contorno(); // vidro_contorno (GitHub #3)
+        let key = format!("{w}|{h}|{rad:.1}|{px:.2}|{}|{fio:.2}", dark as i32);
         let r = rg();
         if let Some(b) = r.specs.get(&key) {
             return Some(b.clone());
@@ -1487,7 +1496,10 @@ pub mod rg {
         // fio fino como o do Dock real do macOS 26: no máximo 4 px, e bem mais fraco
         let band = (w.min(h) as f32 * 0.08).clamp(2.0 * px, 6.0 * px);
         let (lx, ly) = (0.0f32, -1.0f32);
-        let gain = if dark { 0.80 } else { 0.85 };
+        let gain = (if dark { 0.80 } else { 0.85 }) * fio;
+        if gain <= 0.001 {
+            return None;
+        }
         for y in 0..h {
             for x in 0..w {
                 let (sdf, nx, ny) = sdf_rr(x, y, w, h, rr_);
@@ -1580,7 +1592,7 @@ pub mod rg {
         }
     }
     /// Desenha uma peça: a tela atrás de [sx, sy, sx + w, sy + h] (px da tela capturada) em (ox, oy) do dc
-    unsafe fn draw_piece(dc: &ID2D1DeviceContext, ox: f32, oy: f32, sx: f32, sy: f32, w: f32, h: f32, rad: f32, px: f32, tint: Cor, with_tint: bool, min_frost: f32) {
+    unsafe fn draw_piece(dc: &ID2D1DeviceContext, ox: f32, oy: f32, sx: f32, sy: f32, w: f32, h: f32, rad: f32, px: f32, tint: Cor, with_tint: bool, min_frost: f32, piso: f32) {
         let s = current();
         let k = s.refraction.clamp(0.0, 1.0);
         // Filtro glassBackground do macOS 26 (guia, seção 29): faixa da borda 0,25 × H (teto 20 px); quanto puxa 0,8 × H
@@ -1668,6 +1680,7 @@ pub mod rg {
             if min_frost > 0.0 {
                 t.a = t.a.max(tint.a * (0.70 + 0.6 * s.tint_k).min(1.0));
             }
+            t.a = t.a.max(piso.min(1.0)); // alertas e painéis de diálogo (Piece::piso)
             fill(t);
         }
         // véu branco de 5 % por dentro (some com a transparência no mínimo)
@@ -1689,6 +1702,18 @@ pub mod rg {
         }
     }
 
+    /// a mesma peça pedida de novo (painel animando opacidade ou escala pela Composição): o desenho só muda se a
+    /// janela andou ou o fundo foi montado de novo; antes refazia a peça inteira (camadas, ruído) a cada quadro
+    pub(super) fn redraw_se_mudou(e: &mut Entry) {
+        if e.rg_gen != 0 && e.rg_gen == MONTAGEM.load(Ordering::SeqCst) && e.surf.is_some() {
+            let wr = win_rect(e.hwnd);
+            let l = e.last_rect;
+            if wr.left == l.left && wr.top == l.top && wr.right == l.right && wr.bottom == l.bottom {
+                return;
+            }
+        }
+        redraw(e);
+    }
     pub(super) fn redraw(e: &mut Entry) {
         ST_REDRAWS.fetch_add(1, Ordering::Relaxed);
         let r = rg();
@@ -1696,6 +1721,7 @@ pub mod rg {
             return;
         }
         if covered_by_fullscreen(e.hwnd) {
+            e.rg_gen = 0;
             return; // atrás do app em tela cheia: ninguém vê; redesenha quando ele sair
         }
         // peça nova ou que se mexeu para fora da área montada: monta o fundo de novo (a montagem redesenha todas)
@@ -1707,6 +1733,7 @@ pub mod rg {
         }
         let wr = win_rect(e.hwnd);
         e.last_rect = wr;
+        e.rg_gen = MONTAGEM.load(Ordering::SeqCst);
         let px = unsafe { GetDpiForWindow(e.hwnd) } as f32 / 96.0;
         let px = if px <= 0.0 { 1.0 } else { px };
         let Ok(si) = e.surf.as_ref().unwrap().cast::<ICompositionDrawingSurfaceInterop>() else { return };
@@ -1717,7 +1744,7 @@ pub mod rg {
             let (wx, wy) = ((wr.left - r.mon.left) as f32, (wr.top - r.mon.top) as f32);
             let (ox, oy) = (off.x as f32, off.y as f32);
             if e.pieces.is_empty() {
-                draw_piece(&dc, ox, oy, wx, wy, e.w, e.h, e.radius, px, e.tint_in, false, 0.0);
+                draw_piece(&dc, ox, oy, wx, wy, e.w, e.h, e.radius, px, e.tint_in, false, 0.0, 0.0);
             } else if let Ok(f) = dc.GetFactory() {
                 for p in &e.pieces {
                     let (pw, ph) = (p.r.right - p.r.left, p.r.bottom - p.r.top);
@@ -1740,7 +1767,7 @@ pub mod rg {
                     };
                     dc.PushLayer(&lp, None);
                     std::mem::ManuallyDrop::into_inner(lp.geometricMask);
-                    draw_piece(&dc, ox + p.r.left, oy + p.r.top, wx + p.r.left, wy + p.r.top, pw, ph, p.radius, px, e.piece_tint, true, e.piece_frost);
+                    draw_piece(&dc, ox + p.r.left, oy + p.r.top, wx + p.r.left, wy + p.r.top, pw, ph, p.radius, px, e.piece_tint, true, e.piece_frost, p.piso);
                     dc.PopLayer();
                 }
             }

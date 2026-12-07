@@ -71,6 +71,9 @@ pub struct Item {
     /// imagem na coluna do ícone: img x img pixels BGRA pré-multiplicados, desenhada em 16 pt
     pub img_px: Vec<u8>,
     pub img: u32,
+    /// id devolvido quando o item é solto com o botão direito (ou Ctrl+clique, como no Mac); 0 = o mesmo de `id`.
+    /// Usado na lista da bandeja: clique esquerdo e direito no ícone do Windows fazem coisas diferentes
+    pub alt_id: i32,
 }
 
 impl Item {
@@ -98,6 +101,10 @@ impl Item {
     }
     pub fn icon(mut self, i: u16) -> Self {
         self.icon = i;
+        self
+    }
+    pub fn alt(mut self, id: i32) -> Self {
+        self.alt_id = id;
         self
     }
 }
@@ -581,6 +588,8 @@ struct MItem {
     dots: Vec<Dot>,
     /// submenu original, relido ao abrir (extensões que completam depois)
     src: isize,
+    /// != 0: cmd devolvido no botão direito ou Ctrl+clique (Item::alt_id)
+    alt: u32,
 }
 /// tem submenu, mesmo que ainda não lido (extensão que preenche depois)
 fn has_sub(m: &MItem) -> bool {
@@ -759,6 +768,11 @@ fn organize(raw: &[MItem]) -> Vec<MItem> {
         let mut it = m.clone();
         if !it.sub.is_empty() {
             it.sub = flatten(&it.sub);
+        }
+        // os rótulos do Mac no lugar dos do Windows ("Kısayol oluştur"): o verbo é o mesmo, só o nome muda. O "delete" fica
+        // com o rótulo do Windows: na Lixeira, num pendrive ou com Shift ele apaga de vez, e "Mover para o Lixo" mentiria
+        if it.verb == "link" {
+            it.label = tr("Criar Atalho");
         }
         let (g, rank) = classify(&it);
         rs.push((it, g, rank));
@@ -945,6 +959,59 @@ struct Level {
     back_v: Option<SpriteVisual>,
     /// o Shell pôs o Liquid Glass do Dock atrás deste menu (menu_vidro=1): sem desfoque próprio
     ext: bool,
+    /// Discord (menus longos, MilkShape/Photoshop): px rolados quando o menu é mais alto que a tela
+    rol: f32,
+}
+/// Discord (Azeil, build-66): um menu mais alto que a tela era cortado embaixo e os últimos itens ficavam fora de
+/// alcance. Agora ele rola: roda do mouse, setas do teclado e o ponteiro parado na borda de cima/de baixo
+fn rolar(l: &mut Level, d: f32) -> bool {
+    let Some(last) = l.rects.last() else { return false };
+    let total = last.bottom + l.rol + pad_y() * l.scale;
+    let max = (total - l.mh).max(0.0);
+    let novo = (l.rol + d).clamp(0.0, max);
+    let dd = novo - l.rol;
+    if dd.abs() < 0.5 {
+        return false;
+    }
+    l.rol = novo;
+    for r in l.rects.iter_mut() {
+        r.top -= dd;
+        r.bottom -= dd;
+    }
+    invalidate(l);
+    true
+}
+/// o item em destaque (escolhido pelo teclado) fica dentro do menu
+fn mostra_hover(l: &mut Level) {
+    if l.hover < 0 || l.hover as usize >= l.rects.len() {
+        return;
+    }
+    let r = l.rects[l.hover as usize];
+    let pad = pad_y() * l.scale;
+    if r.top < pad {
+        rolar(l, r.top - pad);
+    } else if r.bottom > l.mh - pad {
+        rolar(l, r.bottom - (l.mh - pad));
+    }
+}
+/// o ponteiro na faixa de cima (-1) ou de baixo (1) de um menu que rola
+fn zona_rolagem(l: &Level, p: POINT) -> i32 {
+    let Some(last) = l.rects.last() else { return 0 };
+    let total = last.bottom + l.rol + pad_y() * l.scale;
+    if total <= l.mh + 0.5 {
+        return 0;
+    }
+    let r = menu_rect(l);
+    let z = (14.0 * l.scale) as i32;
+    if p.x < r.left || p.x >= r.right {
+        0
+    } else if p.y >= r.top && p.y < r.top + z && l.rol > 0.5 {
+        -1
+    } else if p.y >= r.bottom - z && p.y < r.bottom && l.rol < total - l.mh - 0.5 {
+        1
+    } else {
+        0
+    }
 }
 impl Level {
     fn items(&self) -> &'static mut Vec<MItem> {
@@ -1231,7 +1298,7 @@ fn text_width(tf: &IDWriteTextFormat, s: &str) -> f32 {
 fn make_format(size: f32, wt: DWRITE_FONT_WEIGHT) -> Option<IDWriteTextFormat> {
     let tf = cjk::format(app2d::dw(), FONT.get(), wt, DWRITE_FONT_STYLE_NORMAL, size, "pt-br")?;
     unsafe {
-        let _ = tf.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
+        let _ = crate::cjk::quebrar(&tf, DWRITE_WORD_WRAPPING_NO_WRAP);
         let _ = tf.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
         let ell = app2d::dw().CreateEllipsisTrimmingSign(&tf).ok();
         let trim = DWRITE_TRIMMING { granularity: DWRITE_TRIMMING_GRANULARITY_CHARACTER, delimiter: 0, delimiterCount: 0 };
@@ -1310,9 +1377,9 @@ unsafe fn layout(l: &mut Level, sc: f32) -> (f32, f32) {
     }
     if has_icon {
         // ícones do Tahoe: coluna de ícones à esquerda, texto depois dela
-        l.tf_icon = cjk::format(app2d::dw(), "Segoe Fluent Icons", DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_STYLE_NORMAL, 13.0 * sc, "");
+        l.tf_icon = cjk::format(app2d::dw(), cjk::icon_family(app2d::dw()), DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_STYLE_NORMAL, 13.0 * sc, "");
         if let Some(t) = &l.tf_icon {
-            let _ = t.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
+            let _ = crate::cjk::alinhar(t, DWRITE_TEXT_ALIGNMENT_CENTER);
             let _ = t.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
         }
     }
@@ -1637,7 +1704,7 @@ fn on_mouse_move(li: usize, p: POINT) {
 }
 /// o soltar do mesmo clique que abriu o menu (quem abre no apertar: os Ajustes) não escolhe nada; como no Mac, só vale se
 /// o ponteiro andou (perto da borda o menu abria por cima do ponteiro e "abria e fechava": issue #40)
-fn on_button_up(li: usize, p: POINT) {
+fn on_button_up(li: usize, p: POINT, right: bool) {
     let Some(s) = ses() else { return };
     let op = *OPEN_PT.get();
     if li == 0 && unsafe { GetTickCount() }.wrapping_sub(*OPEN_TICK.get()) < 500 && (p.x - op.x).abs() <= 3 && (p.y - op.y).abs() <= 3 {
@@ -1674,6 +1741,9 @@ fn on_button_up(li: usize, p: POINT) {
         }
         return;
     }
+    if right && it.alt != 0 {
+        it.cmd = it.alt;
+    }
     s.result = it;
     s.done = true;
 }
@@ -1700,6 +1770,7 @@ fn on_key(vk: VIRTUAL_KEY) {
                 break;
             }
         }
+        mostra_hover(l);
         invalidate(l);
     };
     match vk {
@@ -1854,7 +1925,7 @@ unsafe fn paint_body(rt: &ID2D1RenderTarget, l: &Level, dk: bool, begin: bool, c
             }
         }
         let cy = (r.top + r.bottom) / 2.0;
-        if m.icon != 0 && !m.checked {
+        if m.icon != 0 && !m.checked && cjk::icon_glyph_ok(app2d::dw(), m.icon) {
             if let Some(ti) = &l.tf_icon {
                 // ícone do Tahoe na coluna da esquerda
                 rt.DrawText(&[m.icon], ti, &rf((icon_cx() - 10.0) * sc, r.top, (icon_cx() + 10.0) * sc, r.bottom), fg, D2D1_DRAW_TEXT_OPTIONS_NONE, DWRITE_MEASURING_MODE_NATURAL);
@@ -2107,6 +2178,9 @@ unsafe extern "system" fn popup_proc(h: HWND, m: u32, w_: WPARAM, l: LPARAM) -> 
             let mut p = POINT { x: get_x_lparam(l), y: get_y_lparam(l) };
             let _ = ClientToScreen(h, &mut p);
             on_mouse_move(li as usize, p);
+            if zona_rolagem(&ses().unwrap().levels[li as usize], p) != 0 {
+                SetTimer(h, 3, 50, None);
+            }
             LRESULT(0)
         }
         WM_MOUSELEAVE => {
@@ -2122,10 +2196,30 @@ unsafe extern "system" fn popup_proc(h: HWND, m: u32, w_: WPARAM, l: LPARAM) -> 
         WM_LBUTTONUP | WM_RBUTTONUP if li >= 0 => {
             let mut p = POINT { x: get_x_lparam(l), y: get_y_lparam(l) };
             let _ = ClientToScreen(h, &mut p);
-            on_button_up(li as usize, p);
+            // botão direito, ou Ctrl+clique como no Mac: o item pode devolver outro id (Item::alt_id)
+            let right = m == WM_RBUTTONUP || w_.0 & windows::Win32::System::SystemServices::MK_CONTROL.0 as usize != 0;
+            on_button_up(li as usize, p, right);
             LRESULT(0)
         }
         WM_LBUTTONDOWN | WM_RBUTTONDOWN => LRESULT(0),
+        WM_TIMER if w_.0 == 3 => {
+            // o ponteiro parado na borda de um menu longo: rola um pouco a cada 50 ms
+            let mut c = POINT::default();
+            let _ = GetCursorPos(&mut c);
+            let mut parar = true;
+            if li >= 0 {
+                let lv = &mut ses().unwrap().levels[li as usize];
+                let z = zona_rolagem(lv, c);
+                if z != 0 {
+                    let passo = item_h() * lv.scale * 0.5;
+                    parar = !rolar(lv, z as f32 * passo);
+                }
+            }
+            if parar {
+                let _ = KillTimer(h, 3);
+            }
+            LRESULT(0)
+        }
         WM_TIMER => {
             if w_.0 == 2 {
                 let _ = KillTimer(h, 2);
@@ -2180,6 +2274,27 @@ fn run_menu(owner: HWND, items: &mut Vec<MItem>, p: POINT, t_show: u32) -> Optio
                     continue;
                 }
                 WM_KEYUP | WM_SYSKEYUP | WM_CHAR | WM_SYSCHAR => continue,
+                WM_MOUSEWHEEL => {
+                    // a roda rola o menu embaixo do ponteiro (ou o último aberto)
+                    let mut c = POINT::default();
+                    let _ = GetCursorPos(&mut c);
+                    let s = ses().unwrap();
+                    let n = s.levels.len();
+                    if n > 0 {
+                        let k = (0..n)
+                            .rev()
+                            .find(|&k| {
+                                let r = menu_rect(&s.levels[k]);
+                                c.x >= r.left && c.x < r.right && c.y >= r.top && c.y < r.bottom
+                            })
+                            .unwrap_or(n - 1);
+                        let d = ((msg.wParam.0 >> 16) as u16 as i16) as f32 / 120.0;
+                        let lv = &mut s.levels[k];
+                        let passo = item_h() * lv.scale * 3.0;
+                        rolar(lv, -d * passo);
+                    }
+                    continue;
+                }
                 WM_RBUTTONDOWN => {
                     // botão direito em outro ponto da mesma janela: fecha este e deixa o clique seguir (a janela abre o
                     // menu do novo item, como no macOS)
@@ -2243,7 +2358,7 @@ fn to_mitems(items: &[Item]) -> Vec<MItem> {
             if it.separator {
                 return msep();
             }
-            let mut m = MItem { label: it.label.clone(), cmd: it.id as u32, checked: it.checked, disabled: it.disabled, shortcut: it.shortcut.clone(), icon: it.icon, swatch: it.swatch, dots: it.dots.clone(), sub: to_mitems(&it.sub), ..Default::default() };
+            let mut m = MItem { label: it.label.clone(), cmd: it.id as u32, checked: it.checked, disabled: it.disabled, shortcut: it.shortcut.clone(), icon: it.icon, swatch: it.swatch, dots: it.dots.clone(), sub: to_mitems(&it.sub), alt: it.alt_id as u32, ..Default::default() };
             if it.img != 0 && it.img_px.len() == (it.img * it.img * 4) as usize {
                 m.img = it.img;
                 m.img_px = it.img_px.clone();
@@ -2423,6 +2538,56 @@ pub fn dump_to_log(owner: HWND, path: &str, background: bool) -> bool {
     }
     *ACTIVE.get() = None;
     true
+}
+/// Diagnóstico (MenuTeste --invoke): executa o item `label` do menu do arquivo `path` sem mostrar o menu, pelo mesmo
+/// caminho do clique (IContextMenu legado, e o IExplorerCommand do menu moderno se o texto só existir lá).
+pub fn invoke_by_label(owner: HWND, path: &str, label: &str) -> bool {
+    fn find(v: &[MItem], l: &str) -> Option<u32> {
+        for m in v {
+            if !m.sep && m.cmd != 0 && m.sub.is_empty() && m.label.eq_ignore_ascii_case(l) {
+                return Some(m.cmd);
+            }
+            if let Some(c) = find(&m.sub, l) {
+                return Some(c);
+            }
+        }
+        None
+    }
+    let paths = vec![path.to_string()];
+    let folder = path.rsplit_once(['\\', '/']).map(|x| x.0).unwrap_or(path).to_string();
+    let Some(sm) = load_shell_menu(owner, &folder, &paths, CMF_NORMAL | CMF_CANRENAME) else { return false };
+    *ACTIVE.get() = Some(sm.cm.clone());
+    let mut nt = 0;
+    let raw = read_menu(&sm.cm, sm.hmenu, 0, &mut nt);
+    let ok = match find(&raw, label) {
+        Some(cmd) => {
+            let t0 = unsafe { GetTickCount() };
+            let hr = unsafe { invoke_cmd(owner, &sm.cm, cmd, POINT { x: 200, y: 200 }, &folder) };
+            log(&format!("invoke: \"{label}\" (id {cmd}) -> 0x{:08X} em {} ms", hr.0 as u32, unsafe { GetTickCount() }.wrapping_sub(t0)));
+            hr.0 >= 0
+        }
+        None => {
+            let ja: Vec<String> = Vec::new();
+            match crate::modernos::para(owner, &folder, &paths, &ja) {
+                Some(m) => match m.comandos.iter().find(|c| c.titulo.eq_ignore_ascii_case(label)) {
+                    Some(c) => {
+                        let hr = unsafe { c.cmd.Invoke(&m.itens, None) };
+                        log(&format!("invoke (moderno): \"{label}\" -> {:?}", hr));
+                        hr.is_ok()
+                    }
+                    None => {
+                        log(&format!("invoke: \"{label}\" não achado"));
+                        false
+                    }
+                },
+                None => false,
+            }
+        }
+    };
+    // as extensões costumam lançar um processo/thread: dá tempo antes de soltar o menu
+    pump_for(4000);
+    *ACTIVE.get() = None;
+    ok
 }
 /// Carrega as extensões de menu de contexto antes do primeiro uso (o primeiro menu fica rápido).
 pub fn warmup(owner: HWND, folder: &str, file: &str) {

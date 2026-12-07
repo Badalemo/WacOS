@@ -519,8 +519,7 @@ unsafe fn draw_quick_look_leopard(rt: &ID2D1RenderTarget, b: &ID2D1SolidColorBru
     b.SetColor(&col(1.0, 1.0, 1.0, 0.55));
     rt.DrawEllipse(&ell(pt(ccx, ccy), 6.5, 6.5), b, 0.8, None);
     b.SetColor(&col(0.07, 0.07, 0.08, 1.0));
-    line(rt, &bb, ccx - 2.4, ccy - 2.4, ccx + 2.4, ccy + 2.4, 1.5);
-    line(rt, &bb, ccx - 2.4, ccy + 2.4, ccx + 2.4, ccy - 2.4, 1.5);
+    strokes(rt, &bb, &[(pt(ccx - 2.4, ccy - 2.4), pt(ccx + 2.4, ccy + 2.4)), (pt(ccx - 2.4, ccy + 2.4), pt(ccx + 2.4, ccy - 2.4))], 1.5);
     let body = rf(r.left + 8.0, r.top + th, r.right - 8.0, r.bottom - 8.0);
     let bmp = ql_image(e);
     let txt = !e.dir && is_text_file(e);
@@ -533,7 +532,7 @@ unsafe fn draw_quick_look_leopard(rt: &ID2D1RenderTarget, b: &ID2D1SolidColorBru
         }
     } else if bmp.is_some() && !audio {
         let sz = bmp.as_ref().unwrap().GetPixelSize();
-        draw_big_icon(rt, e, fit(body, sz.width as f32, sz.height as f32), b);
+        draw_big_icon_raw(rt, e, fit(body, sz.width as f32, sz.height as f32), b);
     } else if txt {
         load_ql_text(&e.path);
         let page = rf(body.left + 6.0, body.top + 2.0, body.right - 6.0, body.bottom - 2.0);
@@ -555,7 +554,7 @@ unsafe fn draw_quick_look_leopard(rt: &ID2D1RenderTarget, b: &ID2D1SolidColorBru
                 let (w_, h) = (sz.width as f32 * k, sz.height as f32 * k);
                 rt.DrawBitmap(bm, Some(&rf(cx - w_ / 2.0, top + (size - h) / 2.0, cx + w_ / 2.0, top + (size + h) / 2.0)), 1.0, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, None);
             }
-            _ => draw_big_icon(rt, e, rf(cx - size / 2.0, top, cx + size / 2.0, top + size), b),
+            _ => draw_big_icon_raw(rt, e, rf(cx - size / 2.0, top, cx + size / 2.0, top + size), b),
         }
         let y = top + size + 14.0;
         let name = if audio && !s().ql_media_title.is_empty() { s().ql_media_title.clone() } else { e.label.clone() };
@@ -593,9 +592,7 @@ unsafe fn draw_quick_look_leopard(rt: &ID2D1RenderTarget, b: &ID2D1SolidColorBru
         let mr = ql_mute_rect();
         let (mcx, mcy) = ((mr.left + mr.right) / 2.0, (mr.top + mr.bottom) / 2.0); // alto-falante
         rt.FillRectangle(&rf(mcx - 6.0, mcy - 2.5, mcx - 3.0, mcy + 2.5), b);
-        line(rt, &bb, mcx - 3.0, mcy - 2.5, mcx + 1.0, mcy - 6.0, 1.6);
-        line(rt, &bb, mcx + 1.0, mcy - 6.0, mcx + 1.0, mcy + 6.0, 1.6);
-        line(rt, &bb, mcx + 1.0, mcy + 6.0, mcx - 3.0, mcy + 2.5, 1.6);
+        polyline(rt, &bb, &[pt(mcx - 3.0, mcy - 2.5), pt(mcx + 1.0, mcy - 6.0), pt(mcx + 1.0, mcy + 6.0), pt(mcx - 3.0, mcy + 2.5)], 1.6, false);
         if !media::muted() {
             rt.DrawEllipse(&ell(pt(mcx + 2.0, mcy), 4.5, 4.5), b, 1.2, None);
         }
@@ -734,7 +731,7 @@ pub unsafe fn draw_quick_look(rt: &ID2D1RenderTarget, pal: &Palette, b: &ID2D1So
             }
             rt.DrawBitmap(bm, Some(&ar), 1.0, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, None);
         } else {
-            draw_big_icon(rt, &e, art, b);
+            draw_big_icon_raw(rt, &e, art, b);
         }
         let title = if s().ql_media_title.is_empty() { e.label.clone() } else { s().ql_media_title.clone() };
         let y = art.bottom + 18.0;
@@ -756,7 +753,7 @@ pub unsafe fn draw_quick_look(rt: &ID2D1RenderTarget, pal: &Palette, b: &ID2D1So
             s().ql_body = body;
             s().ql_zoom_fill = gg;
             s().ql_zoom_wh = (sz.width, sz.height);
-            draw_big_icon(rt, &e, ql_photo_rect(body, sz.width, sz.height, gg), b);
+            draw_big_icon_raw(rt, &e, ql_photo_rect(body, sz.width, sz.height, gg), b);
             rt.PopLayer();
         }
     } else if txt {
@@ -773,7 +770,7 @@ pub unsafe fn draw_quick_look(rt: &ID2D1RenderTarget, pal: &Palette, b: &ID2D1So
         let size = 200f32.min((body.bottom - body.top) - 120.0);
         let cx = (body.left + body.right) / 2.0;
         let top = body.top + 8f32.max(((body.bottom - body.top) - size - 100.0) / 2.0);
-        draw_big_icon(rt, &e, rf(cx - size / 2.0, top, cx + size / 2.0, top + size), b);
+        draw_big_icon_raw(rt, &e, rf(cx - size / 2.0, top, cx + size / 2.0, top + size), b);
         let y = top + size + 16.0;
         let (pn, pi) = (s().f.preview_name.clone(), s().f.preview_info.clone());
         b.SetColor(&pal.text);
@@ -806,14 +803,12 @@ pub unsafe fn draw_quick_look(rt: &ID2D1RenderTarget, pal: &Palette, b: &ID2D1So
         b.SetColor(&if dark { col(1.0, 1.0, 1.0, 0.75) } else { col(0.24, 0.22, 0.21, 0.9) });
         rt.FillEllipse(&ell(pt(ccx, ccy), 8.0, 8.0), b);
         b.SetColor(&bg);
-        line(rt, &bb, ccx - 2.8, ccy - 2.8, ccx + 2.8, ccy + 2.8, 1.6);
-        line(rt, &bb, ccx - 2.8, ccy + 2.8, ccx + 2.8, ccy - 2.8, 1.6);
+        strokes(rt, &bb, &[(pt(ccx - 2.8, ccy - 2.8), pt(ccx + 2.8, ccy + 2.8)), (pt(ccx - 2.8, ccy + 2.8), pt(ccx + 2.8, ccy - 2.8))], 1.6);
     } else {
         b.SetColor(&if dark { col(1.0, 1.0, 1.0, 0.16) } else { col(0.0, 0.0, 0.0, 0.1) });
         rt.FillEllipse(&ell(pt(ccx, ccy), 9.0, 9.0), b);
         b.SetColor(&pal.text2);
-        line(rt, &bb, ccx - 3.0, ccy - 3.0, ccx + 3.0, ccy + 3.0, 1.5);
-        line(rt, &bb, ccx - 3.0, ccy + 3.0, ccx + 3.0, ccy - 3.0, 1.5);
+        strokes(rt, &bb, &[(pt(ccx - 3.0, ccy - 3.0), pt(ccx + 3.0, ccy + 3.0)), (pt(ccx - 3.0, ccy + 3.0), pt(ccx + 3.0, ccy - 3.0))], 1.5);
     }
     let (orr, sr) = (ql_open_rect(), ql_share_rect());
     b.SetColor(&pal.text);

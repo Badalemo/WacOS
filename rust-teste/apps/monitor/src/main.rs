@@ -415,6 +415,7 @@ fn identify(p: &mut Proc) {
     p.name = base;
     if !p.sys {
         let d = file_description(&p.path);
+        let d = comum::util::nome_chromium(&p.path, &d).unwrap_or(d); // o Helium e outros Chromium não viram "Chrome"
         if !d.is_empty() && d.chars().count() < 60 {
             p.name = d;
         }
@@ -894,9 +895,9 @@ fn colors() -> Pal {
 fn mk_fmt(size: f32, wt: DWRITE_FONT_WEIGHT, al: DWRITE_TEXT_ALIGNMENT) -> IDWriteTextFormat {
     let f = cjk::format(dw(), &a().family, wt, DWRITE_FONT_STYLE_NORMAL, size, "pt-br").expect("fonte");
     unsafe {
-        let _ = f.SetTextAlignment(al);
+        let _ = comum::cjk::alinhar(&f, al);
         let _ = f.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
-        let _ = f.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
+        let _ = comum::cjk::quebrar(&f, DWRITE_WORD_WRAPPING_NO_WRAP);
         if let Ok(e) = dw().CreateEllipsisTrimmingSign(&f) {
             let t = DWRITE_TRIMMING { granularity: DWRITE_TRIMMING_GRANULARITY_CHARACTER, delimiter: 0, delimiterCount: 0 };
             let _ = f.SetTrimming(&t, &e);
@@ -1209,7 +1210,7 @@ unsafe fn draw_toolbar_leopard(rt: &ID2D1RenderTarget, br: &ID2D1SolidColorBrush
     draw_lights(rt, br);
     let lu = |sz: f32| {
         let f = cjk::format(dw(), "Lucida Sans Unicode", DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_STYLE_NORMAL, sz, "pt-br").unwrap();
-        let _ = f.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
+        let _ = comum::cjk::alinhar(&f, DWRITE_TEXT_ALIGNMENT_CENTER);
         let _ = f.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
         f
     };
@@ -1699,7 +1700,7 @@ unsafe fn sheet_button(rt: &ID2D1RenderTarget, br: &ID2D1SolidColorBrush, pal: &
 fn wrap_fmt(size: f32, wt: DWRITE_FONT_WEIGHT, al: DWRITE_TEXT_ALIGNMENT) -> IDWriteTextFormat {
     let f = mk_fmt(size, wt, al);
     unsafe {
-        let _ = f.SetWordWrapping(DWRITE_WORD_WRAPPING_WRAP);
+        let _ = comum::cjk::quebrar(&f, DWRITE_WORD_WRAPPING_WRAP);
         let _ = f.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_NEAR);
     }
     f
@@ -1805,13 +1806,23 @@ unsafe fn render_gfx(g: &comum::tahoe::Gfx) {
     let k = GetDpiForWindow(h) as f32 / 96.0;
     let (w_, h_) = (rc.right as f32 / k, rc.bottom as f32 / k);
     rt.Clear(Some(&col(0.0, 0.0, 0.0, 0.0)));
-    let win_r = if a().tahoe { comum::tahoe::radius(h, golden_gate()) } else { 0.0 };
-    let clip = a().tahoe && comum::tahoe::push_window_clip(&dc, w_, h_, win_r); // fora do canto fica transparente
+    let win_r = if a().tahoe {
+        comum::tahoe::radius(h, golden_gate())
+    } else if cantos_win10() && !IsZoomed(h).as_bool() {
+        10.0 // Sequoia no Windows 10
+    } else {
+        0.0
+    };
+    let clip = comum::tahoe::push_window_clip(&dc, w_, h_, win_r); // fora do canto fica transparente (raio 0: false)
     render_into(&rt);
     if clip {
         dc.PopLayer();
         if let Ok(br) = rt.CreateSolidColorBrush(&col(0.0, 0.0, 0.0, 1.0), None) {
-            comum::tahoe::window_rim(&rt, &br, w_, h_, win_r, a().dark);
+            if a().tahoe {
+                comum::tahoe::window_rim(&rt, &br, w_, h_, win_r, a().dark);
+            } else {
+                comum::tahoe::sequoia_rim(&rt, &br, w_, h_, win_r, a().dark);
+            }
         }
     }
     if g.end().is_err() {
@@ -1823,7 +1834,13 @@ unsafe fn render_gfx(g: &comum::tahoe::Gfx) {
         ampliacao::revelar(h);
         let mut sh = comum::tahoe::Shadow::create(h);
         sh.set_active(a().active);
-        sh.set_radius(if a().tahoe { comum::tahoe::window_r(golden_gate()) } else { 0.0 });
+        sh.set_radius(if a().tahoe {
+            comum::tahoe::window_r(golden_gate())
+        } else if cantos_win10() {
+            10.0
+        } else {
+            0.0
+        });
         sh.update();
         *SOMBRA.get() = Some(sh);
     }
@@ -1926,7 +1943,23 @@ fn apply_theme() {
         let _ = DwmSetWindowAttribute(h, DWMWINDOWATTRIBUTE(34), &border as *const _ as *const c_void, 4);
         let corner = 2i32; // arredondado (o C++ faz o canto de 26 pt do Tahoe com a Composição)
         let _ = DwmSetWindowAttribute(h, DWMWINDOWATTRIBUTE(33), &corner as *const _ as *const c_void, 4);
+        if !comum::squircle::win11() {
+            // Windows 10: sem o quadro do DWM quando a janela desenha os próprios cantos (senão ele pinta o retângulo
+            // inteiro por trás dos cantos transparentes); a sombra própria acompanha o raio
+            let w10 = cantos_win10();
+            let p = if w10 { DWMNCRP_DISABLED } else { DWMNCRP_USEWINDOWSTYLE };
+            let _ = DwmSetWindowAttribute(h, DWMWA_NCRENDERING_POLICY, &p as *const _ as *const c_void, 4);
+            if let Some(sh) = SOMBRA.get().as_mut() {
+                sh.set_radius(if w10 { 10.0 } else { 0.0 });
+            }
+        }
     }
+}
+/// Windows 10 no Sequoia: o DWMWCP_ROUND acima só existe no Windows 11 e a janela ficava com cantos retos. Com a
+/// Composição ela mesma recorta o conteúdo no canto contínuo de 10 pt, com borda suavizada, e desenha o contorno do Mac
+/// (tahoe::sequoia_rim), como o Tahoe já fazia. No Windows 11 nada muda.
+fn cantos_win10() -> bool {
+    !comum::squircle::win11() && !a().tahoe && GFX.get().is_some() && !leo() && a().foto.is_none()
 }
 
 // ---- ações
@@ -2163,7 +2196,11 @@ extern "system" fn wnd_proc(h: HWND, m: u32, w_: WPARAM, l: LPARAM) -> LRESULT {
                 }
                 invalidate();
             }
-            WM_WINDOWPOSCHANGED => sombra_update(),
+            WM_WINDOWPOSCHANGED => {
+                sombra_update();
+                // DefWindowProc dispatches WM_SIZE, which resizes the render target.
+                return DefWindowProcW(h, m, w_, l);
+            }
             WM_SETTINGCHANGE => {
                 a().tahoe = read_tahoe();
                 a().dark = app2d::dark();

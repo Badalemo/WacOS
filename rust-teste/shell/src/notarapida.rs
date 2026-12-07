@@ -100,7 +100,7 @@ fn current_vis() -> f32 {
     if st.anim_at == 0.0 {
         return st.vis;
     }
-    let dur = if st.to > st.from { 240.0 } else { 170.0 };
+    let dur = if anim::reduce_motion() { 1.0 } else if st.to > st.from { 240.0 } else { 170.0 }; // Reduzir movimento: sem deslizar
     let k = ((anim::now() - st.anim_at) / dur).min(1.0) as f32;
     st.from + (st.to - st.from) * (1.0 - (1.0 - k).powi(3))
 }
@@ -112,7 +112,7 @@ fn animate_to(vis: f32) {
     st.from = current_vis();
     st.to = vis;
     st.anim_at = anim::now();
-    let dur = if st.to > st.from { 240.0 } else { 170.0 };
+    let dur = if anim::reduce_motion() { 1.0 } else if st.to > st.from { 240.0 } else { 170.0 }; // Reduzir movimento: sem deslizar
     ui::gpu_slide(&st.s, offset_for(st.from), offset_for(st.from), offset_for(st.to), offset_for(st.to), dur);
     unsafe {
         if vis == 0.0 {
@@ -188,6 +188,12 @@ fn poll() {
         let mut mi = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
         let _ = GetMonitorInfoW(hm, &mut mi);
         let m = mi.rcMonitor;
+        // o canto da Nota Rápida desligado (o padrão, issue #439): só confere o ajuste a cada 1 s
+        if !st.on && !enabled() {
+            st.corner_since = 0;
+            ritmo(1000);
+            return;
+        }
         ritmo(if st.on || (p.x >= m.right - 240 && p.y >= m.bottom - 240) {
             30
         } else if crate::leve::economia() {

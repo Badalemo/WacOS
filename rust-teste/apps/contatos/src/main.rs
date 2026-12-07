@@ -464,6 +464,39 @@ fn vunesc(s: &str) -> String {
     }
     o
 }
+fn vesc(s: &str) -> String {
+    let mut o = String::new();
+    for c in s.chars() {
+        if c == ',' || c == ';' || c == '\\' {
+            o.push('\\');
+        }
+        if c == '\n' {
+            o.push_str("\\n");
+            continue;
+        }
+        o.push(c);
+    }
+    o
+}
+fn vcompany(s: &str) -> String {
+    let mut chars = s.char_indices();
+    while let Some((i, c)) = chars.next() {
+        match c {
+            '\\' => { chars.next(); }
+            ';' => return vunesc(&s[..i]),
+            _ => {}
+        }
+    }
+    vunesc(s)
+}
+
+#[test]
+fn company_round_trip() {
+    assert_eq!(vcompany(&vesc("ACME; Labs")), "ACME; Labs");
+    assert_eq!(vcompany(r"ACME\; Labs;Research"), "ACME; Labs");
+    assert_eq!(vcompany(r"ACME\\;Research"), "ACME\\");
+}
+
 fn import_vcf() {
     let Some(path) = pick_file(false, &[("vCard (.vcf)", "*.vcf")], None, None) else { return };
     let mut un: Vec<String> = Vec::new();
@@ -501,7 +534,7 @@ fn import_vcf() {
             let p: Vec<&str> = val.split(';').collect();
             cur.f[F_NAME] = if p.len() < 2 { val.clone() } else { format!("{} {}", p[1], p[0]) };
         } else if k == "ORG" {
-            cur.f[F_COMPANY] = val.split(';').next().unwrap_or("").to_string();
+            cur.f[F_COMPANY] = vcompany(&l[c + 1..]);
         } else if k == "TEL" && cur.f[F_PHONE].is_empty() {
             cur.f[F_PHONE] = val;
         } else if k == "EMAIL" && cur.f[F_EMAIL].is_empty() {
@@ -523,20 +556,6 @@ fn import_vcf() {
 }
 fn export_vcf(only: i32) {
     let Some(path) = pick_file(true, &[("vCard (.vcf)", "*.vcf")], Some("vcf"), Some(&tr("Contatos"))) else { return };
-    let e = |s: &str| {
-        let mut o = String::new();
-        for c in s.chars() {
-            if c == ',' || c == ';' || c == '\\' {
-                o.push('\\');
-            }
-            if c == '\n' {
-                o.push_str("\\n");
-                continue;
-            }
-            o.push(c);
-        }
-        o
-    };
     let mut out = Vec::new();
     for c in &a().c {
         if only >= 0 && c.id != only {
@@ -544,10 +563,10 @@ fn export_vcf(only: i32) {
         }
         out.push("BEGIN:VCARD".to_string());
         out.push("VERSION:3.0".into());
-        out.push(format!("FN:{}", e(&c.f[F_NAME])));
+        out.push(format!("FN:{}", vesc(&c.f[F_NAME])));
         let mut opt = |pfx: &str, v: &str, sfx: &str| {
             if !v.is_empty() {
-                out.push(format!("{pfx}{}{sfx}", e(v)));
+                out.push(format!("{pfx}{}{sfx}", vesc(v)));
             }
         };
         opt("ORG:", &c.f[F_COMPANY], "");
@@ -558,7 +577,9 @@ fn export_vcf(only: i32) {
         opt("NOTE:", &c.f[F_NOTES], "");
         out.push("END:VCARD".into());
     }
-    write_lines(std::path::Path::new(&path), &out);
+    if !write_lines(std::path::Path::new(&path), &out) {
+        message_box(&tr("Não foi possível salvar o documento."), &tr("Contatos"), MB_OK | MB_ICONERROR);
+    }
 }
 fn apagar_sel() {
     let id = a().sel;

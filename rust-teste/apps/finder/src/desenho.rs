@@ -65,6 +65,42 @@ pub fn round_stroke() -> Option<ID2D1StrokeStyle> {
 pub fn line(rt: &ID2D1RenderTarget, b: &ID2D1Brush, x1: f32, y1: f32, x2: f32, y2: f32, w_: f32) {
     unsafe { rt.DrawLine(pt(x1, y1), pt(x2, y2), b, w_, round_stroke().as_ref()) }
 }
+/// Traça uma polilinha num único PathGeometry para evitar sobreposição dupla de alfa nos vértices
+pub fn polyline(rt: &ID2D1RenderTarget, b: &ID2D1Brush, pts: &[Ponto], w_: f32, closed: bool) {
+    if pts.len() < 2 {
+        return;
+    }
+    unsafe {
+        let Ok(g) = app2d::d2d().CreatePathGeometry() else { return };
+        if let Ok(sk) = g.Open() {
+            sk.BeginFigure(pts[0], D2D1_FIGURE_BEGIN_HOLLOW);
+            for p in &pts[1..] {
+                sk.AddLine(*p);
+            }
+            sk.EndFigure(if closed { D2D1_FIGURE_END_CLOSED } else { D2D1_FIGURE_END_OPEN });
+            let _ = sk.Close();
+            rt.DrawGeometry(&g, b, w_, round_stroke().as_ref());
+        }
+    }
+}
+/// Traça vários segmentos num único PathGeometry para evitar escurecimento/clareamento nos cruzamentos com alfa < 1
+pub fn strokes(rt: &ID2D1RenderTarget, b: &ID2D1Brush, segs: &[(Ponto, Ponto)], w_: f32) {
+    if segs.is_empty() {
+        return;
+    }
+    unsafe {
+        let Ok(g) = app2d::d2d().CreatePathGeometry() else { return };
+        if let Ok(sk) = g.Open() {
+            for &(p1, p2) in segs {
+                sk.BeginFigure(p1, D2D1_FIGURE_BEGIN_HOLLOW);
+                sk.AddLine(p2);
+                sk.EndFigure(D2D1_FIGURE_END_OPEN);
+            }
+            let _ = sk.Close();
+            rt.DrawGeometry(&g, b, w_, round_stroke().as_ref());
+        }
+    }
+}
 pub fn draw_glyph(rt: &ID2D1RenderTarget, g: u16, r: RectF, b: &ID2D1Brush, tf: Option<&IDWriteTextFormat>) {
     unsafe {
         rt.DrawText(&[g], tf.unwrap_or(&s().f.glyph), &r, b, D2D1_DRAW_TEXT_OPTIONS_CLIP, DWRITE_MEASURING_MODE_NATURAL);
@@ -191,12 +227,10 @@ pub unsafe fn draw_tool_icon(rt: &ID2D1RenderTarget, k: usize, r: RectF, b: &ID2
     let l = |x1: f32, y1: f32, x2: f32, y2: f32, w_: f32| line(rt, b, x1, y1, x2, y2, w_);
     match k {
         TB_BACK => {
-            l(cx + 3.0, cy - 6.0, cx - 3.0, cy, 1.9);
-            l(cx - 3.0, cy, cx + 3.0, cy + 6.0, 1.9);
+            polyline(rt, b, &[pt(cx + 3.0, cy - 6.0), pt(cx - 3.0, cy), pt(cx + 3.0, cy + 6.0)], 1.9, false);
         }
         TB_FWD => {
-            l(cx - 3.0, cy - 6.0, cx + 3.0, cy, 1.9);
-            l(cx + 3.0, cy, cx - 3.0, cy + 6.0, 1.9);
+            polyline(rt, b, &[pt(cx - 3.0, cy - 6.0), pt(cx + 3.0, cy), pt(cx - 3.0, cy + 6.0)], 1.9, false);
         }
         TB_V_ICONS => {
             // grade 2x2 (com seta quando o seletor está recolhido)
@@ -205,13 +239,10 @@ pub unsafe fn draw_tool_icon(rt: &ID2D1RenderTarget, k: usize, r: RectF, b: &ID2
                 // Sequoia: ⌄; Tahoe: ⌃⌄ empilhados (menu de visões, como no macOS 26)
                 let ax = r.right - 10.0;
                 if s().tahoe {
-                    l(ax - 2.6, cy - 1.6, ax, cy - 4.2, 1.3);
-                    l(ax, cy - 4.2, ax + 2.6, cy - 1.6, 1.3);
-                    l(ax - 2.6, cy + 1.6, ax, cy + 4.2, 1.3);
-                    l(ax, cy + 4.2, ax + 2.6, cy + 1.6, 1.3);
+                    polyline(rt, b, &[pt(ax - 2.6, cy - 1.6), pt(ax, cy - 4.2), pt(ax + 2.6, cy - 1.6)], 1.3, false);
+                    polyline(rt, b, &[pt(ax - 2.6, cy + 1.6), pt(ax, cy + 4.2), pt(ax + 2.6, cy + 1.6)], 1.3, false);
                 } else {
-                    l(ax - 3.0, cy - 1.5, ax, cy + 1.5, 1.4);
-                    l(ax, cy + 1.5, ax + 3.0, cy - 1.5, 1.4);
+                    polyline(rt, b, &[pt(ax - 3.0, cy - 1.5), pt(ax, cy + 1.5), pt(ax + 3.0, cy - 1.5)], 1.4, false);
                 }
             };
             if collapsed && s().view != View::Icons {
@@ -262,17 +293,12 @@ pub unsafe fn draw_tool_icon(rt: &ID2D1RenderTarget, k: usize, r: RectF, b: &ID2
                 rt.DrawRoundedRectangle(&rr(q, 1.0, 1.0), b, 1.1, None);
             }
             let ax = r.right - 10.0;
-            l(ax - 3.0, cy - 1.5, ax, cy + 1.5, 1.4);
-            l(ax, cy + 1.5, ax + 3.0, cy - 1.5, 1.4);
+            polyline(rt, b, &[pt(ax - 3.0, cy - 1.5), pt(ax, cy + 1.5), pt(ax + 3.0, cy - 1.5)], 1.4, false);
         }
         TB_TRASH => {
             l(cx - 7.5, cy - 5.5, cx + 7.5, cy - 5.5, 1.4);
-            l(cx - 2.5, cy - 5.5, cx - 2.5, cy - 8.0, 1.3);
-            l(cx - 2.5, cy - 8.0, cx + 2.5, cy - 8.0, 1.3);
-            l(cx + 2.5, cy - 8.0, cx + 2.5, cy - 5.5, 1.3);
-            l(cx - 5.5, cy - 5.5, cx - 4.5, cy + 8.0, 1.4);
-            l(cx - 4.5, cy + 8.0, cx + 4.5, cy + 8.0, 1.4);
-            l(cx + 4.5, cy + 8.0, cx + 5.5, cy - 5.5, 1.4);
+            polyline(rt, b, &[pt(cx - 2.5, cy - 5.5), pt(cx - 2.5, cy - 8.0), pt(cx + 2.5, cy - 8.0), pt(cx + 2.5, cy - 5.5)], 1.3, false);
+            polyline(rt, b, &[pt(cx - 5.5, cy - 5.5), pt(cx - 4.5, cy + 8.0), pt(cx + 4.5, cy + 8.0), pt(cx + 5.5, cy - 5.5)], 1.4, false);
             l(cx - 1.8, cy - 2.5, cx - 1.6, cy + 5.0, 1.1);
             l(cx + 1.8, cy - 2.5, cx + 1.6, cy + 5.0, 1.1);
         }
@@ -281,9 +307,7 @@ pub unsafe fn draw_tool_icon(rt: &ID2D1RenderTarget, k: usize, r: RectF, b: &ID2
             let c = 0.7071;
             let p = |x: f32, y: f32| pt(cx + (x - y) * c, cy + (x + y) * c);
             let pts = [p(-8.0, 0.0), p(-3.0, -5.0), p(7.0, -5.0), p(7.0, 5.0), p(-3.0, 5.0)];
-            for i in 0..5 {
-                rt.DrawLine(pts[i], pts[(i + 1) % 5], b, 1.4, round_stroke().as_ref());
-            }
+            polyline(rt, b, &pts, 1.4, true);
             rt.DrawEllipse(&ell(p(-2.5, 0.0), 1.3, 1.3), b, 1.2, None);
         }
         TB_SHARE => {
@@ -303,13 +327,17 @@ pub unsafe fn draw_tool_icon(rt: &ID2D1RenderTarget, k: usize, r: RectF, b: &ID2
                     arc(rgt - rd, t);
                     sk.AddLine(pt(cx + gap, t));
                     sk.EndFigure(D2D1_FIGURE_END_OPEN);
+                    sk.BeginFigure(pt(cx, cy + 2.5), D2D1_FIGURE_BEGIN_HOLLOW);
+                    sk.AddLine(pt(cx, cy - 8.5));
+                    sk.EndFigure(D2D1_FIGURE_END_OPEN);
+                    sk.BeginFigure(pt(cx - 3.3, cy - 5.2), D2D1_FIGURE_BEGIN_HOLLOW);
+                    sk.AddLine(pt(cx, cy - 8.5));
+                    sk.AddLine(pt(cx + 3.3, cy - 5.2));
+                    sk.EndFigure(D2D1_FIGURE_END_OPEN);
                     let _ = sk.Close();
                     rt.DrawGeometry(&g, b, 1.4, round_stroke().as_ref());
                 }
             }
-            l(cx, cy + 2.5, cx, cy - 8.5, 1.4);
-            l(cx - 3.3, cy - 5.2, cx, cy - 8.5, 1.4);
-            l(cx, cy - 8.5, cx + 3.3, cy - 5.2, 1.4);
         }
         TB_ACTION => {
             if leo {
@@ -403,7 +431,7 @@ fn fmt_cached(cache: &mut HashMap<String, IDWriteTextFormat>, fam: &str, size: f
         .or_insert_with(|| {
             let f = cjk::format(app2d::dw(), fam, weight, DWRITE_FONT_STYLE_NORMAL, size, "pt-br").expect("fonte");
             unsafe {
-                let _ = f.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
+                let _ = comum::cjk::alinhar(&f, DWRITE_TEXT_ALIGNMENT_CENTER);
                 let _ = f.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
             }
             f
@@ -595,8 +623,7 @@ pub unsafe fn draw_lights(rt: &ID2D1RenderTarget, b: &ID2D1SolidColorBrush) {
         match k {
             0 => {
                 let a_ = 2.5;
-                line(rt, &bb, c.x - a_, c.y - a_, c.x + a_, c.y + a_, 1.1);
-                line(rt, &bb, c.x - a_, c.y + a_, c.x + a_, c.y - a_, 1.1);
+                strokes(rt, &bb, &[(pt(c.x - a_, c.y - a_), pt(c.x + a_, c.y + a_)), (pt(c.x - a_, c.y + a_), pt(c.x + a_, c.y - a_))], 1.1);
             }
             1 => line(rt, &bb, c.x - 3.3, c.y, c.x + 3.3, c.y, 1.2),
             _ => {
@@ -718,11 +745,9 @@ pub unsafe fn draw_sidebar(rt: &ID2D1RenderTarget, pal: &Palette, b: &ID2D1Solid
                 // seta para recolher/expandir, só ao passar o mouse
                 let (cx, cy) = (sw - 20.0, y + 14.0 + side_header_gap(k));
                 if e.collapsed {
-                    line(rt, &bb, cx - 1.5, cy - 3.5, cx + 2.0, cy, 1.4);
-                    line(rt, &bb, cx + 2.0, cy, cx - 1.5, cy + 3.5, 1.4);
+                    polyline(rt, &bb, &[pt(cx - 1.5, cy - 3.5), pt(cx + 2.0, cy), pt(cx - 1.5, cy + 3.5)], 1.4, false);
                 } else {
-                    line(rt, &bb, cx - 3.5, cy - 1.5, cx, cy + 2.0, 1.4);
-                    line(rt, &bb, cx, cy + 2.0, cx + 3.5, cy - 1.5, 1.4);
+                    polyline(rt, &bb, &[pt(cx - 3.5, cy - 1.5), pt(cx, cy + 2.0), pt(cx + 3.5, cy - 1.5)], 1.4, false);
                 }
             }
             continue;
@@ -821,6 +846,50 @@ pub unsafe fn draw_sidebar(rt: &ID2D1RenderTarget, pal: &Palette, b: &ID2D1Solid
         text(rt, &e.label, &side_f, rf(40.0 + dx, y, sw - 12.0, y + srh), &bb);
     }
     rt.PopAxisAlignedClip();
+}
+/// Nome cortado no meio, como o Finder: começo + "…" + fim (a extensão e alguns caracteres antes dela), em vez de
+/// perder a extensão com reticências no fim. `width` mede um texto; nome que cabe volta como está.
+pub fn middle_trim(label: &str, max_w: f32, width: impl Fn(&str) -> f32) -> String {
+    if label.is_empty() || max_w <= 0.0 || width(label) <= max_w {
+        return label.to_string();
+    }
+    let ch: Vec<char> = label.chars().collect();
+    let ext = match label.rfind('.') {
+        Some(i) if i > 0 && label.len() - i <= 8 => label[i..].chars().count(),
+        _ => 0,
+    };
+    let mut tail_len = (ext + 6).min(ch.len() / 2);
+    loop {
+        let tail: String = ch[ch.len() - tail_len..].iter().collect();
+        let fits = |n: usize| {
+            let t: String = ch[..n].iter().collect::<String>() + "\u{2026}" + &tail;
+            width(&t) <= max_w
+        };
+        let most = ch.len() - tail_len;
+        if fits(0) {
+            // maior começo que cabe (a largura só cresce com n)
+            let (mut lo, mut hi) = (0usize, most);
+            while lo < hi {
+                let mid = (lo + hi + 1) / 2;
+                if fits(mid) {
+                    lo = mid;
+                } else {
+                    hi = mid - 1;
+                }
+            }
+            return ch[..lo].iter().collect::<String>().trim_end().to_string() + "\u{2026}" + &tail;
+        }
+        if tail_len == 0 {
+            return "\u{2026}".to_string();
+        }
+        tail_len -= 1; // nem "…" + fim cabe: o fim encolhe
+    }
+}
+/// nome de arquivo na lista e nas colunas (cortado no meio quando não cabe em `r`)
+pub fn name_text(rt: &ID2D1RenderTarget, label: &str, tf: &IDWriteTextFormat, r: RectF, b: &ID2D1Brush) {
+    let max_w = r.right - r.left;
+    let shown = middle_trim(label, max_w, |t| text_width(t, tf));
+    text(rt, &shown, tf, r, b);
 }
 pub fn text_width(t: &str, tf: &IDWriteTextFormat) -> f32 {
     unsafe {
@@ -1111,7 +1180,13 @@ fn is_drive_root(p: &str) -> bool {
     let b = p.as_bytes();
     b.len() == 3 && b[1] == b':'
 }
-pub unsafe fn draw_entry_icon(rt: &ID2D1RenderTarget, e: &Entry, ir: RectF, b: &ID2D1SolidColorBrush) {
+pub fn dim_color(mut c: D2D1_COLOR_F, hidden: bool, factor: f32) -> D2D1_COLOR_F {
+    if hidden {
+        c.a *= factor;
+    }
+    c
+}
+unsafe fn draw_entry_icon_raw(rt: &ID2D1RenderTarget, e: &Entry, ir: RectF, b: &ID2D1SolidColorBrush) {
     let tahoe = s().tahoe;
     if !tahoe && crate::leopard_theme() {
         // Leopard: discos e documentos com os ícones do 10.5
@@ -1171,8 +1246,27 @@ pub unsafe fn draw_entry_icon(rt: &ID2D1RenderTarget, e: &Entry, ir: RectF, b: &
         crate::request_thumb(&e.path, &key, (thumb_bucket() as f32 * s().scale).round() as i32);
     }
 }
+pub unsafe fn draw_entry_icon(rt: &ID2D1RenderTarget, e: &Entry, ir: RectF, b: &ID2D1SolidColorBrush) {
+    if e.hidden {
+        let lp = D2D1_LAYER_PARAMETERS {
+            contentBounds: rf(-1e7, -1e7, 1e7, 1e7),
+            geometricMask: std::mem::ManuallyDrop::new(None),
+            maskAntialiasMode: D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
+            maskTransform: mat::ident(),
+            opacity: 0.5,
+            opacityBrush: std::mem::ManuallyDrop::new(None),
+            layerOptions: D2D1_LAYER_OPTIONS_NONE,
+        };
+        rt.PushLayer(&lp, None);
+        draw_entry_icon_raw(rt, e, ir, b);
+        rt.PopLayer();
+        return;
+    }
+    draw_entry_icon_raw(rt, e, ir, b);
+}
 /// Ícone grande (prévia das colunas e da galeria): pede uma miniatura em alta resolução à parte.
-pub unsafe fn draw_big_icon(rt: &ID2D1RenderTarget, e: &Entry, bx: RectF, b: &ID2D1SolidColorBrush) {
+/// sem esmaecer os ocultos: o Quick Look mostra o arquivo em cheio (porte do GitHub PR #78)
+pub unsafe fn draw_big_icon_raw(rt: &ID2D1RenderTarget, e: &Entry, bx: RectF, b: &ID2D1SolidColorBrush) {
     let tahoe = s().tahoe;
     if e.dir && pastacor::draw(rt, &e.path, bx, tahoe) {
         return;
@@ -1192,17 +1286,35 @@ pub unsafe fn draw_big_icon(rt: &ID2D1RenderTarget, e: &Entry, bx: RectF, b: &ID
         let (cx, cy) = ((bx.left + bx.right) / 2.0, (bx.top + bx.bottom) / 2.0);
         let a_ = thumb_alpha(&big);
         if a_ < 1.0 {
-            draw_entry_icon(rt, e, bx, b); // a grande entra por cima da pequena
+            draw_entry_icon_raw(rt, e, bx, b); // a grande entra por cima da pequena
         }
         rt.DrawBitmap(&bmp, Some(&rf(cx - w_ / 2.0, cy - h / 2.0, cx + w_ / 2.0, cy + h / 2.0)), a_, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, None);
         return;
     }
-    draw_entry_icon(rt, e, bx, b); // enquanto não chega (ou se não houver miniatura)
+    draw_entry_icon_raw(rt, e, bx, b); // enquanto não chega (ou se não houver miniatura)
     let doc = s().kinds.contains_key(&e.key()) || s().kinds.contains_key(&big);
     if !doc && !s().requested.contains(&big) {
         s().requested.insert(big.clone());
         crate::request_thumb(&e.path, &big, (512.0 * s().scale).round() as i32);
     }
+}
+pub unsafe fn draw_big_icon(rt: &ID2D1RenderTarget, e: &Entry, bx: RectF, b: &ID2D1SolidColorBrush) {
+    if e.hidden {
+        let lp = D2D1_LAYER_PARAMETERS {
+            contentBounds: rf(-1e7, -1e7, 1e7, 1e7),
+            geometricMask: std::mem::ManuallyDrop::new(None),
+            maskAntialiasMode: D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
+            maskTransform: mat::ident(),
+            opacity: 0.5,
+            opacityBrush: std::mem::ManuallyDrop::new(None),
+            layerOptions: D2D1_LAYER_OPTIONS_NONE,
+        };
+        rt.PushLayer(&lp, None);
+        draw_big_icon_raw(rt, e, bx, b);
+        rt.PopLayer();
+        return;
+    }
+    draw_big_icon_raw(rt, e, bx, b);
 }
 /// bolinhas das etiquetas, sobrepostas como no Finder, com um anel da cor do fundo entre elas
 pub fn tag_dots_width(mask: u32) -> f32 {
@@ -1320,4 +1432,36 @@ pub fn hit_header(p: Ponto) -> Option<SortCol> {
 #[allow(unused)]
 fn _uso() {
     let _ = unsafe { GetTickCount() };
+}
+
+#[cfg(test)]
+mod testes_nome {
+    use super::middle_trim;
+    // largura fingida: 7 px por caractere
+    fn w(t: &str) -> f32 {
+        t.chars().count() as f32 * 7.0
+    }
+    #[test]
+    fn cabe_fica_igual() {
+        assert_eq!(middle_trim("foto.png", 200.0, w), "foto.png");
+    }
+    #[test]
+    fn corta_no_meio_e_guarda_a_extensao() {
+        let n = "Relatorio anual de vendas da empresa para o conselho 2026.pdf";
+        let r = middle_trim(n, 200.0, w);
+        assert!(r.ends_with("2026.pdf"), "{r}");
+        assert!(r.contains('\u{2026}') && r.starts_with("Relatorio"), "{r}");
+        assert!(w(&r) <= 200.0, "{r}");
+    }
+    #[test]
+    fn sem_extensao_guarda_o_fim() {
+        let r = middle_trim("pasta sem ponto com nome absurdamente longo demais", 150.0, w);
+        assert!(r.starts_with("pasta") && r.ends_with("demais"), "{r}");
+        assert!(w(&r) <= 150.0, "{r}");
+    }
+    #[test]
+    fn espaco_minusculo_nao_quebra() {
+        assert_eq!(middle_trim("abcdefghij.txt", 3.0, w), "\u{2026}");
+        assert!(w(&middle_trim("abcdefghij.txt", 30.0, w)) <= 30.0);
+    }
 }

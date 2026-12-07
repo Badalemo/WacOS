@@ -133,19 +133,24 @@ pub fn init() -> bool {
         if s().d2d.is_none() || s().dw.is_none() {
             return false;
         }
-        // issue #283: no tema Mac OS X (Leopard) o texto é em Lucida, não a SF do macOS novo
-        s().family = if crate::semaforo::leopard() && has_font("Lucida Sans Unicode") {
-            "Lucida Sans Unicode"
-        } else if has_font("SF Pro Text") {
-            "SF Pro Text"
-        } else if has_font("Inter") {
-            "Inter"
-        } else {
-            "Segoe UI"
-        }
-        .into();
+        update_family();
         true
     }
+}
+
+/// Atualiza a fonte compartilhada quando o estilo do WacOS muda.
+pub fn update_family() {
+    // issue #283: no tema Mac OS X (Leopard) o texto é em Lucida, não a SF do macOS novo
+    s().family = if crate::semaforo::leopard() && has_font("Lucida Sans Unicode") {
+        "Lucida Sans Unicode"
+    } else if has_font("SF Pro Text") {
+        "SF Pro Text"
+    } else if has_font("Inter") {
+        "Inter"
+    } else {
+        "Segoe UI"
+    }
+    .into();
 }
 
 /// --tema claro|escuro (teste)
@@ -189,9 +194,9 @@ pub fn fmt_full(size: f32, peso: DWRITE_FONT_WEIGHT, align: DWRITE_TEXT_ALIGNMEN
     let fam = fam.map(str::to_string).unwrap_or_else(family);
     let f = cjk::format(dw(), &fam, peso, DWRITE_FONT_STYLE_NORMAL, size, "").expect("CreateTextFormat");
     unsafe {
-        let _ = f.SetTextAlignment(align);
+        let _ = crate::cjk::alinhar(&f, align);
         let _ = f.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
-        let _ = f.SetWordWrapping(if wrap { DWRITE_WORD_WRAPPING_WRAP } else { DWRITE_WORD_WRAPPING_NO_WRAP });
+        let _ = crate::cjk::quebrar(&f, if wrap { DWRITE_WORD_WRAPPING_WRAP } else { DWRITE_WORD_WRAPPING_NO_WRAP });
         if !wrap {
             let t = DWRITE_TRIMMING { granularity: DWRITE_TRIMMING_GRANULARITY_CHARACTER, delimiter: 0, delimiterCount: 0 };
             let e = dw().CreateEllipsisTrimmingSign(&f).ok();
@@ -548,9 +553,27 @@ extern "system" fn foto_pre(_: HWND, _: u32, id: usize, _: u32) {
     }
 }
 
+static FOTO_OCUPADO: std::sync::OnceLock<fn() -> bool> = std::sync::OnceLock::new();
+static FOTO_INICIO: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+/// modo foto: enquanto `f()` disser que ainda está carregando (busca na rede...), a foto espera mais, até 15 s
+pub fn foto_aguardar(f: fn() -> bool) {
+    let _ = FOTO_OCUPADO.set(f);
+}
+
 extern "system" fn foto_tick(_: HWND, _: u32, id: usize, _: u32) {
     unsafe {
         let _ = KillTimer(None, id);
+        let t0 = *FOTO_INICIO.get_or_init(std::time::Instant::now);
+        if let Some(f) = FOTO_OCUPADO.get() {
+            if t0.elapsed().as_millis() < 15000 {
+                // um desenho para o app pedir o que falta e ver se já chegou
+                SendMessageW(wnd(), WM_PAINT, WPARAM(0), LPARAM(0));
+                if f() {
+                    SetTimer(None, 0, 250, Some(foto_tick));
+                    return;
+                }
+            }
+        }
         foto_target();
         let path = foto_path().unwrap_or_default();
         if s().foto_rt.is_some() {
@@ -788,6 +811,11 @@ pub fn day_start(m: i64) -> i64 {
     s_.wMinute = 0;
     to_min(&s_)
 }
+pub fn local_days(m: i64, days: i64) -> SYSTEMTIME {
+    let local = from_min(m);
+    let noon = SYSTEMTIME { wHour: 12, wMinute: 0, ..local };
+    SYSTEMTIME { wHour: local.wHour, wMinute: local.wMinute, ..from_min(to_min(&noon) + days * 1440) }
+}
 pub fn local_now() -> SYSTEMTIME {
     unsafe { GetLocalTime() }
 }
@@ -825,9 +853,9 @@ pub fn due_text(m: i64, with_time: bool) -> String {
     let s_ = from_min(m);
     let mut d = if day == today {
         tr("Hoje")
-    } else if day == today + 24 * 60 {
+    } else if day == to_min(&local_days(today, 1)) {
         tr("Amanhã")
-    } else if day == today - 24 * 60 {
+    } else if day == to_min(&local_days(today, -1)) {
         tr("Ontem")
     } else if idioma::pt() {
         format!("{:02}/{:02}/{:04}", s_.wDay, s_.wMonth, s_.wYear)

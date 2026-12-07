@@ -41,6 +41,24 @@ const SCROLLBACK: usize = 10000;
 const WM_TERM_OUTPUT: u32 = WM_APP + 1;
 const WM_TERM_EXIT: u32 = WM_APP + 2;
 const WM_FOTO_CMD: u32 = WM_APP + 3;
+/// --foto: a pasta e a sessão de exemplo (usuário "Alex"), nunca a pasta nem os arquivos de quem tira a foto
+const FOTO_PASTA: &str = "C:\\Users\\Alex";
+const FOTO_SESSAO: &str = concat!(
+    "PS C:\\Users\\Alex> ls\r\n",
+    "\r\n",
+    "    Directory: C:\\Users\\Alex\r\n",
+    "\r\n",
+    "\x1b[32;1mMode                 LastWriteTime         Length Name\x1b[0m\r\n",
+    "\x1b[32;1m----                 -------------         ------ ----\x1b[0m\r\n",
+    "d-r---         12/7/2026   9:41 AM                Desktop\r\n",
+    "d-r---         12/7/2026   9:41 AM                Documents\r\n",
+    "d-r---         12/7/2026   9:41 AM                Downloads\r\n",
+    "d-r---         12/7/2026   9:41 AM                Music\r\n",
+    "d-r---         12/7/2026   9:41 AM                Pictures\r\n",
+    "d-r---         12/7/2026   9:41 AM                Videos\r\n",
+    "\r\n",
+    "PS C:\\Users\\Alex> ",
+);
 
 // cores do perfil "Básico" escuro do Terminal (16 cores ANSI do macOS)
 const ANSI: [u32; 16] = [0x000000, 0x990000, 0x00A600, 0x999900, 0x0000B2, 0xB200B2, 0x00A6B2, 0xBFBFBF, 0x666666, 0xE50000, 0x00D900, 0xE5E500, 0x0000FF, 0xE500E5, 0x00E5E5, 0xE5E5E5];
@@ -1108,6 +1126,12 @@ fn render() {
         let Some(rt) = a().rt.clone() else { return };
         rt.BeginDraw();
         render_into(&rt);
+        if cantos_win10() > 0 {
+            let (sw, sh) = client();
+            if let Ok(br) = rt.CreateSolidColorBrush(&col(0.0, 0.0, 0.0, 1.0), None) {
+                comum::tahoe::sequoia_rim(&rt, &br, sw, sh, 10.0, true);
+            }
+        }
         if let Err(e) = rt.EndDraw(None, None) {
             if e.code() == D2DERR_RECREATE_TARGET {
                 a().rt = None;
@@ -1117,6 +1141,12 @@ fn render() {
         if !a().shown {
             a().shown = true;
             ampliacao::revelar(h); // abrir animado (o Shell mostra no fim) ou já
+            if !comum::squircle::win11() && a().foto.is_none() {
+                let mut sh = comum::tahoe::Shadow::create(h);
+                sh.set_radius(10.0);
+                *SOMBRA.get() = Some(sh);
+                sombra_update();
+            }
         }
     }
 }
@@ -1418,6 +1448,25 @@ fn foto_salvar(p: &str) {
     println!("foto: {p} {r:?}");
 }
 
+/// Windows 10: o DWMWCP_ROUND não existe e a janela ficava com cantos retos e sem o contorno do Mac. O raio do recorte
+/// em px (10 pt; 0 = sem recorte: Windows 11, maximizada, minimizada)
+fn cantos_win10() -> i32 {
+    let h = a().hwnd;
+    if comum::squircle::win11() || h.0.is_null() || unsafe { IsZoomed(h).as_bool() || IsIconic(h).as_bool() } {
+        return 0;
+    }
+    (10.0 * scale()).round() as i32
+}
+static CANTOS: Global<(i32, i32, i32)> = Global::new((0, 0, 0));
+/// Windows 10: com o recorte o DWM tira a sombra da janela; a sombra própria do Mac (a mesma do Finder) no lugar dela
+static SOMBRA: Global<Option<comum::tahoe::Shadow>> = Global::new(None);
+fn sombra_update() {
+    if let Some(sh) = SOMBRA.get().as_mut() {
+        sh.set_active(a().active);
+        sh.update();
+    }
+}
+
 extern "system" fn wnd_proc(h: HWND, m: u32, w_: WPARAM, l: LPARAM) -> LRESULT {
     unsafe {
         if A.get().is_none() || a().hwnd.0.is_null() {
@@ -1437,6 +1486,13 @@ extern "system" fn wnd_proc(h: HWND, m: u32, w_: WPARAM, l: LPARAM) -> LRESULT {
                 }
                 return LRESULT(0);
             }
+            // Windows 10 com o recorte de cantos (cantos_win10): sem o quadro do DWM o Windows pintava por cima, no
+            // arrastar e ao ativar, a barra clássica (os três botões do Windows 95)
+            // o tema do Windows desenha a barra clássica por estas duas (WM_NCUAHDRAWCAPTION/FRAME, sem documentação)
+            // quando a janela está sem o quadro do DWM: também no arrastar, por fora do WM_NCPAINT
+            0x00AE | 0x00AF if CANTOS.get().2 != 0 => return LRESULT(0),
+            WM_NCPAINT if CANTOS.get().2 != 0 => return LRESULT(0),
+            WM_NCACTIVATE if CANTOS.get().2 != 0 => return DefWindowProcW(h, m, w_, LPARAM(-1)),
             WM_NCHITTEST => return hit_test_nc(h, l),
             WM_NCLBUTTONDBLCLK if w_.0 == HTCAPTION as usize => ampliacao::alternar(h), // a mesma animação do botão verde
             WM_GETMINMAXINFO => {
@@ -1447,6 +1503,7 @@ extern "system" fn wnd_proc(h: HWND, m: u32, w_: WPARAM, l: LPARAM) -> LRESULT {
                 if let Some(r) = &a().hrt {
                     let _ = r.Resize(&D2D_SIZE_U { width: loword(l.0 as usize), height: hiword(l.0 as usize) });
                 }
+                comum::squircle::recorte_win10(h, cantos_win10(), &mut *CANTOS.get());
                 if a().scr.cols > 0 {
                     apply_size();
                 }
@@ -1470,6 +1527,11 @@ extern "system" fn wnd_proc(h: HWND, m: u32, w_: WPARAM, l: LPARAM) -> LRESULT {
             WM_ACTIVATE => {
                 a().active = loword(w_.0) != WA_INACTIVE || a().foto.is_some();
                 invalidate();
+                sombra_update();
+            }
+            WM_WINDOWPOSCHANGED => {
+                sombra_update();
+                return DefWindowProcW(h, m, w_, l); // WM_SIZE e WM_MOVE
             }
             WM_TERM_OUTPUT => {
                 let chunk = {
@@ -1497,8 +1559,11 @@ extern "system" fn wnd_proc(h: HWND, m: u32, w_: WPARAM, l: LPARAM) -> LRESULT {
                 let _ = DestroyWindow(h); // como no Mac: fecha se o shell saiu bem
             }
             WM_FOTO_CMD => {
-                send("Write-Host -ForegroundColor Green 'Terminal em Rust'; $PSVersionTable.PSVersion; Get-ChildItem | Select-Object -First 6 | Format-Table Mode,Length,Name -AutoSize\r".as_bytes());
-                SetTimer(h, 9, 2500, None);
+                feed(FOTO_SESSAO.as_bytes());
+                a().reply.clear();
+                set_title();
+                invalidate();
+                SetTimer(h, 9, 300, None);
             }
             WM_TIMER if w_.0 == 9 => {
                 let _ = KillTimer(h, 9);
@@ -1748,9 +1813,9 @@ fn main() {
     let mono = pick(&["SF Mono", "Menlo", "Cascadia Mono", "Consolas"], "Consolas");
     let ui = pick(&["SF Pro Text", "Inter", "Segoe UI Variable Text"], "Segoe UI");
     let mk = |fam: &str, sz: f32, wt: DWRITE_FONT_WEIGHT| {
-        let f = cjk::format(dw(), fam, wt, DWRITE_FONT_STYLE_NORMAL, sz, "pt-br").expect("fonte");
+        let f = cjk::format_ltr(dw(), fam, wt, DWRITE_FONT_STYLE_NORMAL, sz, "pt-br").expect("fonte"); // terminal: sempre da esquerda para a direita
         unsafe {
-            let _ = f.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
+            let _ = comum::cjk::quebrar(&f, DWRITE_WORD_WRAPPING_NO_WRAP);
         }
         f
     };
@@ -1858,14 +1923,17 @@ fn main() {
         let _ = DwmExtendFrameIntoClientArea(h, &mg);
         let _ = SetWindowPos(h, None, 0, 0, 0, 0, SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER);
         apply_size();
-        if !start_shell(&start, a().scr.cols, a().scr.rows) {
+        if foto.is_some() {
+            // a foto não abre shell nenhum (nada de histórico gravado, nada da pasta da pessoa): só a sessão de exemplo
+            a().scr.cwd = FOTO_PASTA.into();
+        } else if !start_shell(&start, a().scr.cols, a().scr.rows) {
             message_box(&tr("Não foi possível abrir o shell."), &tr("Terminal"), MB_ICONERROR);
             std::process::exit(1);
         }
         set_title();
         if foto.is_some() {
-            // teste: a janela não aparece; o comando de exemplo vai daqui a 2,5 s (o PowerShell abre devagar)
-            let _ = SetTimer(h, 8, 2500, Some(foto_cmd));
+            // teste: a janela não aparece; a sessão de exemplo entra logo depois
+            let _ = SetTimer(h, 8, 300, Some(foto_cmd));
         } else {
             let _ = ShowWindow(h, SW_SHOWNORMAL);
         }

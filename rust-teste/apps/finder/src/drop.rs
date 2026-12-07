@@ -189,6 +189,8 @@ struct Dentro {
     inner_path: String,
     spring_path: String,
     spring_since: u32,
+    /// arrasto com o botão direito: fica o menu do Windows (Copiar/Mover/Atalho)
+    direito: bool,
 }
 #[implement(IDropTarget)]
 pub struct DropTarget {
@@ -255,6 +257,7 @@ impl IDropTarget_Impl for DropTarget_Impl {
             st.data = Some(d.clone());
             st.paths = paths_of(d);
             st.inner_path.clear();
+            st.direito = keys.0 & 2 != 0;
         }
         if let Some(h) = &self.helper {
             let p = POINT { x: pt_.x, y: pt_.y };
@@ -332,6 +335,24 @@ impl IDropTarget_Impl for DropTarget_Impl {
             if sp.kind == SpotKind::Folder {
                 self.switch_to(&sp.path, keys, pt_, *eff);
                 let inner = self.st.borrow_mut().inner.take();
+                // GitLab #6: nome repetido na pasta de destino = o alerta do Finder, não o do Explorador
+                let (paths, direito) = {
+                    let st = self.st.borrow();
+                    (st.paths.clone(), st.direito)
+                };
+                let rep = if direito || paths.is_empty() { Vec::new() } else { crate::conflito::repetidos(&paths, &sp.path) };
+                if !rep.is_empty() {
+                    let mover = mover_ao_soltar(&paths, &sp.path, keys, *eff);
+                    if let Some(i) = &inner {
+                        let _ = i.DragLeave();
+                    }
+                    let e = crate::conflito::pergunta(self.hwnd, &rep, mover);
+                    crate::conflito::executa(self.hwnd, &paths, &sp.path, mover, e);
+                    // o trabalho já foi feito aqui: quem arrastou não apaga nada
+                    *eff = DROPEFFECT_NONE;
+                    self.reset();
+                    return Ok(());
+                }
                 match (inner, d) {
                     (Some(i), Some(d)) => {
                         let _ = i.Drop(d, keys, *pt_, eff);
@@ -354,6 +375,22 @@ impl IDropTarget_Impl for DropTarget_Impl {
     }
 }
 
+/// mover ou copiar, como o Windows decide ao soltar: Shift move, Ctrl copia; sem tecla, move no mesmo disco
+fn mover_ao_soltar(paths: &[String], pasta: &str, keys: MODIFIERKEYS_FLAGS, permitido: DROPEFFECT) -> bool {
+    let pode_mover = permitido.0 & DROPEFFECT_MOVE.0 != 0;
+    let pode_copiar = permitido.0 & DROPEFFECT_COPY.0 != 0;
+    if !pode_copiar {
+        return pode_mover;
+    }
+    if !pode_mover || keys.0 & 8 != 0 {
+        return false;
+    }
+    if keys.0 & 4 != 0 {
+        return true;
+    }
+    let disco = |p: &str| p.chars().take(2).collect::<String>().to_lowercase();
+    paths.iter().all(|p| disco(p) == disco(pasta))
+}
 /// Colar = soltar o conteúdo da área de transferência na pasta, com o efeito pedido por quem copiou.
 pub fn paste_into(h: HWND, folder: &str) -> HRESULT {
     unsafe {
@@ -373,6 +410,18 @@ pub fn paste_into(h: HWND, folder: &str) -> HRESULT {
             ReleaseStgMedium(&mut m);
         }
         eff = if eff.0 & DROPEFFECT_MOVE.0 != 0 { DROPEFFECT_MOVE } else { DROPEFFECT_COPY };
+        // GitLab #6: nome repetido = o alerta do Finder no lugar do "Substituir ou Ignorar" do Explorador
+        let paths = paths_of(&d);
+        let rep = crate::conflito::repetidos(&paths, folder);
+        if !rep.is_empty() {
+            let mover = eff == DROPEFFECT_MOVE;
+            let e = crate::conflito::pergunta(h, &rep, mover);
+            crate::conflito::executa(h, &paths, folder, mover, e);
+            if mover && e != crate::conflito::Escolha::Parar {
+                let _ = OleSetClipboard(None); // recortar e colar: a área de transferência não aponta mais para nada
+            }
+            return S_OK;
+        }
         let t: IDropTarget = match shellmenu::get_ui_object(h, &[folder.to_string()]) {
             Ok(t) => t,
             Err(e) => return e.code(),

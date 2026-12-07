@@ -67,6 +67,14 @@ impl Gfx {
     /// D3D11 (com suporte a vídeo: o Quick Look toca vídeo neste dispositivo) na placa que liga a tela, D2D e a swap
     /// chain da Composição na janela. None: sem GPU utilizável nem WARP (quem chama cai no HwndRenderTarget).
     pub fn init(hwnd: HWND) -> Option<Gfx> {
+        Self::init_layer(hwnd, true)
+    }
+
+    pub fn init_below_children(hwnd: HWND) -> Option<Gfx> {
+        Self::init_layer(hwnd, false)
+    }
+
+    fn init_layer(hwnd: HWND, above_children: bool) -> Option<Gfx> {
         unsafe {
             let flags = D3D11_CREATE_DEVICE_BGRA_SUPPORT | D3D11_CREATE_DEVICE_VIDEO_SUPPORT;
             let mut d3d: Option<ID3D11Device> = None;
@@ -103,7 +111,7 @@ impl Gfx {
             };
             let swap = factory.CreateSwapChainForComposition(&d3d, &desc, None).ok()?;
             let dcomp: IDCompositionDevice = DCompositionCreateDevice(&dxgi).ok()?;
-            let target = dcomp.CreateTargetForHwnd(hwnd, true).ok()?;
+            let target = dcomp.CreateTargetForHwnd(hwnd, above_children).ok()?;
             let visual = dcomp.CreateVisual().ok()?;
             visual.SetContent(&swap).ok()?;
             target.SetRoot(&visual).ok()?;
@@ -136,7 +144,30 @@ impl Gfx {
         unsafe {
             self.dc.SetTarget(None);
             self.backbuffer = None;
-            let _ = self.swap.ResizeBuffers(2, w, h, DXGI_FORMAT_UNKNOWN, DXGI_SWAP_CHAIN_FLAG(0));
+            // Discord (Notas, build-67): com alguma referência ao buffer ainda viva (o D2D só solta no Flush) o
+            // ResizeBuffers falhava calado; o desenho ficava do tamanho antigo e o acrílico do DWM cobria a janela nova
+            // (um retângulo desfocado maior que o conteúdo). Agora: Flush antes e, se falhar, uma swap chain nova
+            let _ = self.dc.Flush(None, None);
+            if let Ok(ctx) = self.d3d.GetImmediateContext() {
+                ctx.ClearState();
+                ctx.Flush();
+            }
+            if let Err(e) = self.swap.ResizeBuffers(2, w, h, DXGI_FORMAT_UNKNOWN, DXGI_SWAP_CHAIN_FLAG(0)) {
+                log(&format!("tahoe: ResizeBuffers falhou ({:08X}); swap chain nova {w}x{h}", e.code().0 as u32));
+                let nova = (|| -> Option<IDXGISwapChain1> {
+                    let factory: IDXGIFactory2 = self.swap.GetParent().ok()?;
+                    let mut desc = self.swap.GetDesc1().ok()?;
+                    desc.Width = w;
+                    desc.Height = h;
+                    let s = factory.CreateSwapChainForComposition(&self.d3d, &desc, None).ok()?;
+                    self.visual.SetContent(&s).ok()?;
+                    self.dcomp.Commit().ok()?;
+                    Some(s)
+                })();
+                if let Some(s) = nova {
+                    self.swap = s;
+                }
+            }
         }
         self.bind();
     }
@@ -434,16 +465,17 @@ pub unsafe fn capsule(dc: &ID2D1RenderTarget, br: &ID2D1SolidColorBrush, r: Rect
     }
     br.SetColor(&if dark { col(1.0, 1.0, 1.0, 0.075) } else { col(1.0, 1.0, 1.0, 0.94) });
     dc.FillRoundedRectangle(&rr(r, radius, radius), br);
+    let fio = crate::vidro::contorno(); // vidro_contorno (GitHub #3): a força dos contornos
     let st = if dark {
-        [(0.0, col(1.0, 1.0, 1.0, 0.20)), (0.5, col(1.0, 1.0, 1.0, 0.05)), (1.0, col(1.0, 1.0, 1.0, 0.10))]
+        [(0.0, col(1.0, 1.0, 1.0, 0.20 * fio)), (0.5, col(1.0, 1.0, 1.0, 0.05 * fio)), (1.0, col(1.0, 1.0, 1.0, 0.10 * fio))]
     } else {
-        [(0.0, col(0.0, 0.0, 0.0, 0.05)), (0.5, col(0.0, 0.0, 0.0, 0.07)), (1.0, col(0.0, 0.0, 0.0, 0.12))]
+        [(0.0, col(0.0, 0.0, 0.0, 0.05 * fio)), (0.5, col(0.0, 0.0, 0.0, 0.07 * fio)), (1.0, col(0.0, 0.0, 0.0, 0.12 * fio))]
     };
     if let Some(lg) = gradient(dc, &st, (0.0, r.top), (0.0, r.bottom)) {
         dc.DrawRoundedRectangle(&rr(rf(r.left + 0.25, r.top + 0.25, r.right - 0.25, r.bottom - 0.25), radius, radius), &lg, 0.6, None);
     }
     if !dark {
-        br.SetColor(&col(1.0, 1.0, 1.0, 0.9));
+        br.SetColor(&col(1.0, 1.0, 1.0, (0.9 * fio).min(1.0)));
         dc.DrawRoundedRectangle(&rr(rf(r.left + 1.0, r.top + 1.0, r.right - 1.0, r.bottom - 1.0), radius - 1.0, radius - 1.0), br, 0.6, None);
     }
 }
@@ -454,17 +486,19 @@ pub unsafe fn panel(dc: &ID2D1RenderTarget, br: &ID2D1SolidColorBrush, r: RectF,
     let inner = squircle::squircle(&f, grow(r, -0.5), radius - 0.5);
     let outer = squircle::squircle(&f, grow(r, 0.5), radius + 0.5);
     let a = |d: f32, l: f32| if dark { d } else { l };
+    let fio = crate::vidro::contorno(); // vidro_contorno (GitHub #3)
+    let b = |d: f32, l: f32| (a(d, l) * fio).min(1.0);
     br.SetColor(&col(1.0, 1.0, 1.0, a(0.03, 0.10))); // reflexo suave
     if let Some(b) = &body {
         dc.FillGeometry(b, br, None);
     }
     if let Some(i) = &inner {
-        let st = [(0.0, col(1.0, 1.0, 1.0, a(0.34, 0.95))), (0.25, col(1.0, 1.0, 1.0, a(0.08, 0.45))), (0.75, col(1.0, 1.0, 1.0, a(0.05, 0.35))), (1.0, col(1.0, 1.0, 1.0, a(0.22, 0.80)))];
+        let st = [(0.0, col(1.0, 1.0, 1.0, b(0.34, 0.95))), (0.25, col(1.0, 1.0, 1.0, b(0.08, 0.45))), (0.75, col(1.0, 1.0, 1.0, b(0.05, 0.35))), (1.0, col(1.0, 1.0, 1.0, b(0.22, 0.80)))];
         if let Some(lg) = gradient(dc, &st, (r.left, r.top), (r.right, r.bottom)) {
             dc.DrawGeometry(i, &lg, 1.0, None);
         }
     }
-    br.SetColor(&col(0.0, 0.0, 0.0, a(0.40, 0.08))); // borda escura fina por fora: 1 px inteiro
+    br.SetColor(&col(0.0, 0.0, 0.0, b(0.40, 0.08))); // borda escura fina por fora: 1 px inteiro
     if let Some(o) = &outer {
         dc.DrawGeometry(o, br, 1.0, None);
     }
@@ -475,6 +509,21 @@ pub unsafe fn window_rim(dc: &ID2D1RenderTarget, br: &ID2D1SolidColorBrush, w: f
     let Some(g) = squircle::squircle(&f, rf(0.5, 0.5, w - 0.5, h - 0.5), radius - 0.5) else { return };
     br.SetColor(&if dark { col(1.0, 1.0, 1.0, 0.16) } else { col(0.0, 0.0, 0.0, 0.16) });
     dc.DrawGeometry(&g, br, 1.0, None);
+}
+/// contorno da janela no Sequoia (o mesmo do Safari, ui::borda_janela): escuro, um fio preto por fora e um claro
+/// fino por dentro; claro, um fio cinza
+pub unsafe fn sequoia_rim(dc: &ID2D1RenderTarget, br: &ID2D1SolidColorBrush, w: f32, h: f32, radius: f32, dark: bool) {
+    let f = factory(dc);
+    if let Some(g) = squircle::squircle(&f, rf(0.5, 0.5, w - 0.5, h - 0.5), radius - 0.5) {
+        br.SetColor(&if dark { col(0.0, 0.0, 0.0, 0.85) } else { col(0.0, 0.0, 0.0, 0.22) });
+        dc.DrawGeometry(&g, br, 1.0, None);
+    }
+    if dark {
+        if let Some(g) = squircle::squircle(&f, rf(1.5, 1.5, w - 1.5, h - 1.5), radius - 1.5) {
+            br.SetColor(&col(1.0, 1.0, 1.0, 0.13));
+            dc.DrawGeometry(&g, br, 1.0, None);
+        }
+    }
 }
 /// Tudo o que vem depois fica recortado no contorno da janela (canto contínuo). PopLayer depois, se true.
 pub unsafe fn push_window_clip(dc: &ID2D1DeviceContext, w: f32, h: f32, radius: f32) -> bool {
@@ -721,15 +770,21 @@ impl Shadow {
             // Tahoe: sombra de retângulo arredondado (distância até a forma, perfil erfc)
             let rad = self.radius_dip * scale;
             let (cxl, cxr, cyt, cyb) = (l + rad, r - rad, t + rad, b - rad);
-            let (wr, wl, wt, wb, ir) = (win.right as f32, win.left as f32, win.top as f32, win.bottom as f32, rad);
+            let (wr, wl, wt, wb) = (win.right as f32, win.left as f32, win.top as f32, win.bottom as f32);
+            // Discord (Ajustes/Calendário/Terminal no Tahoe): a janela é desenhada com o canto contínuo (squircle, curva
+            // até 1,6 × R da quina) e o buraco da sombra era um arco de raio R: entre os dois sobrava uma faixa sem
+            // sombra e sem conteúdo, mais clara e "menos redonda" nos cantos. O buraco agora segue o mesmo squircle
+            let sq = crate::squircle::perfil_sq(rad);
             for y in 0..h {
                 for x in 0..w {
                     let (fx, fy) = (x as f32 + 0.5, y as f32 + 0.5);
                     // dentro da janela (arredondada) não escurece
-                    let ix = (wl + ir - fx).max(fx - (wr - ir)).max(0.0);
-                    let iy = (wt + ir - fy).max(fy - (wb - ir)).max(0.0);
                     let i = (y * w + x) as usize;
-                    if fx >= wl && fx < wr && fy >= wt && fy < wb && ix * ix + iy * iy <= ir * ir {
+                    let dentro = fx >= wl && fx < wr && fy >= wt && fy < wb && {
+                        let (dx, dy) = ((fx - wl).min(wr - fx), (fy - wt).min(wb - fy));
+                        dx >= sq.p || dy >= sq.p || dy >= sq.y_at(dx)
+                    };
+                    if dentro {
                         px[i] = 0;
                         continue;
                     }

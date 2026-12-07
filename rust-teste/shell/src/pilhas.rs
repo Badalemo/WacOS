@@ -211,7 +211,7 @@ fn tfs() -> &'static [IDWriteTextFormat; 4] {
         let label = ui::format(11.5, DWRITE_FONT_WEIGHT_NORMAL, false, DWRITE_TEXT_ALIGNMENT_LEADING);
         unsafe {
             let _ = label.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
-            let _ = label.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
+            let _ = comum::cjk::quebrar(&label, DWRITE_WORD_WRAPPING_NO_WRAP);
             let dots = ui::dw().CreateEllipsisTrimmingSign(&label).ok();
             let _ = label.SetTrimming(&DWRITE_TRIMMING { granularity: DWRITE_TRIMMING_GRANULARITY_CHARACTER, delimiter: 0, delimiterCount: 0 }, dots.as_ref());
         }
@@ -219,7 +219,7 @@ fn tfs() -> &'static [IDWriteTextFormat; 4] {
             let _ = title.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_NEAR);
             let _ = name.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_NEAR);
             // a célula só tem uma linha: quebrar mostrava só as primeiras palavras ("Outro nome"); agora com "…"
-            let _ = name.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
+            let _ = comum::cjk::quebrar(&name, DWRITE_WORD_WRAPPING_NO_WRAP);
             let dots = ui::dw().CreateEllipsisTrimmingSign(&name).ok();
             let _ = name.SetTrimming(&DWRITE_TRIMMING { granularity: DWRITE_TRIMMING_GRANULARITY_CHARACTER, delimiter: 0, delimiterCount: 0 }, dots.as_ref());
         }
@@ -263,7 +263,7 @@ fn motion() {
     }
     let k = sc();
     let (wpx, hpx) = ((pw() * k).round() as i32, (ph() * k).round() as i32);
-    let mo = if st.closing { anim::panel_out(anim::now() - st.close_at) } else { anim::panel_in(anim::now() - st.open_at) };
+    let mo = anim::painel(!st.closing, st.open_at, st.close_at, anim::now());
     let (cx, cy) = (grow_x(wpx, k), grow_y(hpx));
     if st.in_glass {
         backdrop::fade(st.back, mo.fade, mo.scale, cx, cy); // o desenho está dentro do vidro: vão juntos
@@ -492,6 +492,9 @@ fn fan_progress(i: usize) -> f32 {
     if st.foto {
         return 1.0;
     }
+    if anim::reduce_motion() {
+        return if st.closing { 0.0 } else { 1.0 }; // Reduzir movimento: o leque aparece e some sem subir
+    }
     if st.closing {
         let u = (((anim::now() - st.close_at) / 160.0) as f32).min(1.0);
         return 1.0 - u * u;
@@ -707,8 +710,10 @@ unsafe extern "system" fn proc_(h: HWND, m: u32, w_: WPARAM, l: LPARAM) -> LRESU
                 let st = s();
                 let to = if l.0 != 0 { HWND(l.0 as *mut _) } else { GetForegroundWindow() };
                 let clicou = GetAsyncKeyState(VK_LBUTTON.0 as i32) < 0 || GetAsyncKeyState(VK_RBUTTON.0 as i32) < 0;
-                if st.open && !st.closing && !to.0.is_null() && crate::apps::is_shell_window(to) && !clicou && anim::now() - st.open_at < 700.0 {
-                    log!("pilha: o foco foi para outra janela do Shell logo depois de abrir; pegando de volta");
+                // o mesmo com o app que estava na frente antes do clique no Dock (clicar num app e logo na pasta
+                // Downloads): o Windows devolvia o foco a ele e a pilha abria e fechava sozinha
+                if st.open && !st.closing && !clicou && anim::now() - st.open_at < 700.0 {
+                    log!("pilha: o foco foi para outra janela ({}) logo depois de abrir; pegando de volta", if to.0.is_null() { String::new() } else { shell::class_name(to) });
                     let _ = PostMessageW(h, WM_PL_REFOCO, WPARAM(0), LPARAM(0));
                     return LRESULT(0);
                 }

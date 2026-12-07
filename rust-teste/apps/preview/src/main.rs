@@ -242,6 +242,125 @@ fn decode_stream(wic: &IWICImagingFactory, st: &IStream) -> Option<(u32, u32, Ve
     }
 }
 
+// ---- Discord (Luv, build-67): o GIF ficava parado no primeiro quadro. Os quadros são montados na tela lógica do
+// GIF (posição de cada um, descarte 2 = apaga o retângulo, 3 = volta ao anterior) e trocados por um timer.
+struct Gif {
+    w: u32,
+    h: u32,
+    quadros: Vec<(Vec<u8>, u32)>,
+    i: usize,
+}
+static GIF: std::sync::Mutex<Option<Gif>> = std::sync::Mutex::new(None);
+const T_GIF: usize = 8;
+fn meta_u32(q: &IWICMetadataQueryReader, k: &str) -> Option<u32> {
+    let kw = wz(k);
+    let mut v = PROPVARIANT::default();
+    unsafe { q.GetMetadataByName(pc(&kw), &mut v).ok()? };
+    u32::try_from(&v).ok().or_else(|| u16::try_from(&v).ok().map(|x| x as u32)).or_else(|| {
+        // o descarte do GIF vem como VT_UI1 (17), sem conversão pronta no PROPVARIANT
+        let r = v.as_raw();
+        unsafe { (r.Anonymous.Anonymous.vt == 17).then(|| r.Anonymous.Anonymous.Anonymous.bVal as u32) }
+    })
+}
+fn decode_gif(wic: &IWICImagingFactory, st: &IStream) -> Option<Gif> {
+    unsafe {
+        let dec = wic.CreateDecoderFromStream(st, std::ptr::null(), WICDecodeMetadataCacheOnDemand).ok()?;
+        let n = dec.GetFrameCount().ok()?;
+        if n < 2 {
+            return None;
+        }
+        let gq = dec.GetMetadataQueryReader().ok();
+        let (mut w_, mut h) = (gq.as_ref().and_then(|q| meta_u32(q, "/logscrdesc/Width")).unwrap_or(0), gq.as_ref().and_then(|q| meta_u32(q, "/logscrdesc/Height")).unwrap_or(0));
+        if w_ == 0 || h == 0 {
+            let fr = dec.GetFrame(0).ok()?;
+            fr.GetSize(&mut w_, &mut h).ok()?;
+        }
+        if w_ as u64 * h as u64 * n as u64 * 4 > 600 * 1024 * 1024 {
+            return None; // grande demais para guardar todos os quadros: fica o primeiro, como antes
+        }
+        let mut tela = vec![0u8; (w_ * h * 4) as usize];
+        let mut quadros = Vec::with_capacity(n as usize);
+        for k in 0..n {
+            let fr = dec.GetFrame(k).ok()?;
+            let q = fr.GetMetadataQueryReader().ok();
+            let m = |key: &str| q.as_ref().and_then(|q| meta_u32(q, key)).unwrap_or(0);
+            let (fx, fy, desc, atraso) = (m("/imgdesc/Left"), m("/imgdesc/Top"), m("/grctlext/Disposal"), m("/grctlext/Delay"));
+            let cv = wic.CreateFormatConverter().ok()?;
+            cv.Initialize(&fr, &GUID_WICPixelFormat32bppPBGRA, WICBitmapDitherTypeNone, None, 0.0, WICBitmapPaletteTypeCustom).ok()?;
+            let (mut fw, mut fh) = (0, 0);
+            cv.GetSize(&mut fw, &mut fh).ok()?;
+            let mut px = vec![0u8; (fw * fh * 4) as usize];
+            cv.CopyPixels(std::ptr::null(), fw * 4, &mut px).ok()?;
+            let antes = if desc == 3 { Some(tela.clone()) } else { None };
+            for y in 0..fh {
+                let ty = fy + y;
+                if ty >= h {
+                    break;
+                }
+                for x in 0..fw {
+                    let tx = fx + x;
+                    if tx >= w_ {
+                        break;
+                    }
+                    let s_ = ((y * fw + x) * 4) as usize;
+                    if px[s_ + 3] == 0 {
+                        continue; // transparente: fica o que já estava
+                    }
+                    let d = ((ty * w_ + tx) * 4) as usize;
+                    tela[d..d + 4].copy_from_slice(&px[s_..s_ + 4]);
+                }
+            }
+            // atraso em centésimos; 0 ou 1 os navegadores tratam como 100 ms
+            let ms = if atraso <= 1 { 100 } else { atraso * 10 };
+            quadros.push((tela.clone(), ms));
+            match desc {
+                2 => {
+                    for y in fy..(fy + fh).min(h) {
+                        for x in fx..(fx + fw).min(w_) {
+                            let d = ((y * w_ + x) * 4) as usize;
+                            tela[d..d + 4].fill(0);
+                        }
+                    }
+                }
+                3 => {
+                    if let Some(a_) = antes {
+                        tela = a_;
+                    }
+                }
+                _ => {}
+            }
+        }
+        Some(Gif { w: w_, h, quadros, i: 0 })
+    }
+}
+fn gif_para() {
+    *GIF.lock().unwrap() = None;
+    unsafe {
+        let _ = KillTimer(a().hwnd, T_GIF);
+    }
+}
+/// o próximo quadro do GIF (parado com anotações ou girado: a imagem editável é o primeiro quadro)
+fn gif_tick() {
+    let a = a();
+    unsafe {
+        let _ = KillTimer(a.hwnd, T_GIF);
+    }
+    if a.rot != 0 || !a.anns.is_empty() || a.pages.len() != 1 {
+        return;
+    }
+    let Some(rt) = a.rt.clone() else { return };
+    let mut g = GIF.lock().unwrap();
+    let Some(gf) = g.as_mut() else { return };
+    gf.i = (gf.i + 1) % gf.quadros.len();
+    let (px, ms) = (&gf.quadros[gf.i].0, gf.quadros[gf.i].1);
+    a.pages[0].bmp = make_bitmap(&rt, gf.w, gf.h, px);
+    unsafe {
+        SetTimer(a.hwnd, T_GIF, ms.max(20), None);
+    }
+    drop(g);
+    invalidate();
+}
+
 fn post_box<T>(m: u32, v: T) {
     let h = HWND(JANELA.load(Ordering::SeqCst) as *mut c_void);
     let p = Box::into_raw(Box::new(v));
@@ -349,6 +468,11 @@ fn set_title() {
     }
 }
 fn open(path: &str) {
+    // vídeo ou música (Discord: um .mp4 abria aqui com "Não foi possível abrir"): vai para o QuickTime/Música
+    if a().foto.is_none() && !is_pdf(path) && !is_image(path) && comum::nomes::abrir_no_app_mac_sempre(path) {
+        return;
+    }
+    gif_para();
     let a = a();
     a.pages.clear();
     a.path = path.to_string();
@@ -379,6 +503,23 @@ fn open(path: &str) {
                 a.img_px = px;
                 a.img_w = w_;
                 a.img_h = h;
+                if ext_of(path) == "gif" {
+                    let p2 = wz(path);
+                    if let Some(g) = unsafe { SHCreateStreamOnFileEx(pc(&p2), (STGM_READ | STGM_SHARE_DENY_NONE).0, 0, FALSE, None) }.ok().and_then(|st| decode_gif(&a.wic, &st)) {
+                        let ms = g.quadros[0].1;
+                        if g.w == w_ && g.h == h {
+                            // o primeiro quadro montado (com a posição certa) vale também para a imagem editável
+                            a.img_px = g.quadros[0].0.clone();
+                            a.pages[0].bmp = make_bitmap(&rt, w_, h, &a.img_px);
+                            *GIF.lock().unwrap() = Some(g);
+                            if a.foto.is_none() {
+                                unsafe {
+                                    SetTimer(a.hwnd, T_GIF, ms.max(20), None);
+                                }
+                            }
+                        }
+                    }
+                }
             }
             _ => a.error = tr("Não foi possível abrir este arquivo."),
         }
@@ -391,7 +532,7 @@ fn open(path: &str) {
 }
 /// aberta pelo Fotos (--lista <arquivo>): ← / → andam pela biblioteca na ordem da galeria
 fn load_list(file: &str) {
-    a().list = app2d::read_lines(std::path::Path::new(file)).into_iter().map(|l| l.trim_start_matches('\u{FEFF}').to_string()).filter(|l| !l.is_empty()).collect();
+    a().list = app2d::read_lines(std::path::Path::new(file)).into_iter().map(|l| l.trim_start_matches('\u{FEFF}').to_string()).filter(|l| !l.is_empty() && (is_image(l) || is_pdf(l))).collect();
 }
 fn neighbor(dir: i32) {
     if a().pdf || a().path.is_empty() {
@@ -1497,6 +1638,7 @@ extern "system" fn wnd_proc(h: HWND, m: u32, w_: WPARAM, l: LPARAM) -> LRESULT {
             }
             WM_SETTINGCHANGE => invalidate(),
             WM_TIMER if w_.0 == 7 => foto_check(),
+            WM_TIMER if w_.0 == T_GIF => gif_tick(),
             WM_PV_ASK => open_dialog(),
             WM_PV_INFO => {
                 let info = Box::from_raw(l.0 as *mut InfoResult);
@@ -1847,9 +1989,9 @@ extern "system" fn wnd_proc(h: HWND, m: u32, w_: WPARAM, l: LPARAM) -> LRESULT {
 fn fmt(fam: &str, size: f32, wt: DWRITE_FONT_WEIGHT, al: DWRITE_TEXT_ALIGNMENT, pa: DWRITE_PARAGRAPH_ALIGNMENT) -> IDWriteTextFormat {
     let f = cjk::format(dw(), fam, wt, DWRITE_FONT_STYLE_NORMAL, size, "").or_else(|| cjk::format(dw(), "Segoe UI", wt, DWRITE_FONT_STYLE_NORMAL, size, "")).expect("fonte");
     unsafe {
-        let _ = f.SetTextAlignment(al);
+        let _ = comum::cjk::alinhar(&f, al);
         let _ = f.SetParagraphAlignment(pa);
-        let _ = f.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
+        let _ = comum::cjk::quebrar(&f, DWRITE_WORD_WRAPPING_NO_WRAP);
     }
     f
 }
@@ -1859,13 +2001,21 @@ fn main() {
         std::process::exit(1);
     }
     let foto = arg_valor("--foto");
-    let fam = ["SF Pro Text", "Inter"].into_iter().find(|f| app2d::has_font(f)).unwrap_or("Segoe UI");
+    // aberto só com um vídeo/música (Abrir com, associação do Windows): entrega ao app certo e nem abre a janela
+    if foto.is_none() {
+        let args: Vec<String> = std::env::args().skip(1).collect();
+        let arqs: Vec<&String> = args.iter().enumerate().filter(|(i, s)| !s.starts_with("--") && (*i == 0 || args[i - 1] != "--lista")).map(|(_, s)| s).collect();
+        if arqs.len() == 1 && arg_valor("--lista").is_none() && !is_pdf(arqs[0]) && !is_image(arqs[0]) && comum::nomes::abrir_no_app_mac_sempre(arqs[0]) {
+            std::process::exit(0);
+        }
+    }
+    let fam =["SF Pro Text", "Inter"].into_iter().find(|f| app2d::has_font(f)).unwrap_or("Segoe UI");
     let (lead, cen) = (DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_TEXT_ALIGNMENT_CENTER);
     let pc_ = DWRITE_PARAGRAPH_ALIGNMENT_CENTER;
     let tf_title = fmt(fam, 13.0, DWRITE_FONT_WEIGHT_SEMI_BOLD, lead, pc_);
     let tf_empty = fmt(fam, 14.0, DWRITE_FONT_WEIGHT_NORMAL, cen, pc_);
     unsafe {
-        let _ = tf_empty.SetWordWrapping(DWRITE_WORD_WRAPPING_WRAP);
+        let _ = comum::cjk::quebrar(&tf_empty, DWRITE_WORD_WRAPPING_WRAP);
         if let Ok(e) = dw().CreateEllipsisTrimmingSign(&tf_title) {
             let t = DWRITE_TRIMMING { granularity: DWRITE_TRIMMING_GRANULARITY_CHARACTER, delimiter: 0, delimiterCount: 0 };
             let _ = tf_title.SetTrimming(&t, &e);

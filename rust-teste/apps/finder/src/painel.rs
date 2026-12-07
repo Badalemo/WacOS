@@ -163,15 +163,13 @@ pub unsafe fn draw_tab_bar(rt: &ID2D1RenderTarget, pal: &Palette, b: &ID2D1Solid
             let c = tab_close_rect(i); // ✕ ao passar o mouse
             let (cx, cy) = ((c.left + c.right) / 2.0, (c.top + c.bottom) / 2.0);
             b.SetColor(&pal.text2);
-            line(rt, &bb, cx - 3.5, cy - 3.5, cx + 3.5, cy + 3.5, 1.3);
-            line(rt, &bb, cx - 3.5, cy + 3.5, cx + 3.5, cy - 3.5, 1.3);
+            strokes(rt, &bb, &[(pt(cx - 3.5, cy - 3.5), pt(cx + 3.5, cy + 3.5)), (pt(cx - 3.5, cy + 3.5), pt(cx + 3.5, cy - 3.5))], 1.3);
         }
     }
     let pr = tab_plus_rect();
     let (cx, cy) = ((pr.left + pr.right) / 2.0, (pr.top + pr.bottom) / 2.0);
     b.SetColor(&pal.text2);
-    line(rt, &bb, cx - 5.0, cy, cx + 5.0, cy, 1.4);
-    line(rt, &bb, cx, cy - 5.0, cx, cy + 5.0, 1.4);
+    strokes(rt, &bb, &[(pt(cx - 5.0, cy), pt(cx + 5.0, cy)), (pt(cx, cy - 5.0), pt(cx, cy + 5.0))], 1.4);
     b.SetColor(&if dark { col(0.0, 0.0, 0.0, 0.6) } else { col(0.0, 0.0, 0.0, 0.12) });
     rt.DrawLine(pt(s().lay.sidebar_w, bar.bottom - 0.5), pt(w_, bar.bottom - 0.5), b, 1.0, None);
 }
@@ -482,8 +480,7 @@ pub unsafe fn draw_go_to(rt: &ID2D1RenderTarget, pal: &Palette, b: &ID2D1SolidCo
     b.SetColor(&if dark { col(1.0, 1.0, 1.0, 0.45) } else { col(0.0, 0.0, 0.0, 0.45) });
     rt.FillEllipse(&ell(xc, 7.5, 7.5), b);
     b.SetColor(&if dark { col(0.17, 0.17, 0.18, 1.0) } else { col(1.0, 1.0, 1.0, 1.0) });
-    line(rt, &bb, xc.x - 3.0, xc.y - 3.0, xc.x + 3.0, xc.y + 3.0, 1.5);
-    line(rt, &bb, xc.x - 3.0, xc.y + 3.0, xc.x + 3.0, xc.y - 3.0, 1.5);
+    strokes(rt, &bb, &[(pt(xc.x - 3.0, xc.y - 3.0), pt(xc.x + 3.0, xc.y + 3.0)), (pt(xc.x - 3.0, xc.y + 3.0), pt(xc.x + 3.0, xc.y - 3.0))], 1.5);
     b.SetColor(&if dark { col(1.0, 1.0, 1.0, 0.10) } else { col(0.0, 0.0, 0.0, 0.10) });
     rt.FillRectangle(&rf(r.left, r.top + 34.0, r.right, r.top + 35.0), b);
     if s().go_sugg.is_empty() {

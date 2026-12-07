@@ -278,16 +278,18 @@ fn posta_vol_fora(w: usize) {
 /// Discord (mostafa, AirPods): o volume mudado pelo fone (sem tecla que o gancho pegue) mostrava o nosso aviso E o do
 /// Windows. Por ~1,2 s esconde o aviso de volume do Windows 11: a janela XamlExplorerHostIslandWindow pequena, visível,
 /// centrada na parte de baixo de um monitor (o Iniciar, a Central de Ações e as notificações são maiores ou ficam fora).
-fn esconde_osd_windows() {
+pub(crate) fn esconde_osd_windows() {
     static RODANDO: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
     if RODANDO.swap(true, std::sync::atomic::Ordering::SeqCst) {
         return;
     }
     std::thread::spawn(|| {
         unsafe extern "system" fn cb(h: HWND, _: LPARAM) -> BOOL {
-            let mut c = [0u16; 40];
+            let mut c = [0u16; 64];
             let n = GetClassNameW(h, &mut c);
-            if String::from_utf16_lossy(&c[..n.max(0) as usize]) != "XamlExplorerHostIslandWindow" || !IsWindowVisible(h).as_bool() {
+            let classe = String::from_utf16_lossy(&c[..n.max(0) as usize]);
+            // 24H2/25H2: XamlExplorerHostIslandWindow; o aviso antigo (Win10 e alguns 26H2) é NativeHWNDHost
+            if (classe != "XamlExplorerHostIslandWindow" && classe != "NativeHWNDHost") || !IsWindowVisible(h).as_bool() {
                 return TRUE;
             }
             let mut r = RECT::default();
@@ -296,7 +298,8 @@ fn esconde_osd_windows() {
             }
             let k = GetDpiForWindow(h).max(96) as i32;
             let (w, hh) = (r.right - r.left, r.bottom - r.top);
-            if w <= 0 || hh <= 0 || w > 420 * k / 96 || hh > 140 * k / 96 {
+            // folga para a sombra e a margem do 26H2 (o aviso de lá é um pouco maior)
+            if w <= 0 || hh <= 0 || w > 520 * k / 96 || hh > 200 * k / 96 {
                 return TRUE;
             }
             let mut mi = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
@@ -308,7 +311,13 @@ fn esconde_osd_windows() {
             let embaixo = r.top > m.top + (m.bottom - m.top) * 2 / 3;
             if centrada && embaixo {
                 let _ = ShowWindow(h, SW_HIDE);
-                log!("som: aviso de volume do Windows escondido ({}x{})", w, hh);
+                log!("som: aviso de volume do Windows escondido ({} {}x{})", classe, w, hh);
+            } else {
+                // para o shell.log de quem ainda vê o aviso: o que foi achado e não escondido (uma vez por janela)
+                static ULTIMA: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+                if ULTIMA.swap(h.0 as usize, std::sync::atomic::Ordering::Relaxed) != h.0 as usize {
+                    log!("som: {} {}x{} em {},{} não parece o aviso de volume", classe, w, hh, r.left, r.top);
+                }
             }
             TRUE
         }
@@ -1223,8 +1232,8 @@ fn paint_hud() {
     let (wpx, hpx) = ((ww * k).round() as i32, (hh * k).round() as i32);
     let now = anim::now();
     let (mut fade, mut scale) = (1.0f32, 1.0f32);
-    if st.hud_tahoe && !st.foto {
-        // aparece crescendo um pouco a partir do ícone, com a mola do Mac
+    if st.hud_tahoe && !st.foto && !anim::reduce_motion() {
+        // aparece crescendo um pouco a partir do ícone, com a mola do Mac (Reduzir movimento: aparece parado)
         let sp = anim::spring(((now - st.hud_shown_at) / 1000.0) as f32, 0.38, 0.8);
         scale = 0.86 + 0.14 * sp;
         fade = (((now - st.hud_shown_at) / 120.0) as f32).min(1.0);
@@ -1232,7 +1241,7 @@ fn paint_hud() {
     if st.hud_fade_at > 0.0 {
         let f = (1.0 - ((now - st.hud_fade_at) / if st.hud_tahoe { HUD_FADE_T } else { HUD_FADE_SQ }) as f32).clamp(0.0, 1.0);
         fade *= f;
-        if st.hud_tahoe {
+        if st.hud_tahoe && !anim::reduce_motion() {
             scale *= 0.96 + 0.04 * f;
         }
     }
@@ -1499,6 +1508,11 @@ pub fn key(vk: u32, fine: bool) {
     } else if vk == VK_VOLUME_DOWN {
         let v = (((st.vol * steps + 0.5).floor() - 1.0) / steps).max(0.0);
         set_volume(if st.mute { 0.0 } else { v });
+    }
+    // Discord (judah1232, Windows 26H2): mesmo com a tecla engolida pelo gancho, o aviso de volume do Windows aparecia
+    // junto com o nosso. Procura e esconde também aqui, não só no volume mudado por fora.
+    if shell::setting("aviso_volume_fora", "1") != "0" {
+        esconde_osd_windows();
     }
     if st.open {
         paint_menu(); // com o menu aberto, o controle dele mostra

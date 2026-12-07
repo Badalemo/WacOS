@@ -58,8 +58,14 @@ pub fn refaz_barra(h: HWND) {
 /// arrastando: a janela não sobe por cima da barra de menus (como no Mac)
 pub unsafe fn clamp_top_drag(h: HWND, r: *mut RECT) -> bool {
     let rr_ = &mut *r;
+    // o monitor do PONTEIRO (Giloca, zuno: o Brave e as outras janelas não passavam para um monitor em cima do outro).
+    // Pelo retângulo, enquanto a janela estava presa embaixo da barra de menus a maior parte dela continuava no monitor
+    // de baixo e a trava nunca soltava
+    let mut c = POINT::default();
+    let com_ponteiro = GetCursorPos(&mut c).is_ok();
+    let hm = if com_ponteiro { MonitorFromPoint(c, MONITOR_DEFAULTTONEAREST) } else { MonitorFromRect(rr_, MONITOR_DEFAULTTONEAREST) };
     let mut mi = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
-    if !GetMonitorInfoW(MonitorFromRect(rr_, MONITOR_DEFAULTTONEAREST), &mut mi).as_bool() {
+    if !GetMonitorInfoW(hm, &mut mi).as_bool() {
         return false;
     }
     if mi.rcWork.top <= mi.rcMonitor.top {
@@ -72,6 +78,11 @@ pub unsafe fn clamp_top_drag(h: HWND, r: *mut RECT) -> bool {
     }
     let top = rr_.top + (vis.top - wr.top); // topo visível (sem a borda invisível)
     if top >= mi.rcWork.top {
+        return false;
+    }
+    // o topo já passou da borda de cima deste monitor e lá em cima há outro monitor: a janela está indo (ou vindo) para
+    // ele, como no Mac (a barra de menus só segura a janela dentro da tela dela)
+    if com_ponteiro && top < mi.rcMonitor.top && MonitorFromPoint(POINT { x: c.x, y: top }, MONITOR_DEFAULTTONULL).0 as isize != 0 {
         return false;
     }
     let dy = mi.rcWork.top - top;
@@ -123,6 +134,17 @@ pub unsafe extern "system" fn owner_proc(h: HWND, m: u32, w_: WPARAM, l: LPARAM,
             // o tema pode ter mudado a altura da barra (Leopard: 22): refaz a moldura e reposiciona a faixa
             let _ = SetWindowPos(h, None, 0, 0, 0, 0, SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
             paint(i);
+        }
+        // barra própria: o mouse em cima dos botões do Windows escondidos (fora da faixa, numa linha que sobrou) nem chega
+        // ao app. O Chrome acendia o Fechar por baixo (o risco vermelho no canto) e um clique ali podia fechá-lo: o
+        // Windows trata como barra de título (arrastar, duplo clique amplia, botão direito abre o menu da janela)
+        if (WM_NCMOUSEMOVE..=WM_NCXBUTTONDBLCLK).contains(&m) && i.custom && !i.recusa && !i.overlay.0.is_null() && visible(i.overlay) {
+            MEDINDO_BOTOES.store(true, Ordering::SeqCst);
+            let ht = SendMessageW(h, WM_NCHITTEST, WPARAM(0), l).0 as u32;
+            MEDINDO_BOTOES.store(false, Ordering::SeqCst);
+            if matches!(ht, HTCLOSE | HTMAXBUTTON | HTMINBUTTON) {
+                return DefWindowProcW(h, m, WPARAM(HTCAPTION as usize), l);
+            }
         }
         // Leopard: a barra de título do 10.5 tem 22 pt (a do Windows, 31): a área do programa sobe
         if m == WM_NCCALCSIZE && w_.0 != 0 && leopard::on() && !i.custom && !i.tool && !zoomed(h) && !controles::is_alert(h) && get_style(h) as u32 & WS_CAPTION.0 == WS_CAPTION.0 {
@@ -292,6 +314,18 @@ pub unsafe extern "system" fn owner_proc(h: HWND, m: u32, w_: WPARAM, l: LPARAM,
             WM_NCHITTEST => {
                 // o recorte corta a borda invisível de redimensionar: os 6 px de dentro da janela fazem esse papel
                 let r = DefSubclassProc(h, m, w_, l);
+                // barra do Windows (modo 1): os botões do Windows estão escondidos e os do Mac são da faixa. Ali o Windows
+                // ainda respondia "fechar"/"ampliar" e pintava o botão aceso com o mouse por perto (o × vermelho no canto
+                // do WinBox maximizado, michitta no Discord): vira barra de título
+                if !i.custom && matches!(r.0 as u32, HTCLOSE | HTMAXBUTTON | HTMINBUTTON | HTHELP) {
+                    return LRESULT(HTCAPTION as isize);
+                }
+                // barra própria (Chromium/Electron): os botões do Windows ficam embaixo da faixa. Se o mouse chegar neles por
+                // fora dela (uma linha que sobrou, a faixa um instante atrás das filhas do app), o Windows não mostra a dica
+                // "Close" nem leva o clique ao Fechar escondido. Com a faixa recusada/escondida, os do Windows valem
+                if i.custom && !i.recusa && !i.overlay.0.is_null() && visible(i.overlay) && !MEDINDO_BOTOES.load(Ordering::SeqCst) && matches!(r.0 as u32, HTCLOSE | HTMAXBUTTON | HTMINBUTTON) {
+                    return LRESULT(HTCAPTION as isize);
+                }
                 if i.rgn.cx == 0 || get_style(h) as u32 & WS_THICKFRAME.0 == 0 {
                     return r;
                 }
@@ -335,7 +369,16 @@ pub unsafe extern "system" fn owner_proc(h: HWND, m: u32, w_: WPARAM, l: LPARAM,
                 }
                 if i.custom {
                     i.layout_at = 0; // a barra do app se rearruma no tamanho novo: mede de novo
-                    i.size_at = tick() | 1; // a cor da barra só é lida de novo quando a janela assentar
+                    i.size_at = tick() | 1;
+                    i.fast_until = tick().wrapping_add(900);
+                    if w_.0 as u32 == SIZE_RESTORED {
+                        // !28: só ao restaurar zera as recusas; em todo WM_SIZE anulava a trava anti-pisca (recusa_pausa_ate)
+                        i.recusa_n = 0;
+                        i.recusa_trocas = 0;
+                    }
+                    if !i.overlay.0.is_null() {
+                        SetTimer(i.overlay, 1, RELE_COR_MS, None);
+                    }
                     return r; // faixa e sombra: o WM_WINDOWPOSCHANGED já refaz
                 }
                 apply_region(i);
@@ -446,6 +489,13 @@ pub unsafe extern "system" fn owner_proc(h: HWND, m: u32, w_: WPARAM, l: LPARAM,
                     return LRESULT(1);
                 }
                 i.active = w_.0 != 0;
+                if i.custom {
+                    // a cor lembrada do novo estado já neste quadro (antes ficava a do estado anterior até a leitura)
+                    cores_do_estado(i, i.active);
+                    i.ativou_at = tick() | 1;
+                    i.cor_mudou_at = 0;
+                    i.cor_conferida = false;
+                }
                 paint(i);
                 update_shadow(i);
                 if i.active && !i.overlay.0.is_null() {
@@ -456,14 +506,22 @@ pub unsafe extern "system" fn owner_proc(h: HWND, m: u32, w_: WPARAM, l: LPARAM,
                     i.fast_until = tick().wrapping_add(700); // barra própria: a cor de inativa, logo que o app repintar
                     SetTimer(i.overlay, 1, 33, None);
                 }
-                // faixa filha: as cópias do ˅ e do grupo movido refeitas depois de o app repintar na cor nova
-                if i.filho && !i.overlay.0.is_null() {
+                // faixa filha: as cópias do ˅ e do grupo movido refeitas depois de o app repintar na cor nova (só no
+                // Chromium: fora dele a foto é a janela inteira e o WinUI piscava a cada ativação)
+                if i.filho && i.cromo && !i.overlay.0.is_null() {
                     i.recap_ate = tick().wrapping_add(500);
                     if !i.recap_on {
                         i.recap_on = true;
                         SetTimer(i.overlay, 11, REFOTO_MS, None);
                     }
                 }
+                DefSubclassProc(h, m, w_, l)
+            }
+            WM_SETTINGCHANGE | WM_THEMECHANGED | WM_DWMCOLORIZATIONCOLORCHANGED if i.custom && !i.overlay.0.is_null() => {
+                // o app trocou de tema (claro/escuro, cor de destaque): relê a cor da barra a cada 33 ms por 1,5 s em vez
+                // de esperar a volta lenta do relógio (1,5 s ativa, 4 s inativa)
+                i.fast_until = tick().wrapping_add(1500);
+                SetTimer(i.overlay, 1, RELE_COR_MS, None);
                 DefSubclassProc(h, m, w_, l)
             }
             WM_SETTEXT => {
@@ -545,7 +603,7 @@ pub unsafe extern "system" fn owner_proc(h: HWND, m: u32, w_: WPARAM, l: LPARAM,
                 }
                 let r = DefSubclassProc(h, m, w_, l);
                 let _ = RemoveWindowSubclass(h, Some(owner_proc), SUBCLASS_ID);
-                for p in [PROP, PROP_INFO, PROP_MENU, w!("MacJanelaAmpliada")] {
+                for p in [PROP, prop_info(), PROP_MENU, w!("MacJanelaAmpliada")] {
                     let _ = RemovePropW(h, p);
                 }
                 drop(Box::from_raw(rf_ as *mut Info));
@@ -577,9 +635,9 @@ fn cria_fabricas() {
             }
         }
         let centro = |tf: &IDWriteTextFormat| {
-            let _ = tf.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
+            let _ = comum::cjk::alinhar(tf, DWRITE_TEXT_ALIGNMENT_CENTER);
             let _ = tf.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
-            let _ = tf.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
+            let _ = comum::cjk::quebrar(tf, DWRITE_WORD_WRAPPING_NO_WRAP);
         };
         let tf = cjk::format(&dw, fam, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_FONT_STYLE_NORMAL, 13.0, "pt-br");
         if let Some(t) = &tf {
@@ -612,16 +670,30 @@ pub fn attach(h: HWND, mode: i32) {
         i.tool = get_ex(h) as u32 & WS_EX_TOOLWINDOW.0 != 0;
         i.active = GetForegroundWindow() == h;
         let _ = SetPropW(h, PROP, HANDLE(1 as *mut _));
-        let _ = SetPropW(h, PROP_INFO, HANDLE(ip as *mut _)); // o PrintWindow do Window Wobble acha o Info por aqui
+        let _ = SetPropW(h, prop_info(), HANDLE(ip as *mut _)); // o PrintWindow do Window Wobble acha o Info por aqui
         patch_wobble();
         sem_fantasma(); // o programa ganhou a barra do Mac: travado, fica com ela (sem a janela-fantasma do Windows)
         if !SetWindowSubclass(h, Some(owner_proc), SUBCLASS_ID, ip as usize).as_bool() {
             let _ = RemovePropW(h, PROP);
-            let _ = RemovePropW(h, PROP_INFO);
+            let _ = RemovePropW(h, prop_info());
             drop(Box::from_raw(ip));
             return;
         }
         i.custom = mode == 2;
+        if i.custom {
+            // as cores lembradas deste programa: a faixa já abre na cor da barra dele, sem o cinza #202020 inicial
+            for ativa in [false, true] {
+                if let Some(c) = cores_lidas(h, ativa) {
+                    i.cores_mem[ativa as usize] = c;
+                    i.cores_ok[ativa as usize] = true;
+                }
+            }
+            let ativa = GetForegroundWindow() == h;
+            cores_do_estado(i, ativa);
+        }
+        if i.custom {
+            vigia_ordem_das_filhas();
+        }
         if !i.custom {
             // sem título, ícone e botões do Windows (a barra fica só com a cor)
             let flags = WTNCA_NODRAWCAPTION | WTNCA_NODRAWICON | WTNCA_NOSYSMENU;
@@ -661,10 +733,11 @@ pub fn attach(h: HWND, mode: i32) {
             }
         } else {
             i.dark = dark(); // barra própria: os botões do Mac e a faixa por cima dos botões do app
+            i.cromo = class_name(h) == "Chrome_WidgetWin_1" && processo_chromium();
             let _ = SetPropW(h, w!("MacJanelaPropria"), HANDLE(1 as *mut _));
             i.patch_r = *G_ULTIMO_PATCH.get();
             lead_w_set(lead_w(i) - *G_SETA_AJUSTE.get());
-            if gancho_abas(true) {
+            if i.cromo && gancho_abas(true) {
                 let _ = SetPropW(h, w!("MacJanelaAbas"), HANDLE(1 as *mut _));
                 refaz_barra(h); // Chrome medido: as abas começam depois dos botões do Mac
             }
@@ -713,6 +786,7 @@ pub fn attach(h: HWND, mode: i32) {
         if zoom != 0 {
             let _ = PostMessageW(h, zoom, WPARAM(if zoomed(h) && i.style as u32 & WS_MAXIMIZEBOX.0 != 0 { 1 } else { 2 }), LPARAM(0));
         }
+        conta(h, &format!("pegou (modo {mode}{})", if i.custom && !i.cromo { ", barra própria fora do Chromium" } else { "" }));
     }
 }
 /// todos os itens de cima do menu têm texto (o "ícone" do documento das janelas MDI maximizadas, só imagem, conta)
@@ -735,6 +809,8 @@ unsafe fn menu_com_texto(m: HMENU) -> bool {
 }
 pub unsafe fn detach(h: HWND, ip: *mut Info) {
     let i = &mut *ip;
+    conta(h, "soltou");
+    let _ = botoes_winui(h, false);
     controles::unstyle(h);
     for th in [&mut i.th_grupo, &mut i.th_seta] {
         if *th != 0 {
@@ -798,7 +874,7 @@ pub unsafe fn detach(h: HWND, ip: *mut Info) {
         let _ = DwmSetWindowAttribute(h, DWMWA_NCRENDERING_POLICY, &on as *const _ as *const _, 4);
     }
     if i.custom {
-        for p in [w!("MacJanelaAmpliada"), PROP, PROP_INFO, w!("MacJanelaPropria"), w!("MacJanelaAbas")] {
+        for p in [w!("MacJanelaAmpliada"), PROP, prop_info(), w!("MacJanelaPropria"), w!("MacJanelaAbas")] {
             let _ = RemovePropW(h, p);
         }
         let _ = RemoveWindowSubclass(h, Some(owner_proc), SUBCLASS_ID);
@@ -824,7 +900,7 @@ pub unsafe fn detach(h: HWND, ip: *mut Info) {
     if !i.menu.0.is_null() && GetMenu(h).0.is_null() {
         let _ = SetMenu(h, i.menu);
     }
-    for p in [PROP_MENU, w!("MacJanelaAmpliada"), PROP, PROP_INFO] {
+    for p in [PROP_MENU, w!("MacJanelaAmpliada"), PROP, prop_info()] {
         let _ = RemovePropW(h, p);
     }
     let _ = RemoveWindowSubclass(h, Some(owner_proc), SUBCLASS_ID);
@@ -890,13 +966,16 @@ pub fn canto_leve(h: HWND) {
         return;
     }
     unsafe {
-        let pref: u32 = if leopard::on() { 3 } else { 2 }; // DWMWCP_ROUNDSMALL / DWMWCP_ROUND
+        // tela cheia (vídeo do YouTube, F11): sem cantos arredondados nem contorno, senão uma linha clara fica em volta da
+        // tela inteira (issue #101 fez o mesmo para as janelas sem barra própria)
+        let cheia = fullscreen(h);
+        let pref: u32 = if cheia { 1 } else if leopard::on() { 3 } else { 2 }; // DWMWCP_DONOTROUND / ROUNDSMALL / ROUND
         let _ = DwmSetWindowAttribute(h, DWMWINDOWATTRIBUTE(33), &pref as *const _ as *const _, 4);
         // contorno do Mac: escuro numa janela clara, um cinza um pouco mais claro que a janela numa escura
         let fundo = GetPropW(h, PROP_FUNDO).0 as isize;
         let dk = if fundo != 0 { fundo == 2 } else { dark() };
-        let border = if dk { rgb(0x4A, 0x4A, 0x4D) } else { rgb(0xC2, 0xC2, 0xC5) };
-        let marca = if dk { 2 } else { 1 };
+        let border = if cheia { 0xFFFF_FFFEu32 } else if dk { rgb(0x4A, 0x4A, 0x4D) } else { rgb(0xC2, 0xC2, 0xC5) }; // DWMWA_COLOR_NONE na tela cheia
+        let marca = if cheia { 3 } else if dk { 2 } else { 1 }; // a troca de marca é o que regrava o contorno (ao sair da tela cheia também)
         if GetPropW(h, PROP_CANTO).0 as isize != marca {
             let _ = DwmSetWindowAttribute(h, DWMWINDOWATTRIBUTE(34), &border as *const _ as *const _, 4);
             let _ = SetPropW(h, PROP_CANTO, HANDLE(marca as *mut _));
@@ -995,6 +1074,10 @@ pub unsafe extern "system" fn leve_proc(h: HWND, m: u32, w_: WPARAM, l: LPARAM, 
         // só quando o tamanho mudou: o Chromium troca a moldura já marcado como maximizado e antes de crescer
         if m == WM_WINDOWPOSCHANGED && l.0 != 0 && (*(l.0 as *const WINDOWPOS)).flags.0 & SWP_NOSIZE.0 == 0 && !iconic(h) {
             let _ = SetPropW(h, PROP_LEVE, HANDLE(if zoomed(h) { 2 } else { 1 } as *mut _));
+            // entrou ou saiu da tela cheia: não espera o timer de 2 s para tirar ou devolver o contorno
+            if fullscreen(h) != (GetPropW(h, PROP_CANTO).0 as isize == 3) {
+                canto_leve(h);
+            }
         }
         if m == WM_WINDOWPOSCHANGING && l.0 != 0 {
             let wp = &*(l.0 as *const WINDOWPOS);
@@ -1002,7 +1085,14 @@ pub unsafe extern "system" fn leve_proc(h: HWND, m: u32, w_: WPARAM, l: LPARAM, 
             // compara com o estado guardado no último WM_WINDOWPOSCHANGED
             let z_now = if zoomed(h) { 2isize } else { 1 };
             let mut cloaked = 0i32;
+            // arrastando a janela maximizada pela barra, o Windows (Snap ligado) a restaura no meio do arrasto: sem a
+            // animação ali, senão a foto parada da janela maximizada ficava na tela enquanto a de verdade, escondida, ia
+            // junto com o ponteiro (a "janela fantasma" ao arrastar uma maximizada, Rahul / zuno)
+            let mut gi = GUITHREADINFO { cbSize: std::mem::size_of::<GUITHREADINFO>() as u32, ..Default::default() };
+            // (só o laço de mover do Windows: o botão do mouse apertado também é o duplo clique que maximiza)
+            let arrastando = GetGUIThreadInfo(GetCurrentThreadId(), &mut gi).is_ok() && gi.flags.0 & GUI_INMOVESIZE.0 != 0;
             let pegar = GetPropW(h, PROP_LEVE).0 as isize != z_now
+                && !arrastando
                 && wp.flags.0 & (SWP_NOSIZE.0 | SWP_HIDEWINDOW.0) == 0
                 && wp.x > -30000
                 && visible(h)
@@ -1057,7 +1147,8 @@ pub fn attach_leve(h: HWND) {
             return;
         }
         let (st, ex) = (get_style(h) as u32, get_ex(h) as u32);
-        if st & WS_CHILD.0 != 0 || st & WS_THICKFRAME.0 == 0 || st & WS_MAXIMIZEBOX.0 == 0 || ex & (WS_EX_TOOLWINDOW.0 | WS_EX_NOACTIVATE.0) != 0 {
+        // interface da direita para a esquerda (Spotify em árabe, WS_EX_LAYOUTRTL): nada do modo leve, a janela é espelhada
+        if st & WS_CHILD.0 != 0 || st & WS_THICKFRAME.0 == 0 || st & WS_MAXIMIZEBOX.0 == 0 || ex & (WS_EX_TOOLWINDOW.0 | WS_EX_NOACTIVATE.0 | WS_EX_LAYOUTRTL.0) != 0 {
             return;
         }
         if class_name(h) != "Chrome_WidgetWin_1" || !processo_chromium() {
@@ -1134,4 +1225,103 @@ unsafe fn outra_com_abas(h: HWND) -> bool {
     let mut b = B { h, pid: GetCurrentProcessId(), achou: false };
     let _ = EnumWindows(Some(cb), LPARAM(&mut b as *mut B as isize));
     b.achou
+}
+/// o WinUI (WhatsApp, Proton VPN) põe uma filha dele por cima das outras ao ativar a janela: a faixa filha ficava
+/// embaixo e o título/ícone do app apareciam por cima dos botões do Mac até a próxima volta do relógio (o pisca). O
+/// aviso de "filhas reordenadas" chega na mesma hora, nesta thread: a faixa volta ao topo antes do próximo quadro
+pub fn vigia_ordem_das_filhas() {
+    thread_local! {
+        static POSTO: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
+    if POSTO.with(|p| p.replace(true)) {
+        return;
+    }
+    unsafe {
+        let _ = SetWinEventHook(EVENT_OBJECT_REORDER, EVENT_OBJECT_REORDER, g_mod(), Some(filhas_reordenadas), GetCurrentProcessId(), GetCurrentThreadId(), WINEVENT_INCONTEXT);
+    }
+}
+unsafe extern "system" fn filhas_reordenadas(_: HWINEVENTHOOK, _: u32, h: HWND, _: i32, _: i32, _: u32, _: u32) {
+    crate::guarda((), || {
+        if h.0.is_null() {
+            return;
+        }
+        let Some(i) = info_of(h) else { return };
+        if i.owner != h || !i.custom || !i.filho || i.overlay.0.is_null() || !visible(i.overlay) {
+            return;
+        }
+        if faixa_no_topo(i) {
+            return;
+        }
+        // (07/12/2026) arrastando o WhatsApp a faixa voltava ao topo ~600 vezes por segundo (3069 em 5 s no log): o
+        // WinUI põe a filha dele de volta por cima a cada vez, e as duas brigavam. A janela travava e os semáforos
+        // piscavam. Mais de 20 vezes em 1 s: para de brigar e traz a faixa uma vez só, 120 ms depois da última troca
+        let agora = tick();
+        if agora.wrapping_sub(i.topo_at) > 1000 {
+            i.topo_at = agora;
+            i.topo_n = 0;
+        }
+        i.topo_n += 1;
+        if i.topo_n > 20 {
+            if !i.topo_avisado {
+                i.topo_avisado = true;
+                let c = GetWindow(h, GW_CHILD).unwrap_or_default();
+                conta(h, &format!("briga pela ordem das filhas com {}: a faixa volta ao topo só quando parar", class_name(c)));
+            }
+            let _ = SetTimer(i.overlay, 0x4D54, 120, Some(topo_atrasado));
+            return;
+        }
+        i.n_topo += 1;
+        let _ = SetWindowPos(i.overlay, HWND_TOP, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+    })
+}
+unsafe extern "system" fn topo_atrasado(ov: HWND, _: u32, id: usize, _: u32) {
+    crate::guarda((), || {
+        let _ = KillTimer(ov, id);
+        let Ok(h) = GetParent(ov) else { return };
+        let Some(i) = info_of(h) else { return };
+        if i.overlay != ov || !visible(ov) || faixa_no_topo(i) {
+            return;
+        }
+        i.n_topo += 1;
+        let _ = SetWindowPos(ov, HWND_TOP, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+    })
+}
+/// a faixa filha está acima das filhas do app que desenham. A "InputNonClientPointerSource" do WinUI (WhatsApp) só
+/// recebe o mouse da barra e não desenha nada: fica por cima sem brigar (o WinUI a põe no topo de novo a cada troca), e
+/// a região dela deixa de fora o canto dos botões do Mac, para o clique neles chegar à faixa
+pub fn faixa_no_topo(i: &mut Info) -> bool {
+    unsafe {
+        let mut c = GetWindow(i.owner, GW_CHILD).unwrap_or_default();
+        let mut entrada = HWND::default();
+        while !c.0.is_null() && c != i.overlay {
+            if class_name(c) != "InputNonClientPointerSource" {
+                return false;
+            }
+            entrada = c;
+            c = GetWindow(c, GW_HWNDNEXT).unwrap_or_default();
+        }
+        if c != i.overlay {
+            return false;
+        }
+        if !entrada.0.is_null() {
+            regiao_da_entrada(i, entrada);
+        }
+        true
+    }
+}
+unsafe fn regiao_da_entrada(i: &mut Info, e: HWND) {
+    let (er, ov) = (win_rect(e), win_rect(i.overlay));
+    let sc = scale(i.owner);
+    // o canto dos botões do Mac (e do grupo levado para depois deles), em coordenadas da janela de entrada
+    let fora = RECT { left: ov.left - er.left, top: ov.top - er.top, right: ov.left - er.left + (patch_left(i) * sc).ceil() as i32, bottom: ov.bottom - er.top };
+    let chave = (e.0 as isize, fora, er.right - er.left, er.bottom - er.top);
+    if i.regiao_entrada == chave {
+        return;
+    }
+    i.regiao_entrada = chave;
+    let rg = CreateRectRgn(0, 0, er.right - er.left, er.bottom - er.top);
+    let tira = CreateRectRgn(fora.left, fora.top, fora.right, fora.bottom);
+    let _ = CombineRgn(rg, rg, tira, RGN_DIFF);
+    let _ = DeleteObject(tira);
+    let _ = SetWindowRgn(e, rg, false); // o Windows fica com a região
 }

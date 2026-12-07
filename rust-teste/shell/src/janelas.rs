@@ -63,6 +63,9 @@ struct S {
     mapa: usize,
     ev: HWINEVENTHOOK,
     ev_create: HWINEVENTHOOK,
+    /// a janela que vem para a frente ou deixa de estar escondida pelo DWM (apps da bandeja que voltam sem um novo
+    /// "mostrar": o Proton VPN ficava sem a barra até o app ser fechado e aberto de novo)
+    ev_frente: [HWINEVENTHOOK; 2],
     /// thread -> gancho (64 bits)
     hooks: HashMap<u32, HHOOK>,
     /// threads entregues ao host de 32 bits
@@ -112,12 +115,24 @@ const EXCLUDED_EXE: &[&str] = &[
     // fechar da barra paravam), VLC (issue #220: barra quebrada, duplo clique sem tela cheia), GeForce NOW (issues #195 e
     // #197: botões do Windows na barra e o jogo numa janela pequena)
     "adobe premiere pro.exe", "vlc.exe", "geforcenow.exe",
+    // InDesign e Illustrator (GitLab #13, 05/12/2026): com a DLL, as ferramentas da barra da esquerda não respondiam ao
+    // clique (o mesmo quadro do Premiere e do SolidWorks)
+    "indesign.exe", "illustrator.exe",
     // PeaZip (issue #281, Lazarus/LCL): fechava com a barra do Mac
     "peazip.exe", "pea.exe",
     // SolidWorks (issue #369): com a DLL, o painel de propriedades da esquerda não aparecia ao usar uma ferramenta
     "sldworks.exe",
     // Outlook clássico (issue #322): com a DLL, o cabeçalho da mensagem sumia do Painel de Leitura
     "outlook.exe",
+    // Outlook novo (WebView2, Discord 06/12/2026): com a DLL a interface saía errada e aparecia "Access denied." no meio
+    // da lista de e-mails; só nele
+    "olk.exe",
+    // Foxit PDF Reader/Editor (Discord 06/12/2026): a caixa da busca (Ctrl+F) não fechava mais; fechava com o WacOS parado.
+    // A janela principal desenha a própria barra (sem os botões do Mac de qualquer jeito)
+    "foxitpdfreader.exe", "foxitreader.exe", "foxitpdfeditor.exe", "foxitphantompdf.exe",
+    // Paint do Windows (Discord 07/12/2026): a barra do Mac ficava por cima da linha Arquivo/Editar/Exibir dele, e a faixa
+    // de ferramentas clara com o Windows escuro. Com a barra dele mesmo fica como no Windows puro
+    "mspaint.exe",
     // NVIDIA App e Painel de Controle NVIDIA (issue #423): a janela travava sem mover e o painel ficava instável
     "nvidia app.exe", "nvcplui.exe",
     "explorer.exe", "dwm.exe", "shell.exe", "arquivos.exe", "ajustes.exe", "monitoratividade.exe", "terminal.exe", "calculadora.exe", "notas.exe",
@@ -414,8 +429,10 @@ fn candidate(h: HWND) -> i32 {
         if st.contains(WS_CAPTION) && c.y - wr.top >= 18 {
             return 1; // barra de título do Windows (a DLL confere de novo, com o DPI do programa)
         }
-        // barra própria (Chrome, Discord, Electron): só a janela do Chromium
-        if class_of(h) != "Chrome_WidgetWin_1" {
+        // barra própria (Chrome, Discord, Electron; e as famílias de jogos::classe_barra_propria: WinUI 3,
+        // Bloco de Notas, Office, Firefox)
+        let cls = class_of(h);
+        if cls != "Chrome_WidgetWin_1" && !jogos::classe_barra_propria(&cls) {
             return 0;
         }
         if st.contains(WS_THICKFRAME) && st.contains(WS_MAXIMIZEBOX) && !ex.contains(WS_EX_NOACTIVATE) && wr.right - wr.left >= 300 && wr.bottom - wr.top >= 200 {
@@ -477,15 +494,69 @@ fn consider(h: HWND) {
         }
         return;
     }
-    if tela_cheia_exclusiva() || st.cheio {
-        return; // jogo/apresentação em tela cheia, ou tabela de ganchos cheia: nada novo agora
+    if st.cheio {
+        return; // tabela de ganchos cheia: nada novo agora
+    }
+    if tela_cheia_exclusiva() {
+        // jogo/apresentação em tela cheia (ou o Windows dizendo "ocupado" por causa de uma janela sempre por cima): a
+        // janela fica numa fila e é tentada de novo a cada 3 s. Antes ela só ganhava a barra quando recebia o foco: o
+        // Shell reiniciado nessa hora deixava todos os apps sem a barra do Mac (a barra "sumia")
+        adiar(h);
+        return;
     }
     let mut is32 = false;
     let pm = allowed(h, pid, &mut is32);
-    if !pm.ok || (tipo == 2 && !pm.chromium) {
+    if !propria_ok(h, tipo, &pm) {
         return;
     }
     hook(h, tid, is32, "ao mostrar");
+}
+static ADIADAS: std::sync::Mutex<Vec<isize>> = std::sync::Mutex::new(Vec::new());
+static ADIADAS_TIMER: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+fn adiar(h: HWND) {
+    let mut v = ADIADAS.lock().unwrap_or_else(|e| e.into_inner());
+    if !v.contains(&(h.0 as isize)) && v.len() < 256 {
+        v.push(h.0 as isize);
+    }
+    if ADIADAS_TIMER.load(std::sync::atomic::Ordering::Relaxed) == 0 {
+        let t = unsafe { SetTimer(None, 0, 3000, Some(adiadas_tick)) };
+        ADIADAS_TIMER.store(t, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+unsafe extern "system" fn adiadas_tick(_: HWND, _: u32, _: usize, _: u32) {
+    if tela_cheia_exclusiva() {
+        return; // ainda ocupado: a fila espera
+    }
+    let t = ADIADAS_TIMER.swap(0, std::sync::atomic::Ordering::Relaxed);
+    if t != 0 {
+        let _ = KillTimer(None, t);
+    }
+    let v = std::mem::take(&mut *ADIADAS.lock().unwrap_or_else(|e| e.into_inner()));
+    for h in v {
+        consider(HWND(h as *mut _));
+    }
+}
+/// pode pôr o gancho: barra do Windows (tipo 1) no programa permitido; barra própria (tipo 2) no Chromium ou nas classes
+/// de jogos::classe_barra_propria. O ApplicationFrameHost (quadro de todos os apps UWP) fica fora da DLL (desde 07/12/2026
+/// também com os botões Mac experimentais ligados, barra_mac_propria=1)
+fn propria_ok(h: HWND, tipo: i32, pm: &Permissao) -> bool {
+    if tipo != 2 {
+        return pm.ok;
+    }
+    let cls = class_of(h);
+    if cls == "Chrome_WidgetWin_1" {
+        return pm.ok && pm.chromium;
+    }
+    if !jogos::classe_barra_propria(&cls) || shell::setting("barra_mac_propria", "0") != "1" {
+        return false;
+    }
+    // UWP (Configurações do Windows, 07/12/2026): os botões do Windows são desenhados pelo ApplicationFrameHost na
+    // ApplicationFrameTitleBarWindow, por cima da faixa filha (os dois conjuntos juntos, os do Mac em cima do título e
+    // uma linha azul antes do minimizar). O quadro UWP fica com a barra do Windows
+    if cls == "ApplicationFrameWindow" {
+        return false;
+    }
+    pm.ok
 }
 unsafe extern "system" fn on_event(_: HWINEVENTHOOK, _: u32, h: HWND, obj: i32, _: i32, _: u32, _: u32) {
     if obj == OBJID_WINDOW.0 && !h.0.is_null() {
@@ -509,7 +580,7 @@ unsafe extern "system" fn on_create(_: HWINEVENTHOOK, _: u32, h: HWND, obj: i32,
     if tid == 0 || pid == GetCurrentProcessId() || ja_tem(tid) || tela_cheia_exclusiva() || st.cheio {
         return;
     }
-    // sem a barra do Windows: só a janela do Chromium/Electron
+    // sem a barra do Windows: só a janela do Chromium/Electron (as outras barras próprias entram ao aparecer)
     let propria = !sty.contains(WS_CAPTION);
     if propria && class_of(h) != "Chrome_WidgetWin_1" {
         return;
@@ -717,6 +788,10 @@ pub fn start() {
         }
         st.ev = SetWinEventHook(EVENT_OBJECT_SHOW, EVENT_OBJECT_SHOW, None, Some(on_event), 0, 0, WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS);
         st.ev_create = SetWinEventHook(EVENT_OBJECT_CREATE, EVENT_OBJECT_CREATE, None, Some(on_create), 0, 0, WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS);
+        st.ev_frente = [
+            SetWinEventHook(EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND, None, Some(on_event), 0, 0, WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS),
+            SetWinEventHook(EVENT_OBJECT_UNCLOAKED, EVENT_OBJECT_UNCLOAKED, None, Some(on_event), 0, 0, WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS),
+        ];
         let _ = EnumWindows(Some(consider_cb), LPARAM(0));
     }
 }
@@ -800,6 +875,12 @@ pub fn stop() {
         if !st.ev_create.is_invalid() {
             let _ = UnhookWinEvent(st.ev_create);
             st.ev_create = HWINEVENTHOOK::default();
+        }
+        for e in st.ev_frente.iter_mut() {
+            if !e.is_invalid() {
+                let _ = UnhookWinEvent(*e);
+                *e = HWINEVENTHOOK::default();
+            }
         }
     }
     // Reiniciando (ShellReiniciar): a DLL fica carregada nos apps e continua cuidando das janelas; o Shell novo assume

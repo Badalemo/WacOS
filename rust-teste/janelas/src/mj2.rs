@@ -15,6 +15,18 @@ pub fn apply_region(i: &mut Info) {
             }
             return;
         }
+        if fundo_dwm(h) && !fullscreen(h) {
+            // Mica/Acrylic do DWM: sem recorte e com o quadro do DWM (senão o fundo some), cantos redondos do DWM
+            if i.rgn.cx != 0 {
+                i.rgn = SIZE::default();
+                let _ = SetWindowRgn(h, None, true);
+            }
+            let on = DWMNCRP_USEWINDOWSTYLE;
+            let _ = DwmSetWindowAttribute(h, DWMWA_NCRENDERING_POLICY, &on as *const _ as *const _, 4);
+            let round: u32 = if zoomed(h) { 1 } else if leopard::on() { 3 } else { 2 };
+            let _ = DwmSetWindowAttribute(h, DWMWINDOWATTRIBUTE(33), &round as *const _ as *const _, 4);
+            return;
+        }
         if zoomed(h) || iconic(h) || fullscreen(h) {
             // maximizada de verdade ou tela cheia: sem cantos
             if i.rgn.cx != 0 {
@@ -266,6 +278,7 @@ pub fn zoom_show(h: HWND) {
 unsafe extern "system" fn zoom_safety(h: HWND, _: u32, _: usize, _: u32) {
     // pânico aqui não pode derrubar o programa onde a DLL está (vira o valor neutro)
     crate::guarda((), || {
+        conta(h, "ampliar: o Shell não respondeu em 1,5 s, a janela volta sozinha");
         zoom_show(h);
     })
 }
@@ -341,6 +354,13 @@ pub fn move_animated(i: &mut Info, z: RECT) {
             SetTimer(h, ZOOM_TIMER, 1500, Some(zoom_safety));
         }
         let _ = SetWindowPos(h, None, z.left, z.top, z.right - z.left, z.bottom - z.top, SWP_NOZORDER | SWP_NOACTIVATE);
+        // o app limitou o tamanho (o console do Windows 10, conhost: no máximo o buffer, em células inteiras) e, quando
+        // só dois lados mudavam, prendeu a janela pelo canto de baixo/direita: ela ficava deslocada para baixo e para a
+        // direita em vez de encostar no canto da área (0x04rt3m, PowerShell no 19045). O canto de cima/esquerda é o pedido
+        let agora = win_rect(h);
+        if (agora.left != z.left || agora.top != z.top) && (agora.right - agora.left != z.right - z.left || agora.bottom - agora.top != z.bottom - z.top) {
+            let _ = SetWindowPos(h, None, z.left, z.top, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+        }
         if anim {
             // o app redesenha no tamanho novo (escondido): o Shell tira a foto já com o layout novo
             let _ = UpdateWindow(h);
@@ -500,12 +520,15 @@ pub fn repassa_grupo(i: &mut Info, p: POINT, msg: u32) -> bool {
     }
     let mut a = real;
     unsafe {
-        let _ = ScreenToClient(i.owner, &mut a);
+        // Chromium: a janela de cima recebe o mouse; nos outros (WinUI, Win32 com filhas) vai para a filha mais funda
+        // naquele ponto, que é quem trata o mouse ali (sem a nossa faixa)
+        let alvo = if i.cromo { i.owner } else { filha_no_ponto(i.owner, i.overlay, real) };
+        let _ = ScreenToClient(alvo, &mut a);
         let lp = makelparam(a.x, a.y);
         if msg == WM_LBUTTONDOWN {
-            let _ = PostMessageW(i.owner, WM_MOUSEMOVE, WPARAM(0), lp);
+            let _ = PostMessageW(alvo, WM_MOUSEMOVE, WPARAM(0), lp);
         }
-        let _ = PostMessageW(i.owner, msg, WPARAM(if msg == WM_LBUTTONDOWN { 1 } else { 0 }), lp); // MK_LBUTTON
+        let _ = PostMessageW(alvo, msg, WPARAM(if msg == WM_LBUTTONDOWN { 1 } else { 0 }), lp); // MK_LBUTTON
     }
     true
 }
@@ -536,4 +559,21 @@ pub fn arrasta_janela(h: HWND, pt_: POINT) {
         }
         SendMessageW(h, WM_SYSCOMMAND, WPARAM((SC_MOVE | HTCAPTION as u32) as usize), makelparam(c.x, c.y)); // o arrasto continua
     }
+}
+
+/// a filha visível mais funda de `dono` no ponto `p` (tela), sem a faixa da DLL
+pub fn filha_no_ponto(dono: HWND, faixa: HWND, p: POINT) -> HWND {
+    let mut h = dono;
+    unsafe {
+        for _ in 0..8 {
+            let mut c = p;
+            let _ = ScreenToClient(h, &mut c);
+            let f = ChildWindowFromPointEx(h, c, CWP_SKIPINVISIBLE | CWP_SKIPTRANSPARENT);
+            if f.0.is_null() || f == h || f == faixa {
+                break;
+            }
+            h = f;
+        }
+    }
+    h
 }

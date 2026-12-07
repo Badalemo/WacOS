@@ -52,6 +52,7 @@ pub type FInt = Rc<dyn Fn() -> i32>;
 pub type FSetInt = Rc<dyn Fn(i32)>;
 pub type FFloat = Rc<dyn Fn() -> f32>;
 pub type FSetFloat = Rc<dyn Fn(f32)>;
+pub type FReadout = Rc<dyn Fn(f32) -> String>;
 pub type FDraw = Rc<dyn Fn(&Ctx, RectF)>;
 pub type FClickAt = Rc<dyn Fn(Ponto, RectF)>;
 pub type FDot = Rc<dyn Fn(i32) -> Cor>;
@@ -69,6 +70,7 @@ pub struct Row {
     pub enabled: bool,
     /// Value/Popup/Link: texto à direita
     pub value: Option<FStr>,
+    pub literal_value: bool,
     pub get: Option<FBool>,
     pub set: Option<FSetBool>,
     pub options: Vec<String>,
@@ -78,6 +80,8 @@ pub struct Row {
     pub max: f32,
     pub get_f: Option<FFloat>,
     pub set_f: Option<FSetFloat>,
+    /// Sliders with a numeric readout preview locally and commit on release.
+    pub slider_readout: Option<FReadout>,
     pub min_glyph: String,
     pub max_glyph: String,
     /// Slider: valor padrão (marca "Padrão" embaixo e ímã ao arrastar)
@@ -106,6 +110,7 @@ impl Default for Row {
             icon_color: 0,
             enabled: true,
             value: None,
+            literal_value: false,
             get: None,
             set: None,
             options: Vec::new(),
@@ -115,6 +120,7 @@ impl Default for Row {
             max: 1.0,
             get_f: None,
             set_f: None,
+            slider_readout: None,
             min_glyph: String::new(),
             max_glyph: String::new(),
             has_def: false,
@@ -147,6 +153,8 @@ impl Default for Group {
 pub struct Page {
     pub title: String,
     pub groups: Vec<Group>,
+    /// When present, only rebuild on the existing refresh tick if state changed.
+    pub refresh_when_idle: Option<FBool>,
 }
 pub struct SideItem {
     pub name: String,

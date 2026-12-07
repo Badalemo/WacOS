@@ -104,6 +104,62 @@ enum Mini {
 }
 static MINIS: Mutex<Option<HashMap<String, Mini>>> = Mutex::new(None);
 static MINI_BMP: Global<Option<HashMap<String, Option<ID2D1Bitmap>>>> = Global::new(None);
+/// o teto de uma página ou imagem de fonte. O --max-filesize do curl não vale quando o servidor não diz o tamanho
+/// (resposta em partes), por isso o corpo é lido daqui com limite.
+const BUSCA_MAX: usize = 2_000_000;
+/// Busca uma página ou imagem cuja URL o modelo escreveu (a da fonte e a og:image dela). Só https, só endereços da
+/// internet pública (comum::url_busca), no máximo 3 redirecionamentos e cada um conferido de novo. O endereço que passou
+/// na conferência é o que o curl usa (--resolve): o DNS não pode responder outra coisa na hora de conectar.
+fn http_get_publico(url: &str, truncar: bool) -> Option<Vec<u8>> {
+    use std::io::Read;
+    use std::net::ToSocketAddrs;
+    use std::os::windows::process::CommandExt;
+    use std::process::{Command, Stdio};
+    let sys = std::env::var("SystemRoot").unwrap_or_else(|_| "C:\\Windows".into());
+    let mut atual = url.to_string();
+    for _ in 0..=3 {
+        let host = comum::url_busca::host_permitido(&atual)?;
+        let ips: Vec<_> = (host.as_str(), 443u16).to_socket_addrs().ok()?.map(|a| a.ip()).collect();
+        // todos os endereços do nome, não só o primeiro: um nome com um IP público e um privado é recusado
+        if ips.is_empty() || !ips.iter().all(|i| comum::url_busca::ip_publica(*i)) {
+            return None;
+        }
+        // ponytail: só IPv4 no --resolve (a sintaxe do IPv6 não foi testada); nome só com IPv6 fica sem miniatura
+        let lista = ips.iter().filter(|i| i.is_ipv4()).map(|i| i.to_string()).collect::<Vec<_>>().join(",");
+        if lista.is_empty() {
+            return None;
+        }
+        let mut c = Command::new(format!("{sys}\\System32\\curl.exe"))
+            .args(["-s", "-f", "--max-time", "8", "--max-redirs", "0", "--proto", "=https", "--proto-redir", "=https"])
+            .args(["--resolve", &format!("{host}:443:{lista}"), "-w", "%{stderr}%{redirect_url}", &atual])
+            .creation_flags(0x0800_0000) // CREATE_NO_WINDOW
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .ok()?;
+        let mut corpo = Vec::new();
+        let _ = c.stdout.take()?.take(BUSCA_MAX as u64 + 1).read_to_end(&mut corpo);
+        let grande = corpo.len() > BUSCA_MAX;
+        if grande {
+            let _ = c.kill();
+        }
+        let ok = c.wait().ok()?.success();
+        // com -s o stderr só traz o -w: a URL para onde o servidor mandou seguir (vazio = resposta final)
+        let mut destino = String::new();
+        let _ = c.stderr.take()?.read_to_string(&mut destino);
+        if grande {
+            // a página só precisa do começo (a og:image fica no <head>); uma imagem cortada não decodifica
+            return truncar.then_some(corpo);
+        }
+        let destino = destino.trim();
+        if destino.is_empty() {
+            return (ok && !corpo.is_empty()).then_some(corpo);
+        }
+        atual = destino.to_string();
+    }
+    None
+}
 fn mini_pede(url: &str) {
     {
         let mut g = MINIS.lock().unwrap();
@@ -116,7 +172,7 @@ fn mini_pede(url: &str) {
     let url = url.to_string();
     std::thread::spawn(move || {
         let r = (|| {
-            let html = http_get(&url)?;
+            let html = http_get_publico(&url, true)?;
             let h = String::from_utf8_lossy(&html[..html.len().min(400_000)]).to_string();
             // og:image ou twitter:image (o content antes ou depois do property)
             let mut img = None;
@@ -135,7 +191,7 @@ fn mini_pede(url: &str) {
                     }
                 }
             }
-            let (w, h_, px) = decode_bytes(&http_get(&img?)?)?;
+            let (w, h_, px) = decode_bytes(&http_get_publico(&img?, false)?)?;
             // reduz para 160 px de largura (a miniatura é pequena)
             let (nw, nh) = if w > 160 { (160u32, (h_ as u64 * 160 / w as u64).max(1) as u32) } else { (w, h_) };
             let mut o = vec![0u8; (nw * nh * 4) as usize];
