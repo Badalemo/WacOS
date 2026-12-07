@@ -125,6 +125,8 @@ pub fn personalizar_dock() -> Page {
         flag("Física do Dock como no Mac", "dock_fisica", "0", "Ampliação mais suave e saltos que sempre terminam no chão."),
         // opt-in: mola interrompível na ampliação e no ocultar automático, rolagem com inércia na galeria de widgets
         flag("Animações com mola", "animacao_molas", "0", "A ampliação e o ocultar automático seguem uma mola que pode ser interrompida; a rolagem da galeria de widgets desliza com inércia."),
+        flag("Pular como no Mac", "dock_pulo_mac", "0", "O app que pede atenção pula 60 segundos e depois 3 segundos a cada minuto, até você abri-lo."),
+        flag("Ampliação com a curva do Mac", "dock_curva_mac", "0", "Usa o alcance e a curva da ampliação do Dock do macOS 27."),
     ], "Itens e Animações", ""));
     p.groups.push(g(vec![button("Ícones próprios", "Abrir a Pasta…", || {
         let d = icones_dock_dir();

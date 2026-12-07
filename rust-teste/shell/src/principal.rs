@@ -2257,7 +2257,9 @@ unsafe extern "system" fn msg_proc(h: HWND, m: u32, w_: WPARAM, l: LPARAM) -> LR
                     // enquanto pula a faixa inteira do Dock fica com o mouse
                     if let Some(a) = apps::of_window(HWND(l.0 as *mut _)) {
                         let agora = GetTickCount();
-                        if shell::setting("pulo_notificacao", "1") == "1" && (a.attention_at == 0 || agora.wrapping_sub(a.attention_at) > 30000) {
+                        // dock_pulo_mac: o pedido dura até o app ir para a frente; um novo HSHELL_FLASH não recomeça a contagem
+                        let pulo_mac = shell::setting("dock_pulo_mac", "0") == "1";
+                        if shell::setting("pulo_notificacao", "1") == "1" && (a.attention_at == 0 || (!pulo_mac && agora.wrapping_sub(a.attention_at) > 30000)) {
                             a.attention_at = agora;
                             dock::update();
                             atualizou = true;

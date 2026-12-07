@@ -217,6 +217,8 @@ const TIMER_HIDECHECK: usize = 7101;
 const TIMER_SAIDA: usize = 7103;
 /// o monte de neve voltando a crescer (neve=1)
 const TIMER_NEVE: usize = 7104;
+/// dock_pulo_mac: acorda o relógio de quadros quando começa a próxima leva de pulos (entre elas ele fica parado)
+const TIMER_ATENCAO: usize = 7105;
 
 struct D {
     tile: f32,
@@ -241,6 +243,10 @@ struct D {
     resize_tile: f32,
     large: f32,
     magnify: bool,
+    /// dock_curva_mac (opcional): curva da ampliação medida no Dock do macOS 27 (meia senoide, alcance de 3 ícones)
+    curva_mac: bool,
+    /// dock_pulo_mac (opcional): app pedindo atenção pula como no Mac (60 s, depois 3 s a cada minuto, até ir para a frente)
+    pulo_mac: bool,
     autohide: bool,
     /// ocultar=desligado (PR #187, issue #179): o Dock nunca aparece e não reserva espaço
     desligado: bool,
@@ -394,6 +400,8 @@ fn new_d() -> D {
         resize_tile: 0.0,
         large: 128.0,
         magnify: false,
+        curva_mac: false,
+        pulo_mac: false,
         autohide: false,
     desligado: false,
         smart: false,
@@ -896,7 +904,10 @@ fn layout() {
     base += pad_x();
     let left0 = (w - base) / 2.0;
     // Continuous-integral elastic magnification (smoothstep falloff + exact antiderivative shift)
-    let (m, r) = (st.large / st.tile, if tahoe() { 3.5 } else { 2.6 });
+    // dock_curva_mac: no Dock do macOS 27 o alcance é 3 × o ícone (fSize 3.0) e a borda de cada ícone anda
+    // sin(pi*d/2F), então o tamanho cai como cos(pi*d/2F) (cos, não cos²)
+    let mac = st.curva_mac;
+    let (m, r) = (st.large / st.tile, if mac { 3.0 * st.tile / slot } else if tahoe() { 3.5 } else { 2.6 });
     let mut wv = Vec::new();
     let mut total = pad_x() * 2.0;
     // issue #532: a largura com a ampliação inteira (o fundo é outra janela e chega um quadro depois dos ícones: na
@@ -911,7 +922,7 @@ fn layout() {
         if mag_on && kind != Kind::Sep {
             let dd = (mx - (left0 + c0[i])).abs() / slot;
             if dd < r {
-                let f = mag_curve(dd / r);
+                let f = if mac { mag_falloff_curve(dd, r, true) } else { mag_curve(dd / r) };
                 s = 1.0 + (m - 1.0) * f * st.mag_amt;
                 s_cheio = 1.0 + (m - 1.0) * f;
             }
@@ -921,7 +932,7 @@ fn layout() {
         if tahoe() && mag_on && kind == Kind::Sep {
             let dd = (mx - (left0 + c0[i])).abs() / slot;
             if dd < r {
-                let f = mag_curve(dd / r);
+                let f = if mac { mag_falloff_curve(dd, r, true) } else { mag_curve(dd / r) };
                 sep_s = 1.0 + (40.0 / 31.0 - 1.0) * f * st.mag_amt;
                 sep_cheio = 1.0 + (40.0 / 31.0 - 1.0) * f;
             }
@@ -1449,6 +1460,34 @@ fn bounce_end_of_hop(origin_ms: f64, now_ms: f64, period_ms: f64) -> f64 {
     let hops = ((now_ms - origin_ms).max(0.0) / period_ms).floor() + 1.0;
     origin_ms + hops * period_ms
 }
+/// dock_curva_mac: queda da ampliação (cos com mac=true, cos² no modo clássico)
+fn mag_falloff_curve(dd: f32, r: f32, mac: bool) -> f32 {
+    if dd >= r || r <= 0.0 {
+        return 0.0;
+    }
+    let k = (dd / r * std::f32::consts::FRAC_PI_2).cos();
+    if mac { k } else { k * k }
+}
+/// dock_pulo_mac, com `e` ms desde o pedido de atenção: os ms desde o começo da leva de pulos em curso, ou None
+/// parado. Dock do macOS 27 (bounce-duration 60, bounce-secondary-interval 60, bounce-secondary-duration 3, em
+/// segundos): pula 60 s, espera 60 s, depois 3 s a cada 60 s até o app ir para a frente. As levas fecham em saltos
+/// inteiros de 620 ms (97 e 5) para o ícone não parar no ar
+fn pulo_mac_fase(e: f64) -> Option<f64> {
+    const PRIMEIRA: f64 = 97.0 * 620.0;
+    const CURTA: f64 = 5.0 * 620.0;
+    const CICLO: f64 = 60000.0;
+    if e < 0.0 {
+        return None;
+    }
+    if e < PRIMEIRA {
+        return Some(e);
+    }
+    if e < 2.0 * CICLO {
+        return None;
+    }
+    let f = (e - 2.0 * CICLO) % CICLO;
+    if f < CURTA { Some(f) } else { None }
+}
 /// pulo do Mac: cada salto é uma parábola (sobe freando e desce acelerando)
 fn bounce_offset(a: &App) -> f32 {
     const HOP_MS: f64 = 620.0;
@@ -1466,7 +1505,11 @@ fn bounce_offset(a: &App) -> f32 {
         }
         return -hop(now - orig, HOP_MS as f32) * t * 0.5;
     }
-    if a.attention_at != 0 && now - (a.attention_at as f64) < 1860.0 {
+    if a.attention_at != 0 && d().pulo_mac {
+        if let Some(e) = pulo_mac_fase(now - a.attention_at as f64) {
+            return -hop(e, HOP_MS as f32) * t * 0.65;
+        }
+    } else if a.attention_at != 0 && now - (a.attention_at as f64) < 1860.0 {
         let orig = a.attention_at as f64;
         let end = bounce_end_of_hop(orig, now, HOP_MS);
         if physics_on() {
@@ -1593,7 +1636,9 @@ fn want_hidden() -> bool {
 fn animating() -> bool {
     let now = unsafe { GetTickCount() };
     for a in apps::list().iter() {
-        if (a.launched_at != 0 && now.wrapping_sub(a.launched_at) < 8000) || (a.attention_at != 0 && now.wrapping_sub(a.attention_at) < 1800) {
+        let atencao = a.attention_at != 0
+            && if d().pulo_mac { pulo_mac_fase(now.wrapping_sub(a.attention_at) as f64).is_some() } else { now.wrapping_sub(a.attention_at) < 1800 };
+        if (a.launched_at != 0 && now.wrapping_sub(a.launched_at) < 8000) || atencao {
             return true;
         }
     }
@@ -1988,6 +2033,11 @@ unsafe fn fg_event_v(h: HWND, obj: i32) {
         return;
     }
     if let Some(a) = apps::of_window(h) {
+        // dock_pulo_mac: o pedido de atenção vale até o app ir para a frente
+        if d().pulo_mac && a.attention_at != 0 {
+            a.attention_at = 0;
+            paint();
+        }
         let had = badge_count(a) > 0;
         d().seen.insert(a.id.clone(), now_ft());
         if had {
@@ -3500,6 +3550,15 @@ unsafe fn icons_proc_v(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT {
             }
             return LRESULT(0);
         }
+        WM_TIMER if w.0 == TIMER_ATENCAO => {
+            if !st.pulo_mac || !apps::list().iter().any(|a| a.attention_at != 0) {
+                let _ = KillTimer(h, TIMER_ATENCAO);
+                paint();
+            } else if animating() {
+                ui::frame_clock(st.icons, WM_DOCKFRAME, true);
+            }
+            return LRESULT(0);
+        }
         WM_TIMER if w.0 == TIMER_HIDECHECK => {
             if !st.autohide {
                 let _ = KillTimer(h, TIMER_HIDECHECK);
@@ -3655,6 +3714,8 @@ fn read_settings() {
     st.tile = num("tamanho", 48.0);
     st.large = num("ampliacao_tamanho", 128.0);
     st.magnify = shell::setting("ampliacao", "0") == "1";
+    st.curva_mac = shell::setting("dock_curva_mac", "0") == "1";
+    st.pulo_mac = shell::setting("dock_pulo_mac", "0") == "1";
     let oc = shell::setting("ocultar", "0");
     st.autohide = oc == "1" || oc == "inteligente";
     st.desligado = oc == "desligado";
@@ -4023,6 +4084,9 @@ fn refresh_rebuilds_all_docks_after_an_app_disappears() {
 
 fn update_v() {
     build_items();
+    if d().pulo_mac && !d().icons.0.is_null() && apps::list().iter().any(|a| a.attention_at != 0) {
+        unsafe { SetTimer(d().icons, TIMER_ATENCAO, 250, None) };
+    }
     redraw_updated_v();
 }
 fn redraw_updated_v() {
@@ -4178,5 +4242,36 @@ mod dock_physics_tests {
         assert!(mag_curve_with(1.5, false).abs() < 1e-6);
         assert!((mag_curve_with(-0.3, false) - mag_curve_with(0.3, false)).abs() < 1e-6);
         assert!((mag_curve_with(0.25, true) - mag_falloff(0.25)).abs() < 1e-6);
+    }
+}
+
+#[cfg(test)]
+mod dock_apple_curves_tests {
+    use super::*;
+
+    #[test]
+    fn mag_falloff_curve_matches_classic_and_mac_shapes() {
+        assert!((mag_falloff_curve(0.0, 3.0, false) - 1.0).abs() < 1e-6);
+        assert!((mag_falloff_curve(0.0, 3.0, true) - 1.0).abs() < 1e-6);
+        assert_eq!(mag_falloff_curve(3.0, 3.0, false), 0.0);
+        assert_eq!(mag_falloff_curve(4.0, 3.0, true), 0.0);
+
+        let mid_classic = mag_falloff_curve(1.5, 3.0, false);
+        let mid_mac = mag_falloff_curve(1.5, 3.0, true);
+        assert!((mid_classic - 0.5).abs() < 1e-6);
+        assert!((mid_mac - std::f32::consts::FRAC_1_SQRT_2).abs() < 1e-6);
+    }
+
+    #[test]
+    fn pulo_mac_fase_schedules_initial_burst_pause_and_minute_repeats() {
+        assert_eq!(pulo_mac_fase(-1.0), None);
+        assert_eq!(pulo_mac_fase(0.0), Some(0.0));
+        assert_eq!(pulo_mac_fase(59_000.0), Some(59_000.0));
+        assert_eq!(pulo_mac_fase(61_000.0), None);
+        assert_eq!(pulo_mac_fase(119_999.0), None);
+        assert_eq!(pulo_mac_fase(120_000.0), Some(0.0));
+        assert_eq!(pulo_mac_fase(122_000.0), Some(2_000.0));
+        assert_eq!(pulo_mac_fase(124_000.0), None);
+        assert_eq!(pulo_mac_fase(180_500.0), Some(500.0));
     }
 }
