@@ -1043,11 +1043,10 @@ pub fn frame_clock(hwnd: HWND, msg: u32, on: bool) {
 }
 // ---------------------------------------------------------------------------
 // estilo dos ícones do macOS 26 (Aparência > Estilo de ícones e widgets)
-const ACCENTS: [(&str, u32); 9] = [("azul", 0x007AFF), ("roxo", 0x953D96), ("rosa", 0xF74F9E), ("vermelho", 0xE0383E), ("laranja", 0xF7821B), ("amarelo", 0xFCB827), ("verde", 0x62BA46), ("grafite", 0x8C8C8C), ("lavanda", 0x98A8D9)];
 /// Ajustes > Aparência > Cor de destaque (destaque=); "multicor" = azul
 pub fn accent() -> Cor {
     let d = shell::setting("destaque", "azul");
-    let c = ACCENTS.iter().find(|(n, _)| *n == d).map(|x| x.1).unwrap_or(0x007AFF);
+    let c = comum::accent_rgb(&d, dark(), crate::liquid::golden()).unwrap_or(0x007AFF);
     col(((c >> 16) & 255) as f32 / 255.0, ((c >> 8) & 255) as f32 / 255.0, (c & 255) as f32 / 255.0, 1.0)
 }
 /// icon_style e icon_style_key memorizados por (geração dos ajustes, modo escuro): eram 2 a 4 leituras de ajuste e um
@@ -1331,14 +1330,21 @@ pub fn style_icon(w: u32, h: u32, px: &mut [u8], style: &str) {
     if style == "padrao" || style.is_empty() || px.len() < (w * h * 4) as usize {
         return;
     }
-    let (mut tr, mut tg, mut tb) = (0.04f32, 0.52f32, 1.0f32); // azul do Mac
-    let d = shell::setting("destaque", "azul");
-    if let Some((_, c)) = ACCENTS.iter().skip(1).find(|(n, _)| *n == d) {
-        tr = ((c >> 16) & 255) as f32 / 255.0;
-        tg = ((c >> 8) & 255) as f32 / 255.0;
-        tb = (c & 255) as f32 / 255.0;
-    }
     let dk = dark();
+    let gg = crate::liquid::golden();
+    let base_blue = if gg { comum::system_color_27(0x0A84FF, dk) } else { 0x0A84FF };
+    let mut c = if gg { base_blue } else { 0 };
+    let d = shell::setting("destaque", "azul");
+    if d != "azul" && d != "multicor" {
+        if let Some(ac) = comum::accent_rgb(&d, dk, gg) {
+            c = ac;
+        }
+    }
+    let (tr, tg, tb) = if c != 0 {
+        (((c >> 16) & 255) as f32 / 255.0, ((c >> 8) & 255) as f32 / 255.0, (c & 255) as f32 / 255.0)
+    } else {
+        (0.04f32, 0.52f32, 1.0f32) // azul do Mac
+    };
     if style == "transparente" || style == "tingido" {
         glass_icon(w, h, px, style == "tingido", tr, tg, tb, dk);
         return;
