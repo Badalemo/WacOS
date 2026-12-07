@@ -654,7 +654,7 @@ pub mod rg {
         let s = current();
         let k = s.refraction.clamp(0.0, 1.0);
         let dmax = (hh * 0.8).min(60.0 * px) * (0.4 + k);
-        let sigma = (0.6 + 11.0 * s.tint_k).max(e.piece_frost) * px;
+        let sigma = piece_sigma(s.tint_k, e.piece_frost, px, s.frosted);
         ((3.0 * sigma + dmax + 4.0).ceil() as i32).clamp(8, COMPOSE_MARGIN)
     }
     const COMPOSE_MARGIN: i32 = 64;
@@ -1553,15 +1553,54 @@ pub mod rg {
         r.maps.insert(key, b.clone());
         Some(b)
     }
-    /// os efeitos do vidro guardados por contexto de desenho (eram 5, ou 10 com a aberração, por peça a cada quadro)
+    /// Receita limpa derivada do CoreMaterial do macOS 27 (dockLight/Dark, platformContentThin/Content)
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    pub(super) struct MaterialRecipe {
+        pub saturation: f32,
+        pub scale: f32,
+        pub bias: f32,
+    }
+    pub(super) fn corematerial_recipe(dark: bool, with_tint: bool, min_frost: f32) -> MaterialRecipe {
+        if !with_tint || min_frost <= 0.0 {
+            if dark {
+                MaterialRecipe { saturation: 1.6, scale: 0.86, bias: -0.02 }
+            } else {
+                MaterialRecipe { saturation: 1.8, scale: 0.88, bias: 0.09 }
+            }
+        } else if min_frost <= 6.0 {
+            if dark {
+                MaterialRecipe { saturation: 1.35, scale: 0.82, bias: -0.03 }
+            } else {
+                MaterialRecipe { saturation: 1.35, scale: 0.85, bias: 0.12 }
+            }
+        } else if dark {
+            MaterialRecipe { saturation: 1.50, scale: 0.80, bias: -0.02 }
+        } else {
+            MaterialRecipe { saturation: 1.50, scale: 0.84, bias: 0.10 }
+        }
+    }
+    pub(super) fn corematerial_matrix(scale: f32, bias: f32) -> [f32; 20] {
+        [
+            scale, 0.0, 0.0, 0.0,
+            0.0, scale, 0.0, 0.0,
+            0.0, 0.0, scale, 0.0,
+            0.0, 0.0, 0.0, 1.0,
+            bias, bias, bias, 0.0,
+        ]
+    }
+    pub(super) fn piece_sigma(tint_k: f32, min_frost: f32, px: f32, frosted: bool) -> f32 {
+        let base = if frosted { 3.5 + 12.5 * tint_k } else { 0.6 + 11.0 * tint_k };
+        base.max(min_frost) * px
+    }
+    /// os efeitos do vidro guardados por contexto de desenho (eram 5, ou 10 com a aberração, mais 1 do CoreMaterial)
     fn fx(dc: &ID2D1DeviceContext, i: usize, id: &GUID) -> Option<ID2D1Effect> {
         let r = rg();
         if r.fx_dc.as_ref() != Some(dc) {
-            r.fx = vec![None; 10];
+            r.fx = vec![None; 11];
             r.fx_dc = Some(dc.clone());
         }
-        if r.fx.len() < 10 {
-            r.fx.resize(10, None);
+        if r.fx.len() < 11 {
+            r.fx.resize(11, None);
         }
         if r.fx[i].is_none() {
             r.fx[i] = unsafe { dc.CreateEffect(id).ok() };
@@ -1601,7 +1640,7 @@ pub mod rg {
         let bezel = (hh * 0.25).clamp(4.0 * px, 20.0 * px);
         let dmax = (hh * 0.8).min(60.0 * px) * (0.4 + k);
         let scale = 2.0 * dmax + 2.0;
-        let sigma = (0.6 + 11.0 * s.tint_k).max(min_frost) * px;
+        let sigma = piece_sigma(s.tint_k, min_frost, px, s.frosted);
         let m = 3.0 * sigma + dmax + 2.0;
         let r = rg();
         // o mapa só depende da distância até a borda: num painel crescendo, um mapa por degrau de 32 px esticado
@@ -1619,11 +1658,25 @@ pub mod rg {
             set_f32(&blur, D2D1_GAUSSIANBLUR_PROP_STANDARD_DEVIATION.0 as u32, sigma.max(0.01));
             set_u32(&blur, D2D1_GAUSSIANBLUR_PROP_BORDER_MODE.0 as u32, D2D1_BORDER_MODE_HARD.0 as u32);
             input(&sat, 0, &blur);
-            set_f32(&sat, D2D1_SATURATION_PROP_SATURATION.0 as u32, 1.8); // "saturate(180%)"
+            let tone_fx = if s.frosted {
+                let rec = corematerial_recipe(ui::dark(), with_tint, min_frost);
+                set_f32(&sat, D2D1_SATURATION_PROP_SATURATION.0 as u32, rec.saturation);
+                fx(dc, 10, &CLSID_D2D1ColorMatrix).map(|tone| {
+                    input(&tone, 0, &sat);
+                    let cm = corematerial_matrix(rec.scale, rec.bias);
+                    set_floats(&tone, D2D1_COLORMATRIX_PROP_COLOR_MATRIX.0 as u32, D2D1_PROPERTY_TYPE_MATRIX_5X4, &cm);
+                    set_u32(&tone, D2D1_COLORMATRIX_PROP_ALPHA_MODE.0 as u32, D2D1_COLORMATRIX_ALPHA_MODE_STRAIGHT.0 as u32);
+                    tone
+                })
+            } else {
+                set_f32(&sat, D2D1_SATURATION_PROP_SATURATION.0 as u32, 1.8); // "saturate(180%)"
+                None
+            };
+            let src_fx = tone_fx.as_ref().unwrap_or(&sat);
             map_t.SetInput(0, &map.cast::<ID2D1Image>().unwrap(), true);
             let (ksx, ksy) = (mw as f32 / qw as f32, mh as f32 / qh as f32);
             set_floats(&map_t, D2D1_2DAFFINETRANSFORM_PROP_TRANSFORM_MATRIX.0 as u32, D2D1_PROPERTY_TYPE_MATRIX_3X2, &[ksx, 0.0, 0.0, ksy, sx, sy]);
-            input(&disp, 0, &sat);
+            input(&disp, 0, src_fx);
             input(&disp, 1, &map_t);
             set_f32(&disp, D2D1_DISPLACEMENTMAP_PROP_SCALE.0 as u32, scale);
             set_u32(&disp, D2D1_DISPLACEMENTMAP_PROP_X_CHANNEL_SELECT.0 as u32, D2D1_CHANNEL_SELECTOR_R.0 as u32);
@@ -1647,7 +1700,7 @@ pub mod rg {
                 let ms_ = [m1, m2, m3];
                 for k3 in 0..3 {
                     if k3 > 0 {
-                        input(&ds[k3], 0, &sat);
+                        input(&ds[k3], 0, src_fx);
                         input(&ds[k3], 1, &map_t);
                         set_u32(&ds[k3], D2D1_DISPLACEMENTMAP_PROP_X_CHANNEL_SELECT.0 as u32, D2D1_CHANNEL_SELECTOR_R.0 as u32);
                         set_u32(&ds[k3], D2D1_DISPLACEMENTMAP_PROP_Y_CHANNEL_SELECT.0 as u32, D2D1_CHANNEL_SELECTOR_G.0 as u32);
@@ -1829,5 +1882,57 @@ pub mod rg {
             }
         }
         e.real = false;
+    }
+
+    #[cfg(test)]
+    mod corematerial_tests {
+        use super::*;
+
+        #[test]
+        fn corematerial_recipes_separate_light_and_dark_tiers() {
+            let dock_l = corematerial_recipe(false, false, 0.0);
+            let dock_d = corematerial_recipe(true, false, 0.0);
+            assert!(dock_l.saturation > dock_d.saturation);
+            assert!(dock_l.bias > 0.0 && dock_d.bias < 0.0);
+
+            let thin_l = corematerial_recipe(false, true, 4.5);
+            let thin_d = corematerial_recipe(true, true, 4.5);
+            assert!((thin_l.saturation - 1.35).abs() < 1e-6);
+            assert!((thin_d.saturation - 1.35).abs() < 1e-6);
+            assert!(thin_l.bias > thin_d.bias);
+
+            let content_l = corematerial_recipe(false, true, 10.0);
+            let content_d = corematerial_recipe(true, true, 10.0);
+            assert!((content_l.saturation - 1.50).abs() < 1e-6);
+            assert!((content_d.saturation - 1.50).abs() < 1e-6);
+            assert!(content_l.scale > content_d.scale);
+        }
+
+        #[test]
+        fn corematerial_matrix_layout_is_diagonal_scale_plus_rgb_bias() {
+            let m = corematerial_matrix(0.85, 0.12);
+            assert!((m[0] - 0.85).abs() < 1e-6);
+            assert!((m[5] - 0.85).abs() < 1e-6);
+            assert!((m[10] - 0.85).abs() < 1e-6);
+            assert!((m[15] - 1.0).abs() < 1e-6);
+            assert!((m[16] - 0.12).abs() < 1e-6);
+            assert!((m[17] - 0.12).abs() < 1e-6);
+            assert!((m[18] - 0.12).abs() < 1e-6);
+            assert!((m[19] - 0.0).abs() < 1e-6);
+            assert!((m[1] - 0.0).abs() < 1e-6);
+        }
+
+        #[test]
+        fn piece_sigma_preserves_legacy_when_disabled_and_raises_floor_when_enabled() {
+            let legacy = piece_sigma(0.5, 0.0, 1.5, false);
+            assert!((legacy - (0.6 + 11.0 * 0.5) * 1.5).abs() < 1e-6);
+
+            let frosted = piece_sigma(0.5, 0.0, 1.5, true);
+            assert!(frosted > legacy);
+            assert!((frosted - (3.5 + 12.5 * 0.5) * 1.5).abs() < 1e-6);
+
+            let floored = piece_sigma(0.0, 18.0, 1.0, true);
+            assert!((floored - 18.0).abs() < 1e-6);
+        }
     }
 }

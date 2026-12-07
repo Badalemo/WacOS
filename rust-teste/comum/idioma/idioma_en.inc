@@ -1042,3 +1042,5 @@
 { L"Usar o Utilitário de Arquivamento", L"Use Archive Utility" },
 { L"Abrir, comprimir e expandir ZIP, 7z e tar no Utilitário de Arquivamento. Desligado, o Finder comprime e expande ZIP sozinho e os outros abrem no app do Windows.", L"Open, compress and expand ZIP, 7z and tar files in Archive Utility. When off, Finder compresses and expands ZIP files itself and other archives open in the Windows app." },
 { L"Ícones coloridos no painel", L"Colored icons in the panel" },
+{ L"Vidro fosco", L"Frosted glass" },
+{ L"Desfoque mais suave e ajuste de saturação e brilho nos modos Claro e Escuro. Desligado, usa o Liquid Glass padrão.", L"Softer frost blur with tuned Light and Dark mode saturation and brightness. Off uses the stock Liquid Glass." },
