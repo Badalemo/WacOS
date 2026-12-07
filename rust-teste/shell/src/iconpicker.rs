@@ -348,7 +348,7 @@ fn ensure_visible_thumbs() {
         }
         p.pending_thumbs.insert(key.clone());
         std::thread::spawn(move || {
-            let img = icones_online::fetch_thumb(&entry).ok().and_then(|path| {
+            let mut img = icones_online::fetch_thumb(&entry).ok().and_then(|path| {
                 let is_icns = path.extension().and_then(|e| e.to_str()).map(|e| e.eq_ignore_ascii_case("icns")).unwrap_or(false);
                 let p = path.to_string_lossy();
                 if is_icns {
@@ -357,6 +357,9 @@ fn ensure_visible_thumbs() {
                     ui::load_photo(&p, 128)
                 }
             });
+            if let Some(ref mut i) = img {
+                ui::normalize_mac_icon(i);
+            }
             let boxed = Box::into_raw(Box::new((gen, key, img))) as isize;
             unsafe {
                 let _ = PostMessageW(HWND(hwnd as *mut _), WM_IP_THUMB, WPARAM(0), LPARAM(boxed));
