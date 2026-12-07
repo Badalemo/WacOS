@@ -263,6 +263,7 @@ struct D {
     mouse_x: f32,
     last_mouse_x: f32,
     mag_amt: f32,
+    mag_spring: anim::Spring,
     last_frame: f64,
     hover: i32,
     press: i32,
@@ -274,6 +275,7 @@ struct D {
     fullscreen: bool,
     hidden: bool,
     reveal: f32,
+    reveal_spring: anim::Spring,
     bg: RectF,
     trash_full: bool,
     drop_hit: i32,
@@ -411,6 +413,7 @@ fn new_d() -> D {
         mouse_x: -1.0,
         last_mouse_x: -1.0,
         mag_amt: 0.0,
+        mag_spring: anim::Spring::at(0.0, 28.0),
         last_frame: 0.0,
         hover: -1,
         press: -1,
@@ -422,6 +425,7 @@ fn new_d() -> D {
         fullscreen: false,
         hidden: false,
         reveal: 1.0,
+        reveal_spring: anim::Spring::at(1.0, 19.0),
         bg: rf(0.0, 0.0, 0.0, 0.0),
         trash_full: false,
         drop_hit: -1,
@@ -1485,13 +1489,13 @@ fn animating() -> bool {
     if d().poof.t0 > 0.0 && nw - d().poof.t0 < POOF_MS {
         return true;
     }
-    if d().magnify && ((d().mouse_x >= 0.0 && d().mag_amt < 0.999) || (d().mouse_x < 0.0 && d().mag_amt > 0.001)) {
+    if d().magnify && ((anim::springs_on() && !d().mag_spring.is_settled()) || (d().mouse_x >= 0.0 && d().mag_amt < 0.999) || (d().mouse_x < 0.0 && d().mag_amt > 0.001)) {
         return true;
     }
     if d().items.iter().any(|it| it.kind == Kind::MinWin && (it.leaving || slot_factor(it) < 0.999 || genio::busy(it.win))) {
         return true;
     }
-    d().dragging || (d().autohide && ((d().hidden && d().reveal > 0.0) || (!d().hidden && d().reveal < 1.0)))
+    d().dragging || (d().autohide && ((anim::springs_on() && !d().reveal_spring.is_settled()) || (d().hidden && d().reveal > 0.0) || (!d().hidden && d().reveal < 1.0)))
 }
 fn label(it: &It) -> String {
     let l = apps::list();
@@ -3291,17 +3295,32 @@ unsafe fn icons_proc_v(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT {
             let now = anim::now();
             let dt = if st.last_frame != 0.0 { ((now - st.last_frame) / 1000.0).clamp(0.0, 0.05) as f32 } else { 0.016 };
             st.last_frame = now;
-            // ampliação: chega ao alvo em ~0,15 s (exponencial por tempo, igual em 60 ou 144 Hz)
+            // Stateful critically damped spring for interruptible magnification & autohide reveal
             let target = if st.mouse_x >= 0.0 && !st.dragging { 1.0 } else { 0.0 };
-            st.mag_amt += (target - st.mag_amt) * (1.0 - (-dt / 0.05).exp());
-            if (target - st.mag_amt).abs() < 0.002 {
-                st.mag_amt = target;
+            let springs = anim::springs_on();
+            if springs {
+                st.mag_spring.target = target;
+                st.mag_amt = st.mag_spring.step(dt).clamp(0.0, 1.0);
+            } else {
+                // ampliação: chega ao alvo em ~0,15 s (exponencial por tempo, igual em 60 ou 144 Hz)
+                st.mag_amt += (target - st.mag_amt) * (1.0 - (-dt / 0.05).exp());
+                if (target - st.mag_amt).abs() < 0.002 {
+                    st.mag_amt = target;
+                }
+                st.mag_spring.snap(st.mag_amt);
             }
             if st.autohide {
                 st.hidden = want_hidden();
-                st.reveal = (st.reveal + if st.hidden { -dt } else { dt } / 0.32).clamp(0.0, 1.0);
+                if springs {
+                    st.reveal_spring.target = if st.hidden { 0.0 } else { 1.0 };
+                    st.reveal = st.reveal_spring.step(dt).clamp(0.0, 1.0);
+                } else {
+                    st.reveal = (st.reveal + if st.hidden { -dt } else { dt } / 0.32).clamp(0.0, 1.0);
+                    st.reveal_spring.snap(st.reveal);
+                }
             } else {
                 st.reveal = 1.0;
+                st.reveal_spring.snap(1.0);
             }
             if st.items.iter().any(|it| it.kind == Kind::MinWin && it.leaving && slot_factor(it) <= 0.001) {
                 build_items();
@@ -3504,6 +3523,7 @@ fn reload_settings_v() {
         st.last_mouse_x = -1.0;
         st.hover = -1;
         st.mag_amt = 0.0;
+        st.mag_spring.snap(0.0);
         if st.resizing || st.dragging || st.press >= 0 {
             st.resizing = false;
             st.dragging = false;
@@ -3818,6 +3838,7 @@ pub fn foto(tela: RECT, escala: f32, mouse_no_app: Option<usize>) {
             d().mouse_x = d().items[i].cx;
             d().last_mouse_x = d().mouse_x;
             d().mag_amt = 1.0;
+            d().mag_spring.snap(1.0);
             layout();
         }
     }

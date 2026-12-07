@@ -120,6 +120,8 @@ pub fn personalizar_dock() -> Page {
         flag("Mostrar indicadores de aplicativos abertos", "indicadores", "1", ""),
         flag("Animar aplicativos ao abrir", "animar_abertura", "1", ""),
         flag("Pular quando chega uma notificação", "pulo_notificacao", "1", ""),
+        // opt-in: mola interrompível na ampliação e no ocultar automático, rolagem com inércia na galeria de widgets
+        flag("Animações com mola", "animacao_molas", "0", "A ampliação e o ocultar automático seguem uma mola que pode ser interrompida; a rolagem da galeria de widgets desliza com inércia."),
     ], "Itens e Animações", ""));
     p.groups.push(g(vec![button("Ícones próprios", "Abrir a Pasta…", || {
         let d = icones_dock_dir();
