@@ -1374,14 +1374,17 @@ fn icon_bitmap(rt: &ID2D1RenderTarget, a: &mut App) -> Option<ID2D1Bitmap> {
     d().bmps.insert(key, b.clone());
     b
 }
-/// magnification weight for distance d (in units of the reach): smoothstep with dock_fisica, else the classic cos² curve
-fn mag_curve(d: f32) -> f32 {
-    if physics_on() {
+/// magnification weight for distance d (in units of the reach): smoothstep when physics=true, else classic cos²
+fn mag_curve_with(d: f32, physics: bool) -> f32 {
+    if physics {
         mag_falloff(d)
     } else {
         let k = (d.abs().min(1.0) * std::f32::consts::PI / 2.0).cos();
         k * k
     }
+}
+fn mag_curve(d: f32) -> f32 {
+    mag_curve_with(d, physics_on())
 }
 /// Inverted smoothstep magnification falloff: 1 at cursor, 0 at d >= 1.
 fn mag_falloff(d: f32) -> f32 {
@@ -3926,5 +3929,15 @@ mod dock_physics_tests {
             let expected = mag_falloff(u);
             assert!((deriv - expected).abs() < 1e-3, "u={u}: {deriv} vs {expected}");
         }
+    }
+
+    #[test]
+    fn classic_mag_curve_matches_cos_squared_when_physics_off() {
+        assert!((mag_curve_with(0.0, false) - 1.0).abs() < 1e-6);
+        assert!((mag_curve_with(0.5, false) - 0.5).abs() < 1e-6);
+        assert!(mag_curve_with(1.0, false).abs() < 1e-6);
+        assert!(mag_curve_with(1.5, false).abs() < 1e-6);
+        assert!((mag_curve_with(-0.3, false) - mag_curve_with(0.3, false)).abs() < 1e-6);
+        assert!((mag_curve_with(0.25, true) - mag_falloff(0.25)).abs() < 1e-6);
     }
 }
