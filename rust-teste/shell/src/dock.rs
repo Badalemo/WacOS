@@ -844,8 +844,19 @@ fn build_items() {
     pedir_lixeira();
     fit_tile();
 }
+/// a lista de apps mudou desde o último build_items (um apps::refresh() sem dock::update(), como o do HSHELL_FLASH ou
+/// o do Win+W): os índices `it.app` apontam para a lista antiga. Um app que saiu do fim da lista derrubava o Shell com
+/// "index out of bounds" no próximo quadro da animação
+fn itens_velhos() -> bool {
+    let l = apps::list();
+    let p = &d().prev_apps;
+    l.len() != p.len() || l.iter().zip(p).any(|(a, q)| a.id != q.0)
+}
 /// posições e tamanhos (com ampliação), centralizado na tela
 fn layout() {
+    if itens_velhos() {
+        build_items();
+    }
     let st = d();
     let w = axis_len();
     let slot = slot();
@@ -1495,12 +1506,19 @@ fn animating() -> bool {
 }
 fn label(it: &It) -> String {
     let l = apps::list();
+    let app_label = || {
+        usize::try_from(it.app)
+            .ok()
+            .and_then(|idx| l.get(idx))
+            .map(|a| apps::nome_visivel(&icon_name(a), &icon_exe(a)))
+            .unwrap_or_default()
+    };
     match it.kind {
-        Kind::App => apps::nome_visivel(&icon_name(&l[it.app as usize]), &icon_exe(&l[it.app as usize])),
+        Kind::App => app_label(),
         Kind::MinWin => {
             let t = shell::window_text(it.win);
             if t.is_empty() {
-                apps::nome_visivel(&icon_name(&l[it.app as usize]), &icon_exe(&l[it.app as usize]))
+                app_label()
             } else {
                 t
             }
@@ -1873,6 +1891,9 @@ fn label_geom(lab: i32) -> Option<LabelBox> {
     let it = st.items[lab as usize];
     let tf = st.tf_label.clone()?;
     let mut t = label(&it);
+    if t.is_empty() {
+        return None; // sem nome (ex.: índice de uma lista de apps antiga): sem balão vazio
+    }
     let mut tw = ui::text_width(&tf, &t) + 22.0;
     let th = 26.0;
     let baseline = st.bg.top + pad_top() + st.tile;
@@ -2135,7 +2156,7 @@ unsafe fn paint_on(rt: &ID2D1RenderTarget, k: f32, lbox: Option<LabelBox>) {
                 continue;
             }
             let tr_ = min_thumb_rect(&it, baseline);
-            let a = &mut l[it.app as usize];
+            let Some(a) = usize::try_from(it.app).ok().and_then(|idx| l.get_mut(idx)) else { continue };
             let bs = it.size * 0.40;
             let br2 = rf(tr_.right - bs * 0.78, tr_.bottom - bs * 0.78, tr_.right + bs * 0.22, tr_.bottom + bs * 0.22);
             rt.SetTransform(&base);
@@ -2162,6 +2183,9 @@ unsafe fn paint_on(rt: &ID2D1RenderTarget, k: f32, lbox: Option<LabelBox>) {
                 rt.DrawBitmap(b, Some(&up(ir)), 1.0, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, None);
             }
             rt.SetTransform(&dock_t);
+            continue;
+        }
+        if it.kind == Kind::App && (it.app < 0 || (it.app as usize) >= l.len()) {
             continue;
         }
         let dy = if it.kind == Kind::App { bounce_offset(&l[it.app as usize]) } else { 0.0 };
@@ -2351,28 +2375,29 @@ unsafe fn paint_on(rt: &ID2D1RenderTarget, k: f32, lbox: Option<LabelBox>) {
         }
     }
     // ícone sendo arrastado
-    if st.dragging && st.press >= 0 && st.items[st.press as usize].kind == Kind::App {
-        let strip = strip();
-        let a = &mut l[st.items[st.press as usize].app as usize];
-        let mut c = POINT::default();
-        let _ = GetCursorPos(&mut c);
-        let (mx, my) = ((c.x - strip.left) as f32 / k, (c.y - strip.top) as f32 / k);
-        let art = tile * if a.mac { art_pack() } else { art_win() };
-        let ir = rf(mx - art / 2.0, my - art / 2.0, mx + art / 2.0, my + art / 2.0);
-        if a.finder {
-            ui::draw_folder(rt, ir, 0xE8B7);
-        } else if let Some(b) = icon_bitmap(rt, a) {
-            rt.DrawBitmap(&b, Some(&ir), if st.drag_out { 0.5 } else { 1.0 }, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, None);
-        }
-        if st.drag_out && !a.finder {
-            if let Some(tfl) = &tfl {
-                let t = tr("Remover");
-                let tw = ui::text_width(tfl, &t) + 22.0;
-                let r = rf(mx - tw / 2.0, ir.top - 34.0, mx + tw / 2.0, ir.top - 10.0);
-                br.SetColor(&col(0.17, 0.17, 0.18, 0.92));
-                rt.FillRoundedRectangle(&comum::rr(r, 6.0, 6.0), &br);
-                br.SetColor(&col(1.0, 1.0, 1.0, 0.92));
-                rt.DrawText(&w_(&t), tfl, &r, &br, D2D1_DRAW_TEXT_OPTIONS_NONE, DWRITE_MEASURING_MODE_NATURAL);
+    if st.dragging && st.press >= 0 && (st.press as usize) < st.items.len() && st.items[st.press as usize].kind == Kind::App {
+        if let Some(a) = usize::try_from(st.items[st.press as usize].app).ok().and_then(|idx| l.get_mut(idx)) {
+            let strip = strip();
+            let mut c = POINT::default();
+            let _ = GetCursorPos(&mut c);
+            let (mx, my) = ((c.x - strip.left) as f32 / k, (c.y - strip.top) as f32 / k);
+            let art = tile * if a.mac { art_pack() } else { art_win() };
+            let ir = rf(mx - art / 2.0, my - art / 2.0, mx + art / 2.0, my + art / 2.0);
+            if a.finder {
+                ui::draw_folder(rt, ir, 0xE8B7);
+            } else if let Some(b) = icon_bitmap(rt, a) {
+                rt.DrawBitmap(&b, Some(&ir), if st.drag_out { 0.5 } else { 1.0 }, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, None);
+            }
+            if st.drag_out && !a.finder {
+                if let Some(tfl) = &tfl {
+                    let t = tr("Remover");
+                    let tw = ui::text_width(tfl, &t) + 22.0;
+                    let r = rf(mx - tw / 2.0, ir.top - 34.0, mx + tw / 2.0, ir.top - 10.0);
+                    br.SetColor(&col(0.17, 0.17, 0.18, 0.92));
+                    rt.FillRoundedRectangle(&comum::rr(r, 6.0, 6.0), &br);
+                    br.SetColor(&col(1.0, 1.0, 1.0, 0.92));
+                    rt.DrawText(&w_(&t), tfl, &r, &br, D2D1_DRAW_TEXT_OPTIONS_NONE, DWRITE_MEASURING_MODE_NATURAL);
+                }
             }
         }
     }
@@ -2385,6 +2410,9 @@ fn hit_sep(x: f32, y: f32) -> bool {
     st.items.iter().any(|it| it.kind == Kind::Sep && (x - it.cx).abs() < sep_w() / 2.0)
 }
 fn hit_test(x: f32, y: f32) -> i32 {
+    if itens_velhos() {
+        layout(); // refaz os itens e as posições antes de dizer qual está sob o mouse
+    }
     let st = d();
     if y < st.bg.top - if st.magnify { st.large - st.tile } else { 0.0 } || y > st.bg.bottom + margin() {
         return -1;
@@ -2750,9 +2778,10 @@ fn icon_slot_rect(it: &It) -> RECT {
     to_screen_rect(rf(it.cx - s / 2.0, top, it.cx + s / 2.0, top + s))
 }
 fn refresh_all() {
-    apps::refresh();
-    build_items();
-    paint();
+    if !apps::refresh() {
+        build_items();
+        paint();
+    }
 }
 fn left_click(i: usize) {
     let it = d().items[i];
@@ -3478,15 +3507,28 @@ fn badges_changed_v() {
         paint();
     }
 }
+/// limpa o cache de ícones em todos os Docks sem redesenhar (usado por apps::refresh antes do dock::update)
+pub fn clear_icons() {
+    each(|| {
+        d().bmps.clear();
+        d().custom_icon.clear();
+    });
+}
 pub fn icons_changed() {
     each(icons_changed_v); // PR #355: em todos os Docks
 }
 fn icons_changed_v() {
-    d().bmps.clear();
-    d().custom_icon.clear();
+    clear_icons_v();
+    if itens_velhos() {
+        build_items();
+    }
     if !d().icons.0.is_null() {
         paint();
     }
+}
+fn clear_icons_v() {
+    d().bmps.clear();
+    d().custom_icon.clear();
 }
 pub fn reload_settings() {
     each(reload_settings_v); // PR #355: em todos os Docks
@@ -3721,13 +3763,75 @@ pub fn app_icon_target(h: HWND) -> RECT {
 pub fn update() {
     each(update_v); // PR #355: em todos os Docks
 }
+
+pub fn apps_changed(clear_icons: bool) {
+    let views = views();
+    for &view in &views {
+        let _view = UseView::new(view);
+        if clear_icons {
+            clear_icons_v();
+        }
+        if d().built_once {
+            build_items();
+        }
+    }
+    for view in views {
+        let _view = UseView::new(view);
+        if d().built_once && !d().icons.0.is_null() {
+            redraw_updated_v();
+        }
+    }
+}
+
+/// os testes rodam em threads paralelas, mas apps::list() e o estado do Dock são globais da thread da interface
+/// (comum::Global): quem mexe neles segura esta trava
+#[cfg(test)]
+static TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+#[cfg(test)]
+#[test]
+fn refresh_rebuilds_all_docks_after_an_app_disappears() {
+    let _trava = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let id = "wacos-test:closed-profile-picker";
+    apps::list().push(App { id: id.into(), ..Default::default() });
+    EXTRA.get().push(Box::new(new_d()));
+    each(build_items);
+    assert!(d().prev_apps.iter().any(|(app_id, _)| app_id == id));
+
+    let secondary = views()[1];
+    {
+        let _view = UseView::new(secondary);
+        apps::refresh();
+    }
+
+    let expected: Vec<_> = apps::list().iter().map(|app| app.id.as_str()).collect();
+    assert!(!expected.contains(&id));
+    each(|| {
+        let actual: Vec<_> = d().prev_apps.iter().map(|(app_id, _)| app_id.as_str()).collect();
+        assert_eq!(actual, expected);
+    });
+}
+
+#[cfg(test)]
+#[test]
+fn label_of_an_app_index_outside_the_list_is_empty() {
+    let _trava = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let fora = apps::list().len() as i32 + 5;
+    assert_eq!(label(&It::new(Kind::App, fora)), "");
+    assert_eq!(label(&It::new(Kind::App, -1)), "");
+    assert_eq!(label(&It::new(Kind::MinWin, fora)), "");
+}
+
 fn update_v() {
     build_items();
+    redraw_updated_v();
+}
+fn redraw_updated_v() {
     d().last_frame = 0.0;
     if animating() {
         ui::frame_clock(d().icons, WM_DOCKFRAME, true);
     }
-    paint();
+    paint_v();
 }
 /// app em tela cheia na frente: some (as miniaturas das minimizadas também)
 /// PR #355: tela cheia no monitor `fm` (ou tela travada): some o Dock daquele monitor

@@ -92,7 +92,9 @@ fn panel_w() -> f32 {
 fn collect() {
     let st = s();
     st.list.clear();
-    apps::refresh();
+    if apps::refresh() {
+        crate::dock::update();
+    }
     let mut order: Vec<String> = Vec::new();
     let mut add = |id: &str| {
         if !order.iter().any(|x| x == id) {
