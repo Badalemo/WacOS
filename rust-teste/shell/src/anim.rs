@@ -225,18 +225,33 @@ impl Spring {
         self.velocity = 0.0;
     }
     pub fn step(&mut self, dt: f32) -> f32 {
-        if reduce_motion() || dt <= 0.0 {
+        if !self.target.is_finite() {
+            self.snap(0.0);
+            return 0.0;
+        }
+        if reduce_motion()
+            || !dt.is_finite()
+            || dt <= 0.0
+            || !self.value.is_finite()
+            || !self.velocity.is_finite()
+            || !self.omega.is_finite()
+            || self.omega <= 0.0
+        {
             self.value = self.target;
             self.velocity = 0.0;
             return self.value;
         }
+        let dt = dt.min(0.1);
         let distance = self.value - self.target;
         let c = self.velocity + self.omega * distance;
         let decay = (-self.omega * dt).exp();
         let next = (distance + c * dt) * decay;
         self.velocity = (c - self.omega * (distance + c * dt)) * decay;
         self.value = self.target + next;
-        if next.abs() < 0.001 && self.velocity.abs() < 0.01 {
+        if !self.value.is_finite() || !self.velocity.is_finite() {
+            self.value = self.target;
+            self.velocity = 0.0;
+        } else if next.abs() < 0.001 && self.velocity.abs() < 0.01 {
             self.value = self.target;
             self.velocity = 0.0;
         }
@@ -339,5 +354,24 @@ mod spring_motion_tests {
         assert_eq!(m.spring.target, 0.0);
         while m.step(0.016) {}
         assert_eq!(m.pos(), 0.0);
+    }
+
+    #[test]
+    fn spring_rejects_non_finite_dt_and_state() {
+        for bad_dt in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, -0.016] {
+            let mut s = Spring::at(0.25, 24.0);
+            s.target = 1.0;
+            s.velocity = 3.0;
+            let v = s.step(bad_dt);
+            assert_eq!(v, 1.0);
+            assert_eq!(s.velocity, 0.0);
+            assert!(s.is_settled());
+        }
+        let mut s = Spring::at(f32::NAN, 24.0);
+        s.target = 0.5;
+        let v = s.step(0.016);
+        assert_eq!(v, 0.5);
+        assert_eq!(s.velocity, 0.0);
+        assert!(s.is_settled());
     }
 }

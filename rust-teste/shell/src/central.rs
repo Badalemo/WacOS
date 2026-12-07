@@ -2554,6 +2554,12 @@ fn gal_show() {
     g.cat.clear();
     g.query.clear();
     g.scroll = 0.0;
+    g.scroll_m.reset(0.0);
+    if !g.w.0.is_null() {
+        unsafe {
+            let _ = KillTimer(g.w, 0x4741);
+        }
+    }
     g.open = true;
     let k = ui::scale(g.w);
     let (wpx, hpx) = ((GW * k).round() as i32, (GH * k).round() as i32);
@@ -2580,8 +2586,10 @@ fn gal_hide() {
         return;
     }
     g.open = false;
+    g.scroll_m.reset(0.0);
     unsafe {
         if !g.w.0.is_null() {
+            let _ = KillTimer(g.w, 0x4741);
             let _ = ShowWindow(g.w, SW_HIDE);
         }
         if !g.back.0.is_null() {
@@ -2613,6 +2621,8 @@ unsafe extern "system" fn gal_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> L
                     0 => {
                         g.cat = if v < 0 { String::new() } else { g.cats[v as usize].into() };
                         g.scroll = 0.0;
+                        g.scroll_m.reset(0.0);
+                        let _ = KillTimer(h, 0x4741);
                         gal_paint();
                     }
                     1 => {
@@ -2668,6 +2678,7 @@ unsafe extern "system" fn gal_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> L
                 g.scroll = (g.scroll - dz * 60.0).clamp(0.0, (g.content_h - view).max(0.0));
                 g.scroll_m.set_max((g.content_h - view).max(0.0));
                 g.scroll_m.reset(g.scroll);
+                let _ = KillTimer(h, 0x4741);
                 gal_paint();
                 return LRESULT(0);
             }
@@ -2701,6 +2712,7 @@ unsafe extern "system" fn gal_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> L
             }
             g.scroll = 0.0;
             g.scroll_m.reset(0.0);
+            let _ = KillTimer(h, 0x4741);
             gal_paint();
             return LRESULT(0);
         }
