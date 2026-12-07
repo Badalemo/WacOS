@@ -198,7 +198,16 @@ fn archive_utility() -> std::path::PathBuf {
     exe_dir().join(comum::nomes::EXE_ARCHIVE)
 }
 
+/// o Utilitário de Arquivamento é opcional (pedido de 07/12/2026): Ajustes > Geral > Apps Padrão, desligado de
+/// fábrica. Desligado, o Finder comprime e expande .zip sozinho e o duplo clique abre o arquivo no app do Windows
+pub fn utility_on() -> bool {
+    comum::ajustes::setting("arquivador_padrao", "0") == "1" && archive_utility().is_file()
+}
+
 pub fn launch_archive(mode: &str, paths: &[String]) -> bool {
+    if !utility_on() {
+        return false;
+    }
     std::process::Command::new(archive_utility()).arg(mode).args(paths).spawn().is_ok()
 }
 
@@ -502,12 +511,18 @@ fn show_mac_menu(screen: POINT, folder: &str, paths: &[String]) {
         }
         let zl = if paths.len() == 1 { format!("{}{one}”", tr("Comprimir “")) } else { format!("{}{}{}", tr("Comprimir "), paths.len(), tr(" Itens")) };
         items.push(i_(zl, M_ZIP, 0xF012));
-        let utility = archive_utility().is_file();
-        items.push(i_(tr("Comprimir…"), M_COMPRESS_AS, 0xF012).disabled(!utility));
+        let utility = utility_on();
+        if utility {
+            items.push(i_(tr("Comprimir…"), M_COMPRESS_AS, 0xF012));
+        }
         if paths.iter().any(|p| is_archive(p)) {
-            items.push(i_(tr("Abrir no Utilitário de Arquivamento"), M_ARCHIVE, 0xE8A7).disabled(!utility));
+            if utility {
+                items.push(i_(tr("Abrir no Utilitário de Arquivamento"), M_ARCHIVE, 0xE8A7));
+            }
             items.push(i_(tr("Expandir aqui"), M_UNZIP, 0xE8B7).disabled(!utility && !paths.iter().any(|p| is_zip(p))));
-            items.push(i_(tr("Expandir para…"), M_EXPAND_TO, 0xE8B7).disabled(!utility));
+            if utility {
+                items.push(i_(tr("Expandir para…"), M_EXPAND_TO, 0xE8B7));
+            }
         }
         items.push(i_(tr("Duplicar"), M_DUP, 0xF413));
         items.push(i_(tr("Criar Atalho"), M_ALIAS, 0xE71B));

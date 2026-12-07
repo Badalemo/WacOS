@@ -1038,6 +1038,9 @@ pub fn geral() -> Page {
         toggle("Calculadora do WacOS no lugar da do Windows", || setting("calculadora_padrao", "1") == "1", |on| set_setting("calculadora_padrao", if on { "1" } else { "0" }), "Abrir a Calculadora pelo Launchpad, pelo Spotlight, pelo Dock ou pela mesa abre a do WacOS."),
         toggle("Abrir música e vídeo no Música e no QuickTime", || setting("midia_padrao", "1") == "1", |on| set_setting("midia_padrao", if on { "1" } else { "0" }), "Pela mesa, pelas pilhas, pelo Spotlight e pelo Fotos. Desligado, abrem no app padrão do Windows."),
         // App Store do WacOS no lugar da Microsoft Store (a janela da Store é trocada pela nossa; desligado de fábrica)
+        // o Utilitário de Arquivamento é opcional (pedido de 07/12/2026): desligado, some do Launchpad e do Spotlight e
+        // o Finder comprime/expande .zip sozinho
+        toggle("Usar o Utilitário de Arquivamento", || setting("arquivador_padrao", "0") == "1", |on| set_setting("arquivador_padrao", if on { "1" } else { "0" }), "Abrir, comprimir e expandir ZIP, 7z e tar no Utilitário de Arquivamento. Desligado, o Finder comprime e expande ZIP sozinho e os outros abrem no app do Windows."),
         toggle("Abrir a App Store no lugar da Microsoft Store", || setting("appstore_padrao", "0") == "1", |on| set_setting("appstore_padrao", if on { "1" } else { "0" }), "A Microsoft Store e os links ms-windows-store: abrem na App Store do WacOS."),
     ], "Apps Padrão", ""));
     p.groups.push(g(vec![

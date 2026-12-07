@@ -830,4 +830,6 @@
 { L"Automático segue o tema: a grade em tela cheia no Sequoia e no Leopard, o painel Apps do Spotlight no Tahoe e no Golden Gate. O Painel Apps só existe no Tahoe e no Golden Gate; nos outros temas fica a grade.", L"Tự động theo chủ đề: lưới toàn màn hình trên Sequoia và Leopard, bảng Ứng dụng của Spotlight trên Tahoe và Golden Gate. Bảng Ứng dụng chỉ có trên Tahoe và Golden Gate; các chủ đề khác giữ lưới." },
 // painel do Tempo da barra de menus (clima_barra.rs)
 { L"Abrir o Tempo", L"Mở Thời tiết" },
+{ L"Usar o Utilitário de Arquivamento", L"Dùng Tiện ích Lưu trữ" },
+{ L"Abrir, comprimir e expandir ZIP, 7z e tar no Utilitário de Arquivamento. Desligado, o Finder comprime e expande ZIP sozinho e os outros abrem no app do Windows.", L"Mở, nén và giải nén ZIP, 7z và tar trong Tiện ích Lưu trữ. Khi tắt, Finder tự nén và giải nén ZIP, các tệp khác mở bằng ứng dụng Windows." },
 { L"Ícones coloridos no painel", L"Biểu tượng màu trong bảng" },

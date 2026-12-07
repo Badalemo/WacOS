@@ -763,4 +763,6 @@
 
 // painel do Tempo da barra de menus (clima_barra.rs)
 { L"Abrir o Tempo", L"날씨 열기" },
+{ L"Usar o Utilitário de Arquivamento", L"아카이브 유틸리티 사용" },
+{ L"Abrir, comprimir e expandir ZIP, 7z e tar no Utilitário de Arquivamento. Desligado, o Finder comprime e expande ZIP sozinho e os outros abrem no app do Windows.", L"ZIP, 7z, tar 파일을 아카이브 유틸리티에서 열고 압축하고 풀기. 끄면 Finder가 ZIP을 직접 압축·해제하고 나머지는 Windows 앱에서 열립니다." },
 { L"Ícones coloridos no painel", L"패널에 컬러 아이콘" },

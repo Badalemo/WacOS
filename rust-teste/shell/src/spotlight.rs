@@ -931,6 +931,9 @@ fn load_apps() {
     found.dedup_by(|a, b| a.lower == b.lower);
     let dir = shell::dir();
     for (exe, name, words) in OWN {
+        if *exe == nomes::EXE_ARCHIVE && shell::setting("arquivador_padrao", "0") != "1" {
+            continue; // o Utilitário de Arquivamento é opcional (Ajustes > Geral > Apps Padrão)
+        }
         let exe = format!("{dir}\\{exe}");
         if !std::path::Path::new(&exe).exists() {
             continue;

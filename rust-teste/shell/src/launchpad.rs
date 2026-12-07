@@ -351,8 +351,8 @@ fn loader() {
         ];
         for (exe, nome) in NOSSOS {
             let caminho = dir.join(format!("{exe}.exe"));
-            if !caminho.exists() {
-                continue;
+            if !caminho.exists() || (exe == "WacOSArchiveUtility" && crate::shell::setting("arquivador_padrao", "0") != "1") {
+                continue; // o Utilitário de Arquivamento é opcional (Ajustes > Geral > Apps Padrão)
             }
             let low = format!("{exe}.exe").to_lowercase();
             if !found.iter().any(|a| a.parsing.to_lowercase().ends_with(&low)) {

@@ -1039,4 +1039,6 @@
 { L"Projetos", L"Projects" },
 // painel do Tempo da barra de menus (clima_barra.rs)
 { L"Abrir o Tempo", L"Open Weather" },
+{ L"Usar o Utilitário de Arquivamento", L"Use Archive Utility" },
+{ L"Abrir, comprimir e expandir ZIP, 7z e tar no Utilitário de Arquivamento. Desligado, o Finder comprime e expande ZIP sozinho e os outros abrem no app do Windows.", L"Open, compress and expand ZIP, 7z and tar files in Archive Utility. When off, Finder compresses and expands ZIP files itself and other archives open in the Windows app." },
 { L"Ícones coloridos no painel", L"Colored icons in the panel" },

@@ -1200,4 +1200,6 @@
 { L"Não foi possível ativar ou salvar a configuração do backup.", L"تعذّر تفعيل إعداد النسخ الاحتياطي أو حفظه." },
 // painel do Tempo da barra de menus (clima_barra.rs)
 { L"Abrir o Tempo", L"افتح الطقس" },
+{ L"Usar o Utilitário de Arquivamento", L"استخدام أداة الأرشيف" },
+{ L"Abrir, comprimir e expandir ZIP, 7z e tar no Utilitário de Arquivamento. Desligado, o Finder comprime e expande ZIP sozinho e os outros abrem no app do Windows.", L"فتح ملفات ZIP و7z وtar وضغطها وفكها في أداة الأرشيف. عند الإيقاف، يضغط Finder ملفات ZIP ويفكها بنفسه وتفتح الملفات الأخرى في تطبيق Windows." },
 { L"Ícones coloridos no painel", L"أيقونات ملونة في اللوحة" },

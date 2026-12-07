@@ -763,4 +763,6 @@
 
 // painel do Tempo da barra de menus (clima_barra.rs)
 { L"Abrir o Tempo", L"Abrir Tiempo" },
+{ L"Usar o Utilitário de Arquivamento", L"Usar Utilidad de Archivo" },
+{ L"Abrir, comprimir e expandir ZIP, 7z e tar no Utilitário de Arquivamento. Desligado, o Finder comprime e expande ZIP sozinho e os outros abrem no app do Windows.", L"Abrir, comprimir y expandir archivos ZIP, 7z y tar en Utilidad de Archivo. Desactivado, el Finder comprime y expande ZIP por sí mismo y los demás se abren en la app de Windows." },
 { L"Ícones coloridos no painel", L"Iconos en color en el panel" },
