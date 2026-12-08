@@ -1822,6 +1822,19 @@ struct Ultimos {
     lang: i32,
 }
 static ULT: Global<Option<Ultimos>> = Global::new(None);
+fn sync_airdrop_hotkey(h: HWND) {
+    if h.0.is_null() {
+        return;
+    }
+    unsafe {
+        if !shell::so_dock() && shell::setting("airdrop_atalho", "0") == "1" {
+            let _ = RegisterHotKey(h, 2, MOD_WIN | MOD_SHIFT | MOD_NOREPEAT, 0x44);
+        } else {
+            let _ = UnregisterHotKey(h, 2);
+        }
+    }
+}
+
 /// o Ajustes do Sistema gravou ajustes.txt
 fn ajustes_mudaram() {
     crate::barraicones::icons_changed(); // PR #358: estilo dos ícones da barra de menus
@@ -1943,6 +1956,7 @@ fn ajustes_mudaram() {
     crate::cantos_tela::sync();
     crate::copiados::sync();
     crate::airdrop::on_settings_changed();
+    sync_airdrop_hotkey(msg());
     if !shell::so_dock() && !jogo::ativo() {
         revelar::start();
     }
@@ -1961,6 +1975,7 @@ unsafe extern "system" fn msg_proc(h: HWND, m: u32, w_: WPARAM, l: LPARAM) -> LR
         // espaço dela; elas sobem para debaixo da barra (Huli_Reece). A área volta e as janelas são conferidas
         apply_work_area();
         crate::limites::reconferir_todas();
+        crate::airdrop::on_power_resume();
     }
     if m == WM_SETTINGCHANGE && w_.0 == SPI_SETWORKAREA.0 as usize && !QUITTING.load(Ordering::Relaxed) {
         // outro programa devolveu a área de trabalho para a tela inteira: reaplica a nossa NA HORA (issue #1), no
@@ -2342,6 +2357,10 @@ unsafe extern "system" fn msg_proc(h: HWND, m: u32, w_: WPARAM, l: LPARAM) -> LR
             return LRESULT(0);
         }
         WM_HOTKEY => {
+            if w_.0 == 2 {
+                crate::airdrop::show(Vec::new());
+                return LRESULT(0);
+            }
             quit("atalho Ctrl+Alt+Shift+F12");
             return LRESULT(0);
         }
@@ -2694,6 +2713,7 @@ pub fn rodar(args: &[String]) -> i32 {
         WM_SHELLHOOK.store(RegisterWindowMessageW(w!("SHELLHOOK")), Ordering::Relaxed);
         let _ = RegisterShellHookWindow(g_msg);
         let _ = RegisterHotKey(g_msg, 1, MOD_CONTROL | MOD_ALT | MOD_SHIFT | MOD_NOREPEAT, VK_F12.0 as u32);
+        sync_airdrop_hotkey(g_msg);
         // só Dock: a tecla Windows, o Alt+Tab e a captura de tela ficam com o Windows
         FULL_HOOK.store(!so_dock && shell::setting("tecla_windows_launchpad", "1") == "1", Ordering::Relaxed);
         ALT_TAB_SEMPRE.store(!so_dock, Ordering::Relaxed);

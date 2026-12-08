@@ -3,12 +3,12 @@
 //! read-only settings file (`%LOCALAPPDATA%\nekodrop\settings.json`), and CLI (`nekodrop.exe`).
 
 use std::ffi::c_void;
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, BufWriter, Read, Write};
 use std::os::windows::io::AsRawHandle;
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use windows::core::{w, PCWSTR};
@@ -37,7 +37,7 @@ use windows::Win32::System::Pipes::WaitNamedPipeW;
 use windows::Win32::System::Registry::{
     RegGetValueW, HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, RRF_RT_REG_SZ,
 };
-use windows::Win32::System::SystemInformation::GetTickCount64;
+use windows::Win32::System::SystemInformation::{GetLocalTime, GetTickCount64};
 use windows::Win32::System::Threading::{
     CreateEventW, OpenMutexW, ResetEvent, SetEvent, WaitForMultipleObjects, WaitForSingleObject,
     INFINITE, SYNCHRONIZATION_ACCESS_RIGHTS,
@@ -460,6 +460,18 @@ fn skip_value(b: &[u8], i: &mut usize) {
 }
 
 /// Scans only top-level key/value pairs of a JSON object without external dependencies.
+pub fn scan_object_fields(
+    json: &str,
+    mut on_kv: impl FnMut(&str, Option<String>, Option<u64>, Option<bool>),
+) {
+    scan_top_level(json, |k, v| match v {
+        JsonVal::Str(s) => on_kv(k, Some(s), None, None),
+        JsonVal::Num(n) => on_kv(k, None, Some(n), None),
+        JsonVal::Bool(b) => on_kv(k, None, None, Some(b)),
+        JsonVal::Other => on_kv(k, None, None, None),
+    });
+}
+
 fn scan_top_level(json: &str, mut on_kv: impl FnMut(&str, JsonVal)) {
     let s = json.trim().trim_start_matches('\u{feff}');
     let b = s.as_bytes();
@@ -1024,6 +1036,304 @@ impl Drop for ServicePipe {
     }
 }
 
+pub fn read_nekodrop_service_id() -> Option<String> {
+    let local = std::env::var("LOCALAPPDATA").ok()?;
+    let path = Path::new(&local).join("nekodrop").join("settings.json");
+    let raw = std::fs::read_to_string(path).ok()?;
+    let mut sid = None;
+    scan_top_level(&raw, |k, v| {
+        if k == "ServiceId" {
+            if let JsonVal::Str(s) = v {
+                let clean = s.trim();
+                if clean.len() == 12 && clean.bytes().all(|b| b.is_ascii_hexdigit()) {
+                    sid = Some(clean.to_lowercase());
+                }
+            }
+        }
+    });
+    sid
+}
+
+pub fn is_apple_airdrop_ble_payload(bytes: &[u8]) -> bool {
+    if bytes.is_empty() {
+        return false;
+    }
+    let mut i = 0usize;
+    while i + 2 <= bytes.len() {
+        let ty = bytes[i];
+        let len = bytes[i + 1] as usize;
+        if ty == 0x05 {
+            return true;
+        }
+        if i + 2 + len > bytes.len() {
+            break;
+        }
+        i += 2 + len;
+    }
+    bytes[0] == 0x05
+}
+
+const MAX_ZIP_FILES: usize = 5_000;
+const MAX_ZIP_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+static ZIP_SEQ: AtomicU64 = AtomicU64::new(1);
+
+fn crc32_update(mut crc: u32, data: &[u8]) -> u32 {
+    crc = !crc;
+    for &b in data {
+        crc ^= b as u32;
+        for _ in 0..8 {
+            let mask = (crc & 1).wrapping_neg();
+            crc = (crc >> 1) ^ (0xEDB8_8320 & mask);
+        }
+    }
+    !crc
+}
+
+fn dos_now() -> (u16, u16) {
+    let st = unsafe { GetLocalTime() };
+    let year = (st.wYear as u16).clamp(1980, 2107) - 1980;
+    let date = (year << 9) | ((st.wMonth as u16 & 0x0F) << 5) | (st.wDay as u16 & 0x1F);
+    let time = ((st.wHour as u16 & 0x1F) << 11)
+        | ((st.wMinute as u16 & 0x3F) << 5)
+        | ((st.wSecond as u16 / 2) & 0x1F);
+    (time, date)
+}
+
+pub fn zip_folder_to_temp(dir: &Path) -> Result<PathBuf, String> {
+    let root_meta = std::fs::symlink_metadata(dir).map_err(|e| format!("stat dir: {e}"))?;
+    if !root_meta.is_dir() || root_meta.file_type().is_symlink() {
+        return Err("not a regular directory".into());
+    }
+    let base_name = dir
+        .file_name()
+        .and_then(|n| n.to_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or("folder");
+    let safe_base: String = base_name
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+
+    let mut entries: Vec<(Option<PathBuf>, String, u64)> = Vec::new();
+    let mut stack: Vec<(PathBuf, String)> = vec![(dir.to_path_buf(), format!("{base_name}/"))];
+    let mut total_bytes: u64 = 0;
+
+    while let Some((cur_dir, prefix)) = stack.pop() {
+        let rd = std::fs::read_dir(&cur_dir).map_err(|e| format!("read dir: {e}"))?;
+        let mut children: Vec<(PathBuf, String, std::fs::Metadata)> = Vec::new();
+        for item in rd {
+            let Ok(entry) = item else { continue };
+            let path = entry.path();
+            let Ok(meta) = std::fs::symlink_metadata(&path) else {
+                continue;
+            };
+            if meta.file_type().is_symlink() {
+                continue;
+            }
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if name.is_empty() {
+                continue;
+            }
+            children.push((path, name, meta));
+        }
+        if children.is_empty() {
+            if entries.len() >= MAX_ZIP_FILES {
+                return Err("folder exceeds max file count".into());
+            }
+            entries.push((None, prefix, 0));
+            continue;
+        }
+        children.sort_by(|a, b| a.1.cmp(&b.1));
+        for (path, name, meta) in children.into_iter().rev() {
+            if meta.is_dir() {
+                stack.push((path, format!("{prefix}{name}/")));
+            } else if meta.is_file() {
+                if entries.len() >= MAX_ZIP_FILES {
+                    return Err("folder exceeds max file count".into());
+                }
+                let sz = meta.len();
+                if sz >= u32::MAX as u64 {
+                    return Err("file too large for ZIP32".into());
+                }
+                total_bytes = total_bytes
+                    .checked_add(sz)
+                    .filter(|&t| t <= MAX_ZIP_BYTES)
+                    .ok_or_else(|| "folder exceeds 2 GiB limit".to_string())?;
+                entries.push((Some(path), format!("{prefix}{name}"), sz));
+            }
+        }
+    }
+
+    entries.reverse();
+    let tmp_root = std::env::temp_dir().join("wacos-airdrop-zip");
+    std::fs::create_dir_all(&tmp_root).map_err(|e| format!("create zip temp dir: {e}"))?;
+    let seq = ZIP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let out_path = tmp_root.join(format!(
+        "{}-{}-{seq}.zip",
+        safe_base,
+        std::process::id()
+    ));
+
+    let file = std::fs::File::create(&out_path).map_err(|e| format!("create zip: {e}"))?;
+    let mut w = BufWriter::with_capacity(64 * 1024, file);
+    let (dos_time, dos_date) = dos_now();
+
+    struct CdRec {
+        name: Vec<u8>,
+        crc: u32,
+        size: u32,
+        offset: u32,
+        ext_attr: u32,
+    }
+    let mut cds: Vec<CdRec> = Vec::with_capacity(entries.len());
+    let mut offset: u64 = 0;
+    let mut buf = vec![0u8; 64 * 1024];
+
+    for (src_opt, rel_name, expected_sz) in entries {
+        let name_bytes = rel_name.as_bytes().to_vec();
+        if name_bytes.len() > u16::MAX as usize {
+            let _ = std::fs::remove_file(&out_path);
+            return Err("zip path too long".into());
+        }
+        let (crc, size, ext_attr) = if let Some(ref src) = src_opt {
+            let mut f1 = std::fs::File::open(src).map_err(|e| {
+                let _ = std::fs::remove_file(&out_path);
+                format!("open {rel_name}: {e}")
+            })?;
+            let mut crc = 0u32;
+            let mut actual = 0u64;
+            loop {
+                let n = f1.read(&mut buf).map_err(|e| {
+                    let _ = std::fs::remove_file(&out_path);
+                    format!("read {rel_name}: {e}")
+                })?;
+                if n == 0 {
+                    break;
+                }
+                actual += n as u64;
+                if actual >= u32::MAX as u64 {
+                    let _ = std::fs::remove_file(&out_path);
+                    return Err("file too large for ZIP32".into());
+                }
+                crc = crc32_update(crc, &buf[..n]);
+            }
+            let _ = expected_sz;
+            (crc, actual as u32, 0x20u32)
+        } else {
+            (0u32, 0u32, 0x10u32)
+        };
+
+        let lfh_off = u32::try_from(offset).map_err(|_| {
+            let _ = std::fs::remove_file(&out_path);
+            "zip archive exceeds 4 GiB limit".to_string()
+        })?;
+
+        let mut lfh = [0u8; 30];
+        lfh[0..4].copy_from_slice(&0x0403_4B50u32.to_le_bytes());
+        lfh[4..6].copy_from_slice(&20u16.to_le_bytes());
+        lfh[6..8].copy_from_slice(&0x0800u16.to_le_bytes()); // UTF-8
+        lfh[8..10].copy_from_slice(&0u16.to_le_bytes()); // STORE
+        lfh[10..12].copy_from_slice(&dos_time.to_le_bytes());
+        lfh[12..14].copy_from_slice(&dos_date.to_le_bytes());
+        lfh[14..18].copy_from_slice(&crc.to_le_bytes());
+        lfh[18..22].copy_from_slice(&size.to_le_bytes());
+        lfh[22..26].copy_from_slice(&size.to_le_bytes());
+        lfh[26..28].copy_from_slice(&(name_bytes.len() as u16).to_le_bytes());
+        lfh[28..30].copy_from_slice(&0u16.to_le_bytes());
+        w.write_all(&lfh)
+            .and_then(|_| w.write_all(&name_bytes))
+            .map_err(|e| {
+                let _ = std::fs::remove_file(&out_path);
+                format!("write zip header: {e}")
+            })?;
+        offset += 30 + name_bytes.len() as u64;
+
+        if let Some(ref src) = src_opt {
+            let mut f2 = std::fs::File::open(src).map_err(|e| {
+                let _ = std::fs::remove_file(&out_path);
+                format!("reopen {rel_name}: {e}")
+            })?;
+            let mut copied = 0u64;
+            while copied < size as u64 {
+                let want = ((size as u64 - copied) as usize).min(buf.len());
+                let n = f2.read(&mut buf[..want]).map_err(|e| {
+                    let _ = std::fs::remove_file(&out_path);
+                    format!("copy {rel_name}: {e}")
+                })?;
+                if n == 0 {
+                    break;
+                }
+                w.write_all(&buf[..n]).map_err(|e| {
+                    let _ = std::fs::remove_file(&out_path);
+                    format!("write zip data: {e}")
+                })?;
+                copied += n as u64;
+            }
+            offset += copied;
+        }
+
+        cds.push(CdRec {
+            name: name_bytes,
+            crc,
+            size,
+            offset: lfh_off,
+            ext_attr,
+        });
+    }
+
+    let cd_start = u32::try_from(offset).map_err(|_| {
+        let _ = std::fs::remove_file(&out_path);
+        "zip central directory exceeds 4 GiB".to_string()
+    })?;
+    let mut cd_size: u32 = 0;
+    for rec in &cds {
+        let mut cd = [0u8; 46];
+        cd[0..4].copy_from_slice(&0x0201_4B50u32.to_le_bytes());
+        cd[4..6].copy_from_slice(&20u16.to_le_bytes());
+        cd[6..8].copy_from_slice(&20u16.to_le_bytes());
+        cd[8..10].copy_from_slice(&0x0800u16.to_le_bytes());
+        cd[10..12].copy_from_slice(&0u16.to_le_bytes());
+        cd[12..14].copy_from_slice(&dos_time.to_le_bytes());
+        cd[14..16].copy_from_slice(&dos_date.to_le_bytes());
+        cd[16..20].copy_from_slice(&rec.crc.to_le_bytes());
+        cd[20..24].copy_from_slice(&rec.size.to_le_bytes());
+        cd[24..28].copy_from_slice(&rec.size.to_le_bytes());
+        cd[28..30].copy_from_slice(&(rec.name.len() as u16).to_le_bytes());
+        cd[38..42].copy_from_slice(&rec.ext_attr.to_le_bytes());
+        cd[42..46].copy_from_slice(&rec.offset.to_le_bytes());
+        w.write_all(&cd)
+            .and_then(|_| w.write_all(&rec.name))
+            .map_err(|e| {
+                let _ = std::fs::remove_file(&out_path);
+                format!("write central dir: {e}")
+            })?;
+        cd_size = cd_size.saturating_add(46 + rec.name.len() as u32);
+    }
+
+    let count16 = u16::try_from(cds.len()).map_err(|_| {
+        let _ = std::fs::remove_file(&out_path);
+        "too many entries for ZIP32".to_string()
+    })?;
+    let mut eocd = [0u8; 22];
+    eocd[0..4].copy_from_slice(&0x0605_4B50u32.to_le_bytes());
+    eocd[8..10].copy_from_slice(&count16.to_le_bytes());
+    eocd[10..12].copy_from_slice(&count16.to_le_bytes());
+    eocd[12..16].copy_from_slice(&cd_size.to_le_bytes());
+    eocd[16..20].copy_from_slice(&cd_start.to_le_bytes());
+    w.write_all(&eocd).and_then(|_| w.flush()).map_err(|e| {
+        let _ = std::fs::remove_file(&out_path);
+        format!("finalize zip: {e}")
+    })?;
+
+    Ok(out_path)
+}
+
 #[derive(Clone, Debug)]
 pub struct EngineConfig {
     pub device_name: String,
@@ -1031,6 +1341,8 @@ pub struct EngineConfig {
     pub ask: bool,
     pub service_id: String,
     pub receive: ReceivePolicy,
+    pub ble_standby: bool,
+    pub media_original: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1047,6 +1359,9 @@ pub enum EngineEvent {
         on: bool,
         beacon: bool,
         why: String,
+    },
+    Unwilling {
+        count: u32,
     },
     Peer {
         id: String,
@@ -1065,6 +1380,8 @@ pub enum EngineEvent {
         urls: Vec<String>,
         total: Option<u64>,
         waits: bool,
+        contact: bool,
+        icon: String,
     },
     Answered {
         id: String,
@@ -1078,6 +1395,8 @@ pub enum EngineEvent {
     Stored {
         id: String,
         folder: String,
+        names: Vec<String>,
+        live: bool,
     },
     Lost {
         id: String,
@@ -1091,8 +1410,15 @@ pub enum EngineEvent {
         reason: String,
         detail: String,
     },
+    Fatal {
+        reason: String,
+        detail: String,
+    },
     Error {
         reason: String,
+    },
+    Log {
+        line: String,
     },
 }
 
@@ -1115,13 +1441,14 @@ pub struct EngineProcess {
     _job: Option<JobHandle>,
     child: Mutex<Option<Child>>,
     reader: Option<std::thread::JoinHandle<()>>,
+    stderr_reader: Option<std::thread::JoinHandle<()>>,
 }
 
 impl EngineProcess {
     pub fn start(
         runtime: &Path,
         cfg: &EngineConfig,
-        mut on_event: impl FnMut(EngineEvent) + Send + 'static,
+        on_event: impl FnMut(EngineEvent) + Send + 'static,
         mut on_exit: impl FnMut() + Send + 'static,
     ) -> Result<Self, String> {
         let python = runtime.join("python").join("python.exe");
@@ -1136,7 +1463,7 @@ impl EngineProcess {
             .current_dir(runtime.join("airdrop"))
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::null())
+            .stderr(Stdio::piped())
             .arg("-u")
             .arg(&script)
             .arg("--name")
@@ -1148,6 +1475,12 @@ impl EngineProcess {
         }
         cmd.env("PYTHONIOENCODING", "utf-8");
         cmd.env("NEKODROP_SERVICE_ID", &cfg.service_id);
+        if cfg.ble_standby {
+            cmd.env("NEKODROP_BLE_STANDBY", "1");
+        }
+        if cfg.media_original {
+            cmd.env("NEKODROP_MEDIA_MODE", "original");
+        }
         let openssl = runtime.join("openssl");
         if openssl.is_dir() {
             let old_path = std::env::var("PATH").unwrap_or_default();
@@ -1192,6 +1525,14 @@ impl EngineProcess {
             .stdout
             .take()
             .ok_or_else(|| "missing stdout".to_string())?;
+        let stderr = child
+            .stderr
+            .take()
+            .ok_or_else(|| "missing stderr".to_string())?;
+
+        let on_ev: Arc<Mutex<Box<dyn FnMut(EngineEvent) + Send>>> =
+            Arc::new(Mutex::new(Box::new(on_event)));
+        let on_ev_out = Arc::clone(&on_ev);
         let reader = std::thread::Builder::new()
             .name("wacos-airdrop-engine".into())
             .spawn(move || {
@@ -1207,7 +1548,7 @@ impl EngineProcess {
                                 continue;
                             }
                             if let Some(ev) = parse_engine_event(trimmed) {
-                                on_event(ev);
+                                (on_ev_out.lock().unwrap())(ev);
                             }
                         }
                     }
@@ -1216,11 +1557,35 @@ impl EngineProcess {
             })
             .map_err(|e| format!("engine reader thread: {e}"))?;
 
+        let on_ev_err = Arc::clone(&on_ev);
+        let stderr_reader = std::thread::Builder::new()
+            .name("wacos-airdrop-err".into())
+            .spawn(move || {
+                let mut br = BufReader::new(stderr);
+                let mut line = String::new();
+                loop {
+                    line.clear();
+                    match br.read_line(&mut line) {
+                        Ok(0) | Err(_) => break,
+                        Ok(_) => {
+                            let trimmed = line.trim();
+                            if !trimmed.is_empty() {
+                                (on_ev_err.lock().unwrap())(EngineEvent::Log {
+                                    line: trimmed.to_string(),
+                                });
+                            }
+                        }
+                    }
+                }
+            })
+            .ok();
+
         Ok(Self {
             stdin,
             _job: job,
             child: Mutex::new(Some(child)),
             reader: Some(reader),
+            stderr_reader,
         })
     }
 
@@ -1246,6 +1611,16 @@ impl EngineProcess {
             json_escape(id),
             json_escape(peer),
             files_json.join(",")
+        ))
+    }
+
+    pub fn send_urls(&self, id: &str, peer: &str, urls: &[String]) -> bool {
+        let urls_json: Vec<String> = urls.iter().map(|u| json_escape(u)).collect();
+        self.send_line(&format!(
+            "{{\"do\":\"send\",\"id\":{},\"peer\":{},\"urls\":[{}]}}",
+            json_escape(id),
+            json_escape(peer),
+            urls_json.join(",")
         ))
     }
 
@@ -1291,6 +1666,9 @@ impl EngineProcess {
             let _ = ch.wait();
         }
         if let Some(r) = self.reader.take() {
+            let _ = r.join();
+        }
+        if let Some(r) = self.stderr_reader.take() {
             let _ = r.join();
         }
     }
@@ -1434,15 +1812,20 @@ pub fn parse_engine_event(line: &str) -> Option<EngineEvent> {
     let mut how = String::new();
     let mut folder = String::new();
     let mut state = String::new();
+    let mut icon = String::new();
     let mut up = false;
     let mut on = false;
     let mut beacon = false;
     let mut waits = true;
+    let mut contact = false;
+    let mut live = false;
     let mut done: Option<u64> = None;
     let mut total: Option<u64> = None;
     let mut links = 0u32;
+    let mut count = 0u32;
     let mut files: Vec<(String, Option<u64>)> = Vec::new();
     let mut urls: Vec<String> = Vec::new();
+    let mut names: Vec<String> = Vec::new();
 
     scan_top_level_raw(line, |k, v, raw| match (k, v) {
         ("event", JsonVal::Str(s)) => ev = s,
@@ -1456,15 +1839,20 @@ pub fn parse_engine_event(line: &str) -> Option<EngineEvent> {
         ("how", JsonVal::Str(s)) => how = s,
         ("folder", JsonVal::Str(s)) => folder = s,
         ("state", JsonVal::Str(s)) => state = s,
+        ("icon", JsonVal::Str(s)) => icon = s,
         ("up", JsonVal::Bool(b)) => up = b,
         ("on", JsonVal::Bool(b)) => on = b,
         ("beacon", JsonVal::Bool(b)) => beacon = b,
         ("waits", JsonVal::Bool(b)) => waits = b,
+        ("contact", JsonVal::Bool(b)) => contact = b,
+        ("live", JsonVal::Bool(b)) => live = b,
         ("done", JsonVal::Num(n)) => done = Some(n),
         ("total", JsonVal::Num(n)) => total = Some(n),
         ("links", JsonVal::Num(n)) => links = n as u32,
+        ("count", JsonVal::Num(n)) => count = n as u32,
         ("files", JsonVal::Other) => files = parse_asked_files(raw),
         ("urls", JsonVal::Other) => urls = parse_string_array(raw),
+        ("names", JsonVal::Other) => names = parse_string_array(raw),
         _ => {}
     });
 
@@ -1473,6 +1861,7 @@ pub fn parse_engine_event(line: &str) -> Option<EngineEvent> {
         "link" => Some(EngineEvent::Link { up }),
         "receiving" => Some(EngineEvent::Receiving { on, reason }),
         "looking" => Some(EngineEvent::Looking { on, beacon, why }),
+        "unwilling" => Some(EngineEvent::Unwilling { count }),
         "peer" => Some(EngineEvent::Peer { id, name, model }),
         "peer_gone" => Some(EngineEvent::PeerGone { id }),
         "asked" => Some(EngineEvent::Asked {
@@ -1484,6 +1873,8 @@ pub fn parse_engine_event(line: &str) -> Option<EngineEvent> {
             urls,
             total,
             waits,
+            contact,
+            icon,
         }),
         "answered" => Some(EngineEvent::Answered { id, how }),
         "incoming" => Some(EngineEvent::Incoming {
@@ -1491,7 +1882,12 @@ pub fn parse_engine_event(line: &str) -> Option<EngineEvent> {
             done: done.unwrap_or(0),
             total,
         }),
-        "stored" => Some(EngineEvent::Stored { id, folder }),
+        "stored" => Some(EngineEvent::Stored {
+            id,
+            folder,
+            names,
+            live,
+        }),
         "lost" => Some(EngineEvent::Lost { id, reason }),
         "send" => Some(EngineEvent::Send {
             id,
@@ -1501,6 +1897,7 @@ pub fn parse_engine_event(line: &str) -> Option<EngineEvent> {
             reason,
             detail,
         }),
+        "fatal" => Some(EngineEvent::Fatal { reason, detail }),
         "error" => Some(EngineEvent::Error { reason }),
         _ => None,
     }
@@ -1618,7 +2015,7 @@ mod tests {
         );
         assert_eq!(
             parse_engine_event(
-                r#"{"event":"asked","id":"r1","sender":"iPad","model":"iPad14,3","files":[{"name":"photo.heic","size":4096}],"links":1,"urls":["https://apple.com"],"total":4096,"waits":true}"#
+                r#"{"event":"asked","id":"r1","sender":"iPad","model":"iPad14,3","files":[{"name":"photo.heic","size":4096}],"links":1,"urls":["https://apple.com"],"total":4096,"waits":true,"contact":true,"icon":"C:\\tmp\\a.jpg"}"#
             ),
             Some(EngineEvent::Asked {
                 id: "r1".into(),
@@ -1629,6 +2026,8 @@ mod tests {
                 urls: vec!["https://apple.com".into()],
                 total: Some(4096),
                 waits: true,
+                contact: true,
+                icon: "C:\\tmp\\a.jpg".into(),
             })
         );
         assert_eq!(
@@ -1643,12 +2042,47 @@ mod tests {
             })
         );
         assert_eq!(
-            parse_engine_event(r#"{"event":"stored","id":"r1","folder":"C:\\Users\\u\\Downloads"}"#),
+            parse_engine_event(r#"{"event":"stored","id":"r1","folder":"C:\\Users\\u\\Downloads","names":["a.jpg","a.mov"],"live":true}"#),
             Some(EngineEvent::Stored {
                 id: "r1".into(),
                 folder: "C:\\Users\\u\\Downloads".into(),
+                names: vec!["a.jpg".into(), "a.mov".into()],
+                live: true,
             })
         );
+        assert_eq!(
+            parse_engine_event(r#"{"event":"unwilling","count":2}"#),
+            Some(EngineEvent::Unwilling { count: 2 })
+        );
+        assert_eq!(
+            parse_engine_event(r#"{"event":"fatal","reason":"no_certificate","detail":"openssl missing"}"#),
+            Some(EngineEvent::Fatal {
+                reason: "no_certificate".into(),
+                detail: "openssl missing".into(),
+            })
+        );
+    }
+
+    #[test]
+    fn ble_tlv_and_folder_zip_roundtrip() {
+        assert!(is_apple_airdrop_ble_payload(&[0x05, 0x12, 0, 0]));
+        assert!(is_apple_airdrop_ble_payload(&[0x10, 0x02, 0x01, 0x02, 0x05, 0x02, 0, 0]));
+        assert!(!is_apple_airdrop_ble_payload(&[0x10, 0x02, 0x01, 0x02]));
+        assert!(!is_apple_airdrop_ble_payload(&[]));
+
+        let root = std::env::temp_dir().join(format!("wacos-zip-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("sub")).unwrap();
+        std::fs::write(root.join("hello.txt"), b"hello world").unwrap();
+        std::fs::write(root.join("sub").join("data.bin"), &[1u8, 2, 3, 4]).unwrap();
+
+        let zip_path = zip_folder_to_temp(&root).unwrap();
+        let bytes = std::fs::read(&zip_path).unwrap();
+        assert!(bytes.starts_with(b"PK\x03\x04"));
+        assert!(bytes.windows(4).any(|w| w == b"PK\x01\x02"));
+        assert!(bytes.windows(4).any(|w| w == b"PK\x05\x06"));
+        let _ = std::fs::remove_file(&zip_path);
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

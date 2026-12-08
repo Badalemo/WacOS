@@ -3,7 +3,7 @@
 //! passive WinRT BLE watcher for on-demand Apple AirDrop wake-ups.
 
 use std::collections::{HashMap, VecDeque};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
@@ -11,21 +11,37 @@ use comum::nekodrop::{
     self, EngineConfig, EngineEvent, EngineProcess, NetMode, RadioState, ReceivePolicy,
     ServicePipe, Status,
 };
+use comum::windows::core::*;
+use comum::windows::Devices::Bluetooth::Advertisement::{
+    BluetoothLEAdvertisementReceivedEventArgs, BluetoothLEAdvertisementWatcher,
+    BluetoothLEAdvertisementWatcherStoppedEventArgs, BluetoothLEScanningMode,
+};
 use comum::windows::Foundation::TypedEventHandler;
 use comum::windows::Storage::Streams::DataReader;
-use comum::windows::Win32::Foundation::HINSTANCE;
+use comum::windows::Win32::Foundation::{
+    E_FAIL, GENERIC_READ, GENERIC_WRITE, GlobalFree, HANDLE, HGLOBAL, HINSTANCE, HWND,
+};
+use comum::windows::Win32::Graphics::Imaging::*;
 use comum::windows::Win32::Security::Cryptography::{
     BCryptGenRandom, BCRYPT_USE_SYSTEM_PREFERRED_RNG,
 };
-use comum::windows::Win32::System::SystemInformation::GetTickCount64;
-use comum::windows::Win32::System::WinRT::{RoInitialize, RoUninitialize, RO_INIT_MULTITHREADED};
-use comum::windows::Devices::Bluetooth::Advertisement::{
-    BluetoothLEAdvertisementReceivedEventArgs, BluetoothLEAdvertisementWatcher,
-    BluetoothLEScanningMode,
+use comum::windows::Win32::System::Com::{
+    CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED,
 };
+use comum::windows::Win32::System::DataExchange::{
+    CloseClipboard, EmptyClipboard, GetClipboardData, OpenClipboard, SetClipboardData,
+};
+use comum::windows::Win32::System::Memory::{
+    GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock, GMEM_MOVEABLE,
+};
+use comum::windows::Win32::System::SystemInformation::{GetLocalTime, GetTickCount64};
+use comum::windows::Win32::System::WinRT::{RoInitialize, RoUninitialize, RO_INIT_MULTITHREADED};
+use comum::windows::Win32::UI::Shell::{DragQueryFileW, HDROP};
 use comum::*;
 
 use crate::{airdrop_ui, log, shell};
+
+const MAX_HISTORY: usize = 50;
 
 #[derive(Clone, Debug)]
 pub struct Peer {
@@ -40,9 +56,12 @@ pub struct OutgoingTransfer {
     pub peer_id: String,
     pub peer_name: String,
     pub files: Vec<String>,
+    pub urls: Vec<String>,
     pub state: String,
     pub done: u64,
     pub total: u64,
+    pub started_ms: u64,
+    pub speed_bps: f64,
     pub reason: String,
 }
 
@@ -61,9 +80,29 @@ pub struct IncomingRequest {
     pub model: String,
     pub files: Vec<(String, Option<u64>)>,
     pub urls: Vec<String>,
+    pub names: Vec<String>,
+    pub icon_path: String,
+    pub is_contact: bool,
+    pub is_live_photo: bool,
     pub total: u64,
     pub done: u64,
+    pub started_ms: u64,
+    pub speed_bps: f64,
     pub stage: IncomingStage,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct HistoryEntry {
+    pub id: String,
+    pub direction: String,
+    pub peer: String,
+    pub title: String,
+    pub url: String,
+    pub folder: String,
+    pub bytes: u64,
+    pub status: String,
+    pub live: bool,
+    pub timestamp: String,
 }
 
 #[derive(Clone, Default, Debug)]
@@ -85,7 +124,12 @@ pub struct Snapshot {
     pub engine_running: bool,
     pub link_up: bool,
     pub receiving_on: bool,
+    pub receiving_reason: String,
     pub looking: bool,
+    pub beacon_ok: bool,
+    pub beacon_why: String,
+    pub unwilling_count: u32,
+    pub fatal_error: Option<String>,
     pub radar_open: bool,
     pub visibility: String,
     pub device_name: String,
@@ -93,10 +137,12 @@ pub struct Snapshot {
     pub auto_accept: bool,
     pub peers: Vec<Peer>,
     pub queued_files: Vec<String>,
+    pub queued_url: Option<String>,
     pub outgoing: Vec<OutgoingTransfer>,
     pub incoming: Option<IncomingRequest>,
     pub pending_incoming_count: usize,
     pub last_notice: Option<(String, Option<String>)>,
+    pub history: Vec<HistoryEntry>,
 }
 
 #[derive(Default)]
@@ -107,7 +153,12 @@ struct State {
     engine_running: bool,
     link_up: bool,
     receiving_on: bool,
+    receiving_reason: String,
     looking: bool,
+    beacon_ok: bool,
+    beacon_why: String,
+    unwilling_count: u32,
+    fatal_error: Option<String>,
     radar_open: bool,
     visibility: String,
     device_name: String,
@@ -115,21 +166,27 @@ struct State {
     auto_accept: bool,
     peers: Vec<Peer>,
     queued_files: Vec<String>,
+    queued_url: Option<String>,
     outgoing: HashMap<String, OutgoingTransfer>,
     incoming: Option<IncomingRequest>,
     incoming_queue: VecDeque<IncomingRequest>,
     last_notice: Option<(String, Option<String>)>,
+    temp_zips: HashMap<String, Vec<PathBuf>>,
+    history: Vec<HistoryEntry>,
 }
+
+type EngineKey = (ReceivePolicy, bool, bool);
 
 struct RuntimeHost {
     pipe: Option<ServicePipe>,
     engine: Option<EngineProcess>,
-    engine_receive: Option<ReceivePolicy>,
+    engine_key: Option<EngineKey>,
     ble: Option<BleWake>,
 }
 
 struct BleWake {
     watcher: BluetoothLEAdvertisementWatcher,
+    stopped: Arc<AtomicBool>,
 }
 
 impl Drop for BleWake {
@@ -139,10 +196,24 @@ impl Drop for BleWake {
 }
 
 impl BleWake {
+    fn is_alive(&self) -> bool {
+        !self.stopped.load(Ordering::Acquire)
+    }
+
     fn start(on_wake: impl Fn() + Send + Sync + 'static) -> Option<Self> {
         let watcher = BluetoothLEAdvertisementWatcher::new().ok()?;
         let _ = watcher.SetScanningMode(BluetoothLEScanningMode::Passive);
-        let last_at = Arc::new(AtomicU64::new(0));
+        let stopped = Arc::new(AtomicBool::new(false));
+        let stopped_cb = Arc::clone(&stopped);
+        let stop_handler = TypedEventHandler::<
+            BluetoothLEAdvertisementWatcher,
+            BluetoothLEAdvertisementWatcherStoppedEventArgs,
+        >::new(move |_, _| {
+            stopped_cb.store(true, Ordering::Release);
+            Ok(())
+        });
+        let _ = watcher.Stopped(&stop_handler);
+
         let cb = Arc::new(on_wake);
         let handler = TypedEventHandler::<
             BluetoothLEAdvertisementWatcher,
@@ -163,19 +234,18 @@ impl BleWake {
                     continue;
                 }
                 let Ok(buf) = m.Data() else { continue };
-                if buf.Length().unwrap_or(0) < 1 {
+                let len = (buf.Length().unwrap_or(0) as usize).min(64);
+                if len == 0 {
                     continue;
                 }
                 let Ok(dr) = DataReader::FromBuffer(&buf) else { continue };
-                if dr.ReadByte().unwrap_or(0) != 0x05 {
+                let mut raw = [0u8; 64];
+                if dr.ReadBytes(&mut raw[..len]).is_err() {
                     continue;
                 }
-                let now = unsafe { GetTickCount64() };
-                let prev = last_at.load(Ordering::Relaxed);
-                if now.saturating_sub(prev) < 15_000 {
-                    return Ok(());
+                if !nekodrop::is_apple_airdrop_ble_payload(&raw[..len]) {
+                    continue;
                 }
-                last_at.store(now, Ordering::Relaxed);
                 cb();
                 return Ok(());
             }
@@ -183,7 +253,7 @@ impl BleWake {
         });
         watcher.Received(&handler).ok()?;
         watcher.Start().ok()?;
-        Some(Self { watcher })
+        Some(Self { watcher, stopped })
     }
 }
 
@@ -192,6 +262,11 @@ static HOST: OnceLock<Mutex<RuntimeHost>> = OnceLock::new();
 static STOP_ALL: AtomicBool = AtomicBool::new(false);
 static STARTED: AtomicBool = AtomicBool::new(false);
 static RELOAD_REQ: AtomicBool = AtomicBool::new(false);
+static RESTART_REQ: AtomicBool = AtomicBool::new(false);
+static HISTORY_LOADED: AtomicBool = AtomicBool::new(false);
+static WAKE_IN_FLIGHT: AtomicBool = AtomicBool::new(false);
+static LAST_BLE_WAKE: AtomicU64 = AtomicU64::new(0);
+static LAST_RADAR_WAKE: AtomicU64 = AtomicU64::new(0);
 static LAST_MODE: AtomicU8 = AtomicU8::new(2);
 static NEXT_SEND_ID: AtomicU64 = AtomicU64::new(1);
 static STATE_GEN: AtomicU64 = AtomicU64::new(1);
@@ -213,7 +288,7 @@ fn host() -> &'static Mutex<RuntimeHost> {
         Mutex::new(RuntimeHost {
             pipe: None,
             engine: None,
-            engine_receive: None,
+            engine_key: None,
             ble: None,
         })
     })
@@ -236,17 +311,21 @@ fn ensure_service_id() -> String {
     if cur.len() == 12 && cur.bytes().all(|b| b.is_ascii_hexdigit()) {
         return cur.to_lowercase();
     }
-    let mut rnd = [0u8; 6];
-    let id = if unsafe { BCryptGenRandom(None, &mut rnd, BCRYPT_USE_SYSTEM_PREFERRED_RNG) }.is_ok() {
-        format!(
-            "{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
-            rnd[0], rnd[1], rnd[2], rnd[3], rnd[4], rnd[5]
-        )
+    let id = if let Some(nd_sid) = nekodrop::read_nekodrop_service_id() {
+        nd_sid
     } else {
-        let tick = unsafe { GetTickCount64() };
-        let pid = std::process::id() as u64;
-        let mixed = tick ^ pid.rotate_left(17) ^ 0xA12D_B04C_9E37_79B9;
-        format!("{:012x}", mixed & 0xFFFF_FFFF_FFFF)
+        let mut rnd = [0u8; 6];
+        if unsafe { BCryptGenRandom(None, &mut rnd, BCRYPT_USE_SYSTEM_PREFERRED_RNG) }.is_ok() {
+            format!(
+                "{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
+                rnd[0], rnd[1], rnd[2], rnd[3], rnd[4], rnd[5]
+            )
+        } else {
+            let tick = unsafe { GetTickCount64() };
+            let pid = std::process::id() as u64;
+            let mixed = tick ^ pid.rotate_left(17) ^ 0xA12D_B04C_9E37_79B9;
+            format!("{:012x}", mixed & 0xFFFF_FFFF_FFFF)
+        }
     };
     shell::set_setting("airdrop_service_id", &id);
     id
@@ -287,6 +366,8 @@ fn load_config() -> (bool, String, EngineConfig) {
         "contatos" | "ninguem" => ReceivePolicy::Contacts,
         _ => ReceivePolicy::Everyone,
     };
+    let ble_standby = enabled && vis != "ninguem";
+    let media_original = shell::setting("airdrop_midia", "compativel") == "original";
     let service_id = ensure_service_id();
     let cfg = EngineConfig {
         device_name: name,
@@ -294,21 +375,433 @@ fn load_config() -> (bool, String, EngineConfig) {
         ask,
         service_id,
         receive,
+        ble_standby,
+        media_original,
     };
     (enabled, vis, cfg)
 }
 
-fn sync_settings_into_state() -> (bool, String, EngineConfig, bool) {
+fn sync_settings_into_state() -> (bool, String, EngineConfig, bool, bool) {
     let (enabled, vis, cfg) = load_config();
     let mut g = st().lock().unwrap();
+    let changed = g.visibility != vis
+        || g.device_name != cfg.device_name
+        || g.save_folder != cfg.save_folder
+        || g.auto_accept != !cfg.ask;
     g.visibility = vis.clone();
     g.device_name = cfg.device_name.clone();
     g.save_folder = cfg.save_folder.clone();
     g.auto_accept = !cfg.ask;
     let open = g.radar_open;
     drop(g);
-    bump_gen();
-    (enabled, vis, cfg, open)
+    if changed {
+        bump_gen();
+    }
+    (enabled, vis, cfg, open, changed)
+}
+
+fn now_timestamp() -> String {
+    let st = unsafe { GetLocalTime() };
+    format!(
+        "{:04}-{:02}-{:02} {:02}:{:02}",
+        st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute
+    )
+}
+
+fn history_path() -> PathBuf {
+    comum::data_path("airdrop-history.json")
+}
+
+fn ensure_history_loaded() {
+    if shell::foto() || HISTORY_LOADED.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    let Ok(raw) = std::fs::read_to_string(history_path()) else {
+        return;
+    };
+    let mut loaded = Vec::new();
+    for line in raw.lines() {
+        let t = line.trim().trim_end_matches(',');
+        if !t.starts_with('{') {
+            continue;
+        }
+        let mut e = HistoryEntry::default();
+        nekodrop::scan_object_fields(t, |k, s, n, b| match (k, s, n, b) {
+            ("id", Some(v), _, _) => e.id = v,
+            ("dir", Some(v), _, _) => e.direction = v,
+            ("peer", Some(v), _, _) => e.peer = v,
+            ("title", Some(v), _, _) => e.title = v,
+            ("url", Some(v), _, _) => e.url = v,
+            ("folder", Some(v), _, _) => e.folder = v,
+            ("status", Some(v), _, _) => e.status = v,
+            ("ts", Some(v), _, _) => e.timestamp = v,
+            ("bytes", _, Some(v), _) => e.bytes = v,
+            ("live", _, _, Some(v)) => e.live = v,
+            _ => {}
+        });
+        if !e.title.is_empty() || !e.url.is_empty() {
+            loaded.push(e);
+        }
+        if loaded.len() >= MAX_HISTORY {
+            break;
+        }
+    }
+    if !loaded.is_empty() {
+        st().lock().unwrap().history = loaded;
+        bump_gen();
+    }
+}
+
+fn persist_history(entries: &[HistoryEntry]) {
+    if shell::foto() {
+        return;
+    }
+    let path = history_path();
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let mut out = String::from("[\n");
+    for (idx, e) in entries.iter().take(MAX_HISTORY).enumerate() {
+        if idx > 0 {
+            out.push_str(",\n");
+        }
+        out.push_str(&format!(
+            "  {{\"id\":{},\"dir\":{},\"peer\":{},\"title\":{},\"url\":{},\"folder\":{},\"bytes\":{},\"status\":{},\"live\":{},\"ts\":{}}}",
+            nekodrop::json_escape(&e.id),
+            nekodrop::json_escape(&e.direction),
+            nekodrop::json_escape(&e.peer),
+            nekodrop::json_escape(&e.title),
+            nekodrop::json_escape(&e.url),
+            nekodrop::json_escape(&e.folder),
+            e.bytes,
+            nekodrop::json_escape(&e.status),
+            e.live,
+            nekodrop::json_escape(&e.timestamp)
+        ));
+    }
+    out.push_str("\n]\n");
+    let tmp = path.with_extension("tmp");
+    if std::fs::write(&tmp, out).is_ok() {
+        if std::fs::rename(&tmp, &path).is_err() {
+            let _ = std::fs::remove_file(&tmp);
+        }
+    }
+}
+
+fn record_history_locked(g: &mut State, entry: HistoryEntry) -> Vec<HistoryEntry> {
+    g.history.retain(|h| !(h.id == entry.id && h.direction == entry.direction));
+    g.history.insert(0, entry);
+    g.history.truncate(MAX_HISTORY);
+    g.history.clone()
+}
+
+fn is_trusted_sender(sender: &str) -> bool {
+    let needle = sender.trim();
+    if needle.is_empty() {
+        return false;
+    }
+    let raw = shell::setting("airdrop_confiaveis", "");
+    raw.split('|')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .any(|s| s.eq_ignore_ascii_case(needle))
+}
+
+pub fn trusted_senders_count() -> usize {
+    shell::setting("airdrop_confiaveis", "")
+        .split('|')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .count()
+}
+
+pub fn clear_trusted_senders() {
+    shell::set_setting("airdrop_confiaveis", "");
+}
+
+pub fn trust_and_accept_incoming(id: &str, sender: &str) {
+    let clean: String = sender
+        .chars()
+        .filter(|&c| c != '|' && c != '\r' && c != '\n')
+        .collect();
+    let clean = clean.trim();
+    if !clean.is_empty() && !is_trusted_sender(clean) {
+        let mut items: Vec<String> = shell::setting("airdrop_confiaveis", "")
+            .split('|')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .collect();
+        items.push(clean.to_string());
+        shell::set_setting("airdrop_confiaveis", &items.join("|"));
+    }
+    answer_incoming(id, true);
+}
+
+pub fn write_clipboard_text(text: &str) -> bool {
+    if text.is_empty() || shell::foto() {
+        return false;
+    }
+    unsafe {
+        let mut opened = false;
+        for _ in 0..5 {
+            if OpenClipboard(HWND::default()).is_ok() {
+                opened = true;
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        if !opened {
+            return false;
+        }
+        let _ = EmptyClipboard();
+        let wide = wz(text);
+        let bytes = wide.len() * 2;
+        let mut ok = false;
+        if let Ok(g) = GlobalAlloc(GMEM_MOVEABLE, bytes.max(2)) {
+            let p = GlobalLock(g) as *mut u16;
+            if !p.is_null() {
+                std::ptr::copy_nonoverlapping(wide.as_ptr(), p, wide.len());
+                let _ = GlobalUnlock(g);
+                ok = SetClipboardData(13, HANDLE(g.0)).is_ok();
+            }
+            if !ok {
+                let _ = GlobalFree(g);
+            }
+        }
+        let _ = CloseClipboard();
+        ok
+    }
+}
+
+pub fn read_clipboard_text() -> Option<String> {
+    unsafe {
+        if OpenClipboard(HWND::default()).is_err() {
+            return None;
+        }
+        let res = (|| -> Option<String> {
+            let h = GetClipboardData(13).ok()?;
+            let hg = HGLOBAL(h.0);
+            let max_u16 = (GlobalSize(hg) / 2).min(4096);
+            if max_u16 == 0 {
+                return None;
+            }
+            let p = GlobalLock(hg) as *const u16;
+            if p.is_null() {
+                return None;
+            }
+            let slice = std::slice::from_raw_parts(p, max_u16);
+            let s = from_w(slice);
+            let _ = GlobalUnlock(hg);
+            if s.trim().is_empty() {
+                None
+            } else {
+                Some(s)
+            }
+        })();
+        let _ = CloseClipboard();
+        res
+    }
+}
+
+pub fn read_clipboard_files() -> Vec<String> {
+    unsafe {
+        if OpenClipboard(HWND::default()).is_err() {
+            return Vec::new();
+        }
+        let mut out = Vec::new();
+        if let Ok(h) = GetClipboardData(15) {
+            let hg = HGLOBAL(h.0);
+            let p = GlobalLock(hg);
+            if !p.is_null() {
+                let hd = HDROP(p);
+                let n = DragQueryFileW(hd, u32::MAX, None);
+                for i in 0..n {
+                    let len = DragQueryFileW(hd, i, None);
+                    if len > 0 {
+                        let mut buf = vec![0u16; len as usize + 1];
+                        DragQueryFileW(hd, i, Some(&mut buf));
+                        let path = from_w(&buf);
+                        if !path.is_empty() {
+                            out.push(path);
+                        }
+                    }
+                }
+                let _ = GlobalUnlock(hg);
+            }
+        }
+        let _ = CloseClipboard();
+        out
+    }
+}
+
+fn extract_web_url(raw: &str) -> Option<String> {
+    for tok in raw.split_whitespace() {
+        let cleaned = tok.trim_matches(|c: char| matches!(c, '"' | '\'' | '<' | '>' | '(' | ')' | ',' | ';'));
+        if (cleaned.starts_with("https://") || cleaned.starts_with("http://"))
+            && !cleaned.chars().any(|c| c.is_control())
+        {
+            return Some(cleaned.to_string());
+        }
+    }
+    None
+}
+
+pub fn open_url_safe(url: &str) -> bool {
+    let t = url.trim();
+    if (t.starts_with("https://") || t.starts_with("http://"))
+        && !t.chars().any(|c| c.is_control())
+    {
+        return comum::shell_open(t, None);
+    }
+    false
+}
+
+pub fn paste_from_clipboard() -> bool {
+    let files = read_clipboard_files();
+    if !files.is_empty() {
+        {
+            let mut g = st().lock().unwrap();
+            g.queued_url = None;
+            for f in files {
+                if !g.queued_files.iter().any(|q| q.eq_ignore_ascii_case(&f)) {
+                    g.queued_files.push(f);
+                }
+            }
+        }
+        bump_gen();
+        airdrop_ui::notify_update();
+        return true;
+    }
+    if let Some(txt) = read_clipboard_text() {
+        if let Some(url) = extract_web_url(&txt) {
+            {
+                let mut g = st().lock().unwrap();
+                g.queued_files.clear();
+                g.queued_url = Some(url);
+            }
+            bump_gen();
+            airdrop_ui::notify_update();
+            return true;
+        }
+    }
+    false
+}
+
+fn convert_heic_to_jpg_batch(folder: String, names: Vec<String>) {
+    std::thread::spawn(move || unsafe {
+        let ci = CoInitializeEx(None, COINIT_MULTITHREADED);
+        let wic_res: Result<IWICImagingFactory> =
+            CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER);
+        if let Ok(wic) = wic_res {
+            for name in names {
+                let src = Path::new(&folder).join(&name);
+                let ext = src
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .map(|e| e.to_ascii_lowercase())
+                    .unwrap_or_default();
+                if ext != "heic" && ext != "heif" {
+                    continue;
+                }
+                let dst = src.with_extension("jpg");
+                if dst.exists() {
+                    continue;
+                }
+                let tmp = src.with_extension("jpg.tmp");
+                let ok = (|| -> Result<()> {
+                    let sw = wz(&src.to_string_lossy());
+                    let dec = wic.CreateDecoderFromFilename(
+                        pc(&sw),
+                        None,
+                        GENERIC_READ,
+                        WICDecodeMetadataCacheOnDemand,
+                    )?;
+                    let fr = dec.GetFrame(0)?;
+                    let cv = wic.CreateFormatConverter()?;
+                    cv.Initialize(
+                        &fr,
+                        &GUID_WICPixelFormat24bppBGR,
+                        WICBitmapDitherTypeNone,
+                        None,
+                        0.0,
+                        WICBitmapPaletteTypeCustom,
+                    )?;
+                    let st = wic.CreateStream()?;
+                    let tw = wz(&tmp.to_string_lossy());
+                    st.InitializeFromFilename(pc(&tw), GENERIC_WRITE.0)?;
+                    let enc = wic.CreateEncoder(&GUID_ContainerFormatJpeg, std::ptr::null())?;
+                    enc.Initialize(&st, WICBitmapEncoderNoCache)?;
+                    let mut out_fr: Option<IWICBitmapFrameEncode> = None;
+                    enc.CreateNewFrame(&mut out_fr, std::ptr::null_mut())?;
+                    let out_fr = out_fr.ok_or(Error::from(E_FAIL))?;
+                    out_fr.Initialize(None)?;
+                    out_fr.WriteSource(&cv, std::ptr::null())?;
+                    out_fr.Commit()?;
+                    enc.Commit()
+                })()
+                .is_ok();
+                if ok && std::fs::rename(&tmp, &dst).is_ok() {
+                    continue;
+                }
+                let _ = std::fs::remove_file(&tmp);
+            }
+        }
+        if ci.is_ok() {
+            CoUninitialize();
+        }
+    });
+}
+
+fn cleanup_temp_zips(paths: Vec<PathBuf>) {
+    if paths.is_empty() {
+        return;
+    }
+    std::thread::spawn(move || {
+        for p in paths {
+            let _ = std::fs::remove_file(p);
+        }
+    });
+}
+
+fn summarize_incoming_title(inc: &IncomingRequest) -> (String, String) {
+    if !inc.urls.is_empty() && inc.files.is_empty() {
+        return (inc.urls[0].clone(), inc.urls[0].clone());
+    }
+    if !inc.names.is_empty() {
+        let title = if inc.names.len() == 1 {
+            inc.names[0].clone()
+        } else {
+            format!("{} +{}", inc.names[0], inc.names.len() - 1)
+        };
+        return (title, String::new());
+    }
+    if !inc.files.is_empty() {
+        let title = if inc.files.len() == 1 {
+            inc.files[0].0.clone()
+        } else {
+            format!("{} +{}", inc.files[0].0, inc.files.len() - 1)
+        };
+        return (title, String::new());
+    }
+    (tr("Transferência recebida"), String::new())
+}
+
+fn summarize_outgoing_title(tr_: &OutgoingTransfer) -> (String, String) {
+    if !tr_.urls.is_empty() {
+        return (tr_.urls[0].clone(), tr_.urls[0].clone());
+    }
+    let first = tr_
+        .files
+        .first()
+        .and_then(|p| Path::new(p).file_name().map(|n| n.to_string_lossy().into_owned()))
+        .unwrap_or_else(|| tr("Arquivos"));
+    let title = if tr_.files.len() > 1 {
+        format!("{first} +{}", tr_.files.len() - 1)
+    } else {
+        first
+    };
+    (title, String::new())
 }
 
 fn promote_next_incoming(g: &mut State) -> bool {
@@ -332,25 +825,46 @@ fn send_engine_answer_async(id: String, accept: bool) {
 
 fn on_engine_event(ev: EngineEvent) {
     let mut open_ask = false;
-    let mut decline_id: Option<String> = None;
+    let mut answer_id: Option<(String, bool)> = None;
     let mut need_transfer_done = false;
+    let mut need_look_on = false;
+    let mut sound_name: Option<&'static str> = None;
+    let mut copy_url: Option<String> = None;
+    let mut heic_convert: Option<(String, Vec<String>)> = None;
+    let mut cleanup_zips: Vec<PathBuf> = Vec::new();
+    let mut hist_snapshot: Option<Vec<HistoryEntry>> = None;
+
     {
         let mut g = st().lock().unwrap();
         match ev {
             EngineEvent::Ready => {
                 g.engine_running = true;
+                g.fatal_error = None;
+                if g.radar_open {
+                    need_look_on = true;
+                }
             }
             EngineEvent::Link { up } => {
                 g.link_up = up;
-                if !up {
+                if up {
+                    if g.radar_open {
+                        need_look_on = true;
+                    }
+                } else {
                     g.peers.clear();
                 }
             }
-            EngineEvent::Receiving { on, .. } => {
+            EngineEvent::Receiving { on, reason } => {
                 g.receiving_on = on;
+                g.receiving_reason = reason;
             }
-            EngineEvent::Looking { on, .. } => {
+            EngineEvent::Looking { on, beacon, why } => {
                 g.looking = on;
+                g.beacon_ok = beacon;
+                g.beacon_why = why;
+            }
+            EngineEvent::Unwilling { count } => {
+                g.unwilling_count = count;
             }
             EngineEvent::Peer { id, name, model } => {
                 if let Some(p) = g.peers.iter_mut().find(|p| p.id == id) {
@@ -371,26 +885,48 @@ fn on_engine_event(ev: EngineEvent) {
                 urls,
                 total,
                 waits,
+                contact,
+                icon,
                 ..
             } => {
                 if g.visibility == "ninguem" {
                     if waits {
-                        decline_id = Some(id);
+                        answer_id = Some((id, false));
                     }
                 } else {
-                    let stage = if waits {
-                        IncomingStage::Asking
-                    } else {
+                    let trusted = waits && is_trusted_sender(&sender);
+                    let accept_now = !waits || trusted;
+                    let stage = if accept_now {
                         IncomingStage::Receiving
+                    } else {
+                        IncomingStage::Asking
                     };
+                    if trusted {
+                        answer_id = Some((id.clone(), true));
+                    }
+                    let has_mov = files.iter().any(|(n, _)| n.to_ascii_lowercase().ends_with(".mov"));
+                    let has_img = files.iter().any(|(n, _)| {
+                        let lo = n.to_ascii_lowercase();
+                        lo.ends_with(".heic") || lo.ends_with(".jpg") || lo.ends_with(".jpeg")
+                    });
                     let req = IncomingRequest {
                         id,
                         sender,
                         model,
                         files,
                         urls,
+                        names: Vec::new(),
+                        icon_path: icon,
+                        is_contact: contact,
+                        is_live_photo: has_mov && has_img,
                         total: total.unwrap_or(0),
                         done: 0,
+                        started_ms: if accept_now {
+                            unsafe { GetTickCount64() }
+                        } else {
+                            0
+                        },
+                        speed_bps: 0.0,
                         stage,
                     };
                     let can_replace = match g.incoming.as_ref().map(|i| &i.stage) {
@@ -405,6 +941,7 @@ fn on_engine_event(ev: EngineEvent) {
                     } else {
                         g.incoming_queue.push_back(req);
                     }
+                    sound_name = Some("Glass");
                 }
             }
             EngineEvent::Answered { id, how } => {
@@ -412,6 +949,9 @@ fn on_engine_event(ev: EngineEvent) {
                     if how == "accepted" {
                         if let Some(ref mut inc) = g.incoming {
                             inc.stage = IncomingStage::Receiving;
+                            if inc.started_ms == 0 {
+                                inc.started_ms = unsafe { GetTickCount64() };
+                            }
                         }
                     } else {
                         g.incoming = None;
@@ -422,6 +962,9 @@ fn on_engine_event(ev: EngineEvent) {
                 } else if how == "accepted" {
                     if let Some(q) = g.incoming_queue.iter_mut().find(|i| i.id == id) {
                         q.stage = IncomingStage::Receiving;
+                        if q.started_ms == 0 {
+                            q.started_ms = unsafe { GetTickCount64() };
+                        }
                     }
                 } else {
                     g.incoming_queue.retain(|i| i.id != id);
@@ -434,39 +977,116 @@ fn on_engine_event(ev: EngineEvent) {
                     g.incoming_queue.iter_mut().find(|i| i.id == id)
                 };
                 if let Some(inc) = target {
+                    let now = unsafe { GetTickCount64() };
+                    if inc.started_ms == 0 {
+                        inc.started_ms = now;
+                    }
                     inc.done = done;
                     if let Some(t) = total {
                         inc.total = t;
                     }
+                    if done > 0 {
+                        let elapsed_s = (now.saturating_sub(inc.started_ms) as f64 / 1000.0).max(0.1);
+                        inc.speed_bps = done as f64 / elapsed_s;
+                    }
                     inc.stage = IncomingStage::Receiving;
                 }
             }
-            EngineEvent::Stored { id, folder } => {
-                let name = std::path::Path::new(&folder)
+            EngineEvent::Stored {
+                id,
+                folder,
+                names,
+                live,
+            } => {
+                let fname = std::path::Path::new(&folder)
                     .file_name()
                     .map(|n| n.to_string_lossy().into_owned())
                     .unwrap_or_else(|| folder.clone());
-                g.last_notice = Some((format!("{}: {name}", tr("Salvo em")), Some(folder.clone())));
+                g.last_notice = Some((format!("{}: {fname}", tr("Salvo em")), Some(folder.clone())));
+
+                let mut entry_opt = None;
+                let mut urls_found = Vec::new();
                 if g.incoming.as_ref().is_some_and(|inc| inc.id == id) {
                     if let Some(ref mut inc) = g.incoming {
                         inc.done = inc.total;
-                        inc.stage = IncomingStage::Stored(folder);
+                        inc.names = names.clone();
+                        inc.is_live_photo |= live;
+                        inc.stage = IncomingStage::Stored(folder.clone());
+                        urls_found = inc.urls.clone();
+                        let (title, url) = summarize_incoming_title(inc);
+                        entry_opt = Some(HistoryEntry {
+                            id: id.clone(),
+                            direction: "received".into(),
+                            peer: inc.sender.clone(),
+                            title,
+                            url,
+                            folder: folder.clone(),
+                            bytes: inc.total,
+                            status: "done".into(),
+                            live: inc.is_live_photo,
+                            timestamp: now_timestamp(),
+                        });
                     }
                     open_ask = true;
                 } else if let Some(q) = g.incoming_queue.iter_mut().find(|i| i.id == id) {
                     q.done = q.total;
-                    q.stage = IncomingStage::Stored(folder);
+                    q.names = names.clone();
+                    q.is_live_photo |= live;
+                    q.stage = IncomingStage::Stored(folder.clone());
+                    urls_found = q.urls.clone();
+                    let (title, url) = summarize_incoming_title(q);
+                    entry_opt = Some(HistoryEntry {
+                        id: id.clone(),
+                        direction: "received".into(),
+                        peer: q.sender.clone(),
+                        title,
+                        url,
+                        folder: folder.clone(),
+                        bytes: q.total,
+                        status: "done".into(),
+                        live: q.is_live_photo,
+                        timestamp: now_timestamp(),
+                    });
                 }
+                if let Some(entry) = entry_opt {
+                    hist_snapshot = Some(record_history_locked(&mut g, entry));
+                }
+                if let Some(u) = urls_found.first() {
+                    if shell::setting("airdrop_copiar_link", "1") == "1" {
+                        copy_url = Some(u.clone());
+                    }
+                }
+                if !names.is_empty() && shell::setting("airdrop_converter_heic", "0") == "1" {
+                    heic_convert = Some((folder, names));
+                }
+                sound_name = Some("Ping");
                 need_transfer_done = true;
             }
             EngineEvent::Lost { id, reason } => {
+                let mut entry_opt = None;
                 let target = if g.incoming.as_ref().is_some_and(|inc| inc.id == id) {
                     g.incoming.as_mut()
                 } else {
                     g.incoming_queue.iter_mut().find(|i| i.id == id)
                 };
                 if let Some(inc) = target {
-                    inc.stage = IncomingStage::Failed(reason);
+                    inc.stage = IncomingStage::Failed(reason.clone());
+                    let (title, url) = summarize_incoming_title(inc);
+                    entry_opt = Some(HistoryEntry {
+                        id: id.clone(),
+                        direction: "received".into(),
+                        peer: inc.sender.clone(),
+                        title,
+                        url,
+                        folder: String::new(),
+                        bytes: inc.total,
+                        status: format!("failed:{reason}"),
+                        live: inc.is_live_photo,
+                        timestamp: now_timestamp(),
+                    });
+                }
+                if let Some(entry) = entry_opt {
+                    hist_snapshot = Some(record_history_locked(&mut g, entry));
                 }
             }
             EngineEvent::Send {
@@ -478,34 +1098,129 @@ fn on_engine_event(ev: EngineEvent) {
                 detail,
             } => {
                 let finished_ok = state == "sent";
+                let terminal = matches!(
+                    state.as_str(),
+                    "sent" | "failed" | "declined" | "cancelled"
+                );
+                let mut entry_opt = None;
+                let mut sent_notice: Option<(String, Option<String>)> = None;
                 if let Some(tr_) = g.outgoing.get_mut(&id) {
+                    let now = unsafe { GetTickCount64() };
+                    if state == "sending" && tr_.started_ms == 0 {
+                        tr_.started_ms = now;
+                    }
                     tr_.state = state.clone();
                     if let Some(d) = done {
                         tr_.done = d;
+                        if d > 0 && tr_.started_ms > 0 {
+                            let elapsed_s =
+                                (now.saturating_sub(tr_.started_ms) as f64 / 1000.0).max(0.1);
+                            tr_.speed_bps = d as f64 / elapsed_s;
+                        }
                     }
                     if let Some(t) = total {
                         tr_.total = t;
                     }
                     tr_.reason = if !detail.is_empty() { detail } else { reason };
                     if finished_ok {
-                        g.last_notice = Some((
+                        sent_notice = Some((
                             format!("{} {}", tr("Enviado para"), tr_.peer_name),
                             None,
                         ));
                     }
+                    if terminal {
+                        let (title, url) = summarize_outgoing_title(tr_);
+                        entry_opt = Some(HistoryEntry {
+                            id: id.clone(),
+                            direction: "sent".into(),
+                            peer: tr_.peer_name.clone(),
+                            title,
+                            url,
+                            folder: String::new(),
+                            bytes: tr_.total,
+                            status: if finished_ok {
+                                "done".into()
+                            } else if !tr_.reason.is_empty() {
+                                tr_.reason.clone()
+                            } else {
+                                state.clone()
+                            },
+                            live: false,
+                            timestamp: now_timestamp(),
+                        });
+                    }
+                }
+                if let Some(n) = sent_notice {
+                    g.last_notice = Some(n);
+                }
+                if let Some(entry) = entry_opt {
+                    hist_snapshot = Some(record_history_locked(&mut g, entry));
+                }
+                if terminal {
+                    if let Some(z) = g.temp_zips.remove(&id) {
+                        cleanup_zips = z;
+                    }
                 }
                 if finished_ok {
+                    sound_name = Some("Ping");
                     need_transfer_done = true;
                 }
+            }
+            EngineEvent::Fatal { reason, detail } => {
+                let msg = if detail.is_empty() {
+                    reason
+                } else {
+                    format!("{reason}: {detail}")
+                };
+                log!("airdrop engine fatal: {msg}");
+                g.fatal_error = Some(msg);
             }
             EngineEvent::Error { reason } => {
                 log!("airdrop engine: {reason}");
             }
+            EngineEvent::Log { line } => {
+                if line.contains("WARNING")
+                    || line.contains("ERROR")
+                    || line.contains("receiving as")
+                    || line.contains("Bluetooth beacon")
+                    || line.contains("re-pulsed")
+                    || line.contains("connection from")
+                    || line.contains("sent ")
+                {
+                    log!("airdrop[py]: {line}");
+                }
+                return;
+            }
         }
     }
     bump_gen();
-    if let Some(id) = decline_id {
-        send_engine_answer_async(id, false);
+    if let Some((id, accept)) = answer_id {
+        send_engine_answer_async(id, accept);
+    }
+    if need_look_on {
+        std::thread::spawn(|| {
+            let h = host().lock().unwrap();
+            if let Some(ref eng) = h.engine {
+                let _ = eng.look(true);
+            }
+        });
+    }
+    if let Some(u) = copy_url {
+        std::thread::spawn(move || {
+            let _ = write_clipboard_text(&u);
+        });
+    }
+    if let Some((folder, names)) = heic_convert {
+        convert_heic_to_jpg_batch(folder, names);
+    }
+    if !cleanup_zips.is_empty() {
+        cleanup_temp_zips(cleanup_zips);
+    }
+    if let Some(hist) = hist_snapshot {
+        std::thread::spawn(move || persist_history(&hist));
+    }
+    if let Some(s) = sound_name {
+        shell::sound(s);
     }
     if need_transfer_done {
         std::thread::spawn(|| {
@@ -536,11 +1251,50 @@ fn on_service_state(mut status: Status) {
     airdrop_ui::notify_update();
 }
 
-fn ensure_host_running(runtime: &PathBuf, cfg: &EngineConfig) {
-    let (need_pipe, need_ble, need_engine) = {
-        let h = host().lock().unwrap();
-        (h.pipe.is_none(), h.ble.is_none(), h.engine.is_none())
+fn on_ble_wake() {
+    let now = unsafe { GetTickCount64() };
+    let cooldown = {
+        let g = st().lock().unwrap();
+        if !g.service.service_connected || g.nekodrop_ui_running || g.service.mode == NetMode::Off {
+            return;
+        }
+        if g.service.radio == RadioState::Off {
+            4_000
+        } else if g.service.effective_mode == NetMode::OnDemand {
+            20_000
+        } else {
+            return;
+        }
     };
+    let prev = LAST_BLE_WAKE.load(Ordering::Relaxed);
+    if now.saturating_sub(prev) < cooldown {
+        return;
+    }
+    if WAKE_IN_FLIGHT.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    LAST_BLE_WAKE.store(now, Ordering::Relaxed);
+    std::thread::spawn(|| {
+        let _ = nekodrop::wake();
+        WAKE_IN_FLIGHT.store(false, Ordering::Release);
+    });
+}
+
+fn ensure_host_running(runtime: &PathBuf, cfg: &EngineConfig) {
+    let (need_pipe, need_ble, dead_ble, need_engine) = {
+        let mut h = host().lock().unwrap();
+        let dead = match h.ble.as_ref() {
+            Some(b) if !b.is_alive() => h.ble.take(),
+            _ => None,
+        };
+        (
+            h.pipe.is_none(),
+            h.ble.is_none() || dead.is_some(),
+            dead,
+            h.engine.is_none(),
+        )
+    };
+    drop(dead_ble);
     if need_pipe {
         if let Some(p) = ServicePipe::connect(
             true,
@@ -568,17 +1322,7 @@ fn ensure_host_running(runtime: &PathBuf, cfg: &EngineConfig) {
         }
     }
     if need_ble {
-        if let Some(b) = BleWake::start(|| {
-            let need_wake = {
-                let g = st().lock().unwrap();
-                g.service.service_connected
-                    && g.service.effective_mode == NetMode::OnDemand
-                    && !g.nekodrop_ui_running
-            };
-            if need_wake {
-                let _ = nekodrop::wake();
-            }
-        }) {
+        if let Some(b) = BleWake::start(on_ble_wake) {
             let mut stale = None;
             {
                 let mut h = host().lock().unwrap();
@@ -613,12 +1357,13 @@ fn ensure_host_running(runtime: &PathBuf, cfg: &EngineConfig) {
                 if radar_open {
                     let _ = proc_.look(true);
                 }
+                let key = (cfg.receive, cfg.ble_standby, cfg.media_original);
                 let mut stale = None;
                 let installed = {
                     let mut h = host().lock().unwrap();
                     if h.engine.is_none() && !STOP_ALL.load(Ordering::Relaxed) {
                         h.engine = Some(proc_);
-                        h.engine_receive = Some(cfg.receive);
+                        h.engine_key = Some(key);
                         true
                     } else {
                         stale = Some(proc_);
@@ -643,7 +1388,7 @@ fn ensure_host_running(runtime: &PathBuf, cfg: &EngineConfig) {
 fn stop_engine_only() {
     let eng = {
         let mut h = host().lock().unwrap();
-        h.engine_receive = None;
+        h.engine_key = None;
         h.engine.take()
     };
     if let Some(mut eng) = eng {
@@ -662,7 +1407,7 @@ fn stop_engine_only() {
 fn stop_host_with(fast: bool) {
     let (ble, eng, pipe) = {
         let mut h = host().lock().unwrap();
-        h.engine_receive = None;
+        h.engine_key = None;
         (h.ble.take(), h.engine.take(), h.pipe.take())
     };
     drop(ble);
@@ -695,31 +1440,55 @@ fn supervisor_loop() {
     while !STOP_ALL.load(Ordering::Relaxed) {
         let rt = nekodrop::find_runtime_dir();
         let ui_running = nekodrop::is_nekodrop_ui_running();
-        let (enabled, vis, cfg, radar_open) = sync_settings_into_state();
+        let (enabled, vis, cfg, radar_open, cfg_changed) = sync_settings_into_state();
         let want_engine = rt.is_some() && !ui_running && (radar_open || (enabled && vis != "ninguem"));
-        {
+        let mut changed = cfg_changed;
+        let svc_copy = {
             let mut g = st().lock().unwrap();
+            if g.runtime_dir != rt || g.nekodrop_ui_running != ui_running {
+                changed = true;
+            }
             g.runtime_dir = rt.clone();
             g.nekodrop_ui_running = ui_running;
             if ui_running || rt.is_none() {
-                g.service = if rt.is_some() {
+                let new_svc = if rt.is_some() {
                     nekodrop::query_status()
                 } else {
                     Status::default()
                 };
+                if new_svc.service_connected != g.service.service_connected
+                    || new_svc.radio != g.service.radio
+                    || new_svc.mode != g.service.mode
+                    || new_svc.channel != g.service.channel
+                {
+                    changed = true;
+                }
+                g.service = new_svc;
             }
+            g.service.clone()
+        };
+        if changed {
+            bump_gen();
         }
-        bump_gen();
         if ui_running || rt.is_none() || !want_engine {
-            stop_host();
-        } else if let Some(ref runtime) = rt {
-            let policy_changed = {
+            let had_host = {
                 let h = host().lock().unwrap();
-                h.engine.is_some() && h.engine_receive != Some(cfg.receive)
+                h.ble.is_some() || h.engine.is_some() || h.pipe.is_some()
             };
-            if policy_changed {
+            if had_host {
+                stop_host();
+                changed = true;
+            }
+        } else if let Some(ref runtime) = rt {
+            let desired_key = (cfg.receive, cfg.ble_standby, cfg.media_original);
+            let need_restart = RESTART_REQ.swap(false, Ordering::Relaxed) || {
+                let h = host().lock().unwrap();
+                h.engine.is_some() && h.engine_key != Some(desired_key)
+            };
+            if need_restart {
                 stop_engine_only();
                 RELOAD_REQ.store(false, Ordering::Relaxed);
+                changed = true;
             } else if RELOAD_REQ.swap(false, Ordering::Relaxed) {
                 let h = host().lock().unwrap();
                 if let Some(ref eng) = h.engine {
@@ -727,10 +1496,28 @@ fn supervisor_loop() {
                 }
             }
             ensure_host_running(runtime, &cfg);
+            if radar_open && svc_copy.service_connected && svc_copy.mode != NetMode::Off {
+                let now = unsafe { GetTickCount64() };
+                let last = LAST_RADAR_WAKE.load(Ordering::Relaxed);
+                let due = (svc_copy.radio == RadioState::Off
+                    && !svc_copy.mode_changing
+                    && now.saturating_sub(last) >= 4_000)
+                    || (svc_copy.effective_mode == NetMode::OnDemand
+                        && now.saturating_sub(last) >= 30_000);
+                if due {
+                    LAST_RADAR_WAKE.store(now, Ordering::Relaxed);
+                    wake();
+                }
+            }
         }
-        airdrop_ui::notify_update();
+        if changed {
+            airdrop_ui::notify_update();
+        }
         for _ in 0..25 {
-            if STOP_ALL.load(Ordering::Relaxed) || RELOAD_REQ.load(Ordering::Relaxed) {
+            if STOP_ALL.load(Ordering::Relaxed)
+                || RELOAD_REQ.load(Ordering::Relaxed)
+                || RESTART_REQ.load(Ordering::Relaxed)
+            {
                 break;
             }
             std::thread::sleep(std::time::Duration::from_millis(120));
@@ -743,6 +1530,7 @@ fn supervisor_loop() {
 }
 
 fn ensure_supervisor_started() {
+    ensure_history_loaded();
     if !shell::foto() && !STARTED.swap(true, Ordering::SeqCst) {
         let _ = sync_settings_into_state();
         let _ = std::thread::Builder::new()
@@ -753,6 +1541,7 @@ fn ensure_supervisor_started() {
 
 pub fn create(hi: HINSTANCE) -> bool {
     airdrop_ui::init(hi);
+    ensure_history_loaded();
     let _ = sync_settings_into_state();
     if !shell::foto() && !shell::so_dock() && shell::setting("airdrop_ativo", "0") == "1" {
         ensure_supervisor_started();
@@ -761,7 +1550,7 @@ pub fn create(hi: HINSTANCE) -> bool {
 }
 
 pub fn on_settings_changed() {
-    let (enabled, _, _, _) = sync_settings_into_state();
+    let (enabled, _, _, _, _) = sync_settings_into_state();
     if enabled && !shell::so_dock() {
         ensure_supervisor_started();
     }
@@ -769,12 +1558,60 @@ pub fn on_settings_changed() {
     airdrop_ui::on_theme_or_settings_changed();
 }
 
+pub fn on_power_resume() {
+    if !STARTED.load(Ordering::Acquire) {
+        return;
+    }
+    std::thread::spawn(|| {
+        let (ble, pipe) = {
+            let mut h = host().lock().unwrap();
+            (h.ble.take(), h.pipe.take())
+        };
+        drop(ble);
+        drop(pipe);
+        RELOAD_REQ.store(true, Ordering::Release);
+    });
+}
+
+pub fn rescan() {
+    ensure_supervisor_started();
+    std::thread::spawn(|| {
+        let _ = nekodrop::wake();
+        {
+            let h = host().lock().unwrap();
+            if let Some(ref eng) = h.engine {
+                let _ = eng.look(false);
+            }
+        }
+        std::thread::sleep(std::time::Duration::from_millis(250));
+        if st().lock().unwrap().radar_open {
+            let h = host().lock().unwrap();
+            if let Some(ref eng) = h.engine {
+                let _ = eng.look(true);
+            }
+        }
+    });
+}
+
+pub fn restart_engine() {
+    RESTART_REQ.store(true, Ordering::Release);
+    RELOAD_REQ.store(true, Ordering::Release);
+}
+
 pub fn shutdown() {
     STOP_ALL.store(true, Ordering::SeqCst);
     stop_host_with(true);
+    let zips: Vec<PathBuf> = {
+        let mut g = st().lock().unwrap();
+        g.temp_zips.drain().flat_map(|(_, v)| v).collect()
+    };
+    for p in zips {
+        let _ = std::fs::remove_file(p);
+    }
 }
 
 pub fn snapshot() -> Snapshot {
+    ensure_history_loaded();
     let g = st().lock().unwrap();
     let mut outgoing: Vec<OutgoingTransfer> = g.outgoing.values().cloned().collect();
     outgoing.sort_by(|a, b| a.id.cmp(&b.id));
@@ -785,7 +1622,12 @@ pub fn snapshot() -> Snapshot {
         engine_running: g.engine_running,
         link_up: g.link_up,
         receiving_on: g.receiving_on,
+        receiving_reason: g.receiving_reason.clone(),
         looking: g.looking,
+        beacon_ok: g.beacon_ok,
+        beacon_why: g.beacon_why.clone(),
+        unwilling_count: g.unwilling_count,
+        fatal_error: g.fatal_error.clone(),
         radar_open: g.radar_open,
         visibility: g.visibility.clone(),
         device_name: g.device_name.clone(),
@@ -793,10 +1635,12 @@ pub fn snapshot() -> Snapshot {
         auto_accept: g.auto_accept,
         peers: g.peers.clone(),
         queued_files: g.queued_files.clone(),
+        queued_url: g.queued_url.clone(),
         outgoing,
         incoming: g.incoming.clone(),
         pending_incoming_count: g.incoming_queue.len(),
         last_notice: g.last_notice.clone(),
+        history: g.history.clone(),
     }
 }
 
@@ -830,6 +1674,9 @@ pub fn cc_summary() -> CcSummary {
 pub fn show(files: Vec<String>) {
     {
         let mut g = st().lock().unwrap();
+        if !files.is_empty() {
+            g.queued_url = None;
+        }
         for f in files {
             if !f.is_empty() && !g.queued_files.iter().any(|q| q.eq_ignore_ascii_case(&f)) {
                 g.queued_files.push(f);
@@ -874,6 +1721,7 @@ pub fn hide() {
 pub fn add_files(files: Vec<String>) {
     {
         let mut g = st().lock().unwrap();
+        g.queued_url = None;
         for f in files {
             if !f.is_empty() && !g.queued_files.iter().any(|q| q.eq_ignore_ascii_case(&f)) {
                 g.queued_files.push(f);
@@ -885,8 +1733,19 @@ pub fn add_files(files: Vec<String>) {
 }
 
 pub fn clear_files() {
-    st().lock().unwrap().queued_files.clear();
+    {
+        let mut g = st().lock().unwrap();
+        g.queued_files.clear();
+        g.queued_url = None;
+    }
     bump_gen();
+    airdrop_ui::notify_update();
+}
+
+pub fn clear_history() {
+    st().lock().unwrap().history.clear();
+    bump_gen();
+    std::thread::spawn(|| persist_history(&[]));
     airdrop_ui::notify_update();
 }
 
@@ -894,6 +1753,66 @@ pub fn clear_notice() {
     st().lock().unwrap().last_notice = None;
     bump_gen();
     airdrop_ui::notify_update();
+}
+
+pub fn send_url_to_peer(peer_id: &str, url: String) {
+    let url = url.trim().to_string();
+    if url.is_empty() {
+        return;
+    }
+    let id = format!("s{}", NEXT_SEND_ID.fetch_add(1, Ordering::Relaxed));
+    let peer_name = st()
+        .lock()
+        .unwrap()
+        .peers
+        .iter()
+        .find(|p| p.id == peer_id)
+        .map(|p| p.name.clone())
+        .unwrap_or_else(|| peer_id.to_string());
+    {
+        let mut g = st().lock().unwrap();
+        g.outgoing.retain(|_, v| {
+            matches!(v.state.as_str(), "asking" | "sending" | "finishing") || v.peer_id != peer_id
+        });
+        g.outgoing.insert(
+            id.clone(),
+            OutgoingTransfer {
+                id: id.clone(),
+                peer_id: peer_id.to_string(),
+                peer_name,
+                files: Vec::new(),
+                urls: vec![url.clone()],
+                state: "asking".into(),
+                done: 0,
+                total: 0,
+                started_ms: unsafe { GetTickCount64() },
+                speed_bps: 0.0,
+                reason: String::new(),
+            },
+        );
+    }
+    bump_gen();
+    airdrop_ui::notify_update();
+    let pid = peer_id.to_string();
+    std::thread::spawn(move || {
+        let _ = nekodrop::wake();
+        let ok = {
+            let h = host().lock().unwrap();
+            if let Some(ref eng) = h.engine {
+                eng.send_urls(&id, &pid, &[url])
+            } else {
+                false
+            }
+        };
+        if !ok {
+            if let Some(tr_) = st().lock().unwrap().outgoing.get_mut(&id) {
+                tr_.state = "failed".into();
+                tr_.reason = "engine_offline".into();
+            }
+            bump_gen();
+            airdrop_ui::notify_update();
+        }
+    });
 }
 
 pub fn send_to_peer(peer_id: &str, files: Vec<String>) {
@@ -921,9 +1840,12 @@ pub fn send_to_peer(peer_id: &str, files: Vec<String>) {
                 peer_id: peer_id.to_string(),
                 peer_name,
                 files: files.clone(),
+                urls: Vec::new(),
                 state: "asking".into(),
                 done: 0,
                 total: 0,
+                started_ms: unsafe { GetTickCount64() },
+                speed_bps: 0.0,
                 reason: String::new(),
             },
         );
@@ -932,24 +1854,53 @@ pub fn send_to_peer(peer_id: &str, files: Vec<String>) {
     airdrop_ui::notify_update();
     let pid = peer_id.to_string();
     std::thread::spawn(move || {
+        let mut resolved = Vec::with_capacity(files.len());
+        let mut zips = Vec::new();
+        for f in files {
+            let p = Path::new(&f);
+            if p.is_dir() {
+                match nekodrop::zip_folder_to_temp(p) {
+                    Ok(z) => {
+                        resolved.push(z.to_string_lossy().into_owned());
+                        zips.push(z);
+                    }
+                    Err(e) => {
+                        cleanup_temp_zips(zips);
+                        if let Some(tr_) = st().lock().unwrap().outgoing.get_mut(&id) {
+                            tr_.state = "failed".into();
+                            tr_.reason = e;
+                        }
+                        bump_gen();
+                        airdrop_ui::notify_update();
+                        return;
+                    }
+                }
+            } else {
+                resolved.push(f);
+            }
+        }
+        if !zips.is_empty() {
+            st().lock().unwrap().temp_zips.insert(id.clone(), zips);
+        }
         let _ = nekodrop::wake();
-        let h = host().lock().unwrap();
-        if let Some(ref eng) = h.engine {
-            if !eng.send_files(&id, &pid, &files) {
-                drop(h);
-                if let Some(tr_) = st().lock().unwrap().outgoing.get_mut(&id) {
+        let sent = {
+            let h = host().lock().unwrap();
+            if let Some(ref eng) = h.engine {
+                eng.send_files(&id, &pid, &resolved)
+            } else {
+                false
+            }
+        };
+        if !sent {
+            let clean = {
+                let mut g = st().lock().unwrap();
+                if let Some(tr_) = g.outgoing.get_mut(&id) {
                     tr_.state = "failed".into();
                     tr_.reason = "engine_offline".into();
                 }
-                bump_gen();
-                airdrop_ui::notify_update();
-            }
-        } else {
-            drop(h);
-            if let Some(tr_) = st().lock().unwrap().outgoing.get_mut(&id) {
-                tr_.state = "failed".into();
-                tr_.reason = "engine_offline".into();
-            }
+                g.temp_zips.remove(&id).unwrap_or_default()
+            };
+            cleanup_temp_zips(clean);
             bump_gen();
             airdrop_ui::notify_update();
         }
@@ -975,6 +1926,9 @@ pub fn answer_incoming(id: &str, accept: bool) {
             if inc.id == id_s {
                 if accept {
                     inc.stage = IncomingStage::Receiving;
+                    if inc.started_ms == 0 {
+                        inc.started_ms = unsafe { GetTickCount64() };
+                    }
                 } else {
                     g.incoming = None;
                     promoted = promote_next_incoming(&mut g);
