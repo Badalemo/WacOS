@@ -752,7 +752,8 @@ fn work() -> RECT {
 }
 fn cols() -> i32 {
     let (w, k, m) = (work(), sc(), &s().m);
-    (((w.right - w.left) as f32 - 2.0 * MARGIN_R * k) / (m.cell_w * k)).max(1.0) as i32
+    // margem só à direita: reservar também à esquerda jogava fora uma coluna inteira por poucos pixels
+    (((w.right - w.left) as f32 - MARGIN_R * k) / (m.cell_w * k)).max(1.0) as i32
 }
 fn rows() -> i32 {
     let (w, k, m) = (work(), sc(), &s().m);
