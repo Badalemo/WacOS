@@ -41,7 +41,6 @@ pub struct ListJob {
     pub sort_col: SortCol,
     pub sort_asc: bool,
     pub group_by: GroupBy,
-    pub kind_cache: HashMap<String, String>,
 }
 
 pub enum ListResult {
@@ -59,7 +58,6 @@ pub enum ListResult {
     Error {
         gen: u32,
         folder: String,
-        msg: String,
         is_reload: bool,
         silent: bool,
     },
@@ -267,16 +265,10 @@ fn attrs_raw(p: &str) -> Option<u32> {
     if a == u32::MAX { None } else { Some(a) }
 }
 
-fn can_sort_off_thread(col: SortCol, entries: &[Entry], kind_cache: &HashMap<String, String>) -> bool {
-    if col != SortCol::Kind {
-        return true;
-    }
-    entries.iter().all(|e| e.dir || kind_cache.contains_key(&ext_of(e)))
-}
-
 fn try_sort_off_thread(entries: Vec<Entry>, job: &ListJob) -> (Vec<Entry>, bool) {
-    if can_sort_off_thread(job.sort_col, &entries, &job.kind_cache) {
-        let sorted = sort_entries_with(entries, job.group_by, job.sort_col, job.sort_asc, false, &job.kind_cache);
+    if job.sort_col != SortCol::Kind {
+        let empty = HashMap::new();
+        let sorted = sort_entries_with(entries, job.group_by, job.sort_col, job.sort_asc, false, &empty);
         (sorted, true)
     } else {
         (entries, false)
@@ -372,7 +364,6 @@ fn run_job(job: ListJob) {
                 ListResult::Error {
                     gen: job.gen,
                     folder: job.folder,
-                    msg: tr("Não foi possível abrir "),
                     is_reload: job.is_reload,
                     silent: job.silent,
                 },
@@ -405,7 +396,6 @@ fn run_job(job: ListJob) {
             ListResult::Error {
                 gen: job.gen,
                 folder: job.folder,
-                msg: tr("Não foi possível abrir "),
                 is_reload: job.is_reload,
                 silent: job.silent,
             },
@@ -487,7 +477,6 @@ fn run_job(job: ListJob) {
                 ListResult::Error {
                     gen: job.gen,
                     folder: job.folder,
-                    msg: tr("Não foi possível abrir "),
                     is_reload: job.is_reload,
                     silent: job.silent,
                 },

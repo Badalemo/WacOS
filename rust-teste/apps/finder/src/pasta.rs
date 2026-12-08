@@ -434,6 +434,12 @@ pub fn read_folder() {
         }
     }
 }
+fn reset_item_transient() {
+    s().press_item = -1;
+    s().slow_rename_idx = -1;
+    s().drop_hi = -1;
+    s().cf_hits.clear();
+}
 pub fn watch_folder() {
     unsafe {
         if s().notify_id != 0 {
@@ -445,9 +451,11 @@ pub fn watch_folder() {
     if s().hwnd.0.is_null() || crate::modo_foto() || s().folder.is_empty() || same_path(&s().folder, &s().recent_folder) {
         return;
     }
-    if let Some(wg) = crate::watch::start(s().hwnd, &s().folder, s().show_hidden, s().emblems.clone()) {
-        s().watch_gen = wg;
-        return;
+    if !crate::listing::is_network_path(&s().folder) {
+        if let Some(wg) = crate::watch::start(s().hwnd, &s().folder, s().show_hidden, s().emblems.clone()) {
+            s().watch_gen = wg;
+            return;
+        }
     }
     unsafe {
         let f = wz(&s().folder);
@@ -462,11 +470,6 @@ pub fn watch_folder() {
 }
 fn start_async_list(is_reload: bool, silent: bool) {
     let favs: Vec<String> = s().favs.iter().map(|f| f.path.clone()).collect();
-    if s().sort_col == SortCol::Kind {
-        for e in &s().all {
-            let _ = kind_name(e);
-        }
-    }
     let job = crate::listing::ListJob {
         gen: 0,
         hwnd: s().hwnd.0 as isize,
@@ -480,7 +483,6 @@ fn start_async_list(is_reload: bool, silent: bool) {
         sort_col: s().sort_col,
         sort_asc: s().sort_asc,
         group_by: group_by(),
-        kind_cache: s().kind_cache.clone(),
     };
     s().list_gen = crate::listing::start_list(job);
 }
@@ -649,6 +651,8 @@ pub fn navigate(path: &str, push: bool, select_name: &str, keep_columns: bool) {
     set_scroll(0.0);
     s().focus = -1;
     s().anchor = -1;
+    s().drag = Drag::None;
+    reset_item_transient();
     if !keep_columns {
         crate::opcoes::apply_folder_view();
     }
@@ -720,6 +724,8 @@ pub fn navigate_sync(path: &str, push: bool, select_name: &str, keep_columns: bo
     set_scroll(0.0);
     s().focus = -1;
     s().anchor = -1;
+    s().drag = Drag::None;
+    reset_item_transient();
     if !keep_columns {
         crate::opcoes::apply_folder_view(); // finder_vista_por_pasta: a visão guardada desta pasta
     }
@@ -737,14 +743,14 @@ pub fn navigate_sync(path: &str, push: bool, select_name: &str, keep_columns: bo
 }
 pub fn on_list_result(res: crate::listing::ListResult) {
     match res {
-        crate::listing::ListResult::Error { gen, folder, msg, is_reload, silent } => {
+        crate::listing::ListResult::Error { gen, folder, is_reload, silent } => {
             if gen != s().list_gen {
                 return;
             }
             s().loading = false;
             s().pending_prev_tags.clear();
             if !is_reload && !silent {
-                flash(&format!("{msg}{folder}"));
+                flash(&format!("{}{folder}", tr("Não foi possível abrir ")));
                 let prev = std::mem::take(&mut s().prev_folder);
                 if !prev.is_empty() && !same_path(&prev, &folder) {
                     if s().back.last().is_some_and(|b| same_path(b, &prev)) {
@@ -793,6 +799,7 @@ pub fn on_list_result(res: crate::listing::ListResult) {
                 pedir_etiquetas(&s().all);
             }
             let sc_keep = if is_reload { Some(s().scroll) } else { None };
+            reset_item_transient();
             if already_sorted && first && done && s().search.is_empty() && !s().pick.on {
                 s().items = s().all.clone();
                 s().rows_dirty = true;
@@ -802,6 +809,9 @@ pub fn on_list_result(res: crate::listing::ListResult) {
                         e.sel = sel.contains(&e.path);
                     }
                 }
+                let f = s().items.iter().position(|e| e.sel).map(|x| x as i32).unwrap_or(-1);
+                s().focus = f;
+                s().anchor = f;
             } else {
                 apply_filter();
                 if !sel.is_empty() {
@@ -911,6 +921,7 @@ pub fn on_watch_msg(msg: crate::watch::WatchMsg) {
                 }
             }
             let sc = s().scroll;
+            reset_item_transient();
             apply_filter();
             for e in s().items.iter_mut() {
                 e.sel = sel.contains(&e.path);

@@ -3,11 +3,13 @@
 
 use std::collections::HashSet;
 use std::ffi::c_void;
-use std::sync::Mutex;
+use std::sync::atomic::Ordering;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use comum::windows::Win32::Foundation::*;
 use comum::windows::Win32::Storage::FileSystem::*;
+use comum::windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED};
 use comum::windows::Win32::System::IO::{CancelIo, GetOverlappedResult, OVERLAPPED};
 use comum::windows::Win32::System::Threading::{CreateEventW, ResetEvent, SetEvent, WaitForMultipleObjects, INFINITE};
 use comum::windows::Win32::UI::WindowsAndMessaging::PostMessageW;
@@ -35,9 +37,27 @@ pub enum WatchMsg {
 struct SendHandle(HANDLE);
 unsafe impl Send for SendHandle {}
 
+struct EventHandle(HANDLE);
+unsafe impl Send for EventHandle {}
+unsafe impl Sync for EventHandle {}
+impl Drop for EventHandle {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = CloseHandle(self.0);
+        }
+    }
+}
+
+struct ComGuard;
+impl Drop for ComGuard {
+    fn drop(&mut self) {
+        unsafe { CoUninitialize() };
+    }
+}
+
 struct WatchHandle {
     gen: u32,
-    stop: SendHandle,
+    stop: Arc<EventHandle>,
     thread: Option<std::thread::JoinHandle<()>>,
 }
 
@@ -55,16 +75,26 @@ pub fn stop() {
         unsafe {
             let _ = SetEvent(h.stop.0);
         }
+        // Não bloqueia a thread da UI aguardando t.join(); a thread drena o I/O e encerra sozinha.
+        let _ = h.thread.take();
+    }
+}
+
+#[cfg(test)]
+pub fn stop_and_wait() {
+    GEN.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    let prev = ACTIVE.lock().unwrap().take();
+    if let Some(mut h) = prev {
+        unsafe {
+            let _ = SetEvent(h.stop.0);
+        }
         if let Some(t) = h.thread.take() {
             let _ = t.join();
-        }
-        unsafe {
-            let _ = CloseHandle(h.stop.0);
         }
     }
 }
 
-/// Inicia observação incremental em `folder`. Retorna `false` se o diretório não puder ser aberto (caller cai no SHChangeNotify).
+/// Inicia observação incremental em `folder`. Retorna `None` se o diretório não puder ser aberto (caller cai no SHChangeNotify).
 pub fn start(hwnd: HWND, folder: &str, show_hidden: bool, emblems: Vec<(String, u16)>) -> Option<u32> {
     stop();
     if hwnd.0.is_null() || folder.is_empty() {
@@ -84,28 +114,34 @@ pub fn start(hwnd: HWND, folder: &str, show_hidden: bool, emblems: Vec<(String, 
     }
     .ok()?;
 
-    let stop_ev = unsafe { CreateEventW(None, true, false, None) }.ok()?;
+    let stop_ev = match unsafe { CreateEventW(None, true, false, None) } {
+        Ok(h) => Arc::new(EventHandle(h)),
+        Err(_) => {
+            unsafe {
+                let _ = CloseHandle(dir_h);
+            }
+            return None;
+        }
+    };
     let gen = GEN.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
     let folder_s = folder.to_string();
     let hwnd_i = hwnd.0 as isize;
     let dir_send = SendHandle(dir_h);
-    let stop_send = SendHandle(stop_ev);
-    let stop_for_handle = SendHandle(stop_ev);
+    let stop_for_thread = Arc::clone(&stop_ev);
 
     let thread = std::thread::Builder::new()
         .name("finder-watch".into())
         .spawn(move || {
-            watch_loop(hwnd_i, gen, folder_s, show_hidden, emblems, dir_send, stop_send);
+            watch_loop(hwnd_i, gen, folder_s, show_hidden, emblems, dir_send, stop_for_thread);
         })
         .ok();
     if thread.is_none() {
         unsafe {
             let _ = CloseHandle(dir_h);
-            let _ = CloseHandle(stop_ev);
         }
         return None;
     }
-    *ACTIVE.lock().unwrap() = Some(WatchHandle { gen, stop: stop_for_handle, thread });
+    *ACTIVE.lock().unwrap() = Some(WatchHandle { gen, stop: stop_ev, thread });
     Some(gen)
 }
 
@@ -177,9 +213,17 @@ const FILTER: FILE_NOTIFY_CHANGE = FILE_NOTIFY_CHANGE(
         | FILE_NOTIFY_CHANGE_CREATION.0,
 );
 
+unsafe fn cancel_and_drain(dir: HANDLE, ov: &OVERLAPPED) {
+    let _ = CancelIo(dir);
+    let mut dummy = 0u32;
+    let _ = GetOverlappedResult(dir, ov, &mut dummy, true);
+}
+
 fn issue_read(dir: HANDLE, buf: &mut [u32], ov: &mut OVERLAPPED) -> bool {
     unsafe {
-        let _ = ResetEvent(ov.hEvent);
+        let ev = ov.hEvent;
+        *ov = OVERLAPPED { hEvent: ev, ..Default::default() };
+        let _ = ResetEvent(ev);
         let ok = ReadDirectoryChangesW(
             dir,
             buf.as_mut_ptr() as *mut c_void,
@@ -201,10 +245,14 @@ fn watch_loop(
     show_hidden: bool,
     emblems: Vec<(String, u16)>,
     dir_send: SendHandle,
-    stop_send: SendHandle,
+    stop_handle: Arc<EventHandle>,
 ) {
+    let _com = unsafe {
+        let hr = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        hr.is_ok().then_some(ComGuard)
+    };
     let dir = dir_send.0;
-    let stop_ev = stop_send.0;
+    let stop_ev = stop_handle.0;
     let io_ev = match unsafe { CreateEventW(None, true, false, None) } {
         Ok(h) => h,
         Err(_) => {
@@ -219,17 +267,15 @@ fn watch_loop(
     let localize = !is_network_path(&folder);
 
     loop {
+        if GEN.load(Ordering::Relaxed) != gen {
+            break;
+        }
         if !issue_read(dir, &mut buf, &mut ov) {
             break;
         }
         let wait = unsafe { WaitForMultipleObjects(&[stop_ev, io_ev], false, INFINITE) };
-        if wait == WAIT_OBJECT_0 {
-            unsafe {
-                let _ = CancelIo(dir);
-            }
-            break;
-        }
         if wait != WAIT_EVENT(WAIT_OBJECT_0.0 + 1) {
+            unsafe { cancel_and_drain(dir, &ov) };
             break;
         }
         let mut bytes = 0u32;
@@ -247,6 +293,10 @@ fn watch_loop(
         let burst_start = Instant::now();
         let mut stopped = false;
         loop {
+            if GEN.load(Ordering::Relaxed) != gen {
+                stopped = true;
+                break;
+            }
             let left = BURST_MAX_WAIT.saturating_sub(burst_start.elapsed());
             if left.is_zero() {
                 break;
@@ -257,13 +307,7 @@ fn watch_loop(
             }
             let ms = BURST_DEBOUNCE.min(left).as_millis().max(1) as u32;
             let w2 = unsafe { WaitForMultipleObjects(&[stop_ev, io_ev], false, ms) };
-            if w2 == WAIT_OBJECT_0 {
-                unsafe {
-                    let _ = CancelIo(dir);
-                }
-                stopped = true;
-                break;
-            } else if w2 == WAIT_EVENT(WAIT_OBJECT_0.0 + 1) {
+            if w2 == WAIT_EVENT(WAIT_OBJECT_0.0 + 1) {
                 let mut b2 = 0u32;
                 if unsafe { GetOverlappedResult(dir, &ov, &mut b2, false) }.is_err() {
                     stopped = true;
@@ -272,29 +316,33 @@ fn watch_loop(
                 let bs2 = unsafe { std::slice::from_raw_parts(buf.as_ptr() as *const u8, buf.len() * 4) };
                 parse_notifications(bs2, b2 as usize, &mut names, &mut seen, &mut rescan);
             } else {
-                // timeout: pausa acabou; cancela a leitura pendente antes de processar
-                unsafe {
-                    let _ = CancelIo(dir);
-                    let mut dummy = 0u32;
-                    let _ = GetOverlappedResult(dir, &ov, &mut dummy, true);
+                // parado, erro ou timeout: sempre drena o I/O pendente antes de prosseguir ou sair
+                unsafe { cancel_and_drain(dir, &ov) };
+                if w2 == WAIT_OBJECT_0 || w2 != WAIT_TIMEOUT {
+                    stopped = true;
                 }
                 break;
             }
         }
-        if stopped {
+        if stopped || GEN.load(Ordering::Relaxed) != gen {
             break;
         }
 
         if rescan {
             post(hwnd, gen, WatchMsg::Rescan { gen, folder: folder.clone() });
         } else if !names.is_empty() {
-            let updates = names
-                .into_iter()
-                .map(|n| {
-                    let e = stat_entry(&folder, &n, show_hidden, &emblems, localize);
-                    (n, e)
-                })
-                .collect();
+            let mut updates = Vec::with_capacity(names.len());
+            for n in names {
+                if GEN.load(Ordering::Relaxed) != gen {
+                    stopped = true;
+                    break;
+                }
+                let e = stat_entry(&folder, &n, show_hidden, &emblems, localize);
+                updates.push((n, e));
+            }
+            if stopped || GEN.load(Ordering::Relaxed) != gen {
+                break;
+            }
             post(hwnd, gen, WatchMsg::Patch { gen, folder: folder.clone(), updates });
         }
     }
@@ -311,6 +359,7 @@ mod tests {
     use comum::windows::Win32::System::LibraryLoader::GetModuleHandleW;
     use comum::windows::Win32::UI::WindowsAndMessaging::*;
 
+    static TEST_LOCK: Mutex<()> = Mutex::new(());
     static TEST_MSGS: Mutex<Vec<WatchMsg>> = Mutex::new(Vec::new());
 
     unsafe extern "system" fn test_wnd_proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT {
@@ -324,6 +373,7 @@ mod tests {
 
     #[test]
     fn incremental_create_modify_delete_produces_patches_and_stops_cleanly() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let dir = std::env::temp_dir().join(format!("wacos_watch_test_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
@@ -345,6 +395,7 @@ mod tests {
             let dir_s = dir.to_string_lossy().to_string();
             let g = start(hwnd, &dir_s, false, Vec::new()).expect("watch start");
             assert!(g > 0);
+            std::thread::sleep(Duration::from_millis(25));
 
             // create, modify, then delete after burst
             let f1 = dir.join("alpha.txt");
@@ -391,9 +442,62 @@ mod tests {
                 }
             }
 
-            stop();
+            stop_and_wait();
             let _ = DestroyWindow(hwnd);
         }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rapid_start_stop_under_churn_is_safe() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = std::env::temp_dir().join(format!("wacos_watch_stress_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let dir_write = dir.clone();
+        let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let done_w = Arc::clone(&done);
+        let writer = std::thread::spawn(move || {
+            let mut n = 0usize;
+            while !done_w.load(Ordering::Relaxed) {
+                let p = dir_write.join(format!("f_{}.txt", n % 8));
+                let _ = std::fs::write(&p, n.to_string().as_bytes());
+                n += 1;
+                std::thread::sleep(Duration::from_millis(2));
+            }
+        });
+
+        unsafe {
+            let hi: HINSTANCE = GetModuleHandleW(None).unwrap_or_default().into();
+            let cls = comum::windows::core::w!("WacosWatchStressWnd");
+            let wc = WNDCLASSEXW {
+                cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+                lpfnWndProc: Some(test_wnd_proc),
+                hInstance: hi,
+                lpszClassName: cls,
+                ..Default::default()
+            };
+            RegisterClassExW(&wc);
+            let hwnd = CreateWindowExW(Default::default(), cls, comum::windows::core::w!("s"), Default::default(), 0, 0, 10, 10, None, None, hi, None).unwrap();
+            let dir_s = dir.to_string_lossy().to_string();
+
+            for i in 0..40 {
+                assert!(start(hwnd, &dir_s, false, Vec::new()).is_some());
+                std::thread::sleep(Duration::from_millis(if i % 3 == 0 { 0 } else { 5 }));
+                let mut msg = MSG::default();
+                while PeekMessageW(&mut msg, hwnd, 0, 0, PM_REMOVE).as_bool() {
+                    let _ = TranslateMessage(&msg);
+                    DispatchMessageW(&msg);
+                }
+            }
+            stop_and_wait();
+            let _ = DestroyWindow(hwnd);
+        }
+
+        done.store(true, Ordering::Relaxed);
+        let _ = writer.join();
+        TEST_MSGS.lock().unwrap().clear();
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

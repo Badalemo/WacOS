@@ -165,6 +165,11 @@ pub fn navigate_tag_ex(t: i32, push: bool) {
     set_scroll(0.0);
     s().focus = -1;
     s().anchor = -1;
+    s().drag = Drag::None;
+    s().press_item = -1;
+    s().slow_rename_idx = -1;
+    s().drop_hi = -1;
+    s().cf_hits.clear();
     if s().view == View::Gallery && !s().items.is_empty() {
         select_only(0);
     }
@@ -282,6 +287,11 @@ pub fn column_activate(k: usize, select_path: &str) {
     s().scroll_target = m;
     s().focus = -1;
     s().anchor = -1;
+    s().drag = Drag::None;
+    s().press_item = -1;
+    s().slow_rename_idx = -1;
+    s().drop_hi = -1;
+    s().cf_hits.clear();
     if let Some(i) = s().items.iter().position(|e| same_path(&e.path, select_path)) {
         select_only(i as i32);
     }

@@ -73,6 +73,11 @@ fn load_tab(i: usize) {
         s().search_focus = false;
         s().child_path.clear();
         s().gallery_x = 0.0;
+        s().drag = Drag::None;
+        s().press_item = -1;
+        s().slow_rename_idx = -1;
+        s().drop_hi = -1;
+        s().cf_hits.clear();
         s().all = t.all;
         s().items = t.items;
         apply_folder_group();
