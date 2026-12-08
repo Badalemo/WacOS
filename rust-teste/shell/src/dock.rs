@@ -3296,8 +3296,10 @@ unsafe fn icons_proc_v(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT {
                 return LRESULT(0);
             }
             // acima dos ícones (fora da ampliação) já é fora do Dock: solta a faixa na hora
+            // Dock oculto também é fora: o mouse perto da barrinha ampliava os ícones, que apareciam na borda e sumiam
+            // sem parar (o TIMER_SAIDA desfazia e o próximo movimento ampliava de novo)
             let head = if st.magnify { st.large - st.tile } else { 0.0 };
-            if y < st.bg.top - head || x < st.bg.left - st.tile || x > st.bg.right + st.tile {
+            if (st.hidden && st.reveal < 0.5) || y < st.bg.top - head || x < st.bg.left - st.tile || x > st.bg.right + st.tile {
                 if st.mouse_x >= 0.0 || st.hover >= 0 {
                     st.mouse_x = -1.0;
                     st.hover = -1;
