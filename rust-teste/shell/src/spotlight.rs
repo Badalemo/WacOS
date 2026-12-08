@@ -19,7 +19,7 @@ use comum::windows::Win32::Graphics::Direct2D::Common::*;
 use comum::windows::Win32::Graphics::Direct2D::*;
 use comum::windows::Win32::Graphics::DirectWrite::*;
 use comum::windows::Win32::Graphics::Dwm::*;
-use comum::windows::Win32::Graphics::Gdi::{BeginPaint, EndPaint, GetMonitorInfoW, MonitorFromPoint, MONITORINFO, MONITOR_DEFAULTTOPRIMARY, PAINTSTRUCT};
+use comum::windows::Win32::Graphics::Gdi::{BeginPaint, EndPaint, GetMonitorInfoW, MonitorFromPoint, MonitorFromWindow, MONITORINFO, MONITOR_DEFAULTTOPRIMARY, PAINTSTRUCT};
 use comum::windows::Win32::Networking::WinHttp::*;
 use comum::windows::Win32::System::Com::*;
 use comum::windows::Win32::System::DataExchange::*;
@@ -2051,7 +2051,12 @@ fn sc() -> f32 {
     if s().foto.is_some() {
         return ui::foto_scale();
     }
-    ui::scale(s().wnd)
+    // a escala do monitor onde a janela esta (a da janela pode ser a do monitor antigo ate o WM_DPICHANGED)
+    let w = s().wnd;
+    if w.0.is_null() {
+        return ui::scale(w);
+    }
+    ui::scale_mon(unsafe { MonitorFromWindow(w, MONITOR_DEFAULTTOPRIMARY) })
 }
 #[derive(Clone, Copy)]
 struct Pal {
