@@ -102,7 +102,7 @@ fn main() {
     for l in LINGUAS {
         let p = raiz.join(format!("idioma_{l}.inc"));
         println!("cargo:rerun-if-changed={}", p.display());
-        let t = std::fs::read_to_string(&p).unwrap();
+        let t = std::fs::read_to_string(&p).unwrap_or_default();
         let t = t.trim_start_matches('\u{feff}');
         let mut v = pares(t);
         // complemento: traduções que entraram no main do C++ depois do ponto do porte (rust-teste/comum/idioma)
