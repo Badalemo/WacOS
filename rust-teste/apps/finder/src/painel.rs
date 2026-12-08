@@ -30,6 +30,7 @@ fn tab_title(i: usize) -> String {
 }
 pub fn save_cur_tab() {
     let c = s().cur_tab;
+    let can_cache = !s().searching && s().tag_view < 0 && !s().loading && !s().folder.is_empty();
     let t = TabState {
         folder: if s().searching { s().search_home.clone() } else { s().folder.clone() },
         tag_view: s().tag_view,
@@ -39,6 +40,13 @@ pub fn save_cur_tab() {
         scroll: s().scroll,
         col_trail: s().col_trail.clone(),
         sel: selected_paths(),
+        all: if can_cache { s().all.clone() } else { Vec::new() },
+        items: if can_cache { s().items.clone() } else { Vec::new() },
+        cached_show_hidden: s().show_hidden,
+        cached_sort_col: s().sort_col,
+        cached_sort_asc: s().sort_asc,
+        cached_group_by: s().group_by,
+        has_cache: can_cache,
     };
     s().tabs[c] = t;
 }
@@ -50,6 +58,52 @@ fn load_tab(i: usize) {
     }
     s().ql = false;
     s().view = t.view;
+    if t.tag_view < 0 && t.has_cache && !t.folder.is_empty() && t.cached_show_hidden == s().show_hidden {
+        crate::listing::cancel();
+        crate::busca::bump_search_gen();
+        s().tag_view = -1;
+        s().searching = false;
+        s().search_busy = false;
+        s().loading = false;
+        s().folder = t.folder.clone();
+        s().col_trail = t.col_trail;
+        s().back = t.back;
+        s().fwd = t.fwd;
+        s().search.set_text("", false);
+        s().search_focus = false;
+        s().child_path.clear();
+        s().gallery_x = 0.0;
+        s().all = t.all;
+        s().items = t.items;
+        apply_folder_group();
+        if t.cached_sort_col != s().sort_col || t.cached_sort_asc != s().sort_asc || t.cached_group_by != s().group_by {
+            apply_filter();
+        } else {
+            s().rows_dirty = true;
+        }
+        s().gen += 1;
+        crate::thumbs::set_generation(s().gen);
+        if s().images.len() > 512 {
+            release_images();
+        }
+        s().scroll = t.scroll.min(max_scroll());
+        s().scroll_target = s().scroll;
+        for e in s().items.iter_mut() {
+            e.sel = t.sel.iter().any(|p| same_path(p, &e.path));
+        }
+        if let Some(k) = s().items.iter().position(|e| e.sel) {
+            s().focus = k as i32;
+            s().anchor = k as i32;
+        } else {
+            s().focus = -1;
+            s().anchor = -1;
+        }
+        watch_folder();
+        crate::set_title();
+        crate::invalidate();
+        reload_silent();
+        return;
+    }
     if t.tag_view >= 0 {
         navigate_tag(t.tag_view);
     } else {
@@ -59,14 +113,19 @@ fn load_tab(i: usize) {
     s().back = t.back;
     s().fwd = t.fwd;
     s().rows_dirty = true;
-    s().scroll = t.scroll.min(max_scroll());
-    s().scroll_target = s().scroll;
-    for e in s().items.iter_mut() {
-        e.sel = t.sel.iter().any(|p| same_path(p, &e.path));
-    }
-    if let Some(k) = s().items.iter().position(|e| e.sel) {
-        s().focus = k as i32;
-        s().anchor = k as i32;
+    if s().loading {
+        s().pending_scroll = Some(t.scroll);
+        s().pending_sel = t.sel;
+    } else {
+        s().scroll = t.scroll.min(max_scroll());
+        s().scroll_target = s().scroll;
+        for e in s().items.iter_mut() {
+            e.sel = t.sel.iter().any(|p| same_path(p, &e.path));
+        }
+        if let Some(k) = s().items.iter().position(|e| e.sel) {
+            s().focus = k as i32;
+            s().anchor = k as i32;
+        }
     }
     crate::invalidate();
 }

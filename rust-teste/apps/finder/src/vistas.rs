@@ -138,12 +138,15 @@ pub fn navigate_tag_ex(t: i32, push: bool) {
             s().fwd.clear();
         }
     }
+    crate::listing::cancel();
+    crate::watch::stop();
     unsafe {
         if s().notify_id != 0 {
             let _ = SHChangeNotifyDeregister(s().notify_id);
             s().notify_id = 0;
         }
     }
+    s().loading = false;
     s().tag_view = t;
     s().searching = false;
     s().search_busy = false;
@@ -227,7 +230,9 @@ pub fn column_enter(i: i32, select_first: bool) {
     let c = Column { folder: s().folder.clone(), open: target.clone(), items: s().items.clone(), scroll: s().scroll };
     s().col_trail.push(c);
     navigate(&target, true, "", true);
-    if select_first && !s().items.is_empty() {
+    if s().loading {
+        s().pending_select_first = select_first;
+    } else if select_first && !s().items.is_empty() {
         select_only(0);
     }
 }
@@ -238,13 +243,52 @@ pub fn column_activate(k: usize, select_path: &str) {
     }
     let t = s().col_trail[k].clone();
     s().col_trail.truncate(k);
-    navigate(&t.folder, true, "", true);
+    if s().hwnd.0.is_null() || crate::modo_foto() {
+        navigate(&t.folder, true, "", true);
+        let m = t.scroll.min(max_scroll());
+        s().scroll = m;
+        s().scroll_target = m;
+        if let Some(i) = s().items.iter().position(|e| same_path(&e.path, select_path)) {
+            select_only(i as i32);
+        }
+        return;
+    }
+    crate::listing::cancel();
+    crate::busca::bump_search_gen();
+    let o = onde();
+    if !o.is_empty() && !same_path(&t.folder, &o) {
+        s().back.push(o);
+        s().fwd.clear();
+    }
+    s().tag_view = -1;
+    s().searching = false;
+    s().search_busy = false;
+    s().loading = false;
+    s().child_path.clear();
+    s().gallery_x = 0.0;
+    s().rename_idx = -1;
+    s().folder = t.folder.clone();
+    apply_folder_group();
+    s().search.set_text("", false);
+    s().search_focus = false;
+    s().gen += 1;
+    thumbs::set_generation(s().gen);
+    release_images();
+    s().all = t.items;
+    s().items.clear();
+    apply_filter();
     let m = t.scroll.min(max_scroll());
     s().scroll = m;
     s().scroll_target = m;
+    s().focus = -1;
+    s().anchor = -1;
     if let Some(i) = s().items.iter().position(|e| same_path(&e.path, select_path)) {
         select_only(i as i32);
     }
+    watch_folder();
+    crate::set_title();
+    crate::invalidate();
+    reload_silent();
 }
 pub fn column_left() {
     if let Some(c) = s().col_trail.last().cloned() {

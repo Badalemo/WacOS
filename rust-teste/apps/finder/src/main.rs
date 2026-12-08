@@ -29,6 +29,7 @@ mod escolher;
 mod estado;
 mod info;
 mod lateral;
+mod listing;
 mod media;
 mod opcoes;
 mod padrao;
@@ -42,6 +43,7 @@ mod shellmenu;
 mod tags;
 mod thumbs;
 mod vistas;
+mod watch;
 mod zipar; // GitLab #11: Comprimir/Expandir sem o tar.exe
 
 use std::collections::BTreeMap;
@@ -100,6 +102,8 @@ pub const WM_APP_TAGS: u32 = WM_APP + 4;
 pub const WM_APP_MEDIA: u32 = WM_APP + 5;
 pub const WM_APP_WARMUP: u32 = WM_APP + 6;
 pub const WM_APP_INFO: u32 = WM_APP + 7;
+pub const WM_APP_LIST: u32 = WM_APP + 8;
+pub const WM_APP_WATCH: u32 = WM_APP + 9;
 
 // ---------------------------------------------------------------------------
 // tema (ajustes.txt, como o tahoe.cpp): Liquid Glass, Golden Gate, Leopard, cor das pastas e de destaque
@@ -1587,6 +1591,16 @@ unsafe extern "system" fn wnd_proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRE
             get_info(vec![s().folder.clone()]);
             return LRESULT(0);
         }
+        WM_APP_LIST => {
+            let r = Box::from_raw(l.0 as *mut listing::ListResult);
+            pasta::on_list_result(*r);
+            return LRESULT(0);
+        }
+        WM_APP_WATCH => {
+            let m = Box::from_raw(l.0 as *mut watch::WatchMsg);
+            pasta::on_watch_msg(*m);
+            return LRESULT(0);
+        }
         WM_COPYDATA => {
             if l.0 != 0 {
                 return on_launch_request(&*(l.0 as *const COPYDATASTRUCT));
@@ -1603,6 +1617,8 @@ unsafe extern "system" fn wnd_proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRE
             return LRESULT(0);
         }
         WM_DESTROY => {
+            listing::cancel();
+            watch::stop();
             if let Some(sh) = SOMBRA.get().as_mut() {
                 sh.destroy();
             }
@@ -2652,11 +2668,10 @@ fn apply_launch(l: &Launch) {
             s().caret_on = true;
             set_timer(T_CARET, 530);
         }
-        reload(); // aplica o filtro de tipo
     }
     if !l.ql_arg.is_empty() {
         let k = l.ql_arg.rfind('\\').unwrap_or(0);
-        navigate(&l.ql_arg[..k], false, &l.ql_arg[k + 1..], false);
+        pasta::navigate_sync(&l.ql_arg[..k], false, &l.ql_arg[k + 1..], false);
         quicklook::ql_toggle();
     }
     if !l.search_arg.is_empty() {
@@ -2990,7 +3005,7 @@ fn main() {
         let _ = RegisterDragDrop(h, &drop);
         if em_reserva() {
             // pronto e escondido: espera um pedido (WM_COPYDATA) e já carrega os menus
-            navigate(&known_folder(&FOLDERID_Profile), false, "", false);
+            pasta::navigate_sync(&known_folder(&FOLDERID_Profile), false, "", false);
             let _ = SetWindowTextW(h, pc(&wz(RESERVA_TITLE))); // navigate troca o título; é por ele que a reserva é achada
             paint();
             let _ = PostMessageW(h, WM_APP_WARMUP, WPARAM(0), LPARAM(0));

@@ -106,6 +106,9 @@ pub fn enter_search() {
     if s().rename_idx >= 0 {
         crate::vistas::end_rename(true);
     }
+    crate::listing::cancel();
+    crate::watch::stop();
+    s().loading = false;
     s().search_home = s().folder.clone();
     s().searching = true;
     s().folder.clear();
