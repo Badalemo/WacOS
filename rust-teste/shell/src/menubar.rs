@@ -3412,7 +3412,10 @@ pub fn update() {
             if desktop {
                 s().finder_active = true;
                 s().fg = HWND::default();
-            } else if fg != s().fg {
+            } else if fg != s().fg && !IsIconic(fg).as_bool() {
+                // uma janela minimizada nunca é o app ativo: o Windows pode dar o foco a uma por um instante
+                // quando uma janela nossa se esconde (Launchpad fecha sem devolver o foco à mesa) e a barra
+                // piscava o nome dela (bug 3)
                 s().fg = fg;
                 s().finder_active = apps::of_window(fg).is_some_and(|a| a.finder);
             }
