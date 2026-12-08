@@ -329,7 +329,14 @@ pub fn airdrop() -> Page {
                     let s = setting("airdrop_pasta", "");
                     if s.trim().is_empty() { default_airdrop_folder() } else { s }
                 };
-                let _ = comum::shell_open(&f, None);
+                if std::path::Path::new(&f).is_dir() {
+                    let _ = comum::shell_open(&f, None);
+                } else {
+                    let fallback = default_airdrop_folder();
+                    if std::path::Path::new(&fallback).is_dir() {
+                        let _ = comum::shell_open(&fallback, None);
+                    }
+                }
             },
             &cur_folder,
         );
@@ -337,7 +344,7 @@ pub fn airdrop() -> Page {
         p.groups.push(g(vec![
             toggle(
                 "Ativar AirDrop no WacOS",
-                || setting("airdrop_ativo", "1") != "0",
+                || setting("airdrop_ativo", "0") == "1",
                 |on| {
                     set_setting("airdrop_ativo", if on { "1" } else { "0" });
                     let _ = comum::nekodrop::shell_reload_airdrop();

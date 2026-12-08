@@ -1095,3 +1095,6 @@
 { L"Aceitar", L"Accept" },
 { L"Cancelar", L"Cancel" },
 { L"Fechar", L"Close" },
+{ L"NekoDrop (externo)", L"NekoDrop (external)" },
+{ L"Modo só envio — recebimentos recusados automaticamente", L"Send-only mode — incoming requests are automatically declined" },
+{ L"mais", L"more" },

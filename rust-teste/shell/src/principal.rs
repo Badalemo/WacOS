@@ -1942,6 +1942,7 @@ fn ajustes_mudaram() {
     gestos::sync();
     crate::cantos_tela::sync();
     crate::copiados::sync();
+    crate::airdrop::on_settings_changed();
     if !shell::so_dock() && !jogo::ativo() {
         revelar::start();
     }
@@ -2316,6 +2317,7 @@ unsafe extern "system" fn msg_proc(h: HWND, m: u32, w_: WPARAM, l: LPARAM) -> LR
                         let antes = SEM_T.swap(st_, Ordering::Relaxed);
                         if antes >= 0 && antes != st_ {
                             crate::backdrop::reload();
+                            crate::airdrop_ui::notify_update();
                         }
                     }
                     if STOP_OTHER_MAPS.load(Ordering::Relaxed) && (SWAP_LEFT_MODS.load(Ordering::Relaxed) || MAC_SPACE_KEYS.load(Ordering::Relaxed)) {
@@ -2631,14 +2633,12 @@ pub fn rodar(args: &[String]) -> i32 {
         if !crate::novidades::create(hi) {
             log!("novidades: janela não criada");
         }
-        if !crate::airdrop::create(hi) {
-            log!("airdrop: janela não criada");
-        }
         // "Só Dock e barra de menus": o que não é a barra nem o Dock fica de fora
         let so_dock = shell::so_dock();
         if so_dock {
             log!("modo: só Dock e barra de menus");
         }
+        crate::airdrop::create(hi);
         instalados::start();
         indice::start();
         if !so_dock {

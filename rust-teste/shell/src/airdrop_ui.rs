@@ -2,7 +2,7 @@
 //! styled dynamically to match Leopard, Sequoia, Tahoe Liquid Glass, and Golden Gate (Light & Dark).
 
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
 
 use comum::nekodrop::{self, NetMode, RadioState};
 use comum::windows::core::*;
@@ -19,6 +19,7 @@ use comum::windows::Win32::System::Com::{
     CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize, CLSCTX_INPROC_SERVER,
     COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE,
 };
+use comum::windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use comum::windows::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
 use comum::windows::Win32::UI::Controls::WM_MOUSELEAVE;
 use comum::windows::Win32::UI::Input::KeyboardAndMouse::{
@@ -90,6 +91,8 @@ struct RadarWin {
     r_finder: RectF,
     r_download: RectF,
     r_peers: Vec<(RectF, String)>,
+    cached_snap: Snapshot,
+    cached_gen: u64,
 }
 
 struct AskWin {
@@ -107,6 +110,9 @@ struct AskWin {
 static RADAR: Global<Option<RadarWin>> = Global::new(None);
 static ASK: Global<Option<AskWin>> = Global::new(None);
 static CREATED: AtomicBool = AtomicBool::new(false);
+static RADAR_HWND: AtomicIsize = AtomicIsize::new(0);
+static ASK_HWND: AtomicIsize = AtomicIsize::new(0);
+static SAVED_HINSTANCE: AtomicIsize = AtomicIsize::new(0);
 
 fn rw() -> &'static mut RadarWin {
     RADAR.get().get_or_insert_with(|| RadarWin {
@@ -127,6 +133,8 @@ fn rw() -> &'static mut RadarWin {
         r_finder: rf(0.0, 0.0, 0.0, 0.0),
         r_download: rf(0.0, 0.0, 0.0, 0.0),
         r_peers: Vec::new(),
+        cached_snap: Snapshot::default(),
+        cached_gen: 0,
     })
 }
 
@@ -487,7 +495,7 @@ unsafe fn draw_card(
 }
 
 fn spawn_file_picker(pending_peer: Option<String>) {
-    let wnd_raw = rw().wnd.0 as isize;
+    let wnd_raw = RADAR_HWND.load(Ordering::Acquire);
     std::thread::spawn(move || unsafe {
         let ci = CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
         let mut picked = Vec::new();
@@ -520,13 +528,29 @@ fn spawn_file_picker(pending_peer: Option<String>) {
             CoUninitialize();
         }
         let payload = Box::into_raw(Box::new((pending_peer, picked))) as isize;
-        let _ = PostMessageW(
-            HWND(wnd_raw as *mut c_void),
-            WM_AIR_PICKED,
-            WPARAM(0),
-            LPARAM(payload),
-        );
+        if wnd_raw == 0
+            || PostMessageW(
+                HWND(wnd_raw as *mut c_void),
+                WM_AIR_PICKED,
+                WPARAM(0),
+                LPARAM(payload),
+            )
+            .is_err()
+        {
+            drop(Box::from_raw(payload as *mut (Option<String>, Vec<String>)));
+        }
     });
+}
+
+pub fn open_file_picker() {
+    if !ensure_created() {
+        return;
+    }
+    let r = rw();
+    if !r.picking {
+        r.picking = true;
+        spawn_file_picker(None);
+    }
 }
 
 fn peer_status_text<'a>(snap: &'a Snapshot, peer: &Peer) -> (String, Option<&'a OutgoingTransfer>) {
@@ -566,375 +590,431 @@ fn paint_radar() {
     let (wpx, hpx) = ((RW * k).round() as i32, (RH * k).round() as i32);
     let Some(dc) = ui::gpu_begin(&mut r.s, wpx, hpx, k) else { return };
     let th = AirTheme::current();
-    let snap = airdrop::snapshot();
+    let gen = airdrop::generation();
+    if r.cached_gen != gen {
+        r.cached_snap = airdrop::snapshot();
+        r.cached_gen = gen;
+    }
 
     if r.glass {
         backdrop::set(r.back, wpx as f32, hpx as f32, th.radius * k, th.tint);
     }
 
     thread_local! {
-        static TF_TITLE: IDWriteTextFormat = ui::format(14.5, DWRITE_FONT_WEIGHT_SEMI_BOLD, false, DWRITE_TEXT_ALIGNMENT_CENTER);
-        static TF_BOLD: IDWriteTextFormat = ui::format(13.0, DWRITE_FONT_WEIGHT_SEMI_BOLD, false, DWRITE_TEXT_ALIGNMENT_LEADING);
-        static TF_BTN: IDWriteTextFormat = ui::format(12.0, DWRITE_FONT_WEIGHT_SEMI_BOLD, false, DWRITE_TEXT_ALIGNMENT_CENTER);
-        static TF_SMALL: IDWriteTextFormat = ui::format(11.5, DWRITE_FONT_WEIGHT_NORMAL, false, DWRITE_TEXT_ALIGNMENT_LEADING);
-        static TF_CENTER: IDWriteTextFormat = ui::format(11.5, DWRITE_FONT_WEIGHT_NORMAL, false, DWRITE_TEXT_ALIGNMENT_CENTER);
+        static TF_TITLE: IDWriteTextFormat = {
+            let f = ui::format(14.5, DWRITE_FONT_WEIGHT_SEMI_BOLD, false, DWRITE_TEXT_ALIGNMENT_CENTER);
+            unsafe { let _ = f.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER); }
+            f
+        };
+        static TF_BOLD: IDWriteTextFormat = {
+            let f = ui::format(13.0, DWRITE_FONT_WEIGHT_SEMI_BOLD, false, DWRITE_TEXT_ALIGNMENT_LEADING);
+            unsafe { let _ = f.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER); }
+            f
+        };
+        static TF_BTN: IDWriteTextFormat = {
+            let f = ui::format(12.0, DWRITE_FONT_WEIGHT_SEMI_BOLD, false, DWRITE_TEXT_ALIGNMENT_CENTER);
+            unsafe { let _ = f.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER); }
+            f
+        };
+        static TF_SMALL: IDWriteTextFormat = {
+            let f = ui::format(11.5, DWRITE_FONT_WEIGHT_NORMAL, false, DWRITE_TEXT_ALIGNMENT_LEADING);
+            unsafe { let _ = f.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER); }
+            f
+        };
+        static TF_CENTER: IDWriteTextFormat = {
+            let f = ui::format(11.5, DWRITE_FONT_WEIGHT_NORMAL, false, DWRITE_TEXT_ALIGNMENT_CENTER);
+            unsafe { let _ = f.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER); }
+            f
+        };
     }
 
-    let (tf_title, tf_bold, tf_btn, tf_small, tf_center) = (
+    let (tf_title, _tf_bold, tf_btn, tf_small, tf_center) = (
         TF_TITLE.with(|f| f.clone()),
         TF_BOLD.with(|f| f.clone()),
         TF_BTN.with(|f| f.clone()),
         TF_SMALL.with(|f| f.clone()),
         TF_CENTER.with(|f| f.clone()),
     );
-    unsafe {
-        let _ = tf_title.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
-        let _ = tf_btn.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
-        let _ = tf_bold.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
-        let _ = tf_small.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
-        let _ = tf_center.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+    let (hover, phase, glass) = (r.hover, r.phase, r.glass);
+    let mut r_close = rf(0.0, 0.0, 0.0, 0.0);
+    let mut r_takeover = rf(0.0, 0.0, 0.0, 0.0);
+    let mut r_choose = rf(0.0, 0.0, 0.0, 0.0);
+    let mut r_clear = rf(0.0, 0.0, 0.0, 0.0);
+    let mut r_vis = rf(0.0, 0.0, 0.0, 0.0);
+    let mut r_mode = rf(0.0, 0.0, 0.0, 0.0);
+    let mut r_finder = rf(0.0, 0.0, 0.0, 0.0);
+    let mut r_download = rf(0.0, 0.0, 0.0, 0.0);
+    let mut r_peers = Vec::new();
+    {
+        let snap = &r.cached_snap;
+        unsafe {
+            let Ok(br) = dc.CreateSolidColorBrush(&th.text, None) else { return };
+            let rt: ID2D1RenderTarget = dc.cast().unwrap();
+            let full = rf(0.0, 0.0, RW, RH);
 
-        let Ok(br) = dc.CreateSolidColorBrush(&th.text, None) else { return };
-        let rt: ID2D1RenderTarget = dc.cast().unwrap();
-        let full = rf(0.0, 0.0, RW, RH);
-
-        if th.leopard || !r.glass {
-            br.SetColor(&th.tint);
-            dc.FillRoundedRectangle(&comum::rr(full, th.radius, th.radius), &br);
-        }
-        if th.leopard {
-            comum::leopard::metal(&rt, rf(0.0, 0.0, RW, HEADER_H), true, th.dark, true, th.radius);
-        } else if th.tahoe || th.golden {
-            liquid::rim0(&rt, rf(0.5, 0.5, RW - 0.5, RH - 0.5), th.radius, th.dark);
-        } else {
-            br.SetColor(&th.card_line);
-            dc.DrawRoundedRectangle(&comum::rr(rf(0.5, 0.5, RW - 0.5, RH - 0.5), th.radius, th.radius), &br, 1.0, None);
-        }
-
-        // Traffic light close button + title + status chip
-        let close_c = pt(24.0, HEADER_H / 2.0);
-        r.r_close = rf(close_c.x - 9.0, close_c.y - 9.0, close_c.x + 9.0, close_c.y + 9.0);
-        let close_col = if r.hover == RHit::Close {
-            col(1.0, 0.25, 0.22, 1.0)
-        } else {
-            comum::semaforo::close()
-        };
-        br.SetColor(&close_col);
-        dc.FillEllipse(&ell(close_c, 6.5, 6.5), &br);
-        if r.hover == RHit::Close {
-            br.SetColor(&col(0.35, 0.05, 0.04, 0.9));
-            dc.DrawLine(pt(close_c.x - 2.8, close_c.y - 2.8), pt(close_c.x + 2.8, close_c.y + 2.8), &br, 1.3, None);
-            dc.DrawLine(pt(close_c.x + 2.8, close_c.y - 2.8), pt(close_c.x - 2.8, close_c.y + 2.8), &br, 1.3, None);
-        }
-
-        draw_txt(&dc, &br, "AirDrop", rf(60.0, 0.0, RW - 60.0, HEADER_H), &tf_title, th.text);
-
-        let badge = if !snap.runtime_present {
-            tr("Sem runtime")
-        } else if snap.nekodrop_ui_running {
-            "NekoDrop".to_string()
-        } else if !snap.service.service_connected || snap.service.mode == NetMode::Off {
-            tr("Desativado")
-        } else if snap.service.radio == RadioState::Error {
-            tr("Erro")
-        } else if snap.service.channel > 0 {
-            format!("Ch {}", snap.service.channel)
-        } else if snap.service.mode == NetMode::OnDemand {
-            tr("Sob demanda")
-        } else {
-            tr("Ativo")
-        };
-        br.SetColor(&th.pill_bg);
-        let br_rect = rf(RW - 110.0, 11.0, RW - 14.0, HEADER_H - 11.0);
-        dc.FillRoundedRectangle(&comum::rr(br_rect, 11.0, 11.0), &br);
-        draw_txt(&dc, &br, &badge, br_rect, &tf_center, th.text2);
-
-        let mut top_y = HEADER_H + 10.0;
-
-        // Optional takeover banner if NekoDrop's standalone UI is currently open
-        r.r_takeover = rf(0.0, 0.0, 0.0, 0.0);
-        if snap.nekodrop_ui_running {
-            let ban = rf(16.0, top_y, RW - 16.0, top_y + 40.0);
-            draw_card(&dc, &br, &th, ban, 12.0);
-            draw_txt(
-                &dc,
-                &br,
-                &tr("O app NekoDrop está controlando o AirDrop"),
-                rf(ban.left + 12.0, ban.top, ban.right - 134.0, ban.bottom),
-                &tf_small,
-                th.text,
-            );
-            let tb = rf(ban.right - 126.0, ban.top + 6.0, ban.right - 8.0, ban.bottom - 6.0);
-            r.r_takeover = tb;
-            draw_pill(
-                &dc,
-                &br,
-                &th,
-                tb,
-                &tr("Assumir no WacOS"),
-                &tf_btn,
-                true,
-                r.hover == RHit::TakeOver,
-            );
-            top_y += 48.0;
-        }
-
-        // Queued files strip
-        let qbox = rf(16.0, top_y, RW - 16.0, top_y + 44.0);
-        draw_card(&dc, &br, &th, qbox, 12.0);
-        let q_label = if snap.queued_files.is_empty() {
-            tr("Solte arquivos aqui ou escolha para enviar")
-        } else if snap.queued_files.len() == 1 {
-            std::path::Path::new(&snap.queued_files[0])
-                .file_name()
-                .map(|n| n.to_string_lossy().into_owned())
-                .unwrap_or_else(|| snap.queued_files[0].clone())
-        } else {
-            format!("{} {}", snap.queued_files.len(), tr("arquivos selecionados"))
-        };
-        let btn_choose = rf(qbox.right - 116.0, qbox.top + 8.0, qbox.right - 8.0, qbox.bottom - 8.0);
-        r.r_choose = btn_choose;
-        let mut txt_right = btn_choose.left - 8.0;
-        if !snap.queued_files.is_empty() {
-            let btn_clear = rf(btn_choose.left - 64.0, qbox.top + 8.0, btn_choose.left - 6.0, qbox.bottom - 8.0);
-            r.r_clear = btn_clear;
-            draw_pill(
-                &dc,
-                &br,
-                &th,
-                btn_clear,
-                &tr("Limpar"),
-                &tf_btn,
-                false,
-                r.hover == RHit::ClearFiles,
-            );
-            txt_right = btn_clear.left - 8.0;
-        } else {
-            r.r_clear = rf(0.0, 0.0, 0.0, 0.0);
-        }
-        draw_txt(
-            &dc,
-            &br,
-            &q_label,
-            rf(qbox.left + 12.0, qbox.top, txt_right, qbox.bottom),
-            &tf_small,
-            if snap.queued_files.is_empty() { th.text2 } else { th.text },
-        );
-        draw_pill(
-            &dc,
-            &br,
-            &th,
-            btn_choose,
-            &tr("Escolher…"),
-            &tf_btn,
-            snap.queued_files.is_empty(),
-            r.hover == RHit::ChooseFiles,
-        );
-
-        top_y += 54.0;
-        let bot_y = RH - 84.0;
-        let radar_cy = (top_y + bot_y) / 2.0 + 18.0;
-        let radar_cx = RW / 2.0;
-
-        // Animated radar rings
-        let active_scan = snap.runtime_present && !snap.nekodrop_ui_running && snap.service.is_on();
-        for ring in 0..3 {
-            let t = if active_scan {
-                (r.phase + ring as f32 / 3.0).fract()
+            if th.leopard || !glass {
+                br.SetColor(&th.tint);
+                dc.FillRoundedRectangle(&comum::rr(full, th.radius, th.radius), &br);
+            }
+            if th.leopard {
+                comum::leopard::metal(&rt, rf(0.0, 0.0, RW, HEADER_H), true, th.dark, true, th.radius);
+            } else if th.tahoe || th.golden {
+                liquid::rim0(&rt, rf(0.5, 0.5, RW - 0.5, RH - 0.5), th.radius, th.dark);
             } else {
-                (ring as f32 + 1.0) / 3.5
-            };
-            let rad_r = 42.0 + t * 124.0;
-            let alpha = if active_scan { (1.0 - t) * 0.42 } else { 0.14 };
-            br.SetColor(&col(th.radar_ring.r, th.radar_ring.g, th.radar_ring.b, alpha));
-            dc.DrawEllipse(&ell(pt(radar_cx, radar_cy), rad_r, rad_r), &br, 1.5, None);
-        }
+                br.SetColor(&th.card_line);
+                dc.DrawRoundedRectangle(&comum::rr(rf(0.5, 0.5, RW - 0.5, RH - 0.5), th.radius, th.radius), &br, 1.0, None);
+            }
 
-        // Center PC AirDrop badge
-        let c_rad = 32.0;
-        br.SetColor(&col(th.accent.r, th.accent.g, th.accent.b, 0.16));
-        dc.FillEllipse(&ell(pt(radar_cx, radar_cy), c_rad, c_rad), &br);
-        br.SetColor(&col(th.accent.r, th.accent.g, th.accent.b, 0.48));
-        dc.DrawEllipse(&ell(pt(radar_cx, radar_cy), c_rad, c_rad), &br, 1.5, None);
-        sym(
-            &dc,
-            &br,
-            "dot.radiowaves.left.and.right",
-            0xE72D,
-            rf(radar_cx - 14.0, radar_cy - 14.0, radar_cx + 14.0, radar_cy + 14.0),
-            th.accent,
-        );
-        draw_txt(
-            &dc,
-            &br,
-            &snap.device_name,
-            rf(radar_cx - 100.0, radar_cy + c_rad + 6.0, radar_cx + 100.0, radar_cy + c_rad + 24.0),
-            &tf_center,
-            th.text2,
-        );
-
-        // Discovered peers or helper prompt
-        r.r_peers.clear();
-        r.r_download = rf(0.0, 0.0, 0.0, 0.0);
-        if !snap.runtime_present {
-            let msg = tr("Instale o NekoDrop para ativar o AirDrop com iPhone, iPad e Mac.");
-            draw_txt(
-                &dc,
-                &br,
-                &msg,
-                rf(36.0, radar_cy + 62.0, RW - 36.0, radar_cy + 98.0),
-                &tf_center,
-                th.text2,
-            );
-            let db = rf(RW / 2.0 - 95.0, radar_cy + 102.0, RW / 2.0 + 95.0, radar_cy + 132.0);
-            r.r_download = db;
-            draw_pill(
-                &dc,
-                &br,
-                &th,
-                db,
-                &tr("Baixar Runtime…"),
-                &tf_btn,
-                true,
-                r.hover == RHit::DownloadRuntime,
-            );
-        } else if snap.peers.is_empty() {
-            let hint = if snap.nekodrop_ui_running {
-                tr("Clique em “Assumir no WacOS” acima para usar aqui")
-            } else if snap.service.mode == NetMode::Off || !snap.service.service_connected {
-                tr("Ligue o rádio abaixo para descobrir dispositivos")
+            // Traffic light close button + title + status chip
+            let close_c = pt(24.0, HEADER_H / 2.0);
+            r_close = rf(close_c.x - 9.0, close_c.y - 9.0, close_c.x + 9.0, close_c.y + 9.0);
+            let close_col = if hover == RHit::Close {
+                col(1.0, 0.25, 0.22, 1.0)
             } else {
-                tr("Procurando dispositivos Apple por perto…")
+                comum::semaforo::close()
             };
-            draw_txt(
-                &dc,
-                &br,
-                &hint,
-                rf(32.0, radar_cy - 96.0, RW - 32.0, radar_cy - 54.0),
-                &tf_center,
-                th.text2,
-            );
-        } else {
-            let n = snap.peers.len().min(6);
-            for (idx, peer) in snap.peers.iter().take(n).enumerate() {
-                let frac = if n == 1 {
-                    0.5
-                } else {
-                    idx as f32 / (n - 1) as f32
-                };
-                let ang = std::f32::consts::PI * (1.12 + frac * 0.76);
-                let dist = 104.0;
-                let px = radar_cx + ang.cos() * dist;
-                let py = radar_cy + ang.sin() * dist;
-                let pr = rf(px - 44.0, py - 28.0, px + 44.0, py + 50.0);
-                r.r_peers.push((pr, peer.id.clone()));
+            br.SetColor(&close_col);
+            dc.FillEllipse(&ell(close_c, 6.5, 6.5), &br);
+            if hover == RHit::Close {
+                br.SetColor(&col(0.35, 0.05, 0.04, 0.9));
+                dc.DrawLine(pt(close_c.x - 2.8, close_c.y - 2.8), pt(close_c.x + 2.8, close_c.y + 2.8), &br, 1.3, None);
+                dc.DrawLine(pt(close_c.x + 2.8, close_c.y - 2.8), pt(close_c.x - 2.8, close_c.y + 2.8), &br, 1.3, None);
+            }
 
-                let hovered = r.hover == RHit::Peer(idx);
-                let (sub, tr_opt) = peer_status_text(&snap, peer);
-                let active_tr = tr_opt
-                    .map(|t| matches!(t.state.as_str(), "asking" | "sending" | "finishing"))
-                    .unwrap_or(false);
+            draw_txt(&dc, &br, "AirDrop", rf(60.0, 0.0, RW - 60.0, HEADER_H), &tf_title, th.text);
 
-                let dc_center = pt(px, py);
-                br.SetColor(&if active_tr {
-                    th.accent
-                } else if hovered {
-                    th.pill_hover
-                } else {
-                    th.card_bg
-                });
-                dc.FillEllipse(&ell(dc_center, 24.0, 24.0), &br);
-                br.SetColor(&if active_tr || hovered { th.accent } else { th.card_line });
-                dc.DrawEllipse(&ell(dc_center, 24.0, 24.0), &br, if hovered { 2.0 } else { 1.2 }, None);
+            let badge = if !snap.runtime_present {
+                tr("Sem runtime")
+            } else if snap.nekodrop_ui_running {
+                "NekoDrop".to_string()
+            } else if !snap.service.service_connected || snap.service.mode == NetMode::Off {
+                tr("Desativado")
+            } else if snap.service.radio == RadioState::Error {
+                tr("Erro")
+            } else if snap.service.channel > 0 {
+                format!("Ch {}", snap.service.channel)
+            } else if snap.service.mode == NetMode::OnDemand {
+                tr("Sob demanda")
+            } else {
+                tr("Ativo")
+            };
+            br.SetColor(&th.pill_bg);
+            let br_rect = rf(RW - 110.0, 11.0, RW - 14.0, HEADER_H - 11.0);
+            dc.FillRoundedRectangle(&comum::rr(br_rect, 11.0, 11.0), &br);
+            draw_txt(&dc, &br, &badge, br_rect, &tf_center, th.text2);
 
-                let (gsym, gfb) = device_glyph(&peer.model);
-                sym(
-                    &dc,
-                    &br,
-                    gsym,
-                    gfb,
-                    rf(px - 11.0, py - 11.0, px + 11.0, py + 11.0),
-                    if active_tr { col(1.0, 1.0, 1.0, 0.98) } else { th.text },
-                );
+            let mut top_y = HEADER_H + 10.0;
+
+            // Optional takeover banner if NekoDrop's standalone UI is currently open
+            if snap.nekodrop_ui_running {
+                let ban = rf(16.0, top_y, RW - 16.0, top_y + 40.0);
+                draw_card(&dc, &br, &th, ban, 12.0);
                 draw_txt(
                     &dc,
                     &br,
-                    &peer.name,
-                    rf(px - 48.0, py + 26.0, px + 48.0, py + 41.0),
-                    &tf_center,
+                    &tr("O app NekoDrop está controlando o AirDrop"),
+                    rf(ban.left + 12.0, ban.top, ban.right - 134.0, ban.bottom),
+                    &tf_small,
                     th.text,
                 );
-                draw_txt(
-                    &dc,
-                    &br,
-                    &sub,
-                    rf(px - 48.0, py + 40.0, px + 48.0, py + 54.0),
-                    &tf_center,
-                    if active_tr { th.accent } else { th.text2 },
-                );
-            }
-        }
-
-        // Notice banner (saved / sent)
-        r.r_finder = rf(0.0, 0.0, 0.0, 0.0);
-        if let Some((ref msg, ref folder)) = snap.last_notice {
-            let nr = rf(16.0, bot_y - 34.0, RW - 16.0, bot_y - 6.0);
-            draw_card(&dc, &br, &th, nr, 10.0);
-            let has_folder = folder.is_some();
-            if has_folder {
-                let fb = rf(nr.right - 114.0, nr.top + 3.0, nr.right - 6.0, nr.bottom - 3.0);
-                r.r_finder = fb;
+                let tb = rf(ban.right - 126.0, ban.top + 6.0, ban.right - 8.0, ban.bottom - 6.0);
+                r_takeover = tb;
                 draw_pill(
                     &dc,
                     &br,
                     &th,
-                    fb,
-                    &tr("Mostrar no Finder"),
+                    tb,
+                    &tr("Assumir no WacOS"),
+                    &tf_btn,
+                    true,
+                    hover == RHit::TakeOver,
+                );
+                top_y += 48.0;
+            }
+
+            // Queued files strip
+            let qbox = rf(16.0, top_y, RW - 16.0, top_y + 44.0);
+            draw_card(&dc, &br, &th, qbox, 12.0);
+            let q_label = if snap.queued_files.is_empty() {
+                tr("Solte arquivos aqui ou escolha para enviar")
+            } else if snap.queued_files.len() == 1 {
+                std::path::Path::new(&snap.queued_files[0])
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| snap.queued_files[0].clone())
+            } else {
+                format!("{} {}", snap.queued_files.len(), tr("arquivos selecionados"))
+            };
+            let btn_choose = rf(qbox.right - 116.0, qbox.top + 8.0, qbox.right - 8.0, qbox.bottom - 8.0);
+            r_choose = btn_choose;
+            let mut txt_right = btn_choose.left - 8.0;
+            if !snap.queued_files.is_empty() {
+                let btn_clear = rf(btn_choose.left - 64.0, qbox.top + 8.0, btn_choose.left - 6.0, qbox.bottom - 8.0);
+                r_clear = btn_clear;
+                draw_pill(
+                    &dc,
+                    &br,
+                    &th,
+                    btn_clear,
+                    &tr("Limpar"),
                     &tf_btn,
                     false,
-                    r.hover == RHit::ShowFinder,
+                    hover == RHit::ClearFiles,
                 );
+                txt_right = btn_clear.left - 8.0;
             }
             draw_txt(
                 &dc,
                 &br,
-                msg,
-                rf(nr.left + 10.0, nr.top, if has_folder { nr.right - 120.0 } else { nr.right - 10.0 }, nr.bottom),
+                &q_label,
+                rf(qbox.left + 12.0, qbox.top, txt_right, qbox.bottom),
                 &tf_small,
-                th.text,
+                if snap.queued_files.is_empty() { th.text2 } else { th.text },
             );
+            draw_pill(
+                &dc,
+                &br,
+                &th,
+                btn_choose,
+                &tr("Escolher…"),
+                &tf_btn,
+                snap.queued_files.is_empty(),
+                hover == RHit::ChooseFiles,
+            );
+
+            top_y += 54.0;
+            let bot_y = RH - 84.0;
+            let radar_cy = (top_y + bot_y) / 2.0 + 18.0;
+            let radar_cx = RW / 2.0;
+
+            // Animated radar rings
+            let active_scan = snap.runtime_present && !snap.nekodrop_ui_running && snap.service.is_on();
+            for ring in 0..3 {
+                let t = if active_scan {
+                    (phase + ring as f32 / 3.0).fract()
+                } else {
+                    (ring as f32 + 1.0) / 3.5
+                };
+                let rad_r = 42.0 + t * 124.0;
+                let alpha = if active_scan { (1.0 - t) * 0.42 } else { 0.14 };
+                br.SetColor(&col(th.radar_ring.r, th.radar_ring.g, th.radar_ring.b, alpha));
+                dc.DrawEllipse(&ell(pt(radar_cx, radar_cy), rad_r, rad_r), &br, 1.5, None);
+            }
+
+            // Center PC AirDrop badge
+            let c_rad = 32.0;
+            br.SetColor(&col(th.accent.r, th.accent.g, th.accent.b, 0.16));
+            dc.FillEllipse(&ell(pt(radar_cx, radar_cy), c_rad, c_rad), &br);
+            br.SetColor(&col(th.accent.r, th.accent.g, th.accent.b, 0.48));
+            dc.DrawEllipse(&ell(pt(radar_cx, radar_cy), c_rad, c_rad), &br, 1.5, None);
+            sym(
+                &dc,
+                &br,
+                "dot.radiowaves.left.and.right",
+                0xE72D,
+                rf(radar_cx - 14.0, radar_cy - 14.0, radar_cx + 14.0, radar_cy + 14.0),
+                th.accent,
+            );
+            draw_txt(
+                &dc,
+                &br,
+                &snap.device_name,
+                rf(radar_cx - 100.0, radar_cy + c_rad + 6.0, radar_cx + 100.0, radar_cy + c_rad + 24.0),
+                &tf_center,
+                th.text2,
+            );
+            if snap.visibility == "ninguem" && snap.engine_running {
+                draw_txt(
+                    &dc,
+                    &br,
+                    &tr("Modo só envio — recebimentos recusados automaticamente"),
+                    rf(24.0, radar_cy + c_rad + 26.0, RW - 24.0, radar_cy + c_rad + 44.0),
+                    &tf_center,
+                    th.text2,
+                );
+            }
+
+            // Discovered peers or helper prompt
+            if !snap.runtime_present {
+                let msg = tr("Instale o NekoDrop para ativar o AirDrop com iPhone, iPad e Mac.");
+                draw_txt(
+                    &dc,
+                    &br,
+                    &msg,
+                    rf(36.0, radar_cy + 62.0, RW - 36.0, radar_cy + 98.0),
+                    &tf_center,
+                    th.text2,
+                );
+                let db = rf(RW / 2.0 - 95.0, radar_cy + 102.0, RW / 2.0 + 95.0, radar_cy + 132.0);
+                r_download = db;
+                draw_pill(
+                    &dc,
+                    &br,
+                    &th,
+                    db,
+                    &tr("Baixar Runtime…"),
+                    &tf_btn,
+                    true,
+                    hover == RHit::DownloadRuntime,
+                );
+            } else if snap.peers.is_empty() {
+                let hint = if snap.nekodrop_ui_running {
+                    tr("Clique em “Assumir no WacOS” acima para usar aqui")
+                } else if snap.service.mode == NetMode::Off || !snap.service.service_connected {
+                    tr("Ligue o rádio abaixo para descobrir dispositivos")
+                } else {
+                    tr("Procurando dispositivos Apple por perto…")
+                };
+                draw_txt(
+                    &dc,
+                    &br,
+                    &hint,
+                    rf(32.0, radar_cy - 96.0, RW - 32.0, radar_cy - 54.0),
+                    &tf_center,
+                    th.text2,
+                );
+            } else {
+                let n = snap.peers.len().min(6);
+                let base_dist = if n >= 5 { 114.0 } else { 104.0 };
+                for (idx, peer) in snap.peers.iter().take(n).enumerate() {
+                    let frac = if n == 1 {
+                        0.5
+                    } else {
+                        idx as f32 / (n - 1) as f32
+                    };
+                    let ang = std::f32::consts::PI * (1.06 + frac * 0.88);
+                    let dist = if n >= 5 {
+                        base_dist + if idx % 2 == 0 { 8.0 } else { -10.0 }
+                    } else {
+                        base_dist
+                    };
+                    let px = radar_cx + ang.cos() * dist;
+                    let py = radar_cy + ang.sin() * dist;
+                    let pr = rf(px - 38.0, py - 26.0, px + 38.0, py + 52.0);
+                    r_peers.push((pr, peer.id.clone()));
+
+                    let hovered = hover == RHit::Peer(idx);
+                    let (sub, tr_opt) = peer_status_text(snap, peer);
+                    let active_tr = tr_opt
+                        .map(|t| matches!(t.state.as_str(), "asking" | "sending" | "finishing"))
+                        .unwrap_or(false);
+
+                    let dc_center = pt(px, py);
+                    br.SetColor(&if active_tr {
+                        th.accent
+                    } else if hovered {
+                        th.pill_hover
+                    } else {
+                        th.card_bg
+                    });
+                    dc.FillEllipse(&ell(dc_center, 24.0, 24.0), &br);
+                    br.SetColor(&if active_tr || hovered { th.accent } else { th.card_line });
+                    dc.DrawEllipse(&ell(dc_center, 24.0, 24.0), &br, if hovered { 2.0 } else { 1.2 }, None);
+
+                    let (gsym, gfb) = device_glyph(&peer.model);
+                    sym(
+                        &dc,
+                        &br,
+                        gsym,
+                        gfb,
+                        rf(px - 11.0, py - 11.0, px + 11.0, py + 11.0),
+                        if active_tr { col(1.0, 1.0, 1.0, 0.98) } else { th.text },
+                    );
+                    draw_txt(
+                        &dc,
+                        &br,
+                        &peer.name,
+                        rf(px - 42.0, py + 26.0, px + 42.0, py + 41.0),
+                        &tf_center,
+                        th.text,
+                    );
+                    draw_txt(
+                        &dc,
+                        &br,
+                        &sub,
+                        rf(px - 42.0, py + 40.0, px + 42.0, py + 54.0),
+                        &tf_center,
+                        if active_tr { th.accent } else { th.text2 },
+                    );
+                }
+                if snap.peers.len() > 6 {
+                    let more = format!("+{} {}", snap.peers.len() - 6, tr("mais"));
+                    let mr = rf(RW - 94.0, top_y - 4.0, RW - 16.0, top_y + 16.0);
+                    br.SetColor(&th.pill_bg);
+                    dc.FillRoundedRectangle(&comum::rr(mr, 9.0, 9.0), &br);
+                    draw_txt(&dc, &br, &more, mr, &tf_center, th.text2);
+                }
+            }
+
+            // Notice banner (saved / sent)
+            if let Some((ref msg, ref folder)) = snap.last_notice {
+                let nr = rf(16.0, bot_y - 34.0, RW - 16.0, bot_y - 6.0);
+                draw_card(&dc, &br, &th, nr, 10.0);
+                let has_folder = folder.is_some();
+                if has_folder {
+                    let fb = rf(nr.right - 114.0, nr.top + 3.0, nr.right - 6.0, nr.bottom - 3.0);
+                    r_finder = fb;
+                    draw_pill(
+                        &dc,
+                        &br,
+                        &th,
+                        fb,
+                        &tr("Mostrar no Finder"),
+                        &tf_btn,
+                        false,
+                        hover == RHit::ShowFinder,
+                    );
+                }
+                draw_txt(
+                    &dc,
+                    &br,
+                    msg,
+                    rf(nr.left + 10.0, nr.top, if has_folder { nr.right - 120.0 } else { nr.right - 10.0 }, nr.bottom),
+                    &tf_small,
+                    th.text,
+                );
+            }
+
+            // Footer controls: Visibility + Radio Mode
+            let vis_txt = match snap.visibility.as_str() {
+                "ninguem" => format!("{}: {}", tr("Descoberta"), tr("Ninguém")),
+                "contatos" => format!("{}: {}", tr("Descoberta"), tr("Só Contatos")),
+                _ => format!("{}: {}", tr("Descoberta"), tr("Todos")),
+            };
+            let mode_txt = match snap.service.mode {
+                NetMode::Concurrent if snap.service.service_connected => {
+                    format!("{}: {}", tr("Rádio"), tr("Simultâneo"))
+                }
+                NetMode::OnDemand if snap.service.service_connected => {
+                    format!("{}: {}", tr("Rádio"), tr("Sob demanda"))
+                }
+                _ => format!("{}: {}", tr("Rádio"), tr("Desativado")),
+            };
+            let half = (RW - 40.0) / 2.0;
+            let rv = rf(16.0, RH - 68.0, 16.0 + half, RH - 34.0);
+            let rm = rf(24.0 + half, RH - 68.0, RW - 16.0, RH - 34.0);
+            r_vis = rv;
+            r_mode = rm;
+            draw_pill(&dc, &br, &th, rv, &vis_txt, &tf_btn, false, hover == RHit::VisCycle);
+            draw_pill(&dc, &br, &th, rm, &mode_txt, &tf_btn, snap.service.is_on(), hover == RHit::ModeCycle);
+
+            let card_info = if snap.service.card.is_empty() {
+                snap.save_folder.clone()
+            } else {
+                format!("{} · {}", snap.service.card, snap.save_folder)
+            };
+            draw_txt(&dc, &br, &card_info, rf(18.0, RH - 26.0, RW - 18.0, RH - 8.0), &tf_center, th.text2);
         }
-
-        // Footer controls: Visibility + Radio Mode
-        let vis_txt = match snap.visibility.as_str() {
-            "ninguem" => format!("{}: {}", tr("Descoberta"), tr("Ninguém")),
-            "contatos" => format!("{}: {}", tr("Descoberta"), tr("Só Contatos")),
-            _ => format!("{}: {}", tr("Descoberta"), tr("Todos")),
-        };
-        let mode_txt = match snap.service.mode {
-            NetMode::Concurrent if snap.service.service_connected => {
-                format!("{}: {}", tr("Rádio"), tr("Simultâneo"))
-            }
-            NetMode::OnDemand if snap.service.service_connected => {
-                format!("{}: {}", tr("Rádio"), tr("Sob demanda"))
-            }
-            _ => format!("{}: {}", tr("Rádio"), tr("Desativado")),
-        };
-        let half = (RW - 40.0) / 2.0;
-        let rv = rf(16.0, RH - 68.0, 16.0 + half, RH - 34.0);
-        let rm = rf(24.0 + half, RH - 68.0, RW - 16.0, RH - 34.0);
-        r.r_vis = rv;
-        r.r_mode = rm;
-        draw_pill(&dc, &br, &th, rv, &vis_txt, &tf_btn, false, r.hover == RHit::VisCycle);
-        draw_pill(&dc, &br, &th, rm, &mode_txt, &tf_btn, snap.service.is_on(), r.hover == RHit::ModeCycle);
-
-        let card_info = if snap.service.card.is_empty() {
-            snap.save_folder.clone()
-        } else {
-            format!("{} · {}", snap.service.card, snap.save_folder)
-        };
-        draw_txt(&dc, &br, &card_info, rf(18.0, RH - 26.0, RW - 18.0, RH - 8.0), &tf_center, th.text2);
     }
+    r.r_close = r_close;
+    r.r_takeover = r_takeover;
+    r.r_choose = r_choose;
+    r.r_clear = r_clear;
+    r.r_vis = r_vis;
+    r.r_mode = r_mode;
+    r.r_finder = r_finder;
+    r.r_download = r_download;
+    r.r_peers = r_peers;
 
     ui::gpu_end(&mut r.s);
 }
@@ -960,7 +1040,11 @@ fn paint_ask() {
     thread_local! {
         static TF_H: IDWriteTextFormat = ui::format(13.5, DWRITE_FONT_WEIGHT_BOLD, false, DWRITE_TEXT_ALIGNMENT_LEADING);
         static TF_B: IDWriteTextFormat = ui::format(12.0, DWRITE_FONT_WEIGHT_NORMAL, false, DWRITE_TEXT_ALIGNMENT_LEADING);
-        static TF_BTN: IDWriteTextFormat = ui::format(12.0, DWRITE_FONT_WEIGHT_SEMI_BOLD, false, DWRITE_TEXT_ALIGNMENT_CENTER);
+        static TF_BTN: IDWriteTextFormat = {
+            let f = ui::format(12.0, DWRITE_FONT_WEIGHT_SEMI_BOLD, false, DWRITE_TEXT_ALIGNMENT_CENTER);
+            unsafe { let _ = f.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER); }
+            f
+        };
     }
     let (tf_h, tf_b, tf_btn) = (
         TF_H.with(|f| f.clone()),
@@ -968,7 +1052,6 @@ fn paint_ask() {
         TF_BTN.with(|f| f.clone()),
     );
     unsafe {
-        let _ = tf_btn.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
         let Ok(br) = dc.CreateSolidColorBrush(&th.text, None) else { return };
         let rt: ID2D1RenderTarget = dc.cast().unwrap();
         let full = rf(0.0, 0.0, AW, AH);
@@ -1006,11 +1089,14 @@ fn paint_ask() {
         dc.DrawLine(pt(cc.x - 3.0, cc.y - 3.0), pt(cc.x + 3.0, cc.y + 3.0), &br, 1.2, None);
         dc.DrawLine(pt(cc.x + 3.0, cc.y - 3.0), pt(cc.x - 3.0, cc.y + 3.0), &br, 1.2, None);
 
-        let title = if inc.sender.is_empty() {
+        let mut title = if inc.sender.is_empty() {
             "AirDrop".to_string()
         } else {
             format!("AirDrop · {}", inc.sender)
         };
+        if snap.pending_incoming_count > 0 {
+            title.push_str(&format!(" (+{})", snap.pending_incoming_count));
+        }
         draw_txt(&dc, &br, &title, rf(64.0, 18.0, AW - 34.0, 38.0), &tf_h, th.text);
 
         let item_summary = if !inc.urls.is_empty() && inc.files.is_empty() {
@@ -1519,7 +1605,20 @@ fn setup_back_window(hi: HINSTANCE, cls: PCWSTR) -> (HWND, bool) {
     }
 }
 
-pub fn create(hi: HINSTANCE) -> bool {
+pub fn init(hi: HINSTANCE) {
+    SAVED_HINSTANCE.store(hi.0 as isize, Ordering::Release);
+}
+
+fn ensure_created() -> bool {
+    if CREATED.load(Ordering::Acquire) {
+        return true;
+    }
+    let raw_hi = SAVED_HINSTANCE.load(Ordering::Acquire);
+    let hi = if raw_hi != 0 {
+        HINSTANCE(raw_hi as *mut c_void)
+    } else {
+        unsafe { GetModuleHandleW(None).map(|m| HINSTANCE(m.0)).unwrap_or_default() }
+    };
     let r = rw();
     let a = aw();
     unsafe {
@@ -1566,12 +1665,15 @@ pub fn create(hi: HINSTANCE) -> bool {
         )
         .unwrap_or_default();
         if r.wnd.0.is_null() {
+            let _ = DestroyWindow(r.back);
+            r.back = HWND::default();
             return false;
         }
         DragAcceptFiles(r.wnd, true);
         r.s.hwnd = r.wnd;
         apps::ours().push(r.wnd);
         apps::ours().push(r.back);
+        RADAR_HWND.store(r.wnd.0 as isize, Ordering::Release);
 
         let (a_back, a_glass) = setup_back_window(hi, w!("ShellAirDropFundo"));
         if !a_back.0.is_null() {
@@ -1596,15 +1698,19 @@ pub fn create(hi: HINSTANCE) -> bool {
                 a.s.hwnd = a.wnd;
                 apps::ours().push(a.wnd);
                 apps::ours().push(a.back);
+                ASK_HWND.store(a.wnd.0 as isize, Ordering::Release);
+            } else {
+                let _ = DestroyWindow(a.back);
+                a.back = HWND::default();
             }
         }
     }
-    CREATED.store(true, Ordering::Relaxed);
+    CREATED.store(true, Ordering::Release);
     true
 }
 
 pub fn show() {
-    if !CREATED.load(Ordering::Relaxed) {
+    if !ensure_created() {
         return;
     }
     let r = rw();
@@ -1643,7 +1749,7 @@ pub fn show() {
 }
 
 pub fn hide() {
-    if !CREATED.load(Ordering::Relaxed) {
+    if !CREATED.load(Ordering::Acquire) {
         return;
     }
     let r = rw();
@@ -1655,7 +1761,7 @@ pub fn hide() {
 }
 
 pub fn show_ask() {
-    if !CREATED.load(Ordering::Relaxed) {
+    if !ensure_created() {
         return;
     }
     let a = aw();
@@ -1681,7 +1787,7 @@ pub fn show_ask() {
 }
 
 pub fn hide_ask() {
-    if !CREATED.load(Ordering::Relaxed) {
+    if !CREATED.load(Ordering::Acquire) {
         return;
     }
     let a = aw();
@@ -1694,12 +1800,39 @@ pub fn hide_ask() {
     }
 }
 
-pub fn notify_update() {
-    if !CREATED.load(Ordering::Relaxed) {
+pub fn on_theme_or_settings_changed() {
+    if !CREATED.load(Ordering::Acquire) {
         return;
     }
-    let r_h = rw().wnd.0 as isize;
-    let a_h = aw().wnd.0 as isize;
+    let tint = if ui::dark() { 0xE020_1E1E } else { 0xE0F6_F6F6 };
+    let r = rw();
+    if !r.back.0.is_null() && !r.glass {
+        ui::acrylic(r.back, tint);
+    }
+    unsafe {
+        if !r.wnd.0.is_null() && IsWindowVisible(r.wnd).as_bool() {
+            if anim::reduce_motion() {
+                let _ = KillTimer(r.wnd, T_ANIM);
+            } else {
+                let _ = SetTimer(r.wnd, T_ANIM, 33, None);
+            }
+            paint_radar();
+        }
+    }
+    let a = aw();
+    if !a.back.0.is_null() && !a.glass {
+        ui::acrylic(a.back, tint);
+    }
+    unsafe {
+        if !a.wnd.0.is_null() && IsWindowVisible(a.wnd).as_bool() {
+            paint_ask();
+        }
+    }
+}
+
+pub fn notify_update() {
+    let r_h = RADAR_HWND.load(Ordering::Acquire);
+    let a_h = ASK_HWND.load(Ordering::Acquire);
     unsafe {
         if r_h != 0 {
             let _ = PostMessageW(HWND(r_h as *mut c_void), WM_AIR_UPDATE, WPARAM(0), LPARAM(0));
@@ -1711,13 +1844,14 @@ pub fn notify_update() {
 }
 
 pub fn notify_incoming() {
-    if !CREATED.load(Ordering::Relaxed) {
-        return;
-    }
-    let a_h = aw().wnd.0 as isize;
-    unsafe {
-        if a_h != 0 {
+    let a_h = ASK_HWND.load(Ordering::Acquire);
+    if a_h != 0 {
+        unsafe {
             let _ = PostMessageW(HWND(a_h as *mut c_void), WM_AIR_ASK, WPARAM(0), LPARAM(0));
         }
+    } else {
+        shell::na_interface(Box::new(|| {
+            show_ask();
+        }));
     }
 }

@@ -9,11 +9,12 @@ use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::{
-    CloseHandle, LocalFree, ERROR_SUCCESS, HANDLE, HLOCAL, LPARAM, WPARAM,
+    CloseHandle, LocalFree, ERROR_IO_PENDING, ERROR_SUCCESS, HANDLE, HLOCAL, LPARAM,
+    WAIT_OBJECT_0, WPARAM,
 };
 use windows::Win32::Security::Authorization::{GetSecurityInfo, SE_KERNEL_OBJECT};
 use windows::Win32::Security::{
@@ -21,11 +22,12 @@ use windows::Win32::Security::{
     PSECURITY_DESCRIPTOR, PSID,
 };
 use windows::Win32::Storage::FileSystem::{
-    CreateFileW, FlushFileBuffers, ReadFile, WriteFile, FILE_ATTRIBUTE_NORMAL, FILE_GENERIC_READ,
-    FILE_GENERIC_WRITE, FILE_SHARE_NONE, OPEN_EXISTING,
+    CreateFileW, FlushFileBuffers, ReadFile, WriteFile, FILE_ATTRIBUTE_NORMAL,
+    FILE_FLAGS_AND_ATTRIBUTES, FILE_FLAG_OVERLAPPED, FILE_GENERIC_READ, FILE_GENERIC_WRITE,
+    FILE_SHARE_NONE, OPEN_EXISTING,
 };
 use windows::Win32::System::DataExchange::COPYDATASTRUCT;
-use windows::Win32::System::IO::CancelIoEx;
+use windows::Win32::System::IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED};
 use windows::Win32::System::JobObjects::{
     AssignProcessToJobObject, CreateJobObjectW, JobObjectExtendedLimitInformation,
     SetInformationJobObject, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
@@ -35,7 +37,11 @@ use windows::Win32::System::Pipes::WaitNamedPipeW;
 use windows::Win32::System::Registry::{
     RegGetValueW, HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, RRF_RT_REG_SZ,
 };
-use windows::Win32::System::Threading::{OpenMutexW, SYNCHRONIZATION_ACCESS_RIGHTS};
+use windows::Win32::System::SystemInformation::GetTickCount64;
+use windows::Win32::System::Threading::{
+    CreateEventW, OpenMutexW, ResetEvent, SetEvent, WaitForMultipleObjects, WaitForSingleObject,
+    INFINITE, SYNCHRONIZATION_ACCESS_RIGHTS,
+};
 use windows::Win32::UI::WindowsAndMessaging::{
     SendMessageTimeoutW, SMTO_ABORTIFHUNG, WM_COPYDATA,
 };
@@ -248,7 +254,7 @@ fn is_trusted_pipe(handle: HANDLE) -> bool {
     trusted
 }
 
-fn open_pipe() -> Option<PipeHandle> {
+fn open_pipe_with(flags: FILE_FLAGS_AND_ATTRIBUTES) -> Option<PipeHandle> {
     let pw = wz(PIPE_PATH);
     unsafe {
         if !WaitNamedPipeW(pc(&pw), 150).as_bool() {
@@ -260,7 +266,7 @@ fn open_pipe() -> Option<PipeHandle> {
             FILE_SHARE_NONE,
             None,
             OPEN_EXISTING,
-            FILE_ATTRIBUTE_NORMAL,
+            flags,
             None,
         )
         .ok()?;
@@ -270,6 +276,14 @@ fn open_pipe() -> Option<PipeHandle> {
         }
         Some(guard)
     }
+}
+
+fn open_pipe() -> Option<PipeHandle> {
+    open_pipe_with(FILE_ATTRIBUTE_NORMAL)
+}
+
+fn open_pipe_overlapped() -> Option<PipeHandle> {
+    open_pipe_with(FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OVERLAPPED)
 }
 
 fn read_line_capped(handle: HANDLE, max_bytes: usize) -> Option<String> {
@@ -338,18 +352,40 @@ fn parse_json_string(b: &[u8], i: &mut usize) -> Option<String> {
                 b'"' => out.push('"'),
                 b'\\' => out.push('\\'),
                 b'/' => out.push('/'),
+                b'b' => out.push('\u{0008}'),
+                b'f' => out.push('\u{000C}'),
                 b'n' => out.push('\n'),
                 b'r' => out.push('\r'),
                 b't' => out.push('\t'),
                 b'u' if *i + 4 <= b.len() => {
-                    if let Ok(hex) = std::str::from_utf8(&b[*i..*i + 4]) {
-                        if let Ok(cp) = u16::from_str_radix(hex, 16) {
-                            if let Some(ch) = char::from_u32(cp as u32) {
-                                out.push(ch);
+                    let cp = std::str::from_utf8(&b[*i..*i + 4])
+                        .ok()
+                        .and_then(|hex| u16::from_str_radix(hex, 16).ok());
+                    *i += 4;
+                    if let Some(cp) = cp {
+                        if (0xD800..=0xDBFF).contains(&cp) {
+                            let low = if *i + 6 <= b.len() && b[*i] == b'\\' && b[*i + 1] == b'u' {
+                                std::str::from_utf8(&b[*i + 2..*i + 6])
+                                    .ok()
+                                    .and_then(|hex| u16::from_str_radix(hex, 16).ok())
+                                    .filter(|lo| (0xDC00..=0xDFFF).contains(lo))
+                            } else {
+                                None
+                            };
+                            if let Some(lo) = low {
+                                *i += 6;
+                                let scalar = 0x10000
+                                    + (((cp as u32 - 0xD800) << 10) | (lo as u32 - 0xDC00));
+                                out.push(char::from_u32(scalar).unwrap_or('\u{FFFD}'));
+                            } else {
+                                out.push('\u{FFFD}');
                             }
+                        } else if (0xDC00..=0xDFFF).contains(&cp) {
+                            out.push('\u{FFFD}');
+                        } else if let Some(ch) = char::from_u32(cp as u32) {
+                            out.push(ch);
                         }
                     }
-                    *i += 4;
                 }
                 other => out.push(other as char),
             }
@@ -521,12 +557,14 @@ fn read_settings_file(out: &mut Status) {
 }
 
 pub fn query_status() -> Status {
-    let Some(exe) = find_exe() else {
+    let exe = find_exe();
+    let has_runtime = find_runtime_dir().is_some();
+    if exe.is_none() && !has_runtime {
         return Status::default();
-    };
+    }
     let mut st = Status {
         installed: true,
-        exe: Some(exe),
+        exe,
         ..Default::default()
     };
     read_settings_file(&mut st);
@@ -536,6 +574,24 @@ pub fn query_status() -> Status {
         }
     }
     st
+}
+
+pub fn is_available_cached() -> bool {
+    static AVAIL_CACHE: OnceLock<Mutex<Option<(u64, bool)>>> = OnceLock::new();
+    let cache = AVAIL_CACHE.get_or_init(|| Mutex::new(None));
+    let now = unsafe { GetTickCount64() };
+    if let Ok(g) = cache.lock() {
+        if let Some((ts, val)) = *g {
+            if now.saturating_sub(ts) < 5_000 {
+                return val;
+            }
+        }
+    }
+    let val = find_runtime_dir().is_some() || find_exe().is_some();
+    if let Ok(mut g) = cache.lock() {
+        *g = Some((now, val));
+    }
+    val
 }
 
 pub fn set_mode(mode: NetMode) -> bool {
@@ -674,18 +730,37 @@ pub fn is_nekodrop_ui_running() -> bool {
     false
 }
 
+fn taskkill_exe() -> PathBuf {
+    let sysroot = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".into());
+    PathBuf::from(sysroot).join("System32").join("taskkill.exe")
+}
+
 pub fn stop_nekodrop_ui() -> bool {
     if !is_nekodrop_ui_running() {
         return true;
     }
-    let _ = Command::new("taskkill")
+    let tk = taskkill_exe();
+    let _ = Command::new(&tk)
+        .args(["/IM", "nekodrop.exe"])
+        .creation_flags(CREATE_NO_WINDOW)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
+    for _ in 0..15 {
+        if !is_nekodrop_ui_running() {
+            return true;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    let _ = Command::new(&tk)
         .args(["/IM", "nekodrop.exe", "/T", "/F"])
         .creation_flags(CREATE_NO_WINDOW)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .status();
-    for _ in 0..20 {
+    for _ in 0..15 {
         if !is_nekodrop_ui_running() {
             return true;
         }
@@ -753,9 +828,65 @@ pub fn json_escape(s: &str) -> String {
     out
 }
 
+const MAX_PIPE_LINE: usize = 65_536;
+
+struct EventHandle(HANDLE);
+unsafe impl Send for EventHandle {}
+unsafe impl Sync for EventHandle {}
+
+impl Drop for EventHandle {
+    fn drop(&mut self) {
+        if !self.0.is_invalid() {
+            unsafe {
+                let _ = CloseHandle(self.0);
+            }
+        }
+    }
+}
+
+pub(crate) fn extract_lines_capped(
+    acc: &mut Vec<u8>,
+    discard: &mut bool,
+    mut chunk: &[u8],
+    max_len: usize,
+) -> Vec<String> {
+    let mut lines = Vec::new();
+    while !chunk.is_empty() {
+        if *discard {
+            if let Some(pos) = chunk.iter().position(|&b| b == b'\n') {
+                chunk = &chunk[pos + 1..];
+                *discard = false;
+                continue;
+            } else {
+                break;
+            }
+        }
+        if let Some(pos) = chunk.iter().position(|&b| b == b'\n') {
+            if acc.len() + pos <= max_len {
+                acc.extend_from_slice(&chunk[..pos]);
+                let line = String::from_utf8_lossy(acc)
+                    .trim_end_matches('\r')
+                    .to_string();
+                lines.push(line);
+            }
+            acc.clear();
+            chunk = &chunk[pos + 1..];
+        } else {
+            if acc.len() + chunk.len() > max_len {
+                acc.clear();
+                *discard = true;
+            } else {
+                acc.extend_from_slice(chunk);
+            }
+            break;
+        }
+    }
+    lines
+}
+
 pub struct ServicePipe {
     stop: Arc<AtomicBool>,
-    handle: Arc<Mutex<Option<isize>>>,
+    stop_ev: Arc<EventHandle>,
     thread: Option<std::thread::JoinHandle<()>>,
     quit_on_drop: bool,
 }
@@ -766,40 +897,92 @@ impl ServicePipe {
         mut on_state: impl FnMut(Status) + Send + 'static,
         mut on_disconnect: impl FnMut() + Send + 'static,
     ) -> Option<Self> {
-        let pipe = open_pipe()?;
+        let pipe = open_pipe_overlapped()?;
+        let io_ev = unsafe { CreateEventW(None, true, false, None) }.ok()?;
+        let io_ev = EventHandle(io_ev);
+        let stop_raw = unsafe { CreateEventW(None, true, false, None) }.ok()?;
+        let stop_ev = Arc::new(EventHandle(stop_raw));
+
         let hello = b"{\"do\":\"client-open\"}\n";
         let mut written = 0u32;
-        let ok = unsafe { WriteFile(pipe.0, Some(hello), Some(&mut written), None) }.is_ok()
-            && written as usize == hello.len();
-        if !ok {
+        let mut wov = OVERLAPPED {
+            hEvent: io_ev.0,
+            ..Default::default()
+        };
+        let wr = unsafe { WriteFile(pipe.0, Some(hello), Some(&mut written), Some(&mut wov)) };
+        let write_ok = match wr {
+            Ok(()) => unsafe { GetOverlappedResult(pipe.0, &wov, &mut written, false).is_ok() },
+            Err(e) if e.code() == ERROR_IO_PENDING.into() => unsafe {
+                if WaitForSingleObject(io_ev.0, 500) == WAIT_OBJECT_0 {
+                    GetOverlappedResult(pipe.0, &wov, &mut written, false).is_ok()
+                } else {
+                    let _ = CancelIoEx(pipe.0, Some(&wov));
+                    let _ = GetOverlappedResult(pipe.0, &wov, &mut written, true);
+                    false
+                }
+            },
+            Err(_) => false,
+        };
+        if !write_ok || written as usize != hello.len() {
             return None;
         }
         unsafe {
             let _ = FlushFileBuffers(pipe.0);
         }
+
         let stop = Arc::new(AtomicBool::new(false));
         let stop_bg = Arc::clone(&stop);
-        let raw = pipe.0 .0 as isize;
-        let handle = Arc::new(Mutex::new(Some(raw)));
-        let handle_bg = Arc::clone(&handle);
+        let stop_ev_bg = Arc::clone(&stop_ev);
         let thread = std::thread::Builder::new()
             .name("nekodrop-pipe".into())
             .spawn(move || {
                 let _pipe = pipe;
+                let _io_ev = io_ev;
                 let mut acc = Vec::with_capacity(2048);
+                let mut discard = false;
                 let mut buf = [0u8; 4096];
                 while !stop_bg.load(Ordering::Relaxed) {
+                    unsafe {
+                        let _ = ResetEvent(_io_ev.0);
+                    }
+                    let mut ov = OVERLAPPED {
+                        hEvent: _io_ev.0,
+                        ..Default::default()
+                    };
                     let mut n = 0u32;
-                    let ok = unsafe { ReadFile(_pipe.0, Some(&mut buf), Some(&mut n), None) }.is_ok();
-                    if !ok || n == 0 {
+                    let rr = unsafe { ReadFile(_pipe.0, Some(&mut buf), None, Some(&mut ov)) };
+                    let got_ok = match rr {
+                        Ok(()) => unsafe {
+                            GetOverlappedResult(_pipe.0, &ov, &mut n, false).is_ok() && n > 0
+                        },
+                        Err(e) if e.code() == ERROR_IO_PENDING.into() => {
+                            let handles = [stop_ev_bg.0, _io_ev.0];
+                            let w = unsafe { WaitForMultipleObjects(&handles, false, INFINITE) };
+                            if w.0 == WAIT_OBJECT_0.0 + 1 {
+                                unsafe {
+                                    GetOverlappedResult(_pipe.0, &ov, &mut n, false).is_ok()
+                                        && n > 0
+                                }
+                            } else {
+                                unsafe {
+                                    let _ = CancelIoEx(_pipe.0, Some(&ov));
+                                    let mut _tmp = 0u32;
+                                    let _ = GetOverlappedResult(_pipe.0, &ov, &mut _tmp, true);
+                                }
+                                false
+                            }
+                        }
+                        Err(_) => false,
+                    };
+                    if !got_ok {
                         break;
                     }
-                    acc.extend_from_slice(&buf[..n as usize]);
-                    while let Some(pos) = acc.iter().position(|&b| b == b'\n') {
-                        let line = String::from_utf8_lossy(&acc[..pos])
-                            .trim_end_matches('\r')
-                            .to_string();
-                        acc.drain(..=pos);
+                    for line in extract_lines_capped(
+                        &mut acc,
+                        &mut discard,
+                        &buf[..n as usize],
+                        MAX_PIPE_LINE,
+                    ) {
                         if line.is_empty() {
                             continue;
                         }
@@ -814,13 +997,12 @@ impl ServicePipe {
                         }
                     }
                 }
-                *handle_bg.lock().unwrap() = None;
                 on_disconnect();
             })
             .ok()?;
         Some(Self {
             stop,
-            handle,
+            stop_ev,
             thread: Some(thread),
             quit_on_drop,
         })
@@ -830,13 +1012,11 @@ impl ServicePipe {
 impl Drop for ServicePipe {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Relaxed);
+        unsafe {
+            let _ = SetEvent(self.stop_ev.0);
+        }
         if self.quit_on_drop {
             let _ = write_pipe_cmd("{\"do\":\"client-quit\"}\n");
-        }
-        if let Some(raw) = *self.handle.lock().unwrap() {
-            unsafe {
-                let _ = CancelIoEx(HANDLE(raw as *mut c_void), None);
-            }
         }
         if let Some(t) = self.thread.take() {
             let _ = t.join();
@@ -1089,14 +1269,23 @@ impl EngineProcess {
     }
 
     pub fn stop(&mut self) {
+        self.stop_with_timeout(1500);
+    }
+
+    pub fn stop_fast(&mut self) {
+        self.stop_with_timeout(150);
+    }
+
+    fn stop_with_timeout(&mut self, max_wait_ms: u32) {
         let _ = self.send_line("{\"do\":\"quit\"}");
         *self.stdin.lock().unwrap() = None;
         if let Some(mut ch) = self.child.lock().unwrap().take() {
-            for _ in 0..15 {
+            let steps = max_wait_ms / 50;
+            for _ in 0..steps {
                 if let Ok(Some(_)) = ch.try_wait() {
                     break;
                 }
-                std::thread::sleep(std::time::Duration::from_millis(100));
+                std::thread::sleep(std::time::Duration::from_millis(50));
             }
             let _ = ch.kill();
             let _ = ch.wait();
@@ -1460,5 +1649,48 @@ mod tests {
                 folder: "C:\\Users\\u\\Downloads".into(),
             })
         );
+    }
+
+    #[test]
+    fn parse_surrogate_pairs_and_escapes() {
+        assert_eq!(
+            parse_engine_event(
+                r#"{"event":"peer","id":"p1","name":"Bolu's iPhone \uD83C\uDF4E","model":"iPhone16,2"}"#
+            ),
+            Some(EngineEvent::Peer {
+                id: "p1".into(),
+                name: "Bolu's iPhone 🍎".into(),
+                model: "iPhone16,2".into(),
+            })
+        );
+        assert_eq!(
+            parse_engine_event(
+                r#"{"event":"peer","id":"p2","name":"bad \uD83C end \b\f","model":"Mac"}"#
+            ),
+            Some(EngineEvent::Peer {
+                id: "p2".into(),
+                name: "bad \u{FFFD} end \u{0008}\u{000C}".into(),
+                model: "Mac".into(),
+            })
+        );
+    }
+
+    #[test]
+    fn extract_lines_capped_bounds_oversized_lines() {
+        let mut acc = Vec::new();
+        let mut discard = false;
+        let l1 = extract_lines_capped(&mut acc, &mut discard, b"{\"a\":1}\r\n{\"b\":", 32);
+        assert_eq!(l1, vec!["{\"a\":1}"]);
+        assert!(!discard);
+
+        let huge = vec![b'x'; 40];
+        let l2 = extract_lines_capped(&mut acc, &mut discard, &huge, 32);
+        assert!(l2.is_empty());
+        assert!(discard);
+        assert!(acc.is_empty());
+
+        let l3 = extract_lines_capped(&mut acc, &mut discard, b"still_huge\n{\"ok\":true}\n", 32);
+        assert_eq!(l3, vec!["{\"ok\":true}"]);
+        assert!(!discard);
     }
 }

@@ -533,7 +533,7 @@ fn show_mac_menu(screen: POINT, folder: &str, paths: &[String]) {
         items.push(Item::sep());
         items.push(i_(tr("Copiar"), M_COPY, 0xE8C8));
         items.push(i_(copy_path_label(paths), M_COPYPATH, 0xE71B));
-        if !paths.is_empty() && (comum::nekodrop::find_runtime_dir().is_some() || comum::nekodrop::find_exe().is_some()) {
+        if !paths.is_empty() && comum::nekodrop::is_available_cached() {
             items.push(i_(tr("Enviar por AirDrop…"), M_AIRDROP, 0xE72D));
         }
         items.push(i_(tr("Compartilhar…"), M_SHARE, 0xE72D));
@@ -923,7 +923,7 @@ pub fn share_selection(anchor: POINT, paths: &[String]) {
     if paths.is_empty() {
         return;
     }
-    if comum::nekodrop::find_runtime_dir().is_some() || comum::nekodrop::find_exe().is_some() {
+    if comum::nekodrop::is_available_cached() {
         let items = vec![
             Item::new(tr("AirDrop…"), 1).icon(0xE72D),
             Item::new(tr("Compartilhamento do Windows…"), 2).icon(0xE72D),

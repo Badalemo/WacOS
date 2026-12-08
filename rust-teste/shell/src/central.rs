@@ -1330,8 +1330,6 @@ fn read_fast_agora() {
         let sum = crate::airdrop::cc_summary();
         let st_nd = if sum.runtime_present && !sum.nekodrop_ui_running && sum.status.service_connected {
             sum.status.clone()
-        } else if sum.runtime_present {
-            comum::nekodrop::query_status()
         } else {
             comum::nekodrop::query_status()
         };
@@ -2834,7 +2832,7 @@ unsafe fn paint_tahoe_on(dc: &ID2D1DeviceContext, k: f32, w_: f32, fade: f32, pi
                 let (nd_inst, show_wake, _) = airdrop_detail_metrics(&st);
                 if nd_inst {
                     let hdr = if st.airdrop_cc.nekodrop_ui_running {
-                        "NekoDrop (externo)".to_string()
+                        tr("NekoDrop (externo)")
                     } else if !st.nekodrop.service_connected {
                         format!("AirDrop · {}", tr("Serviço parado"))
                     } else if !st.nekodrop.card.is_empty() && st.nekodrop.channel > 0 {
@@ -3707,9 +3705,13 @@ fn click(p: Ponto) {
                                 0 => set_nekodrop_mode_async(NetMode::Off, false),
                                 1 => set_nekodrop_mode_async(NetMode::OnDemand, false),
                                 2 => set_nekodrop_mode_async(NetMode::Concurrent, false),
-                                10 | 11 => {
+                                10 => {
                                     close();
                                     crate::airdrop::show(Vec::new());
+                                }
+                                11 => {
+                                    close();
+                                    crate::airdrop::show_and_pick();
                                 }
                                 12 => {
                                     crate::airdrop::wake();
@@ -3873,9 +3875,13 @@ fn click(p: Ponto) {
             let id = ctxmenu::show_items(cs.wnd, pp, &items);
             cs.menu = false;
             match id {
-                1 | 2 => {
+                1 => {
                     close();
                     crate::airdrop::show(Vec::new());
+                }
+                2 => {
+                    close();
+                    crate::airdrop::show_and_pick();
                 }
                 10..=12 => {
                     if st.nekodrop.installed {
