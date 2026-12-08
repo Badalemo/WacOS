@@ -137,6 +137,7 @@ struct State {
     focus: bool,
     airdrop: i32,
     nekodrop: comum::nekodrop::Status,
+    airdrop_cc: crate::airdrop::CcSummary,
     has_localsend: bool,
     title: String,
     artist: String,
@@ -737,9 +738,10 @@ fn launch_localsend(ls: &str) {
 }
 static LAST_ND_MODE: AtomicU8 = AtomicU8::new(2);
 fn airdrop_tile_state(st: &State, tahoe_style: bool) -> (bool, String) {
-    use comum::nekodrop::{NetMode, RadioState, ReceivePolicy};
+    use comum::nekodrop::{NetMode, RadioState};
     if st.nekodrop.installed {
         let on = st.nekodrop.is_on();
+        let vis = st.airdrop_cc.visibility.as_str();
         let sub = if !st.nekodrop.service_connected {
             tr("Desativado")
         } else if st.nekodrop.radio == RadioState::Error {
@@ -748,8 +750,12 @@ fn airdrop_tile_state(st: &State, tahoe_style: bool) -> (bool, String) {
             tr("Desativado")
         } else if st.nekodrop.radio == RadioState::Starting || st.nekodrop.mode_changing {
             tr("Ativando…")
+        } else if st.airdrop_cc.peer_count > 0 {
+            format!("{} {}", st.airdrop_cc.peer_count, if st.airdrop_cc.peer_count == 1 { tr("dispositivo") } else { tr("dispositivos") })
+        } else if vis == "ninguem" && st.airdrop_cc.runtime_present && !st.airdrop_cc.nekodrop_ui_running {
+            tr("Só envio")
         } else if st.nekodrop.radio == RadioState::On || st.nekodrop.mode == NetMode::Concurrent {
-            if st.nekodrop.receive == ReceivePolicy::Contacts {
+            if vis == "contatos" {
                 tr("Só Contatos")
             } else {
                 tr("Todos")
@@ -775,7 +781,8 @@ fn airdrop_detail_metrics(st: &State) -> (bool, bool, usize) {
         let show_wake = st.nekodrop.service_connected
             && st.nekodrop.effective_mode == NetMode::OnDemand
             && st.nekodrop.radio != RadioState::On;
-        let action_rows = 2 + usize::from(show_wake) + usize::from(st.has_localsend);
+        let show_takeover = st.airdrop_cc.nekodrop_ui_running;
+        let action_rows = 2 + usize::from(show_wake) + usize::from(show_takeover) + usize::from(st.has_localsend);
         (true, show_wake, action_rows)
     } else {
         let extra_rows = usize::from(st.has_localsend) + 1;
@@ -795,6 +802,13 @@ fn set_nekodrop_mode_async(mode: comum::nekodrop::NetMode, also_wake: bool) {
         }
     });
     paint();
+    if crate::airdrop::cc_summary().runtime_present && !crate::airdrop::cc_summary().nekodrop_ui_running {
+        crate::airdrop::set_mode(mode);
+        if also_wake {
+            crate::airdrop::wake();
+        }
+        return;
+    }
     let w = c().wnd.0 as isize;
     std::thread::spawn(move || {
         let _ = comum::nekodrop::set_mode(mode);
@@ -823,7 +837,7 @@ fn toggle_airdrop_quick(st: &State) {
         }
     } else if st.nekodrop.installed {
         close();
-        let _ = comum::nekodrop::launch_open();
+        crate::airdrop::show(Vec::new());
     } else {
         let next = if st.airdrop > 0 { 0 } else { 2 };
         reg_set_dw(CDP, "NearShareChannelUserAuthzPolicy", next as u32);
@@ -1310,10 +1324,18 @@ fn read_fast_agora() {
     }
     let focus = !toasts_do_windows_ligados();
     let air = reg_dw(CDP, "NearShareChannelUserAuthzPolicy", 0) as i32;
-    let (nd, has_ls) = if shell::foto() {
-        (comum::nekodrop::Status::default(), false)
+    let (nd, cc_sum, has_ls) = if shell::foto() {
+        (comum::nekodrop::Status::default(), crate::airdrop::CcSummary::default(), false)
     } else {
-        (comum::nekodrop::query_status(), localsend().is_some())
+        let sum = crate::airdrop::cc_summary();
+        let st_nd = if sum.runtime_present && !sum.nekodrop_ui_running && sum.status.service_connected {
+            sum.status.clone()
+        } else if sum.runtime_present {
+            comum::nekodrop::query_status()
+        } else {
+            comum::nekodrop::query_status()
+        };
+        (st_nd, sum, localsend().is_some())
     };
     if nd.installed && nd.service_connected {
         match nd.mode {
@@ -1329,6 +1351,7 @@ fn read_fast_agora() {
         st.focus = focus;
         st.airdrop = air;
         st.nekodrop = nd;
+        st.airdrop_cc = cc_sum;
         st.has_localsend = has_ls;
     });
 }
@@ -2810,14 +2833,16 @@ unsafe fn paint_tahoe_on(dc: &ID2D1DeviceContext, k: f32, w_: f32, fade: f32, pi
                 sw(air_on);
                 let (nd_inst, show_wake, _) = airdrop_detail_metrics(&st);
                 if nd_inst {
-                    let hdr = if !st.nekodrop.service_connected {
-                        format!("NekoDrop · {}", tr("Serviço parado"))
+                    let hdr = if st.airdrop_cc.nekodrop_ui_running {
+                        "NekoDrop (externo)".to_string()
+                    } else if !st.nekodrop.service_connected {
+                        format!("AirDrop · {}", tr("Serviço parado"))
                     } else if !st.nekodrop.card.is_empty() && st.nekodrop.channel > 0 {
-                        format!("NekoDrop · {} · Ch {}", st.nekodrop.card, st.nekodrop.channel)
+                        format!("{} · Ch {}", st.nekodrop.card, st.nekodrop.channel)
                     } else if !st.nekodrop.card.is_empty() {
-                        format!("NekoDrop · {}", st.nekodrop.card)
+                        st.nekodrop.card.clone()
                     } else {
-                        "NekoDrop".to_string()
+                        "AirDrop".to_string()
                     };
                     head(&hdr, &mut y);
                     let m = st.nekodrop.mode;
@@ -2833,6 +2858,9 @@ unsafe fn paint_tahoe_on(dc: &ID2D1DeviceContext, k: f32, w_: f32, fade: f32, pi
                     row(&tr("Enviar Arquivos…"), "square.and.arrow.up", 0xE72D, false, blue, 11, false, &mut y);
                     if show_wake {
                         row(&tr("Acordar Rádio"), "dot.radiowaves.left.and.right", 0xE72D, false, blue, 12, false, &mut y);
+                    }
+                    if st.airdrop_cc.nekodrop_ui_running {
+                        row(&tr("Assumir no WacOS"), "dot.radiowaves.left.and.right", 0xE72D, false, blue, 15, false, &mut y);
                     }
                     if st.has_localsend {
                         row(&tr("Abrir o LocalSend"), "square.and.arrow.up", 0xE72D, false, blue, 13, false, &mut y);
@@ -3679,24 +3707,16 @@ fn click(p: Ponto) {
                                 0 => set_nekodrop_mode_async(NetMode::Off, false),
                                 1 => set_nekodrop_mode_async(NetMode::OnDemand, false),
                                 2 => set_nekodrop_mode_async(NetMode::Concurrent, false),
-                                10 => {
+                                10 | 11 => {
                                     close();
-                                    let _ = comum::nekodrop::launch_open();
-                                }
-                                11 => {
-                                    close();
-                                    let _ = comum::nekodrop::launch_send(&[]);
+                                    crate::airdrop::show(Vec::new());
                                 }
                                 12 => {
-                                    let w = c().wnd.0 as isize;
-                                    std::thread::spawn(move || {
-                                        let _ = comum::nekodrop::wake();
-                                        std::thread::sleep(std::time::Duration::from_millis(150));
-                                        read_fast();
-                                        unsafe {
-                                            let _ = PostMessageW(HWND(w as *mut c_void), WM_CC_UPDATE, WPARAM(0), LPARAM(0));
-                                        }
-                                    });
+                                    crate::airdrop::wake();
+                                }
+                                15 => {
+                                    crate::airdrop::take_over_from_nekodrop();
+                                    paint();
                                 }
                                 13 => {
                                     if let Some(ls) = localsend() {
@@ -3853,13 +3873,9 @@ fn click(p: Ponto) {
             let id = ctxmenu::show_items(cs.wnd, pp, &items);
             cs.menu = false;
             match id {
-                1 => {
+                1 | 2 => {
                     close();
-                    let _ = comum::nekodrop::launch_open();
-                }
-                2 => {
-                    close();
-                    let _ = comum::nekodrop::launch_send(&[]);
+                    crate::airdrop::show(Vec::new());
                 }
                 10..=12 => {
                     if st.nekodrop.installed {

@@ -237,14 +237,25 @@ pub fn jogos() -> Page {
 // ================= Geral > AirDrop e Continuidade
 const CDP: &str = "Software\\Microsoft\\Windows\\CurrentVersion\\CDP";
 static ND_MODE_CACHE: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
+fn default_airdrop_name() -> String {
+    std::env::var("COMPUTERNAME")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "WacOS PC".into())
+}
+fn default_airdrop_folder() -> String {
+    comum::nekodrop::downloads_dir()
+}
 pub fn airdrop() -> Page {
     let mut p = Page::default();
+    let has_rt = !crate::modo_foto() && comum::nekodrop::find_runtime_dir().is_some();
     let nd = if crate::modo_foto() {
         comum::nekodrop::Status::default()
     } else {
         comum::nekodrop::query_status()
     };
-    if nd.installed {
+    if has_rt || nd.installed {
         use comum::nekodrop::{NetMode, RadioState};
         let mode_idx = if !nd.service_connected {
             0
@@ -257,7 +268,7 @@ pub fn airdrop() -> Page {
         };
         ND_MODE_CACHE.store(mode_idx, std::sync::atomic::Ordering::Relaxed);
         let status_note = if !nd.service_connected {
-            tr("Serviço NekoDrop parado.")
+            tr("Serviço AirDrop (NekoDropService) parado.")
         } else {
             let state_lbl = match nd.radio {
                 RadioState::On => tr("Ativado"),
@@ -275,7 +286,82 @@ pub fn airdrop() -> Page {
             }
             s
         };
+        let cur_name = {
+            let s = setting("airdrop_nome", "");
+            if s.trim().is_empty() { default_airdrop_name() } else { s }
+        };
+        let cur_folder = {
+            let s = setting("airdrop_pasta", "");
+            if s.trim().is_empty() { default_airdrop_folder() } else { s }
+        };
+        let mut nome_row = button(
+            "Nome no AirDrop",
+            "Editar…",
+            || {
+                let atual = {
+                    let s = setting("airdrop_nome", "");
+                    if s.trim().is_empty() { default_airdrop_name() } else { s }
+                };
+                crate::ask_text(
+                    &tr("Nome no AirDrop"),
+                    &tr("Nome visível para iPhones, iPads e Macs por perto."),
+                    "OK",
+                    false,
+                    Rc::new(|t: String| {
+                        let clean = t.trim().chars().take(48).collect::<String>();
+                        if !clean.is_empty() {
+                            set_setting("airdrop_nome", &clean);
+                            let _ = comum::nekodrop::shell_reload_airdrop();
+                            rebuild();
+                        }
+                    }),
+                    &atual,
+                );
+            },
+            &cur_name,
+        );
+        nome_row.literal_value = true;
+        let mut pasta_row = button(
+            "Pasta de recebimento",
+            "Abrir…",
+            || {
+                let f = {
+                    let s = setting("airdrop_pasta", "");
+                    if s.trim().is_empty() { default_airdrop_folder() } else { s }
+                };
+                let _ = comum::shell_open(&f, None);
+            },
+            &cur_folder,
+        );
+        pasta_row.literal_value = true;
         p.groups.push(g(vec![
+            toggle(
+                "Ativar AirDrop no WacOS",
+                || setting("airdrop_ativo", "1") != "0",
+                |on| {
+                    set_setting("airdrop_ativo", if on { "1" } else { "0" });
+                    let _ = comum::nekodrop::shell_reload_airdrop();
+                },
+                "Recebe e envia arquivos nativamente pelo WacOS sem precisar abrir o app NekoDrop",
+            ),
+            popup(
+                "Permitir descoberta por",
+                &["Ninguém", "Só Contatos", "Todos"],
+                || match setting("airdrop_visibilidade", "todos").as_str() {
+                    "ninguem" => 0,
+                    "contatos" => 1,
+                    _ => 2,
+                },
+                |i| {
+                    let v = match i {
+                        0 => "ninguem",
+                        1 => "contatos",
+                        _ => "todos",
+                    };
+                    set_setting("airdrop_visibilidade", v);
+                    let _ = comum::nekodrop::shell_reload_airdrop();
+                },
+            ),
             popup(
                 "Modo de rádio AirDrop",
                 &["Desativado", "Sob demanda", "Simultâneo"],
@@ -294,10 +380,18 @@ pub fn airdrop() -> Page {
                     });
                 },
             ),
-            button("Radar AirDrop", "Abrir…", || { let _ = comum::nekodrop::launch_open(); }, "Enviar e receber com iPhone, iPad e Mac"),
-            button("Enviar Arquivos", "Escolher…", || { let _ = comum::nekodrop::launch_send(&[]); }, ""),
-            button("Preferências do NekoDrop", "Abrir…", || { let _ = comum::nekodrop::launch_settings("general"); }, "Conta Apple, pasta de recebimento e placa Wi‑Fi"),
-            button("Histórico de Transferências", "Abrir…", || { let _ = comum::nekodrop::launch_history(); }, ""),
+            toggle(
+                "Aceitar arquivos automaticamente",
+                || setting("airdrop_auto", "0") == "1",
+                |on| {
+                    set_setting("airdrop_auto", if on { "1" } else { "0" });
+                    let _ = comum::nekodrop::shell_reload_airdrop();
+                },
+                "Salva os envios recebidos direto na pasta de recebimento sem perguntar",
+            ),
+            nome_row,
+            pasta_row,
+            button("Abrir AirDrop no WacOS", "Abrir…", || { let _ = comum::nekodrop::shell_open_airdrop(&[]); }, "Enviar arquivos para iPhone, iPad e Mac"),
             note(&status_note),
         ], "AirDrop (Apple · NekoDrop)", ""));
     } else {
@@ -306,7 +400,7 @@ pub fn airdrop() -> Page {
                 "AirDrop nativo (NekoDrop)",
                 "Baixar…",
                 || comum::nekodrop::open_releases_page(),
-                "Receba e envie via AirDrop com iPhone, iPad e Mac usando sua placa Wi‑Fi",
+                "Instale o runtime headless do NekoDrop para enviar e receber via AirDrop com iPhone, iPad e Mac",
             ),
         ], "AirDrop (Apple · NekoDrop)", ""));
     }

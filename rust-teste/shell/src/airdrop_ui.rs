@@ -1,0 +1,1723 @@
+//! Native WacOS AirDrop UI (Radar/Send window + Incoming Accept/Decline sheet),
+//! styled dynamically to match Leopard, Sequoia, Tahoe Liquid Glass, and Golden Gate (Light & Dark).
+
+use std::ffi::c_void;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use comum::nekodrop::{self, NetMode, RadioState};
+use comum::windows::core::*;
+use comum::windows::Win32::Foundation::*;
+use comum::windows::Win32::Graphics::Direct2D::Common::*;
+use comum::windows::Win32::Graphics::Direct2D::*;
+use comum::windows::Win32::Graphics::DirectWrite::*;
+use comum::windows::Win32::Graphics::Dwm::*;
+use comum::windows::Win32::Graphics::Gdi::{
+    BeginPaint, EndPaint, GetMonitorInfoW, MonitorFromPoint, MONITORINFO,
+    MONITOR_DEFAULTTOPRIMARY, PAINTSTRUCT,
+};
+use comum::windows::Win32::System::Com::{
+    CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize, CLSCTX_INPROC_SERVER,
+    COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE,
+};
+use comum::windows::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
+use comum::windows::Win32::UI::Controls::WM_MOUSELEAVE;
+use comum::windows::Win32::UI::Input::KeyboardAndMouse::{
+    ReleaseCapture, SetCapture, SetFocus, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT, VK_ESCAPE,
+};
+use comum::windows::Win32::UI::Shell::{
+    DragAcceptFiles, DragFinish, DragQueryFileW, FileOpenDialog, IFileOpenDialog,
+    FOS_ALLOWMULTISELECT, FOS_FILEMUSTEXIST, FOS_FORCEFILESYSTEM, HDROP, SIGDN_FILESYSPATH,
+};
+use comum::windows::Win32::UI::WindowsAndMessaging::*;
+use comum::*;
+
+use crate::airdrop::{self, IncomingStage, OutgoingTransfer, Peer, Snapshot};
+use crate::central::sym;
+use crate::{anim, apps, backdrop, liquid, menubar, shell, ui};
+
+const RW: f32 = 440.0;
+const RH: f32 = 528.0;
+const HEADER_H: f32 = 46.0;
+
+const AW: f32 = 356.0;
+const AH: f32 = 178.0;
+
+const WM_AIR_UPDATE: u32 = WM_APP + 210;
+const WM_AIR_ASK: u32 = WM_APP + 211;
+const WM_AIR_PICKED: u32 = WM_APP + 212;
+const T_ANIM: usize = 1;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RHit {
+    None,
+    Close,
+    TakeOver,
+    ChooseFiles,
+    ClearFiles,
+    Peer(usize),
+    VisCycle,
+    ModeCycle,
+    ShowFinder,
+    DownloadRuntime,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum AHit {
+    None,
+    Close,
+    Decline,
+    Accept,
+    Cancel,
+    ShowFinder,
+    Done,
+}
+
+struct RadarWin {
+    wnd: HWND,
+    back: HWND,
+    glass: bool,
+    s: ui::GpuSurface,
+    hover: RHit,
+    press: RHit,
+    phase: f32,
+    picking: bool,
+    r_close: RectF,
+    r_takeover: RectF,
+    r_choose: RectF,
+    r_clear: RectF,
+    r_vis: RectF,
+    r_mode: RectF,
+    r_finder: RectF,
+    r_download: RectF,
+    r_peers: Vec<(RectF, String)>,
+}
+
+struct AskWin {
+    wnd: HWND,
+    back: HWND,
+    glass: bool,
+    s: ui::GpuSurface,
+    hover: AHit,
+    press: AHit,
+    r_close: RectF,
+    r_btn1: RectF,
+    r_btn2: RectF,
+}
+
+static RADAR: Global<Option<RadarWin>> = Global::new(None);
+static ASK: Global<Option<AskWin>> = Global::new(None);
+static CREATED: AtomicBool = AtomicBool::new(false);
+
+fn rw() -> &'static mut RadarWin {
+    RADAR.get().get_or_insert_with(|| RadarWin {
+        wnd: HWND::default(),
+        back: HWND::default(),
+        glass: false,
+        s: ui::GpuSurface::default(),
+        hover: RHit::None,
+        press: RHit::None,
+        phase: 0.0,
+        picking: false,
+        r_close: rf(0.0, 0.0, 0.0, 0.0),
+        r_takeover: rf(0.0, 0.0, 0.0, 0.0),
+        r_choose: rf(0.0, 0.0, 0.0, 0.0),
+        r_clear: rf(0.0, 0.0, 0.0, 0.0),
+        r_vis: rf(0.0, 0.0, 0.0, 0.0),
+        r_mode: rf(0.0, 0.0, 0.0, 0.0),
+        r_finder: rf(0.0, 0.0, 0.0, 0.0),
+        r_download: rf(0.0, 0.0, 0.0, 0.0),
+        r_peers: Vec::new(),
+    })
+}
+
+fn aw() -> &'static mut AskWin {
+    ASK.get().get_or_insert_with(|| AskWin {
+        wnd: HWND::default(),
+        back: HWND::default(),
+        glass: false,
+        s: ui::GpuSurface::default(),
+        hover: AHit::None,
+        press: AHit::None,
+        r_close: rf(0.0, 0.0, 0.0, 0.0),
+        r_btn1: rf(0.0, 0.0, 0.0, 0.0),
+        r_btn2: rf(0.0, 0.0, 0.0, 0.0),
+    })
+}
+
+#[derive(Clone, Copy)]
+struct AirTheme {
+    leopard: bool,
+    tahoe: bool,
+    golden: bool,
+    dark: bool,
+    radius: f32,
+    tint: Cor,
+    card_bg: Cor,
+    card_line: Cor,
+    pill_bg: Cor,
+    pill_hover: Cor,
+    text: Cor,
+    text2: Cor,
+    accent: Cor,
+    radar_ring: Cor,
+}
+
+impl AirTheme {
+    fn current() -> Self {
+        let leopard = liquid::leopard();
+        let golden = liquid::golden();
+        let tahoe = liquid::on() && !golden;
+        let dark = ui::dark();
+        let mut accent = ui::accent();
+        if accent.a < 0.1 {
+            accent = col(0.04, 0.52, 1.0, 1.0);
+        }
+        if leopard {
+            Self {
+                leopard: true,
+                tahoe: false,
+                golden: false,
+                dark,
+                radius: 8.0,
+                tint: if dark {
+                    col(0.18, 0.18, 0.20, 0.96)
+                } else {
+                    col(0.92, 0.92, 0.93, 0.98)
+                },
+                card_bg: if dark {
+                    col(1.0, 1.0, 1.0, 0.07)
+                } else {
+                    col(1.0, 1.0, 1.0, 0.80)
+                },
+                card_line: if dark {
+                    col(1.0, 1.0, 1.0, 0.14)
+                } else {
+                    col(0.0, 0.0, 0.0, 0.18)
+                },
+                pill_bg: if dark {
+                    col(1.0, 1.0, 1.0, 0.12)
+                } else {
+                    col(0.0, 0.0, 0.0, 0.07)
+                },
+                pill_hover: if dark {
+                    col(1.0, 1.0, 1.0, 0.20)
+                } else {
+                    col(0.0, 0.0, 0.0, 0.12)
+                },
+                text: if dark {
+                    col(1.0, 1.0, 1.0, 0.94)
+                } else {
+                    col(0.08, 0.08, 0.09, 0.94)
+                },
+                text2: if dark {
+                    col(1.0, 1.0, 1.0, 0.62)
+                } else {
+                    col(0.0, 0.0, 0.0, 0.56)
+                },
+                accent: col(0.24, 0.47, 0.87, 1.0),
+                radar_ring: if dark {
+                    col(0.45, 0.68, 1.0, 0.26)
+                } else {
+                    col(0.24, 0.47, 0.87, 0.24)
+                },
+            }
+        } else if tahoe || golden {
+            let radius = if golden { 26.0 } else { 24.0 };
+            Self {
+                leopard: false,
+                tahoe,
+                golden,
+                dark,
+                radius,
+                tint: if dark {
+                    col(0.20, 0.20, 0.22, 0.34)
+                } else {
+                    col(0.92, 0.94, 0.97, 0.32)
+                },
+                card_bg: if dark {
+                    col(1.0, 1.0, 1.0, 0.10)
+                } else {
+                    col(1.0, 1.0, 1.0, 0.44)
+                },
+                card_line: if dark {
+                    col(1.0, 1.0, 1.0, 0.16)
+                } else {
+                    col(1.0, 1.0, 1.0, 0.55)
+                },
+                pill_bg: if dark {
+                    col(1.0, 1.0, 1.0, 0.14)
+                } else {
+                    col(1.0, 1.0, 1.0, 0.50)
+                },
+                pill_hover: if dark {
+                    col(1.0, 1.0, 1.0, 0.24)
+                } else {
+                    col(1.0, 1.0, 1.0, 0.72)
+                },
+                text: if dark {
+                    col(1.0, 1.0, 1.0, 0.95)
+                } else {
+                    col(0.05, 0.05, 0.07, 0.90)
+                },
+                text2: if dark {
+                    col(1.0, 1.0, 1.0, 0.62)
+                } else {
+                    col(0.05, 0.05, 0.07, 0.56)
+                },
+                accent,
+                radar_ring: col(accent.r, accent.g, accent.b, if dark { 0.34 } else { 0.28 }),
+            }
+        } else {
+            // Sequoia
+            Self {
+                leopard: false,
+                tahoe: false,
+                golden: false,
+                dark,
+                radius: 18.0,
+                tint: if dark {
+                    col(0.13, 0.13, 0.15, 0.68)
+                } else {
+                    col(0.96, 0.96, 0.98, 0.74)
+                },
+                card_bg: if dark {
+                    col(1.0, 1.0, 1.0, 0.08)
+                } else {
+                    col(1.0, 1.0, 1.0, 0.65)
+                },
+                card_line: if dark {
+                    col(1.0, 1.0, 1.0, 0.12)
+                } else {
+                    col(0.0, 0.0, 0.0, 0.09)
+                },
+                pill_bg: if dark {
+                    col(1.0, 1.0, 1.0, 0.12)
+                } else {
+                    col(0.0, 0.0, 0.0, 0.06)
+                },
+                pill_hover: if dark {
+                    col(1.0, 1.0, 1.0, 0.20)
+                } else {
+                    col(0.0, 0.0, 0.0, 0.11)
+                },
+                text: if dark {
+                    col(1.0, 1.0, 1.0, 0.94)
+                } else {
+                    col(0.0, 0.0, 0.0, 0.88)
+                },
+                text2: if dark {
+                    col(1.0, 1.0, 1.0, 0.58)
+                } else {
+                    col(0.0, 0.0, 0.0, 0.52)
+                },
+                accent: col(0.04, 0.52, 1.0, 1.0),
+                radar_ring: col(0.04, 0.52, 1.0, if dark { 0.30 } else { 0.24 }),
+            }
+        }
+    }
+}
+
+fn inside(r: RectF, p: Ponto) -> bool {
+    p.x >= r.left && p.x < r.right && p.y >= r.top && p.y < r.bottom
+}
+
+fn format_bytes(n: u64) -> String {
+    if n < 1024 {
+        format!("{n} B")
+    } else if n < 1024 * 1024 {
+        format!("{:.1} KB", n as f64 / 1024.0)
+    } else if n < 1024 * 1024 * 1024 {
+        format!("{:.1} MB", n as f64 / (1024.0 * 1024.0))
+    } else {
+        format!("{:.2} GB", n as f64 / (1024.0 * 1024.0 * 1024.0))
+    }
+}
+
+fn device_glyph(model: &str) -> (&'static str, u16) {
+    let m = model.to_ascii_lowercase();
+    if m.contains("iphone") {
+        ("iphone", 0xE8EA)
+    } else if m.contains("ipad") {
+        ("ipad", 0xE70A)
+    } else if m.contains("macbook") {
+        ("laptopcomputer", 0xE7F8)
+    } else {
+        ("desktopcomputer", 0xE7F4)
+    }
+}
+
+unsafe fn draw_txt(
+    dc: &ID2D1DeviceContext,
+    br: &ID2D1SolidColorBrush,
+    s: &str,
+    r: RectF,
+    tf: &IDWriteTextFormat,
+    c: Cor,
+) {
+    br.SetColor(&c);
+    dc.DrawText(
+        &w(s),
+        tf,
+        &r,
+        br,
+        D2D1_DRAW_TEXT_OPTIONS_CLIP,
+        DWRITE_MEASURING_MODE_NATURAL,
+    );
+}
+
+unsafe fn draw_leo_gel(
+    dc: &ID2D1DeviceContext,
+    br: &ID2D1SolidColorBrush,
+    r: RectF,
+    rad: f32,
+    blue: bool,
+) {
+    let st = if blue {
+        [
+            (0.0, col(0.66, 0.80, 0.98, 1.0)),
+            (0.5, col(0.38, 0.60, 0.93, 1.0)),
+            (0.5, col(0.22, 0.45, 0.86, 1.0)),
+            (1.0, col(0.56, 0.80, 1.0, 1.0)),
+        ]
+    } else {
+        [
+            (0.0, col(1.0, 1.0, 1.0, 1.0)),
+            (0.5, col(0.94, 0.94, 0.94, 1.0)),
+            (0.5, col(0.86, 0.86, 0.86, 1.0)),
+            (1.0, col(0.98, 0.98, 0.98, 1.0)),
+        ]
+    };
+    let rt: ID2D1RenderTarget = dc.cast().unwrap();
+    let stops: Vec<D2D1_GRADIENT_STOP> = st
+        .iter()
+        .map(|(p, c)| D2D1_GRADIENT_STOP {
+            position: *p,
+            color: *c,
+        })
+        .collect();
+    if let Ok(gs) = rt.CreateGradientStopCollection(&stops, D2D1_GAMMA_2_2, D2D1_EXTEND_MODE_CLAMP) {
+        if let Ok(lb) = dc.CreateLinearGradientBrush(
+            &D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES {
+                startPoint: pt(0.0, r.top),
+                endPoint: pt(0.0, r.bottom),
+            },
+            None,
+            &gs,
+        ) {
+            dc.FillRoundedRectangle(&comum::rr(r, rad, rad), &lb);
+        }
+    }
+    br.SetColor(&if blue {
+        col(0.12, 0.27, 0.58, 0.9)
+    } else {
+        col(0.0, 0.0, 0.0, 0.35)
+    });
+    dc.DrawRoundedRectangle(&comum::rr(r, rad, rad), br, 1.0, None);
+}
+
+unsafe fn draw_pill(
+    dc: &ID2D1DeviceContext,
+    br: &ID2D1SolidColorBrush,
+    th: &AirTheme,
+    r: RectF,
+    label: &str,
+    tf: &IDWriteTextFormat,
+    primary: bool,
+    hovered: bool,
+) {
+    let rad = if th.leopard {
+        (r.bottom - r.top) / 2.0
+    } else if th.tahoe || th.golden {
+        (r.bottom - r.top) / 2.0
+    } else {
+        8.0
+    };
+    if th.leopard {
+        draw_leo_gel(dc, br, r, rad, primary);
+        let tc = if primary {
+            col(1.0, 1.0, 1.0, 0.98)
+        } else {
+            col(0.08, 0.08, 0.10, 0.94)
+        };
+        draw_txt(dc, br, label, r, tf, tc);
+        return;
+    }
+    if primary {
+        let mut c = th.accent;
+        if hovered {
+            c = col((c.r + 0.07).min(1.0), (c.g + 0.07).min(1.0), (c.b + 0.07).min(1.0), 1.0);
+        }
+        br.SetColor(&c);
+        dc.FillRoundedRectangle(&comum::rr(r, rad, rad), br);
+        if th.tahoe || th.golden {
+            let rt: ID2D1RenderTarget = dc.cast().unwrap();
+            liquid::rim(&rt, r, rad, th.dark, 0.65, 0.8, -1.0, -1.0);
+        }
+        draw_txt(dc, br, label, r, tf, col(1.0, 1.0, 1.0, 0.98));
+    } else {
+        br.SetColor(&if hovered { th.pill_hover } else { th.pill_bg });
+        dc.FillRoundedRectangle(&comum::rr(r, rad, rad), br);
+        if th.tahoe || th.golden {
+            let rt: ID2D1RenderTarget = dc.cast().unwrap();
+            liquid::rim(&rt, r, rad, th.dark, 0.6, 0.8, -1.0, -1.0);
+        } else {
+            br.SetColor(&th.card_line);
+            dc.DrawRoundedRectangle(&comum::rr(r, rad, rad), br, 1.0, None);
+        }
+        draw_txt(dc, br, label, r, tf, th.text);
+    }
+}
+
+unsafe fn draw_card(
+    dc: &ID2D1DeviceContext,
+    br: &ID2D1SolidColorBrush,
+    th: &AirTheme,
+    r: RectF,
+    rad: f32,
+) {
+    if th.tahoe || th.golden {
+        let rt: ID2D1RenderTarget = dc.cast().unwrap();
+        liquid::tile(&rt, r, rad, th.dark, 1.0);
+    } else {
+        br.SetColor(&th.card_bg);
+        dc.FillRoundedRectangle(&comum::rr(r, rad, rad), br);
+        br.SetColor(&th.card_line);
+        dc.DrawRoundedRectangle(&comum::rr(r, rad, rad), br, 1.0, None);
+    }
+}
+
+fn spawn_file_picker(pending_peer: Option<String>) {
+    let wnd_raw = rw().wnd.0 as isize;
+    std::thread::spawn(move || unsafe {
+        let ci = CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
+        let mut picked = Vec::new();
+        if let Ok(dlg) = CoCreateInstance::<_, IFileOpenDialog>(&FileOpenDialog, None, CLSCTX_INPROC_SERVER) {
+            let title = wz(&tr("Escolher arquivos para enviar por AirDrop"));
+            let _ = dlg.SetTitle(pc(&title));
+            if let Ok(opts) = dlg.GetOptions() {
+                let _ = dlg.SetOptions(
+                    opts | FOS_ALLOWMULTISELECT | FOS_FORCEFILESYSTEM | FOS_FILEMUSTEXIST,
+                );
+            }
+            if dlg.Show(None).is_ok() {
+                if let Ok(arr) = dlg.GetResults() {
+                    let count = arr.GetCount().unwrap_or(0);
+                    for i in 0..count {
+                        if let Ok(item) = arr.GetItemAt(i) {
+                            if let Ok(p) = item.GetDisplayName(SIGDN_FILESYSPATH) {
+                                let s = from_w(p.as_wide());
+                                if !s.is_empty() {
+                                    picked.push(s);
+                                }
+                                CoTaskMemFree(Some(p.0 as *const c_void));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if ci.is_ok() {
+            CoUninitialize();
+        }
+        let payload = Box::into_raw(Box::new((pending_peer, picked))) as isize;
+        let _ = PostMessageW(
+            HWND(wnd_raw as *mut c_void),
+            WM_AIR_PICKED,
+            WPARAM(0),
+            LPARAM(payload),
+        );
+    });
+}
+
+fn peer_status_text<'a>(snap: &'a Snapshot, peer: &Peer) -> (String, Option<&'a OutgoingTransfer>) {
+    if let Some(t) = snap.outgoing.iter().rev().find(|t| t.peer_id == peer.id) {
+        let txt = match t.state.as_str() {
+            "asking" => tr("Aguardando…"),
+            "sending" => {
+                if t.total > 0 {
+                    format!("{}%", (t.done.saturating_mul(100) / t.total).min(100))
+                } else {
+                    tr("Enviando…")
+                }
+            }
+            "finishing" => tr("Concluindo…"),
+            "sent" => tr("Enviado"),
+            "declined" => tr("Recusado"),
+            "cancelled" => tr("Cancelado"),
+            "failed" => tr("Falhou"),
+            _ => t.state.clone(),
+        };
+        return (txt, Some(t));
+    }
+    let m = if peer.model.is_empty() {
+        "Apple".to_string()
+    } else {
+        peer.model.clone()
+    };
+    (m, None)
+}
+
+fn paint_radar() {
+    let r = rw();
+    if r.wnd.0.is_null() || unsafe { !IsWindowVisible(r.wnd).as_bool() } {
+        return;
+    }
+    let k = ui::scale(r.wnd);
+    let (wpx, hpx) = ((RW * k).round() as i32, (RH * k).round() as i32);
+    let Some(dc) = ui::gpu_begin(&mut r.s, wpx, hpx, k) else { return };
+    let th = AirTheme::current();
+    let snap = airdrop::snapshot();
+
+    if r.glass {
+        backdrop::set(r.back, wpx as f32, hpx as f32, th.radius * k, th.tint);
+    }
+
+    thread_local! {
+        static TF_TITLE: IDWriteTextFormat = ui::format(14.5, DWRITE_FONT_WEIGHT_SEMI_BOLD, false, DWRITE_TEXT_ALIGNMENT_CENTER);
+        static TF_BOLD: IDWriteTextFormat = ui::format(13.0, DWRITE_FONT_WEIGHT_SEMI_BOLD, false, DWRITE_TEXT_ALIGNMENT_LEADING);
+        static TF_BTN: IDWriteTextFormat = ui::format(12.0, DWRITE_FONT_WEIGHT_SEMI_BOLD, false, DWRITE_TEXT_ALIGNMENT_CENTER);
+        static TF_SMALL: IDWriteTextFormat = ui::format(11.5, DWRITE_FONT_WEIGHT_NORMAL, false, DWRITE_TEXT_ALIGNMENT_LEADING);
+        static TF_CENTER: IDWriteTextFormat = ui::format(11.5, DWRITE_FONT_WEIGHT_NORMAL, false, DWRITE_TEXT_ALIGNMENT_CENTER);
+    }
+
+    let (tf_title, tf_bold, tf_btn, tf_small, tf_center) = (
+        TF_TITLE.with(|f| f.clone()),
+        TF_BOLD.with(|f| f.clone()),
+        TF_BTN.with(|f| f.clone()),
+        TF_SMALL.with(|f| f.clone()),
+        TF_CENTER.with(|f| f.clone()),
+    );
+    unsafe {
+        let _ = tf_title.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+        let _ = tf_btn.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+        let _ = tf_bold.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+        let _ = tf_small.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+        let _ = tf_center.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+
+        let Ok(br) = dc.CreateSolidColorBrush(&th.text, None) else { return };
+        let rt: ID2D1RenderTarget = dc.cast().unwrap();
+        let full = rf(0.0, 0.0, RW, RH);
+
+        if th.leopard || !r.glass {
+            br.SetColor(&th.tint);
+            dc.FillRoundedRectangle(&comum::rr(full, th.radius, th.radius), &br);
+        }
+        if th.leopard {
+            comum::leopard::metal(&rt, rf(0.0, 0.0, RW, HEADER_H), true, th.dark, true, th.radius);
+        } else if th.tahoe || th.golden {
+            liquid::rim0(&rt, rf(0.5, 0.5, RW - 0.5, RH - 0.5), th.radius, th.dark);
+        } else {
+            br.SetColor(&th.card_line);
+            dc.DrawRoundedRectangle(&comum::rr(rf(0.5, 0.5, RW - 0.5, RH - 0.5), th.radius, th.radius), &br, 1.0, None);
+        }
+
+        // Traffic light close button + title + status chip
+        let close_c = pt(24.0, HEADER_H / 2.0);
+        r.r_close = rf(close_c.x - 9.0, close_c.y - 9.0, close_c.x + 9.0, close_c.y + 9.0);
+        let close_col = if r.hover == RHit::Close {
+            col(1.0, 0.25, 0.22, 1.0)
+        } else {
+            comum::semaforo::close()
+        };
+        br.SetColor(&close_col);
+        dc.FillEllipse(&ell(close_c, 6.5, 6.5), &br);
+        if r.hover == RHit::Close {
+            br.SetColor(&col(0.35, 0.05, 0.04, 0.9));
+            dc.DrawLine(pt(close_c.x - 2.8, close_c.y - 2.8), pt(close_c.x + 2.8, close_c.y + 2.8), &br, 1.3, None);
+            dc.DrawLine(pt(close_c.x + 2.8, close_c.y - 2.8), pt(close_c.x - 2.8, close_c.y + 2.8), &br, 1.3, None);
+        }
+
+        draw_txt(&dc, &br, "AirDrop", rf(60.0, 0.0, RW - 60.0, HEADER_H), &tf_title, th.text);
+
+        let badge = if !snap.runtime_present {
+            tr("Sem runtime")
+        } else if snap.nekodrop_ui_running {
+            "NekoDrop".to_string()
+        } else if !snap.service.service_connected || snap.service.mode == NetMode::Off {
+            tr("Desativado")
+        } else if snap.service.radio == RadioState::Error {
+            tr("Erro")
+        } else if snap.service.channel > 0 {
+            format!("Ch {}", snap.service.channel)
+        } else if snap.service.mode == NetMode::OnDemand {
+            tr("Sob demanda")
+        } else {
+            tr("Ativo")
+        };
+        br.SetColor(&th.pill_bg);
+        let br_rect = rf(RW - 110.0, 11.0, RW - 14.0, HEADER_H - 11.0);
+        dc.FillRoundedRectangle(&comum::rr(br_rect, 11.0, 11.0), &br);
+        draw_txt(&dc, &br, &badge, br_rect, &tf_center, th.text2);
+
+        let mut top_y = HEADER_H + 10.0;
+
+        // Optional takeover banner if NekoDrop's standalone UI is currently open
+        r.r_takeover = rf(0.0, 0.0, 0.0, 0.0);
+        if snap.nekodrop_ui_running {
+            let ban = rf(16.0, top_y, RW - 16.0, top_y + 40.0);
+            draw_card(&dc, &br, &th, ban, 12.0);
+            draw_txt(
+                &dc,
+                &br,
+                &tr("O app NekoDrop está controlando o AirDrop"),
+                rf(ban.left + 12.0, ban.top, ban.right - 134.0, ban.bottom),
+                &tf_small,
+                th.text,
+            );
+            let tb = rf(ban.right - 126.0, ban.top + 6.0, ban.right - 8.0, ban.bottom - 6.0);
+            r.r_takeover = tb;
+            draw_pill(
+                &dc,
+                &br,
+                &th,
+                tb,
+                &tr("Assumir no WacOS"),
+                &tf_btn,
+                true,
+                r.hover == RHit::TakeOver,
+            );
+            top_y += 48.0;
+        }
+
+        // Queued files strip
+        let qbox = rf(16.0, top_y, RW - 16.0, top_y + 44.0);
+        draw_card(&dc, &br, &th, qbox, 12.0);
+        let q_label = if snap.queued_files.is_empty() {
+            tr("Solte arquivos aqui ou escolha para enviar")
+        } else if snap.queued_files.len() == 1 {
+            std::path::Path::new(&snap.queued_files[0])
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| snap.queued_files[0].clone())
+        } else {
+            format!("{} {}", snap.queued_files.len(), tr("arquivos selecionados"))
+        };
+        let btn_choose = rf(qbox.right - 116.0, qbox.top + 8.0, qbox.right - 8.0, qbox.bottom - 8.0);
+        r.r_choose = btn_choose;
+        let mut txt_right = btn_choose.left - 8.0;
+        if !snap.queued_files.is_empty() {
+            let btn_clear = rf(btn_choose.left - 64.0, qbox.top + 8.0, btn_choose.left - 6.0, qbox.bottom - 8.0);
+            r.r_clear = btn_clear;
+            draw_pill(
+                &dc,
+                &br,
+                &th,
+                btn_clear,
+                &tr("Limpar"),
+                &tf_btn,
+                false,
+                r.hover == RHit::ClearFiles,
+            );
+            txt_right = btn_clear.left - 8.0;
+        } else {
+            r.r_clear = rf(0.0, 0.0, 0.0, 0.0);
+        }
+        draw_txt(
+            &dc,
+            &br,
+            &q_label,
+            rf(qbox.left + 12.0, qbox.top, txt_right, qbox.bottom),
+            &tf_small,
+            if snap.queued_files.is_empty() { th.text2 } else { th.text },
+        );
+        draw_pill(
+            &dc,
+            &br,
+            &th,
+            btn_choose,
+            &tr("Escolher…"),
+            &tf_btn,
+            snap.queued_files.is_empty(),
+            r.hover == RHit::ChooseFiles,
+        );
+
+        top_y += 54.0;
+        let bot_y = RH - 84.0;
+        let radar_cy = (top_y + bot_y) / 2.0 + 18.0;
+        let radar_cx = RW / 2.0;
+
+        // Animated radar rings
+        let active_scan = snap.runtime_present && !snap.nekodrop_ui_running && snap.service.is_on();
+        for ring in 0..3 {
+            let t = if active_scan {
+                (r.phase + ring as f32 / 3.0).fract()
+            } else {
+                (ring as f32 + 1.0) / 3.5
+            };
+            let rad_r = 42.0 + t * 124.0;
+            let alpha = if active_scan { (1.0 - t) * 0.42 } else { 0.14 };
+            br.SetColor(&col(th.radar_ring.r, th.radar_ring.g, th.radar_ring.b, alpha));
+            dc.DrawEllipse(&ell(pt(radar_cx, radar_cy), rad_r, rad_r), &br, 1.5, None);
+        }
+
+        // Center PC AirDrop badge
+        let c_rad = 32.0;
+        br.SetColor(&col(th.accent.r, th.accent.g, th.accent.b, 0.16));
+        dc.FillEllipse(&ell(pt(radar_cx, radar_cy), c_rad, c_rad), &br);
+        br.SetColor(&col(th.accent.r, th.accent.g, th.accent.b, 0.48));
+        dc.DrawEllipse(&ell(pt(radar_cx, radar_cy), c_rad, c_rad), &br, 1.5, None);
+        sym(
+            &dc,
+            &br,
+            "dot.radiowaves.left.and.right",
+            0xE72D,
+            rf(radar_cx - 14.0, radar_cy - 14.0, radar_cx + 14.0, radar_cy + 14.0),
+            th.accent,
+        );
+        draw_txt(
+            &dc,
+            &br,
+            &snap.device_name,
+            rf(radar_cx - 100.0, radar_cy + c_rad + 6.0, radar_cx + 100.0, radar_cy + c_rad + 24.0),
+            &tf_center,
+            th.text2,
+        );
+
+        // Discovered peers or helper prompt
+        r.r_peers.clear();
+        r.r_download = rf(0.0, 0.0, 0.0, 0.0);
+        if !snap.runtime_present {
+            let msg = tr("Instale o NekoDrop para ativar o AirDrop com iPhone, iPad e Mac.");
+            draw_txt(
+                &dc,
+                &br,
+                &msg,
+                rf(36.0, radar_cy + 62.0, RW - 36.0, radar_cy + 98.0),
+                &tf_center,
+                th.text2,
+            );
+            let db = rf(RW / 2.0 - 95.0, radar_cy + 102.0, RW / 2.0 + 95.0, radar_cy + 132.0);
+            r.r_download = db;
+            draw_pill(
+                &dc,
+                &br,
+                &th,
+                db,
+                &tr("Baixar Runtime…"),
+                &tf_btn,
+                true,
+                r.hover == RHit::DownloadRuntime,
+            );
+        } else if snap.peers.is_empty() {
+            let hint = if snap.nekodrop_ui_running {
+                tr("Clique em “Assumir no WacOS” acima para usar aqui")
+            } else if snap.service.mode == NetMode::Off || !snap.service.service_connected {
+                tr("Ligue o rádio abaixo para descobrir dispositivos")
+            } else {
+                tr("Procurando dispositivos Apple por perto…")
+            };
+            draw_txt(
+                &dc,
+                &br,
+                &hint,
+                rf(32.0, radar_cy - 96.0, RW - 32.0, radar_cy - 54.0),
+                &tf_center,
+                th.text2,
+            );
+        } else {
+            let n = snap.peers.len().min(6);
+            for (idx, peer) in snap.peers.iter().take(n).enumerate() {
+                let frac = if n == 1 {
+                    0.5
+                } else {
+                    idx as f32 / (n - 1) as f32
+                };
+                let ang = std::f32::consts::PI * (1.12 + frac * 0.76);
+                let dist = 104.0;
+                let px = radar_cx + ang.cos() * dist;
+                let py = radar_cy + ang.sin() * dist;
+                let pr = rf(px - 44.0, py - 28.0, px + 44.0, py + 50.0);
+                r.r_peers.push((pr, peer.id.clone()));
+
+                let hovered = r.hover == RHit::Peer(idx);
+                let (sub, tr_opt) = peer_status_text(&snap, peer);
+                let active_tr = tr_opt
+                    .map(|t| matches!(t.state.as_str(), "asking" | "sending" | "finishing"))
+                    .unwrap_or(false);
+
+                let dc_center = pt(px, py);
+                br.SetColor(&if active_tr {
+                    th.accent
+                } else if hovered {
+                    th.pill_hover
+                } else {
+                    th.card_bg
+                });
+                dc.FillEllipse(&ell(dc_center, 24.0, 24.0), &br);
+                br.SetColor(&if active_tr || hovered { th.accent } else { th.card_line });
+                dc.DrawEllipse(&ell(dc_center, 24.0, 24.0), &br, if hovered { 2.0 } else { 1.2 }, None);
+
+                let (gsym, gfb) = device_glyph(&peer.model);
+                sym(
+                    &dc,
+                    &br,
+                    gsym,
+                    gfb,
+                    rf(px - 11.0, py - 11.0, px + 11.0, py + 11.0),
+                    if active_tr { col(1.0, 1.0, 1.0, 0.98) } else { th.text },
+                );
+                draw_txt(
+                    &dc,
+                    &br,
+                    &peer.name,
+                    rf(px - 48.0, py + 26.0, px + 48.0, py + 41.0),
+                    &tf_center,
+                    th.text,
+                );
+                draw_txt(
+                    &dc,
+                    &br,
+                    &sub,
+                    rf(px - 48.0, py + 40.0, px + 48.0, py + 54.0),
+                    &tf_center,
+                    if active_tr { th.accent } else { th.text2 },
+                );
+            }
+        }
+
+        // Notice banner (saved / sent)
+        r.r_finder = rf(0.0, 0.0, 0.0, 0.0);
+        if let Some((ref msg, ref folder)) = snap.last_notice {
+            let nr = rf(16.0, bot_y - 34.0, RW - 16.0, bot_y - 6.0);
+            draw_card(&dc, &br, &th, nr, 10.0);
+            let has_folder = folder.is_some();
+            if has_folder {
+                let fb = rf(nr.right - 114.0, nr.top + 3.0, nr.right - 6.0, nr.bottom - 3.0);
+                r.r_finder = fb;
+                draw_pill(
+                    &dc,
+                    &br,
+                    &th,
+                    fb,
+                    &tr("Mostrar no Finder"),
+                    &tf_btn,
+                    false,
+                    r.hover == RHit::ShowFinder,
+                );
+            }
+            draw_txt(
+                &dc,
+                &br,
+                msg,
+                rf(nr.left + 10.0, nr.top, if has_folder { nr.right - 120.0 } else { nr.right - 10.0 }, nr.bottom),
+                &tf_small,
+                th.text,
+            );
+        }
+
+        // Footer controls: Visibility + Radio Mode
+        let vis_txt = match snap.visibility.as_str() {
+            "ninguem" => format!("{}: {}", tr("Descoberta"), tr("Ninguém")),
+            "contatos" => format!("{}: {}", tr("Descoberta"), tr("Só Contatos")),
+            _ => format!("{}: {}", tr("Descoberta"), tr("Todos")),
+        };
+        let mode_txt = match snap.service.mode {
+            NetMode::Concurrent if snap.service.service_connected => {
+                format!("{}: {}", tr("Rádio"), tr("Simultâneo"))
+            }
+            NetMode::OnDemand if snap.service.service_connected => {
+                format!("{}: {}", tr("Rádio"), tr("Sob demanda"))
+            }
+            _ => format!("{}: {}", tr("Rádio"), tr("Desativado")),
+        };
+        let half = (RW - 40.0) / 2.0;
+        let rv = rf(16.0, RH - 68.0, 16.0 + half, RH - 34.0);
+        let rm = rf(24.0 + half, RH - 68.0, RW - 16.0, RH - 34.0);
+        r.r_vis = rv;
+        r.r_mode = rm;
+        draw_pill(&dc, &br, &th, rv, &vis_txt, &tf_btn, false, r.hover == RHit::VisCycle);
+        draw_pill(&dc, &br, &th, rm, &mode_txt, &tf_btn, snap.service.is_on(), r.hover == RHit::ModeCycle);
+
+        let card_info = if snap.service.card.is_empty() {
+            snap.save_folder.clone()
+        } else {
+            format!("{} · {}", snap.service.card, snap.save_folder)
+        };
+        draw_txt(&dc, &br, &card_info, rf(18.0, RH - 26.0, RW - 18.0, RH - 8.0), &tf_center, th.text2);
+    }
+
+    ui::gpu_end(&mut r.s);
+}
+
+fn paint_ask() {
+    let a = aw();
+    if a.wnd.0.is_null() || unsafe { !IsWindowVisible(a.wnd).as_bool() } {
+        return;
+    }
+    let snap = airdrop::snapshot();
+    let Some(inc) = snap.incoming else {
+        hide_ask();
+        return;
+    };
+    let k = ui::scale(a.wnd);
+    let (wpx, hpx) = ((AW * k).round() as i32, (AH * k).round() as i32);
+    let Some(dc) = ui::gpu_begin(&mut a.s, wpx, hpx, k) else { return };
+    let th = AirTheme::current();
+    if a.glass {
+        backdrop::set(a.back, wpx as f32, hpx as f32, th.radius * k, th.tint);
+    }
+
+    thread_local! {
+        static TF_H: IDWriteTextFormat = ui::format(13.5, DWRITE_FONT_WEIGHT_BOLD, false, DWRITE_TEXT_ALIGNMENT_LEADING);
+        static TF_B: IDWriteTextFormat = ui::format(12.0, DWRITE_FONT_WEIGHT_NORMAL, false, DWRITE_TEXT_ALIGNMENT_LEADING);
+        static TF_BTN: IDWriteTextFormat = ui::format(12.0, DWRITE_FONT_WEIGHT_SEMI_BOLD, false, DWRITE_TEXT_ALIGNMENT_CENTER);
+    }
+    let (tf_h, tf_b, tf_btn) = (
+        TF_H.with(|f| f.clone()),
+        TF_B.with(|f| f.clone()),
+        TF_BTN.with(|f| f.clone()),
+    );
+    unsafe {
+        let _ = tf_btn.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+        let Ok(br) = dc.CreateSolidColorBrush(&th.text, None) else { return };
+        let rt: ID2D1RenderTarget = dc.cast().unwrap();
+        let full = rf(0.0, 0.0, AW, AH);
+        if th.leopard || !a.glass {
+            br.SetColor(&th.tint);
+            dc.FillRoundedRectangle(&comum::rr(full, th.radius, th.radius), &br);
+        }
+        if th.leopard {
+            comum::leopard::metal(&rt, rf(0.0, 0.0, AW, 32.0), true, th.dark, true, th.radius);
+        } else if th.tahoe || th.golden {
+            liquid::rim0(&rt, rf(0.5, 0.5, AW - 0.5, AH - 0.5), th.radius, th.dark);
+        } else {
+            br.SetColor(&th.card_line);
+            dc.DrawRoundedRectangle(&comum::rr(rf(0.5, 0.5, AW - 0.5, AH - 0.5), th.radius, th.radius), &br, 1.0, None);
+        }
+
+        // AirDrop emblem
+        let icon_c = pt(34.0, 48.0);
+        br.SetColor(&col(th.accent.r, th.accent.g, th.accent.b, 0.18));
+        dc.FillEllipse(&ell(icon_c, 20.0, 20.0), &br);
+        sym(
+            &dc,
+            &br,
+            "dot.radiowaves.left.and.right",
+            0xE72D,
+            rf(icon_c.x - 11.0, icon_c.y - 11.0, icon_c.x + 11.0, icon_c.y + 11.0),
+            th.accent,
+        );
+
+        let cc = pt(AW - 18.0, 18.0);
+        a.r_close = rf(cc.x - 9.0, cc.y - 9.0, cc.x + 9.0, cc.y + 9.0);
+        br.SetColor(&if a.hover == AHit::Close { th.pill_hover } else { th.pill_bg });
+        dc.FillEllipse(&ell(cc, 9.0, 9.0), &br);
+        br.SetColor(&th.text2);
+        dc.DrawLine(pt(cc.x - 3.0, cc.y - 3.0), pt(cc.x + 3.0, cc.y + 3.0), &br, 1.2, None);
+        dc.DrawLine(pt(cc.x + 3.0, cc.y - 3.0), pt(cc.x - 3.0, cc.y + 3.0), &br, 1.2, None);
+
+        let title = if inc.sender.is_empty() {
+            "AirDrop".to_string()
+        } else {
+            format!("AirDrop · {}", inc.sender)
+        };
+        draw_txt(&dc, &br, &title, rf(64.0, 18.0, AW - 34.0, 38.0), &tf_h, th.text);
+
+        let item_summary = if !inc.urls.is_empty() && inc.files.is_empty() {
+            inc.urls[0].clone()
+        } else if inc.files.len() == 1 {
+            if inc.total > 0 {
+                format!("{} ({})", inc.files[0].0, format_bytes(inc.total))
+            } else {
+                inc.files[0].0.clone()
+            }
+        } else if !inc.files.is_empty() {
+            let base = format!("{} {}", inc.files.len(), tr("itens"));
+            if inc.total > 0 {
+                format!("{base} ({})", format_bytes(inc.total))
+            } else {
+                base
+            }
+        } else {
+            tr("Transferência recebida")
+        };
+
+        let sub = match &inc.stage {
+            IncomingStage::Asking => format!("{}:\n{item_summary}", tr("Quer compartilhar com você")),
+            IncomingStage::Receiving => {
+                if inc.total > 0 {
+                    format!("{} ({}%)\n{item_summary}", tr("Recebendo…"), (inc.done.saturating_mul(100) / inc.total).min(100))
+                } else {
+                    format!("{}\n{item_summary}", tr("Recebendo…"))
+                }
+            }
+            IncomingStage::Stored(folder) => format!("{}\n{folder}", tr("Salvo em")),
+            IncomingStage::Failed(reason) => format!("{}: {reason}", tr("Falhou")),
+        };
+        draw_txt(&dc, &br, &sub, rf(64.0, 42.0, AW - 18.0, 100.0), &tf_b, th.text2);
+
+        if matches!(inc.stage, IncomingStage::Receiving) {
+            let track = rf(64.0, 108.0, AW - 18.0, 114.0);
+            br.SetColor(&th.pill_bg);
+            dc.FillRoundedRectangle(&comum::rr(track, 3.0, 3.0), &br);
+            let frac = if inc.total > 0 {
+                (inc.done as f32 / inc.total as f32).clamp(0.05, 1.0)
+            } else {
+                0.35
+            };
+            let fill = rf(track.left, track.top, track.left + (track.right - track.left) * frac, track.bottom);
+            br.SetColor(&th.accent);
+            dc.FillRoundedRectangle(&comum::rr(fill, 3.0, 3.0), &br);
+        }
+
+        let bw = (AW - 48.0) / 2.0;
+        let r1 = rf(18.0, AH - 48.0, 18.0 + bw, AH - 16.0);
+        let r2 = rf(30.0 + bw, AH - 48.0, AW - 18.0, AH - 16.0);
+        match &inc.stage {
+            IncomingStage::Asking => {
+                a.r_btn1 = r1;
+                a.r_btn2 = r2;
+                draw_pill(&dc, &br, &th, r1, &tr("Recusar"), &tf_btn, false, a.hover == AHit::Decline);
+                draw_pill(&dc, &br, &th, r2, &tr("Aceitar"), &tf_btn, true, a.hover == AHit::Accept);
+            }
+            IncomingStage::Receiving => {
+                a.r_btn1 = rf(0.0, 0.0, 0.0, 0.0);
+                a.r_btn2 = r2;
+                draw_pill(&dc, &br, &th, r2, &tr("Cancelar"), &tf_btn, false, a.hover == AHit::Cancel);
+            }
+            IncomingStage::Stored(_) => {
+                a.r_btn1 = r1;
+                a.r_btn2 = r2;
+                draw_pill(&dc, &br, &th, r1, &tr("Mostrar no Finder"), &tf_btn, false, a.hover == AHit::ShowFinder);
+                draw_pill(&dc, &br, &th, r2, &tr("OK"), &tf_btn, true, a.hover == AHit::Done);
+            }
+            IncomingStage::Failed(_) => {
+                a.r_btn1 = rf(0.0, 0.0, 0.0, 0.0);
+                a.r_btn2 = r2;
+                draw_pill(&dc, &br, &th, r2, &tr("Fechar"), &tf_btn, false, a.hover == AHit::Done);
+            }
+        }
+    }
+    ui::gpu_end(&mut a.s);
+}
+
+fn radar_hit_test(p: Ponto) -> RHit {
+    let r = rw();
+    if inside(r.r_close, p) {
+        return RHit::Close;
+    }
+    if inside(r.r_takeover, p) {
+        return RHit::TakeOver;
+    }
+    if inside(r.r_clear, p) {
+        return RHit::ClearFiles;
+    }
+    if inside(r.r_choose, p) {
+        return RHit::ChooseFiles;
+    }
+    if inside(r.r_vis, p) {
+        return RHit::VisCycle;
+    }
+    if inside(r.r_mode, p) {
+        return RHit::ModeCycle;
+    }
+    if inside(r.r_finder, p) {
+        return RHit::ShowFinder;
+    }
+    if inside(r.r_download, p) {
+        return RHit::DownloadRuntime;
+    }
+    for (idx, (rect, _)) in r.r_peers.iter().enumerate() {
+        if inside(*rect, p) {
+            return RHit::Peer(idx);
+        }
+    }
+    RHit::None
+}
+
+fn ask_hit_test(p: Ponto) -> AHit {
+    let a = aw();
+    if inside(a.r_close, p) {
+        return AHit::Close;
+    }
+    let snap = airdrop::snapshot();
+    let Some(inc) = snap.incoming else {
+        return AHit::None;
+    };
+    match inc.stage {
+        IncomingStage::Asking => {
+            if inside(a.r_btn1, p) {
+                AHit::Decline
+            } else if inside(a.r_btn2, p) {
+                AHit::Accept
+            } else {
+                AHit::None
+            }
+        }
+        IncomingStage::Receiving => {
+            if inside(a.r_btn2, p) {
+                AHit::Cancel
+            } else {
+                AHit::None
+            }
+        }
+        IncomingStage::Stored(_) => {
+            if inside(a.r_btn1, p) {
+                AHit::ShowFinder
+            } else if inside(a.r_btn2, p) {
+                AHit::Done
+            } else {
+                AHit::None
+            }
+        }
+        IncomingStage::Failed(_) => {
+            if inside(a.r_btn2, p) {
+                AHit::Done
+            } else {
+                AHit::None
+            }
+        }
+    }
+}
+
+fn on_radar_click(ht: RHit) {
+    let snap = airdrop::snapshot();
+    match ht {
+        RHit::Close => airdrop::hide(),
+        RHit::TakeOver => airdrop::take_over_from_nekodrop(),
+        RHit::ClearFiles => airdrop::clear_files(),
+        RHit::ChooseFiles => {
+            if !rw().picking {
+                rw().picking = true;
+                spawn_file_picker(None);
+            }
+        }
+        RHit::DownloadRuntime => nekodrop::open_releases_page(),
+        RHit::ShowFinder => {
+            if let Some((_, Some(folder))) = snap.last_notice {
+                shell::abrir_finder(&folder);
+                airdrop::clear_notice();
+            }
+        }
+        RHit::VisCycle => {
+            let next = match snap.visibility.as_str() {
+                "todos" => "contatos",
+                "contatos" => "ninguem",
+                _ => "todos",
+            };
+            airdrop::set_visibility(next);
+        }
+        RHit::ModeCycle => {
+            let next = if !snap.service.service_connected {
+                NetMode::Concurrent
+            } else {
+                match snap.service.mode {
+                    NetMode::Concurrent => NetMode::OnDemand,
+                    NetMode::OnDemand => NetMode::Off,
+                    _ => NetMode::Concurrent,
+                }
+            };
+            airdrop::set_mode(next);
+        }
+        RHit::Peer(idx) => {
+            if let Some((_, peer_id)) = rw().r_peers.get(idx).cloned() {
+                if let Some(t) = snap.outgoing.iter().rev().find(|t| {
+                    t.peer_id == peer_id && matches!(t.state.as_str(), "asking" | "sending" | "finishing")
+                }) {
+                    airdrop::cancel_transfer(&t.id);
+                } else if snap.queued_files.is_empty() {
+                    if !rw().picking {
+                        rw().picking = true;
+                        spawn_file_picker(Some(peer_id));
+                    }
+                } else {
+                    airdrop::send_to_peer(&peer_id, snap.queued_files);
+                }
+            }
+        }
+        RHit::None => {}
+    }
+}
+
+fn on_ask_click(ht: AHit) {
+    let snap = airdrop::snapshot();
+    let Some(inc) = snap.incoming else {
+        hide_ask();
+        return;
+    };
+    match ht {
+        AHit::Close => {
+            if matches!(inc.stage, IncomingStage::Asking) {
+                airdrop::answer_incoming(&inc.id, false);
+            } else {
+                airdrop::dismiss_incoming();
+            }
+            hide_ask();
+        }
+        AHit::Decline => {
+            airdrop::answer_incoming(&inc.id, false);
+            hide_ask();
+        }
+        AHit::Accept => {
+            airdrop::answer_incoming(&inc.id, true);
+        }
+        AHit::Cancel => {
+            airdrop::cancel_transfer(&inc.id);
+            airdrop::dismiss_incoming();
+            hide_ask();
+        }
+        AHit::ShowFinder => {
+            if let IncomingStage::Stored(folder) = inc.stage {
+                shell::abrir_finder(&folder);
+            }
+            airdrop::dismiss_incoming();
+            hide_ask();
+        }
+        AHit::Done => {
+            airdrop::dismiss_incoming();
+            hide_ask();
+        }
+        AHit::None => {}
+    }
+}
+
+unsafe extern "system" fn radar_proc(h: HWND, m: u32, w_: WPARAM, l: LPARAM) -> LRESULT {
+    let r = rw();
+    match m {
+        WM_PAINT => {
+            let mut ps = PAINTSTRUCT::default();
+            BeginPaint(h, &mut ps);
+            let _ = EndPaint(h, &ps);
+            paint_radar();
+            LRESULT(0)
+        }
+        WM_AIR_UPDATE => {
+            paint_radar();
+            LRESULT(0)
+        }
+        WM_AIR_PICKED => {
+            r.picking = false;
+            if l.0 != 0 {
+                let boxed = Box::from_raw(l.0 as *mut (Option<String>, Vec<String>));
+                let (pending_peer, files) = *boxed;
+                if !files.is_empty() {
+                    if let Some(pid) = pending_peer {
+                        airdrop::send_to_peer(&pid, files);
+                    } else {
+                        airdrop::add_files(files);
+                    }
+                }
+            }
+            paint_radar();
+            LRESULT(0)
+        }
+        WM_TIMER if w_.0 == T_ANIM => {
+            if IsWindowVisible(h).as_bool() {
+                r.phase = (r.phase + 0.012).fract();
+                paint_radar();
+            }
+            LRESULT(0)
+        }
+        WM_DROPFILES => {
+            let hd = HDROP(w_.0 as *mut c_void);
+            let n = DragQueryFileW(hd, u32::MAX, None);
+            let mut files = Vec::new();
+            for i in 0..n {
+                let len = DragQueryFileW(hd, i, None);
+                if len > 0 {
+                    let mut buf = vec![0u16; len as usize + 1];
+                    DragQueryFileW(hd, i, Some(&mut buf));
+                    let path = from_w(&buf);
+                    if !path.is_empty() {
+                        files.push(path);
+                    }
+                }
+            }
+            DragFinish(hd);
+            if !files.is_empty() {
+                airdrop::add_files(files);
+            }
+            LRESULT(0)
+        }
+        WM_KEYDOWN => {
+            if w_.0 == VK_ESCAPE.0 as usize {
+                airdrop::hide();
+            }
+            LRESULT(0)
+        }
+        WM_MOUSEMOVE | WM_LBUTTONDOWN | WM_LBUTTONUP => {
+            let k = ui::scale(h);
+            let pos = pt(get_x_lparam(l) as f32 / k, get_y_lparam(l) as f32 / k);
+            let ht = radar_hit_test(pos);
+            if m == WM_LBUTTONDOWN {
+                if ht == RHit::None && pos.y < HEADER_H {
+                    let _ = ReleaseCapture();
+                    SendMessageW(h, WM_NCLBUTTONDOWN, WPARAM(HTCAPTION as usize), LPARAM(0));
+                    return LRESULT(0);
+                }
+                r.press = ht;
+                SetCapture(h);
+            } else if m == WM_LBUTTONUP {
+                let was = r.press;
+                r.press = RHit::None;
+                let _ = ReleaseCapture();
+                if was != RHit::None && was == ht {
+                    on_radar_click(ht);
+                }
+            } else {
+                let mut t = TRACKMOUSEEVENT {
+                    cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
+                    dwFlags: TME_LEAVE,
+                    hwndTrack: h,
+                    dwHoverTime: 0,
+                };
+                let _ = TrackMouseEvent(&mut t);
+            }
+            if ht != r.hover || m != WM_MOUSEMOVE {
+                r.hover = ht;
+                paint_radar();
+            }
+            LRESULT(0)
+        }
+        WM_MOUSELEAVE => {
+            if r.hover != RHit::None && r.press == RHit::None {
+                r.hover = RHit::None;
+                paint_radar();
+            }
+            LRESULT(0)
+        }
+        WM_MOVE => {
+            if IsWindowVisible(r.back).as_bool() {
+                let mut rc = RECT::default();
+                let _ = GetWindowRect(h, &mut rc);
+                let _ = SetWindowPos(
+                    r.back,
+                    None,
+                    rc.left,
+                    rc.top,
+                    0,
+                    0,
+                    SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+                );
+            }
+            LRESULT(0)
+        }
+        WM_CLOSE => {
+            airdrop::hide();
+            LRESULT(0)
+        }
+        _ => DefWindowProcW(h, m, w_, l),
+    }
+}
+
+unsafe extern "system" fn ask_proc(h: HWND, m: u32, w_: WPARAM, l: LPARAM) -> LRESULT {
+    let a = aw();
+    match m {
+        WM_PAINT => {
+            let mut ps = PAINTSTRUCT::default();
+            BeginPaint(h, &mut ps);
+            let _ = EndPaint(h, &ps);
+            paint_ask();
+            LRESULT(0)
+        }
+        WM_AIR_ASK => {
+            show_ask();
+            LRESULT(0)
+        }
+        WM_AIR_UPDATE => {
+            if IsWindowVisible(h).as_bool() {
+                paint_ask();
+            }
+            LRESULT(0)
+        }
+        WM_MOUSEMOVE | WM_LBUTTONDOWN | WM_LBUTTONUP => {
+            let k = ui::scale(h);
+            let pos = pt(get_x_lparam(l) as f32 / k, get_y_lparam(l) as f32 / k);
+            let ht = ask_hit_test(pos);
+            if m == WM_LBUTTONDOWN {
+                a.press = ht;
+                SetCapture(h);
+            } else if m == WM_LBUTTONUP {
+                let was = a.press;
+                a.press = AHit::None;
+                let _ = ReleaseCapture();
+                if was != AHit::None && was == ht {
+                    on_ask_click(ht);
+                }
+            } else {
+                let mut t = TRACKMOUSEEVENT {
+                    cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
+                    dwFlags: TME_LEAVE,
+                    hwndTrack: h,
+                    dwHoverTime: 0,
+                };
+                let _ = TrackMouseEvent(&mut t);
+            }
+            if ht != a.hover || m != WM_MOUSEMOVE {
+                a.hover = ht;
+                paint_ask();
+            }
+            LRESULT(0)
+        }
+        WM_MOUSELEAVE => {
+            if a.hover != AHit::None && a.press == AHit::None {
+                a.hover = AHit::None;
+                paint_ask();
+            }
+            LRESULT(0)
+        }
+        WM_CLOSE => {
+            on_ask_click(AHit::Close);
+            LRESULT(0)
+        }
+        _ => DefWindowProcW(h, m, w_, l),
+    }
+}
+
+unsafe extern "system" fn back_proc(h: HWND, m: u32, w_: WPARAM, l: LPARAM) -> LRESULT {
+    if m == WM_MOUSEACTIVATE {
+        return LRESULT(MA_NOACTIVATE as isize);
+    }
+    DefWindowProcW(h, m, w_, l)
+}
+
+fn setup_back_window(hi: HINSTANCE, cls: PCWSTR) -> (HWND, bool) {
+    unsafe {
+        let mut back = CreateWindowExW(
+            WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_NOREDIRECTIONBITMAP,
+            cls,
+            w!(""),
+            WS_POPUP,
+            0,
+            0,
+            10,
+            10,
+            None,
+            None,
+            hi,
+            None,
+        )
+        .unwrap_or_default();
+        if back.0.is_null() {
+            return (back, false);
+        }
+        let glass = backdrop::attach(back);
+        let corner: u32 = if glass { 1 } else { 2 };
+        if !glass {
+            let _ = DestroyWindow(back);
+            back = CreateWindowExW(
+                WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+                cls,
+                w!(""),
+                WS_POPUP,
+                0,
+                0,
+                10,
+                10,
+                None,
+                None,
+                hi,
+                None,
+            )
+            .unwrap_or_default();
+            ui::acrylic(back, if ui::dark() { 0xE020_1E1E } else { 0xE0F6_F6F6 });
+        }
+        let _ = DwmSetWindowAttribute(back, DWMWINDOWATTRIBUTE(33), &corner as *const _ as *const _, 4);
+        let none: u32 = 0xFFFF_FFFE;
+        let _ = DwmSetWindowAttribute(back, DWMWINDOWATTRIBUTE(34), &none as *const _ as *const _, 4);
+        (back, glass)
+    }
+}
+
+pub fn create(hi: HINSTANCE) -> bool {
+    let r = rw();
+    let a = aw();
+    unsafe {
+        RegisterClassW(&WNDCLASSW {
+            lpfnWndProc: Some(back_proc),
+            hInstance: hi,
+            lpszClassName: w!("ShellAirDropFundo"),
+            ..Default::default()
+        });
+        RegisterClassW(&WNDCLASSW {
+            lpfnWndProc: Some(radar_proc),
+            hInstance: hi,
+            lpszClassName: w!("ShellAirDrop"),
+            hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(),
+            ..Default::default()
+        });
+        RegisterClassW(&WNDCLASSW {
+            lpfnWndProc: Some(ask_proc),
+            hInstance: hi,
+            lpszClassName: w!("ShellAirDropAsk"),
+            hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(),
+            ..Default::default()
+        });
+
+        let (r_back, r_glass) = setup_back_window(hi, w!("ShellAirDropFundo"));
+        if r_back.0.is_null() {
+            return false;
+        }
+        r.back = r_back;
+        r.glass = r_glass;
+        r.wnd = CreateWindowExW(
+            WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOREDIRECTIONBITMAP,
+            w!("ShellAirDrop"),
+            w!("AirDrop"),
+            WS_POPUP,
+            0,
+            0,
+            10,
+            10,
+            r.back,
+            None,
+            hi,
+            None,
+        )
+        .unwrap_or_default();
+        if r.wnd.0.is_null() {
+            return false;
+        }
+        DragAcceptFiles(r.wnd, true);
+        r.s.hwnd = r.wnd;
+        apps::ours().push(r.wnd);
+        apps::ours().push(r.back);
+
+        let (a_back, a_glass) = setup_back_window(hi, w!("ShellAirDropFundo"));
+        if !a_back.0.is_null() {
+            a.back = a_back;
+            a.glass = a_glass;
+            a.wnd = CreateWindowExW(
+                WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_NOREDIRECTIONBITMAP,
+                w!("ShellAirDropAsk"),
+                w!("AirDrop"),
+                WS_POPUP,
+                0,
+                0,
+                10,
+                10,
+                a.back,
+                None,
+                hi,
+                None,
+            )
+            .unwrap_or_default();
+            if !a.wnd.0.is_null() {
+                a.s.hwnd = a.wnd;
+                apps::ours().push(a.wnd);
+                apps::ours().push(a.back);
+            }
+        }
+    }
+    CREATED.store(true, Ordering::Relaxed);
+    true
+}
+
+pub fn show() {
+    if !CREATED.load(Ordering::Relaxed) {
+        return;
+    }
+    let r = rw();
+    unsafe {
+        if !IsWindowVisible(r.wnd).as_bool() {
+            let k = ui::scale(r.wnd);
+            let (wpx, hpx) = ((RW * k).round() as i32, (RH * k).round() as i32);
+            let mut cur = POINT::default();
+            let _ = GetCursorPos(&mut cur);
+            let mut mi = MONITORINFO {
+                cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+                ..Default::default()
+            };
+            let _ = GetMonitorInfoW(MonitorFromPoint(cur, MONITOR_DEFAULTTOPRIMARY), &mut mi);
+            let x = (mi.rcWork.left + mi.rcWork.right - wpx) / 2;
+            let y = mi.rcWork.top + (mi.rcWork.bottom - mi.rcWork.top - hpx) / 4;
+            let _ = SetWindowPos(r.back, HWND_TOPMOST, x, y, wpx, hpx, SWP_NOACTIVATE | SWP_SHOWWINDOW);
+            let _ = SetWindowPos(r.wnd, HWND_TOPMOST, x, y, wpx, hpx, SWP_NOACTIVATE);
+            let _ = ShowWindow(r.wnd, SW_SHOW);
+            if !anim::reduce_motion() {
+                let _ = SetTimer(r.wnd, T_ANIM, 33, None);
+            }
+        }
+        let fg = GetForegroundWindow();
+        let ft = if fg.0.is_null() { 0 } else { GetWindowThreadProcessId(fg, None) };
+        let me = GetCurrentThreadId();
+        let att = ft != 0 && ft != me && AttachThreadInput(me, ft, true).as_bool();
+        let _ = SetWindowPos(r.back, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+        let _ = SetForegroundWindow(r.wnd);
+        let _ = SetFocus(r.wnd);
+        if att {
+            let _ = AttachThreadInput(me, ft, false);
+        }
+    }
+    paint_radar();
+}
+
+pub fn hide() {
+    if !CREATED.load(Ordering::Relaxed) {
+        return;
+    }
+    let r = rw();
+    unsafe {
+        let _ = KillTimer(r.wnd, T_ANIM);
+        let _ = ShowWindow(r.wnd, SW_HIDE);
+        let _ = ShowWindow(r.back, SW_HIDE);
+    }
+}
+
+pub fn show_ask() {
+    if !CREATED.load(Ordering::Relaxed) {
+        return;
+    }
+    let a = aw();
+    if a.wnd.0.is_null() {
+        return;
+    }
+    unsafe {
+        let k = ui::scale(a.wnd);
+        let (wpx, hpx) = ((AW * k).round() as i32, (AH * k).round() as i32);
+        let mut cur = POINT::default();
+        let _ = GetCursorPos(&mut cur);
+        let mut mi = MONITORINFO {
+            cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        let _ = GetMonitorInfoW(MonitorFromPoint(cur, MONITOR_DEFAULTTOPRIMARY), &mut mi);
+        let x = mi.rcWork.right - wpx - (16.0 * k).round() as i32;
+        let y = mi.rcWork.top + ((menubar::bar_pt() + 12.0) * k).round() as i32;
+        let _ = SetWindowPos(a.back, HWND_TOPMOST, x, y, wpx, hpx, SWP_NOACTIVATE | SWP_SHOWWINDOW);
+        let _ = SetWindowPos(a.wnd, HWND_TOPMOST, x, y, wpx, hpx, SWP_NOACTIVATE | SWP_SHOWWINDOW);
+    }
+    paint_ask();
+}
+
+pub fn hide_ask() {
+    if !CREATED.load(Ordering::Relaxed) {
+        return;
+    }
+    let a = aw();
+    if a.wnd.0.is_null() {
+        return;
+    }
+    unsafe {
+        let _ = ShowWindow(a.wnd, SW_HIDE);
+        let _ = ShowWindow(a.back, SW_HIDE);
+    }
+}
+
+pub fn notify_update() {
+    if !CREATED.load(Ordering::Relaxed) {
+        return;
+    }
+    let r_h = rw().wnd.0 as isize;
+    let a_h = aw().wnd.0 as isize;
+    unsafe {
+        if r_h != 0 {
+            let _ = PostMessageW(HWND(r_h as *mut c_void), WM_AIR_UPDATE, WPARAM(0), LPARAM(0));
+        }
+        if a_h != 0 {
+            let _ = PostMessageW(HWND(a_h as *mut c_void), WM_AIR_UPDATE, WPARAM(0), LPARAM(0));
+        }
+    }
+}
+
+pub fn notify_incoming() {
+    if !CREATED.load(Ordering::Relaxed) {
+        return;
+    }
+    let a_h = aw().wnd.0 as isize;
+    unsafe {
+        if a_h != 0 {
+            let _ = PostMessageW(HWND(a_h as *mut c_void), WM_AIR_ASK, WPARAM(0), LPARAM(0));
+        }
+    }
+}

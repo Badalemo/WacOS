@@ -1451,6 +1451,7 @@ pub fn quit(why: &str) {
         sai_por_inteiro();
         gestos::sair(); // o touchpad volta a ter o gesto do Windows
     }
+    crate::airdrop::shutdown();
     pastas::stop();
     limites::stop();
     bloqueio::fallback(); // saiu com a tela travada: o Windows bloqueia
@@ -2167,6 +2168,12 @@ unsafe extern "system" fn msg_proc(h: HWND, m: u32, w_: WPARAM, l: LPARAM) -> LR
                 post(WM_APP + 77, 0, Box::into_raw(Box::new(p)) as isize);
                 return LRESULT(1);
             }
+            0x5052_4441 => {
+                // 'ADRP': AirDrop pedido pelo Ajustes ou Finder (vazio = abrir, "__RELOAD__" = reler ajustes, linhas = arquivos)
+                let p = copydata_text(cd, 65536).unwrap_or_default();
+                post(WM_APP + 82, 0, Box::into_raw(Box::new(p)) as isize);
+                return LRESULT(1);
+            }
             0x4952_4953 | 0x5452_4953 | 0x4152_4953 | 0x4C49_5242 => {
                 // 'SIRI'/'SIRT' pergunta, 'SIRA' abre o campo, 'BRIL' mostra o brilho n na Ilha
                 let Some(t) = copydata_text(cd, 16384) else { return LRESULT(0) };
@@ -2237,6 +2244,11 @@ unsafe extern "system" fn msg_proc(h: HWND, m: u32, w_: WPARAM, l: LPARAM) -> LR
         } else {
             quicklook::toggle(&p);
         }
+        return LRESULT(0);
+    }
+    if m == WM_APP + 82 && l.0 != 0 {
+        let p = Box::from_raw(l.0 as *mut String);
+        crate::airdrop::handle_copydata(&p);
         return LRESULT(0);
     }
     if m == reload {
@@ -2618,6 +2630,9 @@ pub fn rodar(args: &[String]) -> i32 {
         }
         if !crate::novidades::create(hi) {
             log!("novidades: janela não criada");
+        }
+        if !crate::airdrop::create(hi) {
+            log!("airdrop: janela não criada");
         }
         // "Só Dock e barra de menus": o que não é a barra nem o Dock fica de fora
         let so_dock = shell::so_dock();

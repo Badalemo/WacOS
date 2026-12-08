@@ -533,7 +533,7 @@ fn show_mac_menu(screen: POINT, folder: &str, paths: &[String]) {
         items.push(Item::sep());
         items.push(i_(tr("Copiar"), M_COPY, 0xE8C8));
         items.push(i_(copy_path_label(paths), M_COPYPATH, 0xE71B));
-        if !paths.is_empty() && comum::nekodrop::find_exe().is_some() {
+        if !paths.is_empty() && (comum::nekodrop::find_runtime_dir().is_some() || comum::nekodrop::find_exe().is_some()) {
             items.push(i_(tr("Enviar por AirDrop…"), M_AIRDROP, 0xE72D));
         }
         items.push(i_(tr("Compartilhar…"), M_SHARE, 0xE72D));
@@ -715,7 +715,7 @@ fn show_mac_menu(screen: POINT, folder: &str, paths: &[String]) {
         M_COPY => run_verb("copy"),
         M_COPYPATH => copy_pathnames(&if paths.is_empty() { vec![folder.to_string()] } else { paths.to_vec() }),
         M_AIRDROP => {
-            if !comum::nekodrop::launch_send(paths) {
+            if !comum::nekodrop::shell_open_airdrop(paths) && !comum::nekodrop::launch_send(paths) {
                 flash(&tr("Não foi possível abrir o AirDrop"));
             }
         }
@@ -923,14 +923,14 @@ pub fn share_selection(anchor: POINT, paths: &[String]) {
     if paths.is_empty() {
         return;
     }
-    if comum::nekodrop::find_exe().is_some() {
+    if comum::nekodrop::find_runtime_dir().is_some() || comum::nekodrop::find_exe().is_some() {
         let items = vec![
             Item::new(tr("AirDrop…"), 1).icon(0xE72D),
             Item::new(tr("Compartilhamento do Windows…"), 2).icon(0xE72D),
         ];
         match ctxmenu::show_items(s().hwnd, anchor, &items) {
             1 => {
-                if !comum::nekodrop::launch_send(paths) {
+                if !comum::nekodrop::shell_open_airdrop(paths) && !comum::nekodrop::launch_send(paths) {
                     flash(&tr("Não foi possível abrir o AirDrop"));
                 }
             }

@@ -3,11 +3,17 @@
 //! read-only settings file (`%LOCALAPPDATA%\nekodrop\settings.json`), and CLI (`nekodrop.exe`).
 
 use std::ffi::c_void;
-use std::path::Path;
-use std::process::Command;
+use std::io::{BufRead, BufReader, Write};
+use std::os::windows::io::AsRawHandle;
+use std::os::windows::process::CommandExt;
+use std::path::{Path, PathBuf};
+use std::process::{Child, ChildStdin, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 
+use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::{
-    CloseHandle, LocalFree, ERROR_SUCCESS, HANDLE, HLOCAL,
+    CloseHandle, LocalFree, ERROR_SUCCESS, HANDLE, HLOCAL, LPARAM, WPARAM,
 };
 use windows::Win32::Security::Authorization::{GetSecurityInfo, SE_KERNEL_OBJECT};
 use windows::Win32::Security::{
@@ -18,14 +24,27 @@ use windows::Win32::Storage::FileSystem::{
     CreateFileW, FlushFileBuffers, ReadFile, WriteFile, FILE_ATTRIBUTE_NORMAL, FILE_GENERIC_READ,
     FILE_GENERIC_WRITE, FILE_SHARE_NONE, OPEN_EXISTING,
 };
+use windows::Win32::System::DataExchange::COPYDATASTRUCT;
+use windows::Win32::System::IO::CancelIoEx;
+use windows::Win32::System::JobObjects::{
+    AssignProcessToJobObject, CreateJobObjectW, JobObjectExtendedLimitInformation,
+    SetInformationJobObject, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
+    JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+};
 use windows::Win32::System::Pipes::WaitNamedPipeW;
 use windows::Win32::System::Registry::{
     RegGetValueW, HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, RRF_RT_REG_SZ,
+};
+use windows::Win32::System::Threading::{OpenMutexW, SYNCHRONIZATION_ACCESS_RIGHTS};
+use windows::Win32::UI::WindowsAndMessaging::{
+    SendMessageTimeoutW, SMTO_ABORTIFHUNG, WM_COPYDATA,
 };
 
 use crate::{from_w, pc, wz};
 
 pub const RELEASES_URL: &str = "https://github.com/zheznanohana/nekodrop/releases";
+pub const COPYDATA_AIRDROP: usize = 0x5052_4441;
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 const PIPE_PATH: &str = r"\\.\pipe\nekodrop";
 const UNINSTALL_KEY: &str =
     r"Software\Microsoft\Windows\CurrentVersion\Uninstall\{6C1F2E7A-4B8E-4E57-9C61-5E2B1D0A9F31}_is1";
@@ -186,6 +205,7 @@ pub fn find_exe() -> Option<String> {
 }
 
 struct PipeHandle(HANDLE);
+unsafe impl Send for PipeHandle {}
 
 impl Drop for PipeHandle {
     fn drop(&mut self) {
@@ -534,6 +554,10 @@ pub fn stop_radio() -> bool {
     write_pipe_cmd("{\"do\":\"stop\"}\n")
 }
 
+pub fn transfer_done() -> bool {
+    write_pipe_cmd("{\"do\":\"transfer-done\"}\n")
+}
+
 pub fn launch_open() -> bool {
     let Some(exe) = find_exe() else {
         return false;
@@ -572,6 +596,725 @@ pub fn launch_history() -> bool {
 
 pub fn open_releases_page() {
     crate::shell_open(RELEASES_URL, None);
+}
+
+pub fn downloads_dir() -> String {
+    unsafe {
+        if let Ok(p) = windows::Win32::UI::Shell::SHGetKnownFolderPath(
+            &windows::Win32::UI::Shell::FOLDERID_Downloads,
+            windows::Win32::UI::Shell::KNOWN_FOLDER_FLAG(0),
+            None,
+        ) {
+            let s = from_w(p.as_wide());
+            windows::Win32::System::Com::CoTaskMemFree(Some(p.0 as *const core::ffi::c_void));
+            if !s.is_empty() {
+                return s;
+            }
+        }
+    }
+    let home = std::env::var("USERPROFILE").unwrap_or_else(|_| "C:\\Users\\Public".into());
+    format!("{home}\\Downloads")
+}
+
+fn has_runtime_files(dir: &Path) -> bool {
+    dir.join("python").join("python.exe").is_file()
+        && dir.join("airdrop").join("engine.py").is_file()
+}
+
+pub fn find_runtime_dir() -> Option<PathBuf> {
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(bin) = exe.parent() {
+            if let Some(root) = bin.parent() {
+                let p = root.join("airdrop-runtime");
+                if has_runtime_files(&p) {
+                    return Some(p);
+                }
+            }
+            let p = bin.join("airdrop-runtime");
+            if has_runtime_files(&p) {
+                return Some(p);
+            }
+        }
+    }
+    let env = |n: &str| std::env::var(n).unwrap_or_default();
+    for root in [env("ProgramFiles"), env("ProgramW6432"), env("ProgramFiles(x86)")] {
+        if !root.is_empty() {
+            let p = PathBuf::from(root).join("nekodrop");
+            if has_runtime_files(&p) {
+                return Some(p);
+            }
+        }
+    }
+    let local = env("LOCALAPPDATA");
+    if !local.is_empty() {
+        let p = PathBuf::from(&local).join("Programs").join("nekodrop");
+        if has_runtime_files(&p) {
+            return Some(p);
+        }
+    }
+    for root in [HKEY_LOCAL_MACHINE, HKEY_CURRENT_USER] {
+        if let Some(loc) = reg_sz(root, UNINSTALL_KEY, "InstallLocation") {
+            let p = PathBuf::from(loc.trim_end_matches('\\'));
+            if has_runtime_files(&p) {
+                return Some(p);
+            }
+        }
+    }
+    None
+}
+
+pub fn is_nekodrop_ui_running() -> bool {
+    const SYNCHRONIZE: u32 = 0x0010_0000;
+    unsafe {
+        if let Ok(h) = OpenMutexW(SYNCHRONIZATION_ACCESS_RIGHTS(SYNCHRONIZE), false, w!("Local\\nekodrop-ui")) {
+            let _ = CloseHandle(h);
+            return true;
+        }
+    }
+    false
+}
+
+pub fn stop_nekodrop_ui() -> bool {
+    if !is_nekodrop_ui_running() {
+        return true;
+    }
+    let _ = Command::new("taskkill")
+        .args(["/IM", "nekodrop.exe", "/T", "/F"])
+        .creation_flags(CREATE_NO_WINDOW)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
+    for _ in 0..20 {
+        if !is_nekodrop_ui_running() {
+            return true;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    !is_nekodrop_ui_running()
+}
+
+fn send_shell_copydata(payload: &str) -> bool {
+    let Some(sh) = crate::find_window("ShellMensagens") else {
+        return false;
+    };
+    let wide = wz(payload);
+    let cd = COPYDATASTRUCT {
+        dwData: COPYDATA_AIRDROP,
+        cbData: (wide.len() * 2) as u32,
+        lpData: wide.as_ptr() as *mut c_void,
+    };
+    let mut res = 0usize;
+    unsafe {
+        SendMessageTimeoutW(
+            sh,
+            WM_COPYDATA,
+            WPARAM(0),
+            LPARAM(&cd as *const _ as isize),
+            SMTO_ABORTIFHUNG,
+            1000,
+            Some(&mut res),
+        )
+        .0 != 0
+    }
+}
+
+pub fn shell_open_airdrop(paths: &[String]) -> bool {
+    let payload = if paths.is_empty() {
+        String::new()
+    } else {
+        paths.join("\n")
+    };
+    send_shell_copydata(&payload)
+}
+
+pub fn shell_reload_airdrop() -> bool {
+    send_shell_copydata("__RELOAD__")
+}
+
+pub fn json_escape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 2);
+    out.push('"');
+    for ch in s.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => {
+                use std::fmt::Write;
+                let _ = write!(out, "\\u{:04x}", c as u32);
+            }
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
+pub struct ServicePipe {
+    stop: Arc<AtomicBool>,
+    handle: Arc<Mutex<Option<isize>>>,
+    thread: Option<std::thread::JoinHandle<()>>,
+    quit_on_drop: bool,
+}
+
+impl ServicePipe {
+    pub fn connect(
+        quit_on_drop: bool,
+        mut on_state: impl FnMut(Status) + Send + 'static,
+        mut on_disconnect: impl FnMut() + Send + 'static,
+    ) -> Option<Self> {
+        let pipe = open_pipe()?;
+        let hello = b"{\"do\":\"client-open\"}\n";
+        let mut written = 0u32;
+        let ok = unsafe { WriteFile(pipe.0, Some(hello), Some(&mut written), None) }.is_ok()
+            && written as usize == hello.len();
+        if !ok {
+            return None;
+        }
+        unsafe {
+            let _ = FlushFileBuffers(pipe.0);
+        }
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_bg = Arc::clone(&stop);
+        let raw = pipe.0 .0 as isize;
+        let handle = Arc::new(Mutex::new(Some(raw)));
+        let handle_bg = Arc::clone(&handle);
+        let thread = std::thread::Builder::new()
+            .name("nekodrop-pipe".into())
+            .spawn(move || {
+                let _pipe = pipe;
+                let mut acc = Vec::with_capacity(2048);
+                let mut buf = [0u8; 4096];
+                while !stop_bg.load(Ordering::Relaxed) {
+                    let mut n = 0u32;
+                    let ok = unsafe { ReadFile(_pipe.0, Some(&mut buf), Some(&mut n), None) }.is_ok();
+                    if !ok || n == 0 {
+                        break;
+                    }
+                    acc.extend_from_slice(&buf[..n as usize]);
+                    while let Some(pos) = acc.iter().position(|&b| b == b'\n') {
+                        let line = String::from_utf8_lossy(&acc[..pos])
+                            .trim_end_matches('\r')
+                            .to_string();
+                        acc.drain(..=pos);
+                        if line.is_empty() {
+                            continue;
+                        }
+                        let mut st = Status {
+                            installed: true,
+                            ..Default::default()
+                        };
+                        read_settings_file(&mut st);
+                        parse_snapshot_json(&line, &mut st);
+                        if st.service_connected {
+                            on_state(st);
+                        }
+                    }
+                }
+                *handle_bg.lock().unwrap() = None;
+                on_disconnect();
+            })
+            .ok()?;
+        Some(Self {
+            stop,
+            handle,
+            thread: Some(thread),
+            quit_on_drop,
+        })
+    }
+}
+
+impl Drop for ServicePipe {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        if self.quit_on_drop {
+            let _ = write_pipe_cmd("{\"do\":\"client-quit\"}\n");
+        }
+        if let Some(raw) = *self.handle.lock().unwrap() {
+            unsafe {
+                let _ = CancelIoEx(HANDLE(raw as *mut c_void), None);
+            }
+        }
+        if let Some(t) = self.thread.take() {
+            let _ = t.join();
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct EngineConfig {
+    pub device_name: String,
+    pub save_folder: String,
+    pub ask: bool,
+    pub service_id: String,
+    pub receive: ReceivePolicy,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum EngineEvent {
+    Ready,
+    Link {
+        up: bool,
+    },
+    Receiving {
+        on: bool,
+        reason: String,
+    },
+    Looking {
+        on: bool,
+        beacon: bool,
+        why: String,
+    },
+    Peer {
+        id: String,
+        name: String,
+        model: String,
+    },
+    PeerGone {
+        id: String,
+    },
+    Asked {
+        id: String,
+        sender: String,
+        model: String,
+        files: Vec<(String, Option<u64>)>,
+        links: u32,
+        urls: Vec<String>,
+        total: Option<u64>,
+        waits: bool,
+    },
+    Answered {
+        id: String,
+        how: String,
+    },
+    Incoming {
+        id: String,
+        done: u64,
+        total: Option<u64>,
+    },
+    Stored {
+        id: String,
+        folder: String,
+    },
+    Lost {
+        id: String,
+        reason: String,
+    },
+    Send {
+        id: String,
+        state: String,
+        done: Option<u64>,
+        total: Option<u64>,
+        reason: String,
+        detail: String,
+    },
+    Error {
+        reason: String,
+    },
+}
+
+struct JobHandle(HANDLE);
+unsafe impl Send for JobHandle {}
+unsafe impl Sync for JobHandle {}
+
+impl Drop for JobHandle {
+    fn drop(&mut self) {
+        if !self.0.is_invalid() {
+            unsafe {
+                let _ = CloseHandle(self.0);
+            }
+        }
+    }
+}
+
+pub struct EngineProcess {
+    stdin: Arc<Mutex<Option<ChildStdin>>>,
+    _job: Option<JobHandle>,
+    child: Mutex<Option<Child>>,
+    reader: Option<std::thread::JoinHandle<()>>,
+}
+
+impl EngineProcess {
+    pub fn start(
+        runtime: &Path,
+        cfg: &EngineConfig,
+        mut on_event: impl FnMut(EngineEvent) + Send + 'static,
+        mut on_exit: impl FnMut() + Send + 'static,
+    ) -> Result<Self, String> {
+        let python = runtime.join("python").join("python.exe");
+        let script = runtime.join("airdrop").join("engine.py");
+        if !python.is_file() || !script.is_file() {
+            return Err("airdrop runtime missing".into());
+        }
+        let _ = std::fs::create_dir_all(&cfg.save_folder);
+
+        let mut cmd = Command::new(&python);
+        cmd.creation_flags(CREATE_NO_WINDOW)
+            .current_dir(runtime.join("airdrop"))
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .arg("-u")
+            .arg(&script)
+            .arg("--name")
+            .arg(&cfg.device_name)
+            .arg("--outdir")
+            .arg(&cfg.save_folder);
+        if !cfg.ask {
+            cmd.arg("--take-all");
+        }
+        cmd.env("PYTHONIOENCODING", "utf-8");
+        cmd.env("NEKODROP_SERVICE_ID", &cfg.service_id);
+        let openssl = runtime.join("openssl");
+        if openssl.is_dir() {
+            let old_path = std::env::var("PATH").unwrap_or_default();
+            cmd.env("PATH", format!("{};{}", openssl.display(), old_path));
+        }
+        if let Ok(local) = std::env::var("LOCALAPPDATA") {
+            let appleid = PathBuf::from(local).join("nekodrop").join("appleid");
+            if appleid.is_dir() {
+                cmd.env("NEKODROP_IDENTITY", appleid);
+                cmd.env(
+                    "NEKODROP_RECEIVE",
+                    if cfg.receive == ReceivePolicy::Contacts {
+                        "contacts"
+                    } else {
+                        "everyone"
+                    },
+                );
+            }
+        }
+
+        let mut child = cmd.spawn().map_err(|e| format!("spawn engine.py: {e}"))?;
+        let job = unsafe {
+            let j = CreateJobObjectW(None, PCWSTR::null()).unwrap_or_default();
+            if !j.is_invalid() {
+                let mut li = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
+                li.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+                let _ = SetInformationJobObject(
+                    j,
+                    JobObjectExtendedLimitInformation,
+                    &li as *const _ as *const c_void,
+                    std::mem::size_of_val(&li) as u32,
+                );
+                let _ = AssignProcessToJobObject(j, HANDLE(child.as_raw_handle() as *mut c_void));
+                Some(JobHandle(j))
+            } else {
+                None
+            }
+        };
+
+        let stdin = Arc::new(Mutex::new(child.stdin.take()));
+        let stdout = child
+            .stdout
+            .take()
+            .ok_or_else(|| "missing stdout".to_string())?;
+        let reader = std::thread::Builder::new()
+            .name("wacos-airdrop-engine".into())
+            .spawn(move || {
+                let mut br = BufReader::new(stdout);
+                let mut line = String::new();
+                loop {
+                    line.clear();
+                    match br.read_line(&mut line) {
+                        Ok(0) | Err(_) => break,
+                        Ok(_) => {
+                            let trimmed = line.trim();
+                            if trimmed.is_empty() {
+                                continue;
+                            }
+                            if let Some(ev) = parse_engine_event(trimmed) {
+                                on_event(ev);
+                            }
+                        }
+                    }
+                }
+                on_exit();
+            })
+            .map_err(|e| format!("engine reader thread: {e}"))?;
+
+        Ok(Self {
+            stdin,
+            _job: job,
+            child: Mutex::new(Some(child)),
+            reader: Some(reader),
+        })
+    }
+
+    fn send_line(&self, line: &str) -> bool {
+        let mut g = self.stdin.lock().unwrap();
+        let Some(ref mut w) = *g else {
+            return false;
+        };
+        if w.write_all(line.as_bytes()).is_err() || w.write_all(b"\n").is_err() {
+            return false;
+        }
+        w.flush().is_ok()
+    }
+
+    pub fn look(&self, on: bool) -> bool {
+        self.send_line(&format!("{{\"do\":\"look\",\"on\":{on}}}"))
+    }
+
+    pub fn send_files(&self, id: &str, peer: &str, paths: &[String]) -> bool {
+        let files_json: Vec<String> = paths.iter().map(|p| json_escape(p)).collect();
+        self.send_line(&format!(
+            "{{\"do\":\"send\",\"id\":{},\"peer\":{},\"files\":[{}]}}",
+            json_escape(id),
+            json_escape(peer),
+            files_json.join(",")
+        ))
+    }
+
+    pub fn answer(&self, id: &str, accept: bool) -> bool {
+        self.send_line(&format!(
+            "{{\"do\":\"answer\",\"id\":{},\"accept\":{accept}}}",
+            json_escape(id)
+        ))
+    }
+
+    pub fn cancel(&self, id: &str) -> bool {
+        self.send_line(&format!("{{\"do\":\"cancel\",\"id\":{}}}", json_escape(id)))
+    }
+
+    pub fn apply_settings(&self, name: &str, folder: &str, ask: bool) -> bool {
+        self.send_line(&format!(
+            "{{\"do\":\"set\",\"name\":{},\"folder\":{},\"ask\":{ask}}}",
+            json_escape(name),
+            json_escape(folder)
+        ))
+    }
+
+    pub fn stop(&mut self) {
+        let _ = self.send_line("{\"do\":\"quit\"}");
+        *self.stdin.lock().unwrap() = None;
+        if let Some(mut ch) = self.child.lock().unwrap().take() {
+            for _ in 0..15 {
+                if let Ok(Some(_)) = ch.try_wait() {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(100));
+            }
+            let _ = ch.kill();
+            let _ = ch.wait();
+        }
+        if let Some(r) = self.reader.take() {
+            let _ = r.join();
+        }
+    }
+}
+
+impl Drop for EngineProcess {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+fn scan_top_level_raw(json: &str, mut on_kv: impl FnMut(&str, JsonVal, &str)) {
+    let s = json.trim().trim_start_matches('\u{feff}');
+    let b = s.as_bytes();
+    let mut i = 0usize;
+    skip_ws(b, &mut i);
+    if i >= b.len() || b[i] != b'{' {
+        return;
+    }
+    i += 1;
+    while i < b.len() {
+        skip_ws(b, &mut i);
+        if i >= b.len() || b[i] == b'}' {
+            break;
+        }
+        if b[i] == b',' {
+            i += 1;
+            continue;
+        }
+        let Some(key) = parse_json_string(b, &mut i) else {
+            break;
+        };
+        skip_ws(b, &mut i);
+        if i >= b.len() || b[i] != b':' {
+            break;
+        }
+        i += 1;
+        skip_ws(b, &mut i);
+        if i >= b.len() {
+            break;
+        }
+        let start = i;
+        let val = match b[i] {
+            b'"' => parse_json_string(b, &mut i)
+                .map(JsonVal::Str)
+                .unwrap_or(JsonVal::Other),
+            b'{' | b'[' => {
+                skip_value(b, &mut i);
+                JsonVal::Other
+            }
+            _ => {
+                while i < b.len() && !matches!(b[i], b',' | b'}') {
+                    i += 1;
+                }
+                let raw = std::str::from_utf8(&b[start..i]).unwrap_or("").trim();
+                match raw {
+                    "true" => JsonVal::Bool(true),
+                    "false" => JsonVal::Bool(false),
+                    _ => raw.parse::<u64>().map(JsonVal::Num).unwrap_or(JsonVal::Other),
+                }
+            }
+        };
+        let raw_slice = std::str::from_utf8(&b[start..i]).unwrap_or("");
+        on_kv(&key, val, raw_slice);
+    }
+}
+
+fn parse_string_array(raw: &str) -> Vec<String> {
+    let b = raw.as_bytes();
+    let mut i = 0usize;
+    skip_ws(b, &mut i);
+    if i >= b.len() || b[i] != b'[' {
+        return Vec::new();
+    }
+    i += 1;
+    let mut out = Vec::new();
+    while i < b.len() {
+        skip_ws(b, &mut i);
+        if i >= b.len() || b[i] == b']' {
+            break;
+        }
+        if b[i] == b',' {
+            i += 1;
+            continue;
+        }
+        if b[i] == b'"' {
+            if let Some(s) = parse_json_string(b, &mut i) {
+                out.push(s);
+            }
+        } else {
+            skip_value(b, &mut i);
+        }
+    }
+    out
+}
+
+fn parse_asked_files(raw: &str) -> Vec<(String, Option<u64>)> {
+    let b = raw.as_bytes();
+    let mut i = 0usize;
+    skip_ws(b, &mut i);
+    if i >= b.len() || b[i] != b'[' {
+        return Vec::new();
+    }
+    i += 1;
+    let mut out = Vec::new();
+    while i < b.len() {
+        skip_ws(b, &mut i);
+        if i >= b.len() || b[i] == b']' {
+            break;
+        }
+        if b[i] == b',' {
+            i += 1;
+            continue;
+        }
+        let start = i;
+        skip_value(b, &mut i);
+        let obj = std::str::from_utf8(&b[start..i]).unwrap_or("");
+        let mut name = String::new();
+        let mut size = None;
+        scan_top_level(obj, |k, v| match (k, v) {
+            ("name", JsonVal::Str(s)) => name = s,
+            ("size", JsonVal::Num(n)) => size = Some(n),
+            _ => {}
+        });
+        if !name.is_empty() {
+            out.push((name, size));
+        }
+    }
+    out
+}
+
+pub fn parse_engine_event(line: &str) -> Option<EngineEvent> {
+    let mut ev = String::new();
+    let mut id = String::new();
+    let mut name = String::new();
+    let mut model = String::new();
+    let mut sender = String::new();
+    let mut reason = String::new();
+    let mut detail = String::new();
+    let mut why = String::new();
+    let mut how = String::new();
+    let mut folder = String::new();
+    let mut state = String::new();
+    let mut up = false;
+    let mut on = false;
+    let mut beacon = false;
+    let mut waits = true;
+    let mut done: Option<u64> = None;
+    let mut total: Option<u64> = None;
+    let mut links = 0u32;
+    let mut files: Vec<(String, Option<u64>)> = Vec::new();
+    let mut urls: Vec<String> = Vec::new();
+
+    scan_top_level_raw(line, |k, v, raw| match (k, v) {
+        ("event", JsonVal::Str(s)) => ev = s,
+        ("id", JsonVal::Str(s)) => id = s,
+        ("name", JsonVal::Str(s)) => name = s,
+        ("model", JsonVal::Str(s)) => model = s,
+        ("sender", JsonVal::Str(s)) => sender = s,
+        ("reason", JsonVal::Str(s)) => reason = s,
+        ("detail", JsonVal::Str(s)) => detail = s,
+        ("why", JsonVal::Str(s)) => why = s,
+        ("how", JsonVal::Str(s)) => how = s,
+        ("folder", JsonVal::Str(s)) => folder = s,
+        ("state", JsonVal::Str(s)) => state = s,
+        ("up", JsonVal::Bool(b)) => up = b,
+        ("on", JsonVal::Bool(b)) => on = b,
+        ("beacon", JsonVal::Bool(b)) => beacon = b,
+        ("waits", JsonVal::Bool(b)) => waits = b,
+        ("done", JsonVal::Num(n)) => done = Some(n),
+        ("total", JsonVal::Num(n)) => total = Some(n),
+        ("links", JsonVal::Num(n)) => links = n as u32,
+        ("files", JsonVal::Other) => files = parse_asked_files(raw),
+        ("urls", JsonVal::Other) => urls = parse_string_array(raw),
+        _ => {}
+    });
+
+    match ev.as_str() {
+        "ready" => Some(EngineEvent::Ready),
+        "link" => Some(EngineEvent::Link { up }),
+        "receiving" => Some(EngineEvent::Receiving { on, reason }),
+        "looking" => Some(EngineEvent::Looking { on, beacon, why }),
+        "peer" => Some(EngineEvent::Peer { id, name, model }),
+        "peer_gone" => Some(EngineEvent::PeerGone { id }),
+        "asked" => Some(EngineEvent::Asked {
+            id,
+            sender,
+            model,
+            files,
+            links,
+            urls,
+            total,
+            waits,
+        }),
+        "answered" => Some(EngineEvent::Answered { id, how }),
+        "incoming" => Some(EngineEvent::Incoming {
+            id,
+            done: done.unwrap_or(0),
+            total,
+        }),
+        "stored" => Some(EngineEvent::Stored { id, folder }),
+        "lost" => Some(EngineEvent::Lost { id, reason }),
+        "send" => Some(EngineEvent::Send {
+            id,
+            state,
+            done,
+            total,
+            reason,
+            detail,
+        }),
+        "error" => Some(EngineEvent::Error { reason }),
+        _ => None,
+    }
 }
 
 #[cfg(test)]
@@ -660,5 +1403,62 @@ mod tests {
             ..Default::default()
         };
         assert!(!disconnected.is_on());
+    }
+
+    #[test]
+    fn json_escape_handles_quotes_backslashes_and_controls() {
+        assert_eq!(
+            json_escape("C:\\Users\\test\"a\nb\t"),
+            "\"C:\\\\Users\\\\test\\\"a\\nb\\t\""
+        );
+    }
+
+    #[test]
+    fn parse_engine_events_roundtrip() {
+        assert_eq!(
+            parse_engine_event(r#"{"event":"link","up":true}"#),
+            Some(EngineEvent::Link { up: true })
+        );
+        assert_eq!(
+            parse_engine_event(r#"{"event":"peer","id":"p1","name":"Bolu iPhone","model":"iPhone16,2"}"#),
+            Some(EngineEvent::Peer {
+                id: "p1".into(),
+                name: "Bolu iPhone".into(),
+                model: "iPhone16,2".into(),
+            })
+        );
+        assert_eq!(
+            parse_engine_event(
+                r#"{"event":"asked","id":"r1","sender":"iPad","model":"iPad14,3","files":[{"name":"photo.heic","size":4096}],"links":1,"urls":["https://apple.com"],"total":4096,"waits":true}"#
+            ),
+            Some(EngineEvent::Asked {
+                id: "r1".into(),
+                sender: "iPad".into(),
+                model: "iPad14,3".into(),
+                files: vec![("photo.heic".into(), Some(4096))],
+                links: 1,
+                urls: vec!["https://apple.com".into()],
+                total: Some(4096),
+                waits: true,
+            })
+        );
+        assert_eq!(
+            parse_engine_event(r#"{"event":"send","id":"s1","state":"sending","done":512,"total":1024}"#),
+            Some(EngineEvent::Send {
+                id: "s1".into(),
+                state: "sending".into(),
+                done: Some(512),
+                total: Some(1024),
+                reason: String::new(),
+                detail: String::new(),
+            })
+        );
+        assert_eq!(
+            parse_engine_event(r#"{"event":"stored","id":"r1","folder":"C:\\Users\\u\\Downloads"}"#),
+            Some(EngineEvent::Stored {
+                id: "r1".into(),
+                folder: "C:\\Users\\u\\Downloads".into(),
+            })
+        );
     }
 }
