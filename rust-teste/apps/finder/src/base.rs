@@ -154,6 +154,12 @@ pub fn parent(p: &str) -> String {
     if p.chars().count() <= 3 {
         return String::new();
     }
+    if p.starts_with("\\\\") && !p.starts_with("\\\\?\\") {
+        let rest = p.trim_end_matches('\\').trim_start_matches('\\');
+        if rest.split('\\').filter(|s| !s.is_empty()).count() <= 2 {
+            return String::new();
+        }
+    }
     match p.rfind('\\') {
         None => String::new(),
         Some(k) => {
@@ -179,7 +185,7 @@ pub fn sh_display_name(path: &str) -> String {
     path.to_string()
 }
 pub fn display_name(path: &str) -> String {
-    if path.chars().count() <= 3 {
+    if crate::listing::normalize_drive_root(path).is_some() {
         if !crate::modo_foto() && s_pronto() && !s().hwnd.0.is_null() {
             if let Some(root) = crate::listing::normalize_drive_root(path) {
                 let now = unsafe { comum::windows::Win32::System::SystemInformation::GetTickCount() };
@@ -1266,5 +1272,14 @@ mod tests {
                 assert_eq!(group_order_by(e, gb), group_of_by(e, gb).0);
             }
         }
+    }
+
+    #[test]
+    fn parent_stops_at_unc_share_root() {
+        assert_eq!(parent("\\\\192.168.208.131\\PublicShare"), "");
+        assert_eq!(parent("\\\\192.168.208.131\\PublicShare\\"), "");
+        assert_eq!(parent("\\\\192.168.208.131\\PublicShare\\Sub"), "\\\\192.168.208.131\\PublicShare");
+        assert_eq!(parent("C:\\"), "");
+        assert_eq!(parent("C:\\Users"), "C:\\");
     }
 }

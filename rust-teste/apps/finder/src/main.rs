@@ -108,6 +108,7 @@ pub const WM_APP_TAGVIEW: u32 = WM_APP + 10;
 pub const WM_APP_SIDEBAR: u32 = WM_APP + 11;
 pub const WM_APP_CHILD: u32 = WM_APP + 12;
 pub const WM_APP_DRIVE: u32 = WM_APP + 13;
+pub const WM_APP_WATCH_PIDL: u32 = WM_APP + 14;
 
 // ---------------------------------------------------------------------------
 // tema (ajustes.txt, como o tahoe.cpp): Liquid Glass, Golden Gate, Leopard, cor das pastas e de destaque
@@ -1625,6 +1626,11 @@ unsafe extern "system" fn wnd_proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRE
             vistas::on_drive_probe(*r);
             return LRESULT(0);
         }
+        WM_APP_WATCH_PIDL => {
+            let r = Box::from_raw(l.0 as *mut pasta::WatchPidlResult);
+            pasta::on_watch_pidl(*r);
+            return LRESULT(0);
+        }
         WM_COPYDATA => {
             if l.0 != 0 {
                 return on_launch_request(&*(l.0 as *const COPYDATASTRUCT));
@@ -1645,12 +1651,9 @@ unsafe extern "system" fn wnd_proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRE
             listing::cancel_tag_view();
             listing::cancel_sidebar();
             listing::cancel_child();
-            watch::stop();
+            pasta::stop_watching();
             if let Some(sh) = SOMBRA.get().as_mut() {
                 sh.destroy();
-            }
-            if s().notify_id != 0 {
-                let _ = SHChangeNotifyDeregister(s().notify_id);
             }
             let _ = RevokeDragDrop(h);
             media::close();
@@ -2037,7 +2040,7 @@ unsafe fn on_lbutton_up(h: HWND, w: WPARAM, l: LPARAM) {
             let e = s().side[row as usize].clone();
             if e.tag >= 0 {
                 vistas::navigate_tag(e.tag);
-            } else {
+            } else if !e.path.is_empty() {
                 navigate(&e.path, true, "", false);
             }
         }

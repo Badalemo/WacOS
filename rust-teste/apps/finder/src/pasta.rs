@@ -440,7 +440,23 @@ pub(crate) fn reset_item_transient() {
     s().drop_hi = -1;
     s().cf_hits.clear();
 }
-pub fn watch_folder() {
+static WATCH_PIDL_GEN: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+pub struct WatchPidlResult {
+    pub gen: u32,
+    pub folder: String,
+    pub pidl: usize,
+}
+
+struct WatchComGuard;
+impl Drop for WatchComGuard {
+    fn drop(&mut self) {
+        unsafe { CoUninitialize() };
+    }
+}
+
+pub fn stop_watching() {
+    WATCH_PIDL_GEN.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     unsafe {
         if s().notify_id != 0 {
             let _ = SHChangeNotifyDeregister(s().notify_id);
@@ -448,6 +464,10 @@ pub fn watch_folder() {
         }
     }
     crate::watch::stop();
+}
+
+pub fn watch_folder() {
+    stop_watching();
     if s().hwnd.0.is_null() || crate::modo_foto() || s().folder.is_empty() || same_path(&s().folder, &s().recent_folder) {
         return;
     }
@@ -457,14 +477,65 @@ pub fn watch_folder() {
             return;
         }
     }
+    let gen = WATCH_PIDL_GEN.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+    let folder = s().folder.clone();
+    let hwnd = s().hwnd.0 as isize;
+    let _ = std::thread::Builder::new()
+        .name("finder-watch-pidl".into())
+        .spawn(move || {
+            let _com = unsafe {
+                let hr = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+                hr.is_ok().then_some(WatchComGuard)
+            };
+            if WATCH_PIDL_GEN.load(std::sync::atomic::Ordering::Relaxed) != gen {
+                return;
+            }
+            if let Some(unc) = crate::listing::network_unc_for(&folder) {
+                if !crate::listing::smb_reachable(&unc) {
+                    return;
+                }
+            }
+            if WATCH_PIDL_GEN.load(std::sync::atomic::Ordering::Relaxed) != gen {
+                return;
+            }
+            unsafe {
+                let f = wz(&folder);
+                let mut pidl: *mut ITEMIDLIST = std::ptr::null_mut();
+                if SHParseDisplayName(pc(&f), None, &mut pidl, 0, None).is_ok() && !pidl.is_null() {
+                    if WATCH_PIDL_GEN.load(std::sync::atomic::Ordering::Relaxed) != gen {
+                        CoTaskMemFree(Some(pidl as *const c_void));
+                        return;
+                    }
+                    let raw = Box::into_raw(Box::new(WatchPidlResult { gen, folder, pidl: pidl as usize }));
+                    if PostMessageW(HWND(hwnd as *mut c_void), crate::WM_APP_WATCH_PIDL, WPARAM(gen as usize), LPARAM(raw as isize)).is_err() {
+                        let r = Box::from_raw(raw);
+                        CoTaskMemFree(Some(r.pidl as *const c_void));
+                    }
+                }
+            }
+        });
+}
+
+pub fn on_watch_pidl(res: WatchPidlResult) {
+    let pidl = res.pidl as *mut ITEMIDLIST;
+    if pidl.is_null() {
+        return;
+    }
     unsafe {
-        let f = wz(&s().folder);
-        let mut pidl: *mut ITEMIDLIST = std::ptr::null_mut();
-        if SHParseDisplayName(pc(&f), None, &mut pidl, 0, None).is_err() {
-            return;
+        if res.gen == WATCH_PIDL_GEN.load(std::sync::atomic::Ordering::Relaxed)
+            && !s().hwnd.0.is_null()
+            && !crate::modo_foto()
+            && s().tag_view < 0
+            && !s().searching
+            && same_path(&res.folder, &s().folder)
+        {
+            if s().notify_id != 0 {
+                let _ = SHChangeNotifyDeregister(s().notify_id);
+                s().notify_id = 0;
+            }
+            let e = SHChangeNotifyEntry { pidl, fRecursive: FALSE };
+            s().notify_id = SHChangeNotifyRegister(s().hwnd, SHCNRF_ShellLevel | SHCNRF_InterruptLevel | SHCNRF_NewDelivery, SHCNE_ALLEVENTS.0 as i32, crate::WM_APP_CHANGE, 1, &e);
         }
-        let e = SHChangeNotifyEntry { pidl, fRecursive: FALSE };
-        s().notify_id = SHChangeNotifyRegister(s().hwnd, SHCNRF_ShellLevel | SHCNRF_InterruptLevel | SHCNRF_NewDelivery, SHCNE_ALLEVENTS.0 as i32, crate::WM_APP_CHANGE, 1, &e);
         CoTaskMemFree(Some(pidl as *const c_void));
     }
 }
@@ -617,8 +688,8 @@ pub fn navigate(path: &str, push: bool, select_name: &str, keep_columns: bool) {
         p.push('\\');
     }
     let prev = crate::vistas::onde();
-    s().prev_folder = if s().tag_view < 0 && !s().folder.is_empty() && !same_path(&p, &s().folder) {
-        s().folder.clone()
+    s().prev_folder = if !prev.is_empty() && !same_path(&p, &prev) {
+        prev.clone()
     } else {
         String::new()
     };
@@ -667,7 +738,7 @@ pub fn navigate(path: &str, push: bool, select_name: &str, keep_columns: bool) {
     s().pending_sel.clear();
     s().pending_prev_tags.clear();
     start_async_list(false, false);
-    watch_folder();
+    stop_watching();
     crate::set_title();
     crate::invalidate();
 }
@@ -758,21 +829,32 @@ pub fn on_list_result(res: crate::listing::ListResult) {
             s().loading = false;
             s().pending_prev_tags.clear();
             if !is_reload && !silent {
-                flash(&format!("{}{folder}", tr("Não foi possível abrir ")));
+                stop_watching();
+                let msg = format!("{}{folder}", tr("Não foi possível abrir "));
                 let prev = std::mem::take(&mut s().prev_folder);
                 if !prev.is_empty() && !same_path(&prev, &folder) {
                     if s().back.last().is_some_and(|b| same_path(b, &prev)) {
                         s().back.pop();
                     }
-                    navigate(&prev, false, "", false);
+                    let tv = crate::vistas::visao_do_hist(&prev);
+                    if tv >= 0 {
+                        crate::vistas::navigate_tag_ex(tv, false);
+                    } else {
+                        navigate(&prev, false, "", false);
+                    }
+                    flash(&msg);
                     return;
                 }
+                flash(&msg);
             }
             crate::invalidate();
         }
         crate::listing::ListResult::Batch { gen, folder, mut entries, first, done, is_reload, silent: _, elapsed_ms, already_sorted, free_bytes } => {
             if gen != s().list_gen || !same_path(&folder, &s().folder) || s().tag_view >= 0 || s().searching {
                 return;
+            }
+            if first && !is_reload {
+                watch_folder();
             }
             if let Some(fb) = free_bytes {
                 s().folder_free = Some((folder.clone(), fb));

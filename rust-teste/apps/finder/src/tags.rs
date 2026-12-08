@@ -177,7 +177,10 @@ mod tests {
 
     #[test]
     fn verify_tagged_snapshot_handles_missing_and_cancel() {
-        let missing = format!("Z:\\__wacos_nonexistent_{}__.txt", std::process::id());
+        let missing = std::env::temp_dir()
+            .join(format!("__wacos_nonexistent_{}__.txt", std::process::id()))
+            .to_string_lossy()
+            .into_owned();
         let snap = vec![(missing.clone(), 1u32 << 2), ("C:\\__missing_two__.txt".into(), 1u32 << 2)];
         let (matched, updates) = verify_tagged_snapshot(2, snap.clone(), &|| false);
         assert!(matched.is_empty());

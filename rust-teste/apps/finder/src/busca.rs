@@ -6,7 +6,6 @@ use std::sync::atomic::{AtomicI32, Ordering};
 
 use comum::windows::Win32::Foundation::*;
 use comum::windows::Win32::System::SystemInformation::GetTickCount;
-use comum::windows::Win32::UI::Shell::SHChangeNotifyDeregister;
 use comum::windows::Win32::UI::WindowsAndMessaging::PostMessageW;
 
 use crate::base::*;
@@ -107,7 +106,7 @@ pub fn enter_search() {
         crate::vistas::end_rename(true);
     }
     crate::listing::cancel();
-    crate::watch::stop();
+    stop_watching();
     s().loading = false;
     s().search_home = s().folder.clone();
     s().searching = true;
@@ -115,12 +114,6 @@ pub fn enter_search() {
     s().folder_free = None;
     s().col_trail.clear();
     crate::vistas::clear_child();
-    unsafe {
-        if s().notify_id != 0 {
-            let _ = SHChangeNotifyDeregister(s().notify_id);
-            s().notify_id = 0;
-        }
-    }
 }
 pub fn exit_search() {
     if !s().searching {

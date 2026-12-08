@@ -252,14 +252,8 @@ pub fn navigate_tag_ex(t: i32, push: bool) {
     }
     crate::listing::cancel();
     crate::listing::cancel_tag_view();
-    crate::watch::stop();
+    stop_watching();
     clear_child();
-    unsafe {
-        if s().notify_id != 0 {
-            let _ = SHChangeNotifyDeregister(s().notify_id);
-            s().notify_id = 0;
-        }
-    }
     s().loading = false;
     s().tag_view = t;
     s().searching = false;
@@ -404,7 +398,7 @@ pub fn on_tag_view_result(res: crate::listing::TagViewResult) {
 pub fn on_drive_probe(res: crate::listing::DriveProbeResult) {
     let root_up = res.root.to_uppercase();
     s().drive_cache.insert(root_up.clone(), res.meta.clone());
-    if !res.meta.exists && s().tag_view < 0 {
+    if !res.meta.exists && s().tag_view < 0 && !s().loading {
         if let Some(pref) = crate::listing::drive_prefix_root(&s().folder) {
             if pref == root_up {
                 navigate_tag(VIEW_COMPUTER);

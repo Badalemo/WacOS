@@ -447,24 +447,26 @@ fn run_job(job: ListJob) {
     if !is_cur() {
         return;
     }
-    if is_unc(&job.folder) && !smb_reachable(&job.folder) {
-        if is_cur() {
-            post(
-                job.hwnd,
-                job.gen,
-                ListResult::Error {
-                    gen: job.gen,
-                    folder: job.folder,
-                    is_reload: job.is_reload,
-                    silent: job.silent,
-                },
-            );
+    if let Some(unc) = network_unc_for(&job.folder) {
+        if !smb_reachable(&unc) {
+            if is_cur() {
+                post(
+                    job.hwnd,
+                    job.gen,
+                    ListResult::Error {
+                        gen: job.gen,
+                        folder: job.folder,
+                        is_reload: job.is_reload,
+                        silent: job.silent,
+                    },
+                );
+            }
+            return;
         }
-        return;
     }
     let mut a_ = attrs_raw(&job.folder);
-    // raiz de unidade recém-conectada: tenta por até ~1,5 s fora da thread da interface
-    if a_.is_none() && job.folder.len() <= 3 && job.folder.len() >= 2 && job.folder.as_bytes()[1] == b':' {
+    // raiz de unidade local recém-conectada: tenta por até ~1,5 s fora da thread da interface
+    if a_.is_none() && !is_network_path(&job.folder) && job.folder.len() <= 3 && job.folder.len() >= 2 && job.folder.as_bytes()[1] == b':' {
         let root = format!("{}\\", &job.folder[..2]);
         for _ in 0..6 {
             if !is_cur() {
@@ -649,7 +651,8 @@ fn mapped_drive_unc(letter: char) -> Option<String> {
         if ok {
             let mut buf = vec![0u8; tam as usize];
             if RegQueryValueExW(k, pc(&val), None, Some(&mut tipo), Some(buf.as_mut_ptr()), Some(&mut tam)).is_ok() {
-                let wide: Vec<u16> = buf[..tam as usize].chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
+                let len = (tam as usize).min(buf.len());
+                let wide: Vec<u16> = buf[..len].chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
                 let s_ = from_w(&wide);
                 if s_.starts_with("\\\\") {
                     out = Some(s_);
@@ -659,6 +662,19 @@ fn mapped_drive_unc(letter: char) -> Option<String> {
         let _ = RegCloseKey(k);
         out
     }
+}
+
+pub fn network_unc_for(path: &str) -> Option<String> {
+    if is_unc(path) {
+        return Some(path.to_string());
+    }
+    if let Some(root) = drive_prefix_root(path) {
+        let rw = wz(&root);
+        if unsafe { GetDriveTypeW(pc(&rw)) } == 4 {
+            return mapped_drive_unc(root.as_bytes()[0] as char);
+        }
+    }
+    None
 }
 
 /// Sonda metadados de uma unidade em thread isolada para que 1 unidade de rede/USB travada nunca congele a UI.
@@ -916,16 +932,18 @@ pub fn start_child_list(mut job: ChildJob) -> u32 {
             if !is_cur() {
                 return;
             }
-            if is_unc(&job.path) && !smb_reachable(&job.path) {
-                if is_cur() {
-                    post_msg(
-                        job.hwnd,
-                        crate::WM_APP_CHILD,
-                        job.gen as usize,
-                        ChildResult { gen: job.gen, path: job.path, entries: Vec::new(), already_sorted: true },
-                    );
+            if let Some(unc) = network_unc_for(&job.path) {
+                if !smb_reachable(&unc) {
+                    if is_cur() {
+                        post_msg(
+                            job.hwnd,
+                            crate::WM_APP_CHILD,
+                            job.gen as usize,
+                            ChildResult { gen: job.gen, path: job.path, entries: Vec::new(), already_sorted: true },
+                        );
+                    }
+                    return;
                 }
-                return;
             }
             let mut entries = if !job.path.is_empty() && same_path(&job.path, &job.recent_folder) {
                 ler_recentes_with(&job.favs, &job.recent_folder, &job.emblems)
@@ -1026,5 +1044,11 @@ mod tests {
         let c1 = cancel_child();
         let c2 = cancel_child();
         assert!(c2 > c1);
+    }
+
+    #[test]
+    fn network_unc_for_handles_unc_and_local_paths() {
+        assert_eq!(network_unc_for("\\\\192.168.208.131\\PublicShare"), Some("\\\\192.168.208.131\\PublicShare".to_string()));
+        assert_eq!(network_unc_for("C:\\Windows"), None);
     }
 }
