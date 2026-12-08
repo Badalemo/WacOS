@@ -57,7 +57,9 @@ if ($Verificar) { Fim '' }
 
 Write-Host "Latest version: $novo"
 if ($msgs) { Write-Host 'What changes:'; $msgs | Select-Object -First 20 | ForEach-Object { Write-Host "  - $_" } }
-$asset = @($rel.assets) | Where-Object { $_.name -like '*.zip' } | Select-Object -First 1
+$zips = @($rel.assets) | Where-Object { $_.name -like '*.zip' }
+$asset = $zips | Where-Object { $_.name -like 'WacOS*.zip' } | Select-Object -First 1
+if (-not $asset) { $asset = $zips | Where-Object { $_.name -notlike 'AuthUX*' } | Select-Object -First 1 }
 if (-not $asset) { Fim 'The latest release has no .zip package.' 8 }
 $url = [string]$asset.browser_download_url
 # only a package of the project itself, and only with its SHA-256 (GitLab issue #3: fail closed)
