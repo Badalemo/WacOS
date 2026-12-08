@@ -396,7 +396,7 @@ pub fn is_protected_system(at: u32) -> bool {
 pub fn toggle_show_hidden(show_flash: bool) {
     s().show_hidden = !s().show_hidden;
     crate::opcoes::save_options();
-    s().child_path.clear();
+    crate::vistas::clear_child();
     let trails: Vec<String> = s().col_trail.iter().map(|c| c.folder.clone()).collect();
     for (idx, f) in trails.into_iter().enumerate() {
         if !f.is_empty() {
@@ -434,7 +434,7 @@ pub fn read_folder() {
         }
     }
 }
-fn reset_item_transient() {
+pub(crate) fn reset_item_transient() {
     s().press_item = -1;
     s().slow_rename_idx = -1;
     s().drop_hi = -1;
@@ -629,11 +629,15 @@ pub fn navigate(path: &str, push: bool, select_name: &str, keep_columns: bool) {
     if !keep_columns {
         s().col_trail.clear();
     }
+    crate::listing::cancel_tag_view();
+    if !same_path(&p, &s().folder) {
+        s().folder_free = None;
+    }
     s().tag_view = -1;
     s().searching = false;
     s().search_busy = false;
     crate::busca::bump_search_gen();
-    s().child_path.clear();
+    crate::vistas::clear_child();
     s().gallery_x = 0.0;
     s().rename_idx = -1;
     s().folder = p;
@@ -669,6 +673,7 @@ pub fn navigate(path: &str, push: bool, select_name: &str, keep_columns: bool) {
 }
 pub fn navigate_sync(path: &str, push: bool, select_name: &str, keep_columns: bool) {
     crate::listing::cancel();
+    crate::listing::cancel_tag_view();
     s().loading = false;
     let mut a_ = attrs(path);
     // raiz de unidade recém-conectada: o Windows ainda está montando o volume; tenta de novo por até ~1,5 s
@@ -702,11 +707,14 @@ pub fn navigate_sync(path: &str, push: bool, select_name: &str, keep_columns: bo
     if !keep_columns {
         s().col_trail.clear();
     }
+    if !same_path(&p, &s().folder) {
+        s().folder_free = None;
+    }
     s().tag_view = -1;
     s().searching = false;
     s().search_busy = false;
     crate::busca::bump_search_gen();
-    s().child_path.clear();
+    crate::vistas::clear_child();
     s().gallery_x = 0.0;
     s().rename_idx = -1;
     s().folder = p;
@@ -762,9 +770,12 @@ pub fn on_list_result(res: crate::listing::ListResult) {
             }
             crate::invalidate();
         }
-        crate::listing::ListResult::Batch { gen, folder, mut entries, first, done, is_reload, silent: _, elapsed_ms, already_sorted } => {
+        crate::listing::ListResult::Batch { gen, folder, mut entries, first, done, is_reload, silent: _, elapsed_ms, already_sorted, free_bytes } => {
             if gen != s().list_gen || !same_path(&folder, &s().folder) || s().tag_view >= 0 || s().searching {
                 return;
+            }
+            if let Some(fb) = free_bytes {
+                s().folder_free = Some((folder.clone(), fb));
             }
             s().prev_folder.clear();
             let sel: HashSet<String> = if (first && is_reload) || !first {
@@ -803,7 +814,7 @@ pub fn on_list_result(res: crate::listing::ListResult) {
             if already_sorted && first && done && s().search.is_empty() && !s().pick.on {
                 s().items = s().all.clone();
                 s().rows_dirty = true;
-                s().child_path.clear();
+                crate::vistas::clear_child();
                 if is_reload {
                     for e in s().items.iter_mut() {
                         e.sel = sel.contains(&e.path);
@@ -988,16 +999,19 @@ fn item_name(it: &IShellItem, k: SIGDN) -> Option<String> {
         Some(s_)
     }
 }
-/// A Lixeira do Windows: cada item é o arquivo de verdade em $Recycle.Bin ($Rxxxx), mostrado com o nome original; a
-/// data é a de quando foi para a Lixeira (mais recente primeiro, como no Mac).
-pub fn load_trash() {
+/// A Lixeira do Windows: coleta itens fora da thread da UI.
+pub fn load_trash_entries(emblems: &[(String, u16)], cancelled: &dyn Fn() -> bool) -> Vec<Entry> {
+    let mut out = Vec::new();
     unsafe {
         let (mut k_from, mut k_date) = (PROPERTYKEY::default(), PROPERTYKEY::default());
         let _ = PSGetPropertyKeyFromName(w!("System.Recycle.DeletedFrom"), &mut k_from);
         let _ = PSGetPropertyKeyFromName(w!("System.Recycle.DateDeleted"), &mut k_date);
         for it in recycle_items() {
+            if cancelled() {
+                return out;
+            }
             let (Some(fs), Some(name)) = (item_name(&it, SIGDN_FILESYSPATH), item_name(&it, SIGDN_PARENTRELATIVEEDITING)) else { continue };
-            let Some(mut e) = entry_from_path(&fs) else { continue };
+            let Some(mut e) = crate::listing::entry_from_path_with(&fs, emblems) else { continue };
             e.name = name.clone();
             e.label = name;
             strip_lnk(&mut e);
@@ -1010,10 +1024,17 @@ pub fn load_trash() {
                     CoTaskMemFree(Some(fr.0 as *const c_void));
                 }
             }
-            s().all.push(e);
+            out.push(e);
         }
     }
-    s().all.sort_by(|a_, b| b.mtime.cmp(&a_.mtime));
+    out.sort_by(|a_, b| b.mtime.cmp(&a_.mtime));
+    out
+}
+/// A Lixeira do Windows: cada item é o arquivo de verdade em $Recycle.Bin ($Rxxxx), mostrado com o nome original; a
+/// data é a de quando foi para a Lixeira (mais recente primeiro, como no Mac).
+pub fn load_trash() {
+    let emblems = s().emblems.clone();
+    s().all = load_trash_entries(&emblems, &|| false);
 }
 /// os itens da Lixeira (como o Windows os vê, não os arquivos $Rxxxx soltos) que correspondem a `paths`
 fn trash_ids(paths: &[String]) -> Vec<*mut ITEMIDLIST> {

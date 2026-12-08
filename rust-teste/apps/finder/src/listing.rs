@@ -11,13 +11,19 @@ use std::time::{Duration, Instant};
 use comum::windows::Win32::Foundation::*;
 use comum::windows::Win32::Storage::FileSystem::*;
 use comum::windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED};
+use comum::windows::Win32::System::Registry::{RegCloseKey, RegOpenKeyExW, RegQueryValueExW, HKEY, HKEY_CURRENT_USER, KEY_READ, REG_VALUE_TYPE};
+use comum::windows::Win32::System::SystemInformation::GetTickCount;
 use comum::windows::Win32::UI::WindowsAndMessaging::PostMessageW;
 use comum::*;
 
 use crate::base::*;
+use crate::estado::DriveMeta;
 use crate::pasta::{is_hidden_entry, is_protected_system, strip_lnk};
 
 static LIST_GEN: AtomicU32 = AtomicU32::new(0);
+static TAG_GEN: AtomicU32 = AtomicU32::new(0);
+static SIDE_GEN: AtomicU32 = AtomicU32::new(0);
+static CHILD_GEN: AtomicU32 = AtomicU32::new(0);
 
 /// Cancela qualquer listagem em andamento e devolve a nova geração.
 pub fn cancel() -> u32 {
@@ -26,6 +32,18 @@ pub fn cancel() -> u32 {
 
 pub fn current_gen() -> u32 {
     LIST_GEN.load(Ordering::Relaxed)
+}
+
+pub fn cancel_tag_view() -> u32 {
+    TAG_GEN.fetch_add(1, Ordering::SeqCst) + 1
+}
+
+pub fn cancel_sidebar() -> u32 {
+    SIDE_GEN.fetch_add(1, Ordering::SeqCst) + 1
+}
+
+pub fn cancel_child() -> u32 {
+    CHILD_GEN.fetch_add(1, Ordering::SeqCst) + 1
 }
 
 pub struct ListJob {
@@ -54,6 +72,7 @@ pub enum ListResult {
         silent: bool,
         elapsed_ms: i32,
         already_sorted: bool,
+        free_bytes: Option<u64>,
     },
     Error {
         gen: u32,
@@ -61,6 +80,64 @@ pub enum ListResult {
         is_reload: bool,
         silent: bool,
     },
+}
+
+pub struct DriveProbeResult {
+    pub root: String,
+    pub meta: DriveMeta,
+}
+
+pub struct TagViewJob {
+    pub gen: u32,
+    pub hwnd: isize,
+    pub tag_view: i32,
+    pub is_refresh: bool,
+    pub emblems: Vec<(String, u16)>,
+    pub sort_col: SortCol,
+    pub sort_asc: bool,
+    pub group_by: GroupBy,
+    pub tag_snapshot: Vec<(String, u32)>,
+}
+
+pub enum TagViewResult {
+    Entries {
+        gen: u32,
+        tag_view: i32,
+        entries: Vec<Entry>,
+        is_refresh: bool,
+        tag_reconcile: Vec<(String, u32)>,
+        already_sorted: bool,
+    },
+    ComputerPortables {
+        gen: u32,
+        entries: Vec<Entry>,
+    },
+}
+
+pub struct SidebarResult {
+    pub gen: u32,
+    pub clouds: Vec<(String, String, u8)>,
+    pub net_hood: Vec<(String, String)>,
+}
+
+pub struct ChildJob {
+    pub gen: u32,
+    pub hwnd: isize,
+    pub path: String,
+    pub show_hidden: bool,
+    pub recent_folder: String,
+    pub favs: Vec<String>,
+    pub emblems: Vec<(String, u16)>,
+    pub sort_col: SortCol,
+    pub sort_asc: bool,
+    pub group_by: GroupBy,
+}
+
+pub struct ChildResult {
+    pub gen: u32,
+    pub path: String,
+    pub entries: Vec<Entry>,
+    pub already_sorted: bool,
 }
 
 struct ComGuard;
@@ -107,7 +184,7 @@ pub fn smb_reachable(path: &str) -> bool {
     let Some(host) = unc_server(path) else { return true };
     let key = host.to_lowercase();
     {
-        let mut g = SMB_CACHE.lock().unwrap();
+        let mut g = SMB_CACHE.lock().unwrap_or_else(|e| e.into_inner());
         let m = g.get_or_insert_with(HashMap::new);
         if let Some((at, ok)) = m.get(&key) {
             let ttl = if *ok { Duration::from_secs(30) } else { Duration::from_secs(10) };
@@ -129,7 +206,7 @@ pub fn smb_reachable(path: &str) -> bool {
         }
         Err(_) => false,
     };
-    let mut g = SMB_CACHE.lock().unwrap();
+    let mut g = SMB_CACHE.lock().unwrap_or_else(|e| e.into_inner());
     g.get_or_insert_with(HashMap::new).insert(key, (Instant::now(), ok));
     ok
 }
@@ -250,13 +327,17 @@ pub fn read_entries_sync(folder: &str, show_hidden: bool, recent_folder: &str, f
     out
 }
 
-fn post(hwnd: isize, gen: u32, res: ListResult) {
-    let raw = Box::into_raw(Box::new(res));
+fn post_msg<T>(hwnd: isize, msg: u32, wparam: usize, payload: T) {
+    let raw = Box::into_raw(Box::new(payload));
     unsafe {
-        if PostMessageW(HWND(hwnd as *mut c_void), crate::WM_APP_LIST, WPARAM(gen as usize), LPARAM(raw as isize)).is_err() {
+        if PostMessageW(HWND(hwnd as *mut c_void), msg, WPARAM(wparam), LPARAM(raw as isize)).is_err() {
             drop(Box::from_raw(raw));
         }
     }
+}
+
+fn post(hwnd: isize, gen: u32, res: ListResult) {
+    post_msg(hwnd, crate::WM_APP_LIST, gen as usize, res);
 }
 
 fn attrs_raw(p: &str) -> Option<u32> {
@@ -265,14 +346,24 @@ fn attrs_raw(p: &str) -> Option<u32> {
     if a == u32::MAX { None } else { Some(a) }
 }
 
-fn try_sort_off_thread(entries: Vec<Entry>, job: &ListJob) -> (Vec<Entry>, bool) {
-    if job.sort_col != SortCol::Kind {
+fn sort_off_thread(entries: Vec<Entry>, group_by: GroupBy, sort_col: SortCol, sort_asc: bool, computer: bool) -> (Vec<Entry>, bool) {
+    if sort_col != SortCol::Kind {
         let empty = HashMap::new();
-        let sorted = sort_entries_with(entries, job.group_by, job.sort_col, job.sort_asc, false, &empty);
+        let sorted = sort_entries_with(entries, group_by, sort_col, sort_asc, computer, &empty);
         (sorted, true)
     } else {
         (entries, false)
     }
+}
+
+fn try_sort_off_thread(entries: Vec<Entry>, job: &ListJob) -> (Vec<Entry>, bool) {
+    sort_off_thread(entries, job.group_by, job.sort_col, job.sort_asc, false)
+}
+
+fn folder_free_bytes(folder: &str) -> Option<u64> {
+    let fw = wz(folder);
+    let mut fr = 0u64;
+    unsafe { GetDiskFreeSpaceExW(pc(&fw), Some(&mut fr), None, None).is_ok().then_some(fr) }
 }
 
 /// Enumera `folder` de forma síncrona ou em lotes (para testes e worker).
@@ -403,6 +494,8 @@ fn run_job(job: ListJob) {
         return;
     }
 
+    let free_bytes = folder_free_bytes(&job.folder);
+
     if !job.folder.is_empty() && same_path(&job.folder, &job.recent_folder) {
         let entries = ler_recentes_with(&job.favs, &job.recent_folder, &job.emblems);
         if is_cur() {
@@ -424,6 +517,7 @@ fn run_job(job: ListJob) {
                     silent: job.silent,
                     elapsed_ms: t0.elapsed().as_millis() as i32,
                     already_sorted,
+                    free_bytes,
                 },
             );
         }
@@ -465,6 +559,7 @@ fn run_job(job: ListJob) {
                     silent: job.silent,
                     elapsed_ms: t0.elapsed().as_millis() as i32,
                     already_sorted,
+                    free_bytes: if first || done { free_bytes } else { None },
                 },
             );
         },
@@ -483,6 +578,378 @@ fn run_job(job: ListJob) {
             );
         }
     }
+}
+
+static DRIVE_INFLIGHT: Mutex<Option<HashMap<String, (bool, Option<Instant>)>>> = Mutex::new(None);
+
+pub fn normalize_drive_root(path: &str) -> Option<String> {
+    let b = path.as_bytes();
+    if b.len() < 2 || b[1] != b':' || !b[0].is_ascii_alphabetic() {
+        return None;
+    }
+    if b.len() == 2 || (b.len() == 3 && (b[2] == b'\\' || b[2] == b'/')) {
+        return Some(format!("{}:\\", (b[0] as char).to_ascii_uppercase()));
+    }
+    None
+}
+
+pub fn drive_prefix_root(path: &str) -> Option<String> {
+    let b = path.as_bytes();
+    if b.len() >= 2 && b[1] == b':' && b[0].is_ascii_alphabetic() {
+        Some(format!("{}:\\", (b[0] as char).to_ascii_uppercase()))
+    } else {
+        None
+    }
+}
+
+pub fn try_begin_drive_probe(root_up: &str, force: bool) -> bool {
+    let mut g = DRIVE_INFLIGHT.lock().unwrap_or_else(|e| e.into_inner());
+    let m = g.get_or_insert_with(HashMap::new);
+    if let Some((in_flight, last_done)) = m.get(root_up) {
+        if *in_flight {
+            return false;
+        }
+        if !force {
+            if let Some(at) = last_done {
+                if at.elapsed() < Duration::from_secs(10) {
+                    return false;
+                }
+            }
+        }
+    }
+    m.insert(root_up.to_string(), (true, None));
+    true
+}
+
+pub fn finish_drive_probe(root_up: &str) {
+    let mut g = DRIVE_INFLIGHT.lock().unwrap_or_else(|e| e.into_inner());
+    let m = g.get_or_insert_with(HashMap::new);
+    m.insert(root_up.to_string(), (false, Some(Instant::now())));
+}
+
+struct DriveProbeGuard(String);
+impl Drop for DriveProbeGuard {
+    fn drop(&mut self) {
+        finish_drive_probe(&self.0);
+    }
+}
+
+fn mapped_drive_unc(letter: char) -> Option<String> {
+    let sub = wz(&format!("Network\\{}", letter.to_ascii_uppercase()));
+    let val = wz("RemotePath");
+    unsafe {
+        let mut k = HKEY::default();
+        if RegOpenKeyExW(HKEY_CURRENT_USER, pc(&sub), 0, KEY_READ, &mut k).is_err() {
+            return None;
+        }
+        let mut tipo = REG_VALUE_TYPE::default();
+        let mut tam = 0u32;
+        let ok = RegQueryValueExW(k, pc(&val), None, Some(&mut tipo), None, Some(&mut tam)).is_ok() && tam >= 2;
+        let mut out = None;
+        if ok {
+            let mut buf = vec![0u8; tam as usize];
+            if RegQueryValueExW(k, pc(&val), None, Some(&mut tipo), Some(buf.as_mut_ptr()), Some(&mut tam)).is_ok() {
+                let wide: Vec<u16> = buf[..tam as usize].chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
+                let s_ = from_w(&wide);
+                if s_.starts_with("\\\\") {
+                    out = Some(s_);
+                }
+            }
+        }
+        let _ = RegCloseKey(k);
+        out
+    }
+}
+
+/// Sonda metadados de uma unidade em thread isolada para que 1 unidade de rede/USB travada nunca congele a UI.
+pub fn request_drive_probe(hwnd: HWND, root: &str, force: bool) {
+    if hwnd.0.is_null() {
+        return;
+    }
+    let Some(root_up) = normalize_drive_root(root) else { return };
+    if !try_begin_drive_probe(&root_up, force) {
+        return;
+    }
+    let guard = DriveProbeGuard(root_up.clone());
+    let h = hwnd.0 as isize;
+    let letter = root_up.as_bytes()[0] as char;
+    let _ = std::thread::Builder::new()
+        .name(format!("finder-drive-{letter}"))
+        .spawn(move || {
+            let _guard = guard;
+            let _com = unsafe {
+                let hr = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+                hr.is_ok().then_some(ComGuard)
+            };
+            let rw = wz(&root_up);
+            let drive_type = unsafe { GetDriveTypeW(pc(&rw)) };
+            if drive_type == 4 {
+                if let Some(unc) = mapped_drive_unc(letter) {
+                    if !smb_reachable(&unc) {
+                        let meta = DriveMeta {
+                            drive_type,
+                            exists: false,
+                            label: root_up.clone(),
+                            free_bytes: 0,
+                            total_bytes: 0,
+                            mtime: 0,
+                            ctime: 0,
+                            probed_at_ms: unsafe { GetTickCount() },
+                        };
+                        post_msg(h, crate::WM_APP_DRIVE, 0, DriveProbeResult { root: root_up, meta });
+                        return;
+                    }
+                }
+            }
+            let md = std::fs::metadata(&root_up).ok();
+            let exists = md.is_some();
+            let (mtime, ctime) = if let Some(ref m) = md {
+                use std::os::windows::fs::MetadataExt;
+                (m.last_write_time(), m.creation_time())
+            } else {
+                (0, 0)
+            };
+            let label = if exists {
+                let n = sh_display_name(&root_up);
+                if n.is_empty() { root_up.clone() } else { n }
+            } else {
+                root_up.clone()
+            };
+            let (mut free_bytes, mut total_bytes) = (0u64, 0u64);
+            if exists && (drive_type == 2 || drive_type == 3) {
+                unsafe {
+                    if GetDiskFreeSpaceExW(pc(&rw), Some(&mut free_bytes), Some(&mut total_bytes), None).is_err() {
+                        free_bytes = 0;
+                        total_bytes = 0;
+                    }
+                }
+            }
+            let meta = DriveMeta {
+                drive_type,
+                exists,
+                label,
+                free_bytes,
+                total_bytes,
+                mtime,
+                ctime,
+                probed_at_ms: unsafe { GetTickCount() },
+            };
+            post_msg(h, crate::WM_APP_DRIVE, 0, DriveProbeResult { root: root_up, meta });
+        });
+}
+
+/// Carrega Lixeira, "Buscar por", etiquetas ou dispositivos portáteis (Este Computador) fora da thread da UI.
+pub fn start_tag_view(mut job: TagViewJob) -> u32 {
+    let gen = cancel_tag_view();
+    job.gen = gen;
+    let _ = std::thread::Builder::new()
+        .name("finder-tagview".into())
+        .spawn(move || {
+            let _com = unsafe {
+                let hr = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+                hr.is_ok().then_some(ComGuard)
+            };
+            let is_cur = || TAG_GEN.load(Ordering::Relaxed) == job.gen;
+            if !is_cur() {
+                return;
+            }
+            let tv = job.tag_view;
+            if tv == VIEW_COMPUTER {
+                let entries = crate::vistas::list_portable_devices(&|| !is_cur());
+                if is_cur() {
+                    post_msg(job.hwnd, crate::WM_APP_TAGVIEW, job.gen as usize, TagViewResult::ComputerPortables { gen: job.gen, entries });
+                }
+                return;
+            }
+            if tv == VIEW_TRASH {
+                let entries = crate::pasta::load_trash_entries(&job.emblems, &|| !is_cur());
+                if !is_cur() {
+                    return;
+                }
+                let (entries, already_sorted) = if job.sort_col == SortCol::Date && !job.sort_asc && job.group_by == GroupBy::None {
+                    (entries, true)
+                } else {
+                    sort_off_thread(entries, job.group_by, job.sort_col, job.sort_asc, false)
+                };
+                if is_cur() {
+                    post_msg(
+                        job.hwnd,
+                        crate::WM_APP_TAGVIEW,
+                        job.gen as usize,
+                        TagViewResult::Entries {
+                            gen: job.gen,
+                            tag_view: tv,
+                            entries,
+                            is_refresh: job.is_refresh,
+                            tag_reconcile: Vec::new(),
+                            already_sorted,
+                        },
+                    );
+                }
+                return;
+            }
+            if (VIEW_SMART..VIEW_SMART + 6).contains(&tv) {
+                let mut entries = Vec::new();
+                crate::search::smart(tv - VIEW_SMART, 400, &mut |p: &str| {
+                    if !is_cur() {
+                        return false;
+                    }
+                    if let Some(e) = entry_from_path_with(p, &job.emblems) {
+                        entries.push(e);
+                    }
+                    true
+                });
+                if !is_cur() {
+                    return;
+                }
+                let (entries, already_sorted) = sort_off_thread(entries, job.group_by, job.sort_col, job.sort_asc, false);
+                if is_cur() {
+                    post_msg(
+                        job.hwnd,
+                        crate::WM_APP_TAGVIEW,
+                        job.gen as usize,
+                        TagViewResult::Entries {
+                            gen: job.gen,
+                            tag_view: tv,
+                            entries,
+                            is_refresh: job.is_refresh,
+                            tag_reconcile: Vec::new(),
+                            already_sorted,
+                        },
+                    );
+                }
+                return;
+            }
+            if tv >= 0 && (tv as usize) < crate::tags::COUNT {
+                let snap = std::mem::take(&mut job.tag_snapshot);
+                let (paths, updates) = crate::tags::verify_tagged_snapshot(tv as usize, snap, &|| !is_cur());
+                if !is_cur() {
+                    return;
+                }
+                let mut entries = Vec::with_capacity(paths.len());
+                for p in paths {
+                    if !is_cur() {
+                        return;
+                    }
+                    if let Some(e) = entry_from_path_with(&p, &job.emblems) {
+                        entries.push(e);
+                    }
+                }
+                if !is_cur() {
+                    return;
+                }
+                let (entries, already_sorted) = sort_off_thread(entries, job.group_by, job.sort_col, job.sort_asc, false);
+                if is_cur() {
+                    post_msg(
+                        job.hwnd,
+                        crate::WM_APP_TAGVIEW,
+                        job.gen as usize,
+                        TagViewResult::Entries {
+                            gen: job.gen,
+                            tag_view: tv,
+                            entries,
+                            is_refresh: job.is_refresh,
+                            tag_reconcile: updates,
+                            already_sorted,
+                        },
+                    );
+                }
+            }
+        });
+    gen
+}
+
+/// Atualiza nuvem, atalhos de rede e sondas por unidade para a barra lateral fora da thread da UI.
+pub fn start_sidebar_refresh(hwnd: HWND) -> u32 {
+    let gen = cancel_sidebar();
+    if hwnd.0.is_null() {
+        return gen;
+    }
+    let mask = unsafe { GetLogicalDrives() };
+    for d in 0..26u8 {
+        if mask & (1 << d) == 0 {
+            continue;
+        }
+        let root = format!("{}:\\", (b'A' + d) as char);
+        let rw = wz(&root);
+        let t = unsafe { GetDriveTypeW(pc(&rw)) };
+        if t == 2 || t == 3 || t == 4 {
+            request_drive_probe(hwnd, &root, false);
+        }
+    }
+    let h = hwnd.0 as isize;
+    let _ = std::thread::Builder::new()
+        .name("finder-sidebar".into())
+        .spawn(move || {
+            let _com = unsafe {
+                let hr = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+                hr.is_ok().then_some(ComGuard)
+            };
+            if SIDE_GEN.load(Ordering::Relaxed) != gen {
+                return;
+            }
+            let clouds = crate::lateral::pastas_nuvem();
+            if SIDE_GEN.load(Ordering::Relaxed) != gen {
+                return;
+            }
+            let net_hood = crate::lateral::read_nethood_links();
+            if SIDE_GEN.load(Ordering::Relaxed) != gen {
+                return;
+            }
+            post_msg(h, crate::WM_APP_SIDEBAR, gen as usize, SidebarResult { gen, clouds, net_hood });
+        });
+    gen
+}
+
+/// Lista a coluna da direita (modo Colunas / contagem no Quick Look) fora da thread da UI.
+pub fn start_child_list(mut job: ChildJob) -> u32 {
+    let gen = cancel_child();
+    job.gen = gen;
+    let _ = std::thread::Builder::new()
+        .name("finder-child".into())
+        .spawn(move || {
+            let _com = unsafe {
+                let hr = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+                hr.is_ok().then_some(ComGuard)
+            };
+            let is_cur = || CHILD_GEN.load(Ordering::Relaxed) == job.gen;
+            if !is_cur() {
+                return;
+            }
+            if is_unc(&job.path) && !smb_reachable(&job.path) {
+                if is_cur() {
+                    post_msg(
+                        job.hwnd,
+                        crate::WM_APP_CHILD,
+                        job.gen as usize,
+                        ChildResult { gen: job.gen, path: job.path, entries: Vec::new(), already_sorted: true },
+                    );
+                }
+                return;
+            }
+            let mut entries = if !job.path.is_empty() && same_path(&job.path, &job.recent_folder) {
+                ler_recentes_with(&job.favs, &job.recent_folder, &job.emblems)
+            } else {
+                let mut collected = Vec::new();
+                let _ = enumerate_stream(&job.path, job.show_hidden, &job.emblems, 0, 0, &|| !is_cur(), &mut |batch, _, _| {
+                    collected.extend(batch);
+                });
+                collected
+            };
+            if !is_cur() {
+                return;
+            }
+            let (sorted, already_sorted) = sort_off_thread(std::mem::take(&mut entries), job.group_by, job.sort_col, job.sort_asc, false);
+            if is_cur() {
+                post_msg(
+                    job.hwnd,
+                    crate::WM_APP_CHILD,
+                    job.gen as usize,
+                    ChildResult { gen: job.gen, path: job.path, entries: sorted, already_sorted },
+                );
+            }
+        });
+    gen
 }
 
 #[cfg(test)]
@@ -527,5 +994,37 @@ mod tests {
         assert_eq!(got2, 1024);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn normalize_and_dedup_drive_probes() {
+        assert_eq!(normalize_drive_root("c:"), Some("C:\\".to_string()));
+        assert_eq!(normalize_drive_root("c:\\"), Some("C:\\".to_string()));
+        assert_eq!(normalize_drive_root("d:/"), Some("D:\\".to_string()));
+        assert_eq!(normalize_drive_root("C:\\Windows"), None);
+        assert_eq!(drive_prefix_root("d:\\Games\\Test"), Some("D:\\".to_string()));
+
+        let root = "Q:\\";
+        finish_drive_probe(root);
+        assert!(try_begin_drive_probe(root, true));
+        assert!(!try_begin_drive_probe(root, false));
+        assert!(!try_begin_drive_probe(root, true));
+        finish_drive_probe(root);
+        assert!(!try_begin_drive_probe(root, false));
+        assert!(try_begin_drive_probe(root, true));
+        finish_drive_probe(root);
+    }
+
+    #[test]
+    fn async_generation_counters_are_monotonic() {
+        let t1 = cancel_tag_view();
+        let t2 = cancel_tag_view();
+        assert!(t2 > t1);
+        let s1 = cancel_sidebar();
+        let s2 = cancel_sidebar();
+        assert!(s2 > s1);
+        let c1 = cancel_child();
+        let c2 = cancel_child();
+        assert!(c2 > c1);
     }
 }

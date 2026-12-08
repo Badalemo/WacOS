@@ -60,6 +60,7 @@ fn load_tab(i: usize) {
     s().view = t.view;
     if t.tag_view < 0 && t.has_cache && !t.folder.is_empty() && t.cached_show_hidden == s().show_hidden {
         crate::listing::cancel();
+        crate::listing::cancel_tag_view();
         crate::busca::bump_search_gen();
         s().tag_view = -1;
         s().searching = false;
@@ -71,7 +72,7 @@ fn load_tab(i: usize) {
         s().fwd = t.fwd;
         s().search.set_text("", false);
         s().search_focus = false;
-        s().child_path.clear();
+        clear_child();
         s().gallery_x = 0.0;
         s().drag = Drag::None;
         s().press_item = -1;

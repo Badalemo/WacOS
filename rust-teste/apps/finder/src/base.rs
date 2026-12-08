@@ -180,10 +180,28 @@ pub fn sh_display_name(path: &str) -> String {
 }
 pub fn display_name(path: &str) -> String {
     if path.chars().count() <= 3 {
+        if !crate::modo_foto() && s_pronto() && !s().hwnd.0.is_null() {
+            if let Some(root) = crate::listing::normalize_drive_root(path) {
+                let now = unsafe { comum::windows::Win32::System::SystemInformation::GetTickCount() };
+                if let Some(meta) = s().drive_cache.get(&root) {
+                    if now.wrapping_sub(meta.probed_at_ms) > 15_000 {
+                        crate::listing::request_drive_probe(s().hwnd, &root, false);
+                    }
+                    if !meta.label.is_empty() {
+                        return meta.label.clone();
+                    }
+                } else {
+                    crate::listing::request_drive_probe(s().hwnd, &root, false);
+                }
+                return root;
+            }
+        }
         return sh_display_name(path); // raiz de disco: "Disco Local (C:)"
     }
-    if let Some(e) = s().side.iter().find(|e| !e.header && same_path(&e.path, path)) {
-        return e.label.clone();
+    if s_pronto() {
+        if let Some(e) = s().side.iter().find(|e| !e.header && same_path(&e.path, path)) {
+            return e.label.clone();
+        }
     }
     file_name(path)
 }
@@ -612,7 +630,7 @@ pub fn sort_entries_with(
 pub fn sort_items() {
     let items = std::mem::take(&mut s().items);
     s().items = sort_entries(items, group_by());
-    s().child_path.clear(); // a ordem pode ter mudado: a coluna da direita é lida de novo, na ordem nova
+    crate::vistas::clear_child(); // a ordem pode ter mudado: a coluna da direita é lida de novo, na ordem nova
 }
 /// Ordena uma lista de itens com o agrupamento `gb` e a ordem escolhida (coluna e sentido).
 /// GitHub #11: a coluna da direita (a pasta selecionada no modo Colunas) também passa por aqui; antes ela vinha

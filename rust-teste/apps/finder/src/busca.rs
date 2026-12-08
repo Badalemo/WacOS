@@ -112,8 +112,9 @@ pub fn enter_search() {
     s().search_home = s().folder.clone();
     s().searching = true;
     s().folder.clear();
+    s().folder_free = None;
     s().col_trail.clear();
-    s().child_path.clear();
+    crate::vistas::clear_child();
     unsafe {
         if s().notify_id != 0 {
             let _ = SHChangeNotifyDeregister(s().notify_id);
