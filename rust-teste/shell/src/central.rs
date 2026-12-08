@@ -5,7 +5,7 @@
 #![allow(dead_code)]
 
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, Ordering};
 use std::sync::Mutex;
 
 use comum::ctxmenu::{self, Item as MItem};
@@ -115,6 +115,8 @@ enum HitId {
     DetRow,
     DetSet,
     Night,
+    /// o controle de brilho de uma tela (arg = índice em MONS), com cc_brilho_por_monitor
+    BrightMon,
 }
 #[derive(Clone, Copy)]
 struct Hit {
@@ -149,7 +151,13 @@ fn with_st<R>(f: impl FnOnce(&mut State) -> R) -> R {
 }
 fn snapshot() -> State {
     with_st(|s| {
-        let c = s.clone();
+        // a capa (centenas de KB) só vai junto quando é nova: era copiada a cada quadro da animação
+        let art = std::mem::take(&mut s.art);
+        let mut c = s.clone();
+        if s.art_new {
+            c.art = art.clone();
+        }
+        s.art = art;
         s.art_new = false;
         c
     })
@@ -169,6 +177,13 @@ static CTLS: &[Ctl] = &[
     Ctl { id: "tocando", name: "Tocando Agora", cat: "Tocando Agora", w: 2, h: 2, sym: "play.fill", fb: 0xE768 },
     Ctl { id: "bluetooth", name: "Bluetooth", cat: "Conectividade", w: 2, h: 1, sym: "proprio.bluetooth", fb: 0xE702 },
     Ctl { id: "airdrop", name: "AirDrop", cat: "Conectividade", w: 2, h: 1, sym: "dot.radiowaves.left.and.right", fb: 0xE72D },
+    // os mesmos controles no tamanho pequeno (um círculo de 1×1), como o Mac deixa escolher ao editar (pedido do
+    // broco no Discord: "bluetooth and airdrop should also be circles"). O padrão continua a cápsula, igual às
+    // capturas do macOS 26/27; quem quiser o círculo troca em Editar Controles
+    Ctl { id: "wifi_p", name: "Wi‑Fi", cat: "Conectividade", w: 1, h: 1, sym: "wifi", fb: 0xE701 },
+    Ctl { id: "bluetooth_p", name: "Bluetooth", cat: "Conectividade", w: 1, h: 1, sym: "proprio.bluetooth", fb: 0xE702 },
+    Ctl { id: "airdrop_p", name: "AirDrop", cat: "Conectividade", w: 1, h: 1, sym: "dot.radiowaves.left.and.right", fb: 0xE72D },
+    Ctl { id: "foco_p", name: "Foco", cat: "Foco", w: 1, h: 1, sym: "moon.fill", fb: 0xE708 },
     Ctl { id: "mission", name: "Mission Control", cat: "Mesa e Finder", w: 1, h: 1, sym: "rectangle.3.group", fb: 0xE7C4 },
     Ctl { id: "organizador", name: "Organizador Visual", cat: "Mesa e Finder", w: 1, h: 1, sym: "squares.leading.rectangle", fb: 0xE7C4 },
     Ctl { id: "espelhar", name: "Espelhar Tela", cat: "Tela e Brilho", w: 1, h: 1, sym: "rectangle.on.rectangle", fb: 0xEC15 },
@@ -646,6 +661,71 @@ fn reg_dw(key: &str, name: &str, def: u32) -> u32 {
     }
     v
 }
+/// o LocalSend instalado (Discord: no AirDrop da Central): o .exe (instalador, Scoop, App Paths) ou
+/// "shell:AppsFolder\<AUMID>" da versão da Loja; None sem ele
+fn localsend() -> Option<String> {
+    let env = |n: &str| std::env::var(n).unwrap_or_default();
+    let mut lugares = Vec::new();
+    for raiz in [env("LOCALAPPDATA") + "\\Programs", env("ProgramFiles"), env("ProgramFiles(x86)"), env("ProgramW6432")] {
+        if raiz.len() > 1 && !raiz.starts_with('\\') {
+            lugares.push(format!("{raiz}\\LocalSend\\localsend_app.exe"));
+        }
+    }
+    lugares.push(format!("{}\\scoop\\apps\\localsend\\current\\localsend_app.exe", env("USERPROFILE")));
+    if let Some(p) = lugares.into_iter().find(|p| std::path::Path::new(p).is_file()) {
+        return Some(p);
+    }
+    // App Paths
+    for raiz in [HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE] {
+        let mut buf = [0u16; 1024];
+        let mut cb = (buf.len() * 2) as u32;
+        let (k, n) = (wz("Software\\Microsoft\\Windows\\CurrentVersion\\App Paths\\localsend_app.exe"), wz(""));
+        if unsafe { RegGetValueW(raiz, pc(&k), pc(&n), RRF_RT_REG_SZ, None, Some(buf.as_mut_ptr() as *mut c_void), Some(&mut cb)) }.is_ok() {
+            let p = from_w(&buf).trim_matches('"').to_string();
+            if std::path::Path::new(&p).is_file() {
+                return Some(p);
+            }
+        }
+    }
+    // pacote da Loja (MSIX): a pasta do pacote pelo repositório do AppModel e o AUMID pelo AppxManifest
+    const PACOTES: &str = "Software\\Classes\\Local Settings\\Software\\Microsoft\\Windows\\CurrentVersion\\AppModel\\Repository\\Packages";
+    unsafe {
+        let mut h = HKEY::default();
+        if RegOpenKeyExW(HKEY_CURRENT_USER, pc(&wz(PACOTES)), 0, KEY_READ, &mut h).is_err() {
+            return None;
+        }
+        let mut achou = None;
+        for i in 0..4096u32 {
+            let mut nome = [0u16; 260];
+            let mut n = nome.len() as u32;
+            if RegEnumKeyExW(h, i, PWSTR(nome.as_mut_ptr()), &mut n, None, PWSTR::null(), None, None).is_err() {
+                break;
+            }
+            let pacote = String::from_utf16_lossy(&nome[..n as usize]);
+            if !pacote.to_lowercase().contains("localsend") {
+                continue;
+            }
+            let mut buf = [0u16; 1024];
+            let mut cb = (buf.len() * 2) as u32;
+            let (k, v) = (wz(&pacote), wz("PackageRootFolder"));
+            if RegGetValueW(h, pc(&k), pc(&v), RRF_RT_REG_SZ, None, Some(buf.as_mut_ptr() as *mut c_void), Some(&mut cb)).is_ok() {
+                let pasta = from_w(&buf);
+                if std::path::Path::new(&pasta).is_dir() {
+                    let aumid = apps::packaged_aumid(&format!("{pasta}\\localsend_app.exe"));
+                    if !aumid.is_empty() {
+                        achou = Some(format!("shell:AppsFolder\\{aumid}"));
+                        break;
+                    }
+                }
+            }
+        }
+        let _ = RegCloseKey(h);
+        achou
+    }
+}
+pub(crate) fn toasts_do_windows_ligados() -> bool {
+    reg_dw(PUSH, "ToastEnabled", 1) != 0
+}
 fn reg_set_dw(key: &str, name: &str, v: u32) {
     if shell::foto() {
         return;
@@ -839,24 +919,254 @@ static BRIGHT_WANT: AtomicU32 = AtomicU32::new(u32::MAX);
 static BRIGHT_BUSY: AtomicBool = AtomicBool::new(false);
 static BRIGHT_WMI: AtomicBool = AtomicBool::new(false);
 static BRILHO_TEM: AtomicI32 = AtomicI32::new(-1);
+// PR #27 do GitHub (bernardo140109), a parte do brilho: o controle não volta mais no meio do arrasto, só o valor mais
+// novo vai para o monitor, os limites dele são lidos uma vez por arrasto e o último valor nunca se perde
+/// quando (GetTickCount64) o usuário mexeu no brilho pela última vez
+static BRIGHT_MEXIDO: AtomicU64 = AtomicU64::new(0);
+/// o brilho lido em segundo plano. Se o usuário mexeu no controle depois do começo da leitura, ela já é velha: chegava no
+/// meio do arrasto e o botão voltava para o lugar antigo
+fn brilho_lido(b: f32, inicio: u64) {
+    if BRIGHT_MEXIDO.load(Ordering::SeqCst) < inicio || with_st(|s| s.bright < 0.0) {
+        with_st(|s| s.bright = b);
+    }
+}
+/// grava os valores pedidos, sempre o mais novo, com `passo` ms no mínimo entre dois; sai depois de 400 ms sem pedido
+fn bright_fila(passo: u64, mut grava: impl FnMut(f32)) {
+    let mut ultimo = std::time::Instant::now();
+    loop {
+        let b = BRIGHT_WANT.swap(u32::MAX, Ordering::SeqCst);
+        if b == u32::MAX {
+            if ultimo.elapsed().as_millis() > 400 {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+            continue;
+        }
+        ultimo = std::time::Instant::now();
+        grava(f32::from_bits(b));
+        std::thread::sleep(std::time::Duration::from_millis(passo).saturating_sub(ultimo.elapsed()));
+        ultimo = std::time::Instant::now();
+    }
+}
 fn bright_pedir(v: f32) {
     if shell::foto() {
         return;
     }
-    BRIGHT_WANT.store(v.to_bits(), Ordering::Relaxed);
-    if BRIGHT_BUSY.swap(true, Ordering::Relaxed) {
+    BRIGHT_MEXIDO.store(unsafe { GetTickCount64() }, Ordering::SeqCst);
+    BRIGHT_WANT.store(v.to_bits(), Ordering::SeqCst);
+    if BRIGHT_BUSY.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    std::thread::spawn(|| unsafe {
+        let ci = CoInitializeEx(None, COINIT_MULTITHREADED);
+        loop {
+            if BRIGHT_WMI.load(Ordering::Relaxed) {
+                let sv = wmi_abre();
+                bright_fila(50, |v| {
+                    if let Some(s) = &sv {
+                        wmi_brilho_grava(s, v);
+                    }
+                });
+            } else {
+                // os limites do monitor são lidos uma vez por arrasto: cada conversa com ele leva ~60 ms, e ler antes de
+                // cada gravação dobrava a espera
+                let mut lim = None;
+                with_monitor(|h| {
+                    bright_fila(100, |v| {
+                        if lim.is_none() {
+                            let (mut mn, mut cur, mut mx) = (0u32, 0u32, 100u32);
+                            if GetMonitorBrightness(h, &mut mn, &mut cur, &mut mx) != 0 && mx > mn {
+                                lim = Some((mn, mx));
+                            }
+                        }
+                        if let Some((mn, mx)) = lim {
+                            SetMonitorBrightness(h, mn + (v * (mx - mn) as f32).round() as u32);
+                        }
+                    });
+                });
+                if lim.is_none() {
+                    BRIGHT_WANT.store(u32::MAX, Ordering::SeqCst); // o monitor não respondeu
+                }
+            }
+            BRIGHT_BUSY.store(false, Ordering::SeqCst);
+            // um pedido que chegou bem na saída: sem esta volta, o último valor do arrasto se perdia
+            if BRIGHT_WANT.load(Ordering::SeqCst) == u32::MAX || BRIGHT_BUSY.swap(true, Ordering::SeqCst) {
+                break;
+            }
+        }
+        if ci.is_ok() {
+            CoUninitialize();
+        }
+    });
+}
+// ---- brilho de cada tela (pedido do alipp no Discord; ajuste cc_brilho_por_monitor, desligado por padrão). Com duas
+// ou mais telas que aceitam brilho, o detalhe da Tela mostra um controle por tela, como no Mac (cada tela com o seu
+// brilho). Desligado, ou com uma tela só, tudo como antes: o controle único vale para a tela principal (DDC/CI) ou
+// para a tela embutida do notebook (WMI).
+#[derive(Clone)]
+struct MonBri {
+    /// nome amigável (o do monitor, ou "Tela Embutida")
+    nome: String,
+    /// \\.\DISPLAYn da tela (para achar o HMONITOR de novo na hora de gravar)
+    dev: String,
+    /// tela embutida de notebook: brilho pelo WMI, não pelo DDC/CI
+    wmi: bool,
+    v: f32,
+}
+static MONS: Mutex<Vec<MonBri>> = Mutex::new(Vec::new());
+static MONS_LENDO: AtomicBool = AtomicBool::new(false);
+static DRAG_MON: AtomicI32 = AtomicI32::new(-1);
+fn por_monitor() -> bool {
+    shell::setting("cc_brilho_por_monitor", "0") == "1"
+}
+fn mons() -> Vec<MonBri> {
+    MONS.lock().unwrap().clone()
+}
+/// os controles por tela valem quando ligados e com 2 ou mais telas
+fn mons_visiveis() -> bool {
+    por_monitor() && MONS.lock().unwrap().len() >= 2
+}
+fn hmonitors() -> Vec<HMONITOR> {
+    unsafe extern "system" fn cb(h: HMONITOR, _: HDC, _: *mut RECT, l: LPARAM) -> BOOL {
+        (*(l.0 as *mut Vec<HMONITOR>)).push(h);
+        TRUE
+    }
+    let mut v: Vec<HMONITOR> = Vec::new();
+    unsafe {
+        let _ = EnumDisplayMonitors(None, None, Some(cb), LPARAM(&mut v as *mut _ as isize));
+    }
+    v
+}
+fn hmonitor_dev(h: HMONITOR) -> String {
+    let mut mi = MONITORINFOEXW::default();
+    mi.monitorInfo.cbSize = std::mem::size_of::<MONITORINFOEXW>() as u32;
+    unsafe {
+        if GetMonitorInfoW(h, &mut mi as *mut _ as *mut MONITORINFO).as_bool() {
+            return from_w(&mi.szDevice);
+        }
+    }
+    String::new()
+}
+/// nome amigável e se é a tela embutida, pelo QueryDisplayConfig (o DeviceString costuma dizer só "Monitor PnP genérico")
+fn tela_info(dev: &str) -> (String, bool) {
+    use comum::windows::Win32::Devices::Display::*;
+    unsafe {
+        let (mut np, mut nm) = (0u32, 0u32);
+        if GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS, &mut np, &mut nm) != ERROR_SUCCESS || np == 0 {
+            return (String::new(), false);
+        }
+        let mut paths = vec![DISPLAYCONFIG_PATH_INFO::default(); np as usize];
+        let mut modes = vec![DISPLAYCONFIG_MODE_INFO::default(); nm as usize];
+        if QueryDisplayConfig(QDC_ONLY_ACTIVE_PATHS, &mut np, paths.as_mut_ptr(), &mut nm, modes.as_mut_ptr(), None) != ERROR_SUCCESS {
+            return (String::new(), false);
+        }
+        paths.truncate(np as usize);
+        for p in &paths {
+            let mut src = DISPLAYCONFIG_SOURCE_DEVICE_NAME::default();
+            src.header.r#type = DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME;
+            src.header.size = std::mem::size_of::<DISPLAYCONFIG_SOURCE_DEVICE_NAME>() as u32;
+            src.header.adapterId = p.sourceInfo.adapterId;
+            src.header.id = p.sourceInfo.id;
+            if DisplayConfigGetDeviceInfo(&mut src.header) != ERROR_SUCCESS.0 as i32 || !from_w(&src.viewGdiDeviceName).eq_ignore_ascii_case(dev) {
+                continue;
+            }
+            let mut tgt = DISPLAYCONFIG_TARGET_DEVICE_NAME::default();
+            tgt.header.r#type = DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_NAME;
+            tgt.header.size = std::mem::size_of::<DISPLAYCONFIG_TARGET_DEVICE_NAME>() as u32;
+            tgt.header.adapterId = p.targetInfo.adapterId;
+            tgt.header.id = p.targetInfo.id;
+            let nome = if DisplayConfigGetDeviceInfo(&mut tgt.header) == ERROR_SUCCESS.0 as i32 { from_w(&tgt.monitorFriendlyDeviceName) } else { String::new() };
+            let t = p.targetInfo.outputTechnology;
+            let embutida = t == DISPLAYCONFIG_OUTPUT_TECHNOLOGY_INTERNAL || t == DISPLAYCONFIG_OUTPUT_TECHNOLOGY_DISPLAYPORT_EMBEDDED || t == DISPLAYCONFIG_OUTPUT_TECHNOLOGY_UDI_EMBEDDED;
+            return (nome, embutida);
+        }
+    }
+    (String::new(), false)
+}
+/// o primeiro monitor físico de uma tela (DDC/CI)
+fn com_fisico(h: HMONITOR, f: impl FnOnce(HANDLE)) {
+    unsafe {
+        let mut n = 0u32;
+        if GetNumberOfPhysicalMonitorsFromHMONITOR(h, &mut n).is_err() || n == 0 {
+            return;
+        }
+        let mut pm = vec![PHYSICAL_MONITOR::default(); n as usize];
+        if GetPhysicalMonitorsFromHMONITOR(h, &mut pm).is_err() {
+            return;
+        }
+        f(pm[0].hPhysicalMonitor);
+        let _ = DestroyPhysicalMonitors(&pm);
+    }
+}
+/// lê as telas com brilho controlável numa thread (cada leitura DDC/CI leva dezenas de ms) e avisa a Central
+fn mons_carregar() {
+    if shell::foto() || MONS_LENDO.swap(true, Ordering::Relaxed) {
+        return;
+    }
+    let w = c().wnd.0 as isize;
+    std::thread::spawn(move || unsafe {
+        let ci = CoInitializeEx(None, COINIT_MULTITHREADED);
+        let mut v: Vec<MonBri> = Vec::new();
+        for h in hmonitors() {
+            let dev = hmonitor_dev(h);
+            let (nome, embutida) = tela_info(&dev);
+            let mut b = -1.0f32;
+            com_fisico(h, |ph| {
+                let (mut mn, mut cur, mut mx) = (0u32, 0u32, 100u32);
+                if GetMonitorBrightness(ph, &mut mn, &mut cur, &mut mx) != 0 && mx > mn {
+                    b = (cur - mn) as f32 / (mx - mn) as f32;
+                }
+            });
+            let mut wmi = false;
+            if b < 0.0 && embutida && !v.iter().any(|m| m.wmi) {
+                if let Some(sv) = wmi_abre() {
+                    b = wmi_brilho_le(&sv);
+                    wmi = b >= 0.0;
+                }
+            }
+            if b < 0.0 {
+                continue; // não aceita brilho: não aparece
+            }
+            let nome = if wmi || (embutida && nome.is_empty()) { tr("Tela Embutida") } else if nome.is_empty() { dev.trim_start_matches("\\\\.\\").to_string() } else { nome };
+            v.push(MonBri { nome, dev, wmi, v: b });
+        }
+        log!("central: brilho por tela: {} tela(s) com brilho ({})", v.len(), v.iter().map(|m| m.nome.as_str()).collect::<Vec<_>>().join(", "));
+        *MONS.lock().unwrap() = v;
+        if ci.is_ok() {
+            CoUninitialize();
+        }
+        MONS_LENDO.store(false, Ordering::Relaxed);
+        let _ = PostMessageW(HWND(w as *mut c_void), WM_CC_UPDATE, WPARAM(1), LPARAM(0));
+    });
+}
+/// grava o brilho de uma tela numa thread, sempre com o último valor pedido de cada uma
+fn mon_pedir(i: usize, v: f32) {
+    static PEDIDOS: Mutex<Vec<(String, bool, f32)>> = Mutex::new(Vec::new());
+    static OCUPADO: AtomicBool = AtomicBool::new(false);
+    let Some(m) = MONS.lock().unwrap().get_mut(i).map(|m| {
+        m.v = v;
+        m.clone()
+    }) else {
+        return;
+    };
+    {
+        let mut p = PEDIDOS.lock().unwrap();
+        p.retain(|x| x.0 != m.dev);
+        p.push((m.dev.clone(), m.wmi, v));
+    }
+    // a tela principal também é a do controle único e da Ilha: mantém o estado igual
+    if hmonitor_dev(unsafe { MonitorFromPoint(POINT::default(), MONITOR_DEFAULTTOPRIMARY) }) == m.dev {
+        with_st(|s| s.bright = v);
+    }
+    if shell::foto() || OCUPADO.swap(true, Ordering::Relaxed) {
         return;
     }
     std::thread::spawn(|| unsafe {
         let ci = CoInitializeEx(None, COINIT_MULTITHREADED);
         let mut sv: Option<IWbemServices> = None;
         loop {
-            let b = BRIGHT_WANT.swap(u32::MAX, Ordering::Relaxed);
-            if b == u32::MAX {
-                break;
-            }
-            let v = f32::from_bits(b);
-            if BRIGHT_WMI.load(Ordering::Relaxed) {
+            let Some((dev, wmi, v)) = PEDIDOS.lock().unwrap().pop() else { break };
+            if wmi {
                 if sv.is_none() {
                     sv = wmi_abre();
                 }
@@ -865,18 +1175,20 @@ fn bright_pedir(v: f32) {
                 }
                 continue;
             }
-            with_monitor(|h| {
-                let (mut mn, mut cur, mut mx) = (0u32, 0u32, 100u32);
-                if GetMonitorBrightness(h, &mut mn, &mut cur, &mut mx) != 0 {
-                    SetMonitorBrightness(h, mn + (v * (mx - mn) as f32).round() as u32);
-                }
-            });
+            if let Some(h) = hmonitors().into_iter().find(|&h| hmonitor_dev(h) == dev) {
+                com_fisico(h, |ph| {
+                    let (mut mn, mut cur, mut mx) = (0u32, 0u32, 100u32);
+                    if GetMonitorBrightness(ph, &mut mn, &mut cur, &mut mx) != 0 {
+                        SetMonitorBrightness(ph, mn + (v * (mx - mn) as f32).round() as u32);
+                    }
+                });
+            }
         }
         drop(sv);
         if ci.is_ok() {
             CoUninitialize();
         }
-        BRIGHT_BUSY.store(false, Ordering::Relaxed);
+        OCUPADO.store(false, Ordering::Relaxed);
     });
 }
 fn read_fast_agora() {
@@ -888,7 +1200,7 @@ fn read_fast_agora() {
             mute = v.GetMute().map(|m| m.as_bool()).unwrap_or(false);
         }
     }
-    let focus = reg_dw(PUSH, "ToastEnabled", 1) == 0;
+    let focus = !toasts_do_windows_ligados();
     let air = reg_dw(CDP, "NearShareChannelUserAuthzPolicy", 0) as i32;
     with_st(|st| {
         st.ssid = s;
@@ -1111,7 +1423,7 @@ unsafe fn text(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, s: &str, r: R
     br.SetColor(&cl);
     dc.DrawText(&w(s), tf, &r, br, D2D1_DRAW_TEXT_OPTIONS_CLIP, DWRITE_MEASURING_MODE_NATURAL);
 }
-unsafe fn sym(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, name: &str, fb: u16, r: RectF, cl: Cor) {
+pub(crate) unsafe fn sym(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, name: &str, fb: u16, r: RectF, cl: Cor) {
     br.SetColor(&cl);
     // Bluetooth e Calculadora: desenhados aqui com a altura e o peso dos símbolos SF (issue #8)
     if name == "proprio.bluetooth" || name == "proprio.calculadora" {
@@ -1139,7 +1451,10 @@ unsafe fn sym(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, name: &str, fb
         return;
     }
     let rt: ID2D1RenderTarget = dc.cast().unwrap();
-    if simbolo::draw(&rt, name, r, &br.cast().unwrap()) {
+    // símbolos em camadas, como o Mac desenha a Central (pedido do broco no Discord: "sections that aren't fully
+    // opacity like the timer icon"); o Leopard (10.5) não tinha isso
+    let sec = if liquid::leopard() { &[][..] } else { camadas_secundarias(name) };
+    if simbolo::draw_camadas(&rt, name, r, &br.cast().unwrap(), sec, 0.45) {
         return;
     }
     // sem o SVG: o glifo da Segoe Fluent no tamanho do quadro. Antes era um formato fixo de 14 pt: os controles sem SVG
@@ -1151,11 +1466,21 @@ unsafe fn sym(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, name: &str, fb
         // meio ponto de resolução basta
         let tf = ui::format(s, DWRITE_FONT_WEIGHT_NORMAL, true, DWRITE_TEXT_ALIGNMENT_CENTER);
         let _ = tf.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
-        let _ = tf.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
+        let _ = comum::cjk::quebrar(&tf, DWRITE_WORD_WRAPPING_NO_WRAP);
         tf
     });
     let (cx, cy) = ((r.left + r.right) / 2.0, (r.top + r.bottom) / 2.0);
     dc.DrawText(&[fb], &*tf, &rf(cx - s / 2.0, cy - s / 2.0, cx + s / 2.0, cy + s / 2.0), br, D2D1_DRAW_TEXT_OPTIONS_NONE, DWRITE_MEASURING_MODE_NATURAL);
+}
+/// figuras (na ordem dos "M" do .svg de icones\simbolos) que o Mac pinta como camada secundária na Central. Nas
+/// capturas de referência (macOS 26 e 27) só os controles de relógio usam isso: o mostrador do Timer sai apagado e o
+/// ponteiro cheio; Wi-Fi, AirDrop, Som e Espelhamento continuam de uma cor só, como aqui. Índices conferidos pela
+/// caixa de cada figura do .svg (figura 0 do timer = mostrador, 1 = ponteiro).
+fn camadas_secundarias(name: &str) -> &'static [usize] {
+    match name {
+        "timer" => &[0],
+        _ => &[],
+    }
 }
 fn rt_of(dc: &ID2D1DeviceContext) -> ID2D1RenderTarget {
     dc.cast().unwrap()
@@ -1195,9 +1520,9 @@ unsafe fn leo_gel(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, r: RectF, 
 fn leo_fmt(size: f32, bold: bool, center: bool) -> IDWriteTextFormat {
     let f = ui::format_face("Lucida Sans Unicode", size, if bold { DWRITE_FONT_WEIGHT_BOLD } else { DWRITE_FONT_WEIGHT_NORMAL });
     unsafe {
-        let _ = f.SetWordWrapping(if center { DWRITE_WORD_WRAPPING_WRAP } else { DWRITE_WORD_WRAPPING_NO_WRAP });
+        let _ = comum::cjk::quebrar(&f, if center { DWRITE_WORD_WRAPPING_WRAP } else { DWRITE_WORD_WRAPPING_NO_WRAP });
         if center {
-            let _ = f.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
+            let _ = comum::cjk::alinhar(&f, DWRITE_TEXT_ALIGNMENT_CENTER);
         }
         trimming(&f);
     }
@@ -1321,16 +1646,11 @@ fn motion() -> anim::Panel {
         return anim::Panel::default();
     }
     let now = anim::now();
+    // fechar no meio da abertura sai de onde estava, sem voltar a opaco
     if tahoe() {
-        if c().open {
-            anim::cc_in(now - c().open_at)
-        } else {
-            anim::cc_out(now - c().close_at)
-        }
-    } else if c().open {
-        anim::panel_in(now - c().open_at)
+        anim::painel_cc(c().open, c().open_at, c().close_at, now)
     } else {
-        anim::panel_out(now - c().close_at)
+        anim::painel(c().open, c().open_at, c().close_at, now)
     }
 }
 fn push_opacity(dc: &ID2D1DeviceContext, op: f32, clip: Option<RectF>) {
@@ -1578,14 +1898,18 @@ fn place() {
     if cs.wnd.0.is_null() {
         return;
     }
-    let k = sc();
-    let (wpx, hpx) = ((panel_w() * k).round() as i32, (panel_h() * k).round() as i32);
-    unsafe {
-        let mut mi = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
-        // Discord (build-66): aberta pela barra de outro monitor, abre lá (abria sempre no principal)
-        let prim = HMONITOR(CC_MON.load(Ordering::Relaxed) as *mut c_void);
+    let mut mi = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
+    // Discord (build-66): aberta pela barra de outro monitor, abre lá (abria sempre no principal)
+    let prim = HMONITOR(CC_MON.load(Ordering::Relaxed) as *mut c_void);
+    let prim = unsafe {
         let prim = if prim.0.is_null() || !GetMonitorInfoW(prim, &mut mi).as_bool() { MonitorFromPoint(POINT::default(), MONITOR_DEFAULTTOPRIMARY) } else { prim };
         let _ = GetMonitorInfoW(prim, &mut mi);
+        prim
+    };
+    // a escala do monitor onde vai abrir: a da janela ainda pode ser a do outro (abria cortada no de 200 %)
+    let k = if cs.foto.is_some() { sc() } else { ui::scale_mon(prim) };
+    let (wpx, hpx) = ((panel_w() * k).round() as i32, (panel_h() * k).round() as i32);
+    unsafe {
         let barra = if mi.dwFlags & MONITORINFOF_PRIMARY != 0 { menubar::height() } else { menubar::reserved_on(prim) };
         let mut x = mi.rcMonitor.right - wpx - (8.0 * k).round() as i32;
         let mut y = mi.rcMonitor.top + barra + (6.0 * k).round() as i32;
@@ -1628,7 +1952,7 @@ fn detail_h() -> f32 {
         Some(Det::Wifi) => h += if ssid_vazio { 0.0 } else { DET_HEAD + DET_ROW } + 22.0 + cs.nets.len().clamp(1, 6) as f32 * DET_ROW,
         Some(Det::Bt) => h += DET_HEAD + cs.bts.len().clamp(1, 6) as f32 * DET_ROW,
         Some(Det::Foco) => h += 4.0 * DET_ROW,
-        Some(Det::Tela) => h += 30.0 + 12.0 + 69.0,
+        Some(Det::Tela) => h += if mons_visiveis() { mons().len() as f32 * (DET_HEAD + 30.0) } else { 30.0 } + 12.0 + 69.0,
         Some(Det::Som) => h += 30.0 + DET_HEAD + cs.det_outs.len().max(1) as f32 * DET_ROW,
         None => return 0.0,
     }
@@ -1909,6 +2233,9 @@ fn open_detail(kind: Det, from: RectF) {
     if kind == Det::Wifi || kind == Det::Bt {
         load_detail(kind);
     }
+    if kind == Det::Tela && por_monitor() {
+        mons_carregar(); // as telas podem ter mudado desde a última vez
+    }
     place();
     ui::frame_clock(cs.wnd, WM_CC_FRAME, true);
 }
@@ -2046,7 +2373,10 @@ unsafe fn paint_tahoe_on(dc: &ID2D1DeviceContext, k: f32, w_: f32, fade: f32, pi
             br.SetColor(&col(1.0, 1.0, 1.0, 0.98));
             dc.FillEllipse(&ell(cc, r, r), &br);
         }
-        let s = r * 0.56;
+        // tamanho do símbolo (pedido do broco no Discord: "the icons are huge"). Medido nas capturas do macOS 26/27:
+        // num botão de 64 o símbolo ocupa ~27 pt (era 0,56 do raio = 36 pt) e no círculo de 36 das cápsulas ~18 pt
+        // (era 23,5); a mesma proporção da galeria do Editar Controles (22 pt num círculo de 52)
+        let s = if r > 24.0 { r * 0.42 } else { r * 0.50 };
         sym(dc, &br, sy, fb, rf(cc.x - s, cc.y - s, cc.x + s, cc.y + s), if on { on_color } else { white });
     };
     let hit = |id: HitId, r: RectF, arg: i32| c().hits.push(Hit { id, r, arg });
@@ -2074,7 +2404,8 @@ unsafe fn paint_tahoe_on(dc: &ID2D1DeviceContext, k: f32, w_: f32, fade: f32, pi
     let capsule = |r: RectF, btn: HitId, txt: HitId, sy: &str, fb: u16, title: &str, sub: &str, on: bool, on_color: Cor, pieces: &mut Vec<backdrop::Piece>| {
         piece(r, (r.bottom - r.top) / 2.0, pieces);
         let cc = pt(r.left + T_CAP / 2.0, (r.top + r.bottom) / 2.0);
-        circle_btn(cc, 21.0, on, sy, fb, on_color);
+        // círculo de 36 pt dentro da cápsula de 64 (capturas do macOS 26 e 27: 14 pt de folga em cima e embaixo; era 42)
+        circle_btn(cc, 18.0, on, sy, fb, on_color);
         if sub.is_empty() {
             text(dc, &br, title, rf(cc.x + 28.0, r.top, r.right - 10.0, r.bottom), &tf_bold, white);
         } else {
@@ -2116,7 +2447,13 @@ unsafe fn paint_tahoe_on(dc: &ID2D1DeviceContext, k: f32, w_: f32, fade: f32, pi
         }
         let (my, mcx) = (med.bottom - 22.0, (med.left + med.right) / 2.0);
         let ctl = if st.has_media { white } else { white2 };
-        sym(dc, &br, "backward.fill", 0xE892, rf(mcx - 46.0, my - 7.0, mcx - 26.0, my + 7.0), ctl);
+        // não há "backward.fill" no pacote de símbolos: caía no glifo da Segoe (|◁ vazado), diferente do ▶▶ cheio ao
+        // lado (Discord). O "forward.fill" espelhado, como na Ilha e no widget de música.
+        let mut old = Matrix3x2::default();
+        dc.GetTransform(&mut old);
+        dc.SetTransform(&comum::util::mat::mul(&comum::util::mat::scale(-1.0, 1.0, mcx - 36.0, my), &old));
+        sym(dc, &br, "forward.fill", 0xE893, rf(mcx - 46.0, my - 7.0, mcx - 26.0, my + 7.0), ctl);
+        dc.SetTransform(&old);
         sym(dc, &br, if st.playing { "pause.fill" } else { "play.fill" }, 0xE768, rf(mcx - 8.0, my - 9.0, mcx + 8.0, my + 9.0), ctl);
         sym(dc, &br, "forward.fill", 0xE893, rf(mcx + 26.0, my - 7.0, mcx + 46.0, my + 7.0), ctl);
         hit(HitId::Prev, rf(mcx - 54.0, my - 18.0, mcx - 20.0, my + 18.0), -1);
@@ -2196,8 +2533,13 @@ unsafe fn paint_tahoe_on(dc: &ID2D1DeviceContext, k: f32, w_: f32, fade: f32, pi
         let e = if anim::reduce_motion() || em_foto { 1.0 } else { anim::spring(((anim::now() - cs.detail_at) / 1000.0) as f32, 0.22, 0.92).min(1.0) };
         let full = rf(T_M, T_M, w_ - T_M, T_M + detail_h());
         let lerp = |a: f32, b: f32| a + (b - a) * e;
+        // medido no macOS 26 (guia, "Módulo da Central de Controle expandir"): o bloco ocupa a altura em ~0,05 s e assenta a largura em ~0,25 s. Antes
+        // as duas iam juntas na mola lenta e a abertura parecia mole (pedido do broco no Discord: "the animation isn't
+        // right"). A altura anda numa mola bem mais curta
+        let ev = if anim::reduce_motion() || em_foto { 1.0 } else { anim::spring(((anim::now() - cs.detail_at) / 1000.0) as f32, 0.07, 0.95).min(1.0) };
+        let lerp_v = |a: f32, b: f32| a + (b - a) * ev;
         let f0 = cs.detail_from;
-        let prr = rf(lerp(f0.left, full.left), lerp(f0.top, full.top), lerp(f0.right, full.right), lerp(f0.bottom, full.bottom));
+        let prr = rf(lerp(f0.left, full.left), lerp_v(f0.top, full.top), lerp(f0.right, full.right), lerp_v(f0.bottom, full.bottom));
         hit(HitId::DetPanel, prr, -1);
         piece(prr, 26.0, pieces);
         let ca = ((e - 0.35) / 0.65).clamp(0.0, 1.0);
@@ -2300,7 +2642,23 @@ unsafe fn paint_tahoe_on(dc: &ID2D1DeviceContext, k: f32, w_: f32, fade: f32, pi
                 tail(&tr("Ajustes de Foco…"), &mut y);
             }
             Det::Tela => {
-                sliderd(HitId::Bright, if st.bright >= 0.0 { st.bright } else { 1.0 }, "sun.min", 0xE706, "sun.max", 0xE706, &mut y);
+                if mons_visiveis() {
+                    // um controle por tela, com o nome dela em cima (cc_brilho_por_monitor)
+                    for (i, m) in mons().iter().enumerate() {
+                        head(&m.nome, &mut y);
+                        let cy = y + 12.0;
+                        sym(dc, &br, "sun.min", 0xE706, rf(l_, cy - 7.0, l_ + 14.0, cy + 7.0), white);
+                        sym(dc, &br, "sun.max", 0xE706, rf(r_ - 16.0, cy - 8.0, r_, cy + 8.0), white);
+                        let tr_ = rf(l_ + 24.0, cy - 2.5, r_ - 26.0, cy + 2.5);
+                        let kx = tr_.left + KN_W / 2.0 + m.v.clamp(0.0, 1.0) * (tr_.right - tr_.left - KN_W);
+                        draw_track(tr_, kx);
+                        dc.FillRoundedRectangle(&comum::rr(rf(kx - KN_W / 2.0, cy - KN_H / 2.0, kx + KN_W / 2.0, cy + KN_H / 2.0), KN_H / 2.0, KN_H / 2.0), &br);
+                        hit(HitId::BrightMon, rf(tr_.left - 2.0, cy - 14.0, tr_.right + 2.0, cy + 14.0), i as i32);
+                        y += 30.0;
+                    }
+                } else {
+                    sliderd(HitId::Bright, if st.bright >= 0.0 { st.bright } else { 1.0 }, "sun.min", 0xE706, "sun.max", 0xE706, &mut y);
+                }
                 y += 12.0;
                 let cw = (r_ - l_ - 14.0) / 2.0;
                 let card = |cr: RectF, sy: &str, fb: u16, name: &str, on: bool, id: HitId| {
@@ -2343,6 +2701,11 @@ unsafe fn paint_tahoe_on(dc: &ID2D1DeviceContext, k: f32, w_: f32, fade: f32, pi
                 "bluetooth" => capsule(r, HitId::BtBtn, HitId::Bt, sl.c.sym, sl.c.fb, "Bluetooth", &bt_sub, st.radio[1] == 1, blue, pieces),
                 "airdrop" => capsule(r, HitId::Airdrop, HitId::Airdrop, sl.c.sym, sl.c.fb, "AirDrop", &air_sub, st.airdrop > 0, blue, pieces),
                 "foco" => capsule(r, HitId::Focus, HitId::FocusText, sl.c.sym, sl.c.fb, &tr("Foco"), "", st.focus, col(0.37, 0.36, 0.90, 1.0), pieces),
+                // tamanho pequeno: só o círculo, que liga e desliga (como o botão da cápsula)
+                "wifi_p" => circle_c(r, HitId::WifiBtn, sl.c.sym, sl.c.fb, st.radio[0] == 1, blue, -1, pieces),
+                "bluetooth_p" => circle_c(r, HitId::BtBtn, sl.c.sym, sl.c.fb, st.radio[1] == 1, blue, -1, pieces),
+                "airdrop_p" => circle_c(r, HitId::Airdrop, sl.c.sym, sl.c.fb, st.airdrop > 0, blue, -1, pieces),
+                "foco_p" => circle_c(r, HitId::Focus, sl.c.sym, sl.c.fb, st.focus, col(0.37, 0.36, 0.90, 1.0), -1, pieces),
                 "tocando" => now_playing(r, pieces),
                 "tela" => bar(r, &tr("Tela"), HitId::Display, HitId::Bright, if st.bright >= 0.0 { st.bright } else { 1.0 }, "sun.min", 0xE706, "sun.max", 0xE706, false, pieces),
                 "som" => bar(r, &tr("Som"), HitId::Sound, HitId::Volume, if st.mute { 0.0 } else { st.volume }, "speaker.fill", 0xE74F, "speaker.wave.3.fill", 0xE767, true, pieces),
@@ -2410,6 +2773,7 @@ struct Gal {
     cat: String,
     query: String,
     scroll: f32,
+    scroll_m: anim::MomentumScroll,
     content_h: f32,
     hits: Vec<(i32, i32, RectF)>,
     cats: Vec<&'static str>,
@@ -2417,7 +2781,7 @@ struct Gal {
 }
 static GAL: Global<Option<Gal>> = Global::new(None);
 fn gal() -> &'static mut Gal {
-    GAL.get().get_or_insert_with(|| Gal { w: HWND::default(), back: HWND::default(), press_item: -1, press_pt: pt(0.0, 0.0), dragging: false, s: ui::GpuSurface::default(), glass: false, open: false, cat: String::new(), query: String::new(), scroll: 0.0, content_h: 0.0, hits: Vec::new(), cats: Vec::new(), tf: None })
+    GAL.get().get_or_insert_with(|| Gal { w: HWND::default(), back: HWND::default(), press_item: -1, press_pt: pt(0.0, 0.0), dragging: false, s: ui::GpuSurface::default(), glass: false, open: false, cat: String::new(), query: String::new(), scroll: 0.0, scroll_m: anim::MomentumScroll::new(), content_h: 0.0, hits: Vec::new(), cats: Vec::new(), tf: None })
 }
 const GW: f32 = 600.0;
 const GH: f32 = 520.0;
@@ -2553,6 +2917,12 @@ fn gal_show() {
     g.cat.clear();
     g.query.clear();
     g.scroll = 0.0;
+    g.scroll_m.reset(0.0);
+    if !g.w.0.is_null() {
+        unsafe {
+            let _ = KillTimer(g.w, 0x4741);
+        }
+    }
     g.open = true;
     let k = ui::scale(g.w);
     let (wpx, hpx) = ((GW * k).round() as i32, (GH * k).round() as i32);
@@ -2579,8 +2949,10 @@ fn gal_hide() {
         return;
     }
     g.open = false;
+    g.scroll_m.reset(0.0);
     unsafe {
         if !g.w.0.is_null() {
+            let _ = KillTimer(g.w, 0x4741);
             let _ = ShowWindow(g.w, SW_HIDE);
         }
         if !g.back.0.is_null() {
@@ -2612,6 +2984,8 @@ unsafe extern "system" fn gal_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> L
                     0 => {
                         g.cat = if v < 0 { String::new() } else { g.cats[v as usize].into() };
                         g.scroll = 0.0;
+                        g.scroll_m.reset(0.0);
+                        let _ = KillTimer(h, 0x4741);
                         gal_paint();
                     }
                     1 => {
@@ -2663,8 +3037,30 @@ unsafe extern "system" fn gal_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> L
         WM_MOUSEWHEEL => {
             let view = GH - FOOT - 16.0;
             let dz = ((wp.0 >> 16) as u16 as i16) as f32 / 120.0;
-            g.scroll = (g.scroll - dz * 60.0).clamp(0.0, (g.content_h - view).max(0.0));
+            if !anim::springs_on() {
+                g.scroll = (g.scroll - dz * 60.0).clamp(0.0, (g.content_h - view).max(0.0));
+                g.scroll_m.set_max((g.content_h - view).max(0.0));
+                g.scroll_m.reset(g.scroll);
+                let _ = KillTimer(h, 0x4741);
+                gal_paint();
+                return LRESULT(0);
+            }
+            g.scroll_m.impulse(-dz * 72.0, (g.content_h - view).max(0.0));
+            if anim::reduce_motion() {
+                g.scroll = g.scroll_m.pos();
+                gal_paint();
+            } else {
+                let _ = SetTimer(h, 0x4741, 16, None);
+            }
+            return LRESULT(0);
+        }
+        WM_TIMER if wp.0 == 0x4741 => {
+            let moving = g.scroll_m.step(0.016);
+            g.scroll = g.scroll_m.pos();
             gal_paint();
+            if !moving {
+                let _ = KillTimer(h, 0x4741);
+            }
             return LRESULT(0);
         }
         WM_CHAR => {
@@ -2678,6 +3074,8 @@ unsafe extern "system" fn gal_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> L
                 return LRESULT(0);
             }
             g.scroll = 0.0;
+            g.scroll_m.reset(0.0);
+            let _ = KillTimer(h, 0x4741);
             gal_paint();
             return LRESULT(0);
         }
@@ -2741,7 +3139,7 @@ fn gal_formats() {
     unsafe {
         for tf in &tfs[1..] {
             let _ = tf.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
-            let _ = tf.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
+            let _ = comum::cjk::quebrar(tf, DWRITE_WORD_WRAPPING_NO_WRAP);
         }
         let _ = tfs[0].SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_NEAR);
     }
@@ -2935,15 +3333,7 @@ fn run_extra(id: &str) {
         "spotlight" => spotlight::toggle(),
         "lupa" => open("magnify.exe"),
         "teclado" => open("osk.exe"),
-        "alarme" | "cronometro" | "temporizador" => {
-            // o Relógio do WacOS, na aba do controle (issue #99)
-            let exe = format!("{dir}\\{}", nomes::EXE_CLOCK);
-            if std::path::Path::new(&exe).exists() {
-                shell::abrir(Some("open"), &exe, id, "", SW_SHOWNORMAL);
-            } else {
-                open("ms-clock:"); // instalação antiga, sem o Relógio
-            }
-        }
+        "alarme" | "cronometro" | "temporizador" => crate::widgets::abrir_relogio(id), // na aba do controle (issue #99)
         "luznoturna" => open("ms-settings:nightlight"),
         "hdr" => {
             if !alterna_hdr() {
@@ -3003,7 +3393,7 @@ fn drag_to(x: f32) {
     let cs = c();
     let Some(drag) = cs.drag else { return };
     let h = if tahoe() { KN_W } else { cs.drag_track.bottom - cs.drag_track.top };
-    if tahoe() {
+    if tahoe() && drag != HitId::BrightMon {
         let ki = if drag == HitId::Bright { 0 } else { 1 };
         if cs.k_last_x[ki] >= 0.0 {
             cs.k_stretch[ki] = 0.32f32.min(cs.k_stretch[ki].max((x - cs.k_last_x[ki]).abs() * 0.018));
@@ -3015,6 +3405,11 @@ fn drag_to(x: f32) {
     let v = ((x - t.left - h / 2.0) / (t.right - t.left - h).max(1.0)).clamp(0.0, 1.0);
     if drag == HitId::Volume {
         set_volume(v);
+    } else if drag == HitId::BrightMon {
+        let i = DRAG_MON.load(Ordering::Relaxed);
+        if i >= 0 {
+            mon_pedir(i as usize, v);
+        }
     } else {
         with_st(|s| s.bright = v);
         bright_pedir(v);
@@ -3177,6 +3572,41 @@ fn click(p: Ponto) {
             return;
         }
         HitId::Airdrop => {
+            // Discord: com o LocalSend instalado, o AirDrop vira um menu com ele e os ajustes do Compartilhamento por
+            // Proximidade; sem ele, abre os ajustes direto, como antes
+            if let Some(ls) = localsend() {
+                let items = vec![MItem::new("AirDrop".to_string(), 0).disabled(true), MItem::new(tr("Abrir o LocalSend"), 1), MItem::sep(), MItem::new(tr("Ajustes do Compartilhamento por Proximidade…"), 2)];
+                let mut wr = RECT::default();
+                unsafe {
+                    let _ = GetWindowRect(cs.wnd, &mut wr);
+                }
+                let k = sc();
+                let pp = POINT { x: wr.left + (hit.r.left * k) as i32, y: wr.top + (hit.r.bottom * k) as i32 };
+                cs.menu = true;
+                let id = ctxmenu::show_items(cs.wnd, pp, &items);
+                cs.menu = false;
+                match id {
+                    1 => {
+                        close();
+                        if ls.starts_with("shell:AppsFolder\\") {
+                            apps::activate_packaged(&ls, "");
+                        } else {
+                            let dir = std::path::Path::new(&ls).parent().map(|d| d.to_string_lossy().into_owned()).unwrap_or_default();
+                            shell::abrir(Some("open"), &ls, "", &dir, SW_SHOWNORMAL);
+                        }
+                        return;
+                    }
+                    2 => {
+                        close();
+                        shell::abrir(Some("open"), "ms-settings:crossdevice", "", "", SW_SHOWNORMAL);
+                        return;
+                    }
+                    _ => unsafe {
+                        let _ = SetForegroundWindow(cs.wnd);
+                    },
+                }
+                return;
+            }
             close();
             shell::abrir(Some("open"), "ms-settings:crossdevice", "", "", SW_SHOWNORMAL);
             return;
@@ -3204,9 +3634,10 @@ fn click(p: Ponto) {
             key(VK_LWIN.0, true);
             return;
         }
-        HitId::Bright | HitId::Volume => {
+        HitId::Bright | HitId::Volume | HitId::BrightMon => {
             cs.drag = Some(hit.id);
             cs.drag_track = hit.r;
+            DRAG_MON.store(hit.arg, Ordering::Relaxed);
             cs.k_last_x = [-1.0, -1.0];
             cs.k_frame = anim::now();
             ui::frame_clock(cs.wnd, WM_CC_FRAME, true);
@@ -3274,6 +3705,9 @@ fn click(p: Ponto) {
     paint();
 }
 unsafe extern "system" fn proc_(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT {
+    if m == WM_TIMER && crate::win_painel::timer(h, w.0) {
+        return LRESULT(0);
+    }
     let cs = c();
     match m {
         WM_PAINT => {
@@ -3399,7 +3833,15 @@ unsafe extern "system" fn proc_(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESUL
             paint();
             return LRESULT(0);
         }
-        WM_KEYDOWN => {
+        WM_KEYDOWN | WM_SYSKEYDOWN => {
+            // 07/12/2026: igual à Central de Notificações — com o painel em foco o gancho não vê o Win, que abria o
+            // Iniciar do Windows. O Win chega aqui: o gancho fica sabendo e o painel sai da frente na hora
+            if crate::win_painel::tecla(h, w.0 as u16, close) {
+                return LRESULT(0); // a frente sai do painel e ele fica visível (ver win_painel)
+            }
+            if m == WM_SYSKEYDOWN {
+                return DefWindowProcW(h, m, w, l);
+            }
             if w.0 == VK_ESCAPE.0 as usize {
                 if cs.editing {
                     end_edit();
@@ -3414,7 +3856,7 @@ unsafe extern "system" fn proc_(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESUL
         }
         WM_ACTIVATE => {
             let to = HWND(l.0 as *mut c_void);
-            if w.0 & 0xFFFF == WA_INACTIVE as usize && !cs.menu && !(cs.editing && (to == gal().w || to == gal().back)) {
+            if w.0 & 0xFFFF == WA_INACTIVE as usize && !crate::win_painel::segurando() && !cs.menu && !(cs.editing && (to == gal().w || to == gal().back)) {
                 close();
             }
             return LRESULT(0);
@@ -3432,7 +3874,7 @@ fn formats() {
     unsafe {
         for tf in [&b, &s, &g] {
             let _ = tf.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
-            let _ = tf.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
+            let _ = comum::cjk::quebrar(tf, DWRITE_WORD_WRAPPING_NO_WRAP);
         }
         let _ = t.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_NEAR);
         // texto que não cabe termina em "…" (como no Mac)
@@ -3578,8 +4020,8 @@ pub fn ilha_atualiza(w: isize, msg: u32) {
         if with_st(|s| s.radio.contains(&-2)) {
             load_radios(cw);
         }
-        let b = ler_brilho();
-        with_st(|s| s.bright = b);
+        let inicio = GetTickCount64();
+        brilho_lido(ler_brilho(), inicio);
         let _ = PostMessageW(HWND(w as *mut c_void), msg, WPARAM(0), LPARAM(0));
         if ci.is_ok() {
             CoUninitialize();
@@ -3612,6 +4054,7 @@ pub fn ilha_escuro() {
     set_tema_escuro(!ui::dark());
 }
 pub fn toggle() {
+    let _m = crate::desempenho::Abrir::new("central");
     let cs = c();
     if cs.open {
         close();
@@ -3625,8 +4068,8 @@ pub fn toggle() {
     // brilho: lido numa thread (DDC/CI demora); o painel abre já e o controle aparece quando chegar
     let w = cs.wnd.0 as isize;
     std::thread::spawn(move || {
-        let b = ler_brilho();
-        with_st(|s| s.bright = b);
+        let inicio = unsafe { GetTickCount64() };
+        brilho_lido(ler_brilho(), inicio);
         unsafe {
             let _ = PostMessageW(HWND(w as *mut c_void), WM_CC_UPDATE, WPARAM(0), LPARAM(0));
         }
@@ -3665,12 +4108,30 @@ pub fn foto(tela_w: f32, detalhe: Option<&str>, editando: bool) {
     read_fast_agora();
     // a mídia numa thread própria, com prazo: o .get() das chamadas assíncronas do GSMTC nesta thread (STA, sem
     // laço de mensagens no modo foto) podia esperar para sempre e a foto não saía
-    let (tx, rx) = std::sync::mpsc::channel();
-    std::thread::spawn(move || {
-        read_media_agora();
-        let _ = tx.send(());
-    });
-    let _ = rx.recv_timeout(std::time::Duration::from_secs(3));
+    if crate::foto::exemplo() {
+        // --exemplo: uma faixa e uma rede de exemplo (nada do que toca no PC nem o nome do Wi-Fi)
+        let art = (0..96 * 96u32).flat_map(|p| [(200 - p / 96) as u8, (90 + p % 96) as u8, (120 + p / 96) as u8, 255]).collect();
+        with_st(|st| {
+            st.has_media = true;
+            st.playing = true;
+            st.title = tr("Música de exemplo");
+            st.artist = tr("Artista");
+            st.art = art;
+            st.art_w = 96;
+            st.art_h = 96;
+            st.art_new = true;
+            st.ssid = "Home".into();
+            st.radio = [1, 1];
+            st.airdrop = 1;
+        });
+    } else {
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            read_media_agora();
+            let _ = tx.send(());
+        });
+        let _ = rx.recv_timeout(std::time::Duration::from_secs(3));
+    }
     let b = ler_brilho();
     with_st(|s| s.bright = b);
     cs.open = true;
@@ -3717,4 +4178,26 @@ pub fn refresh_bluetooth_batteries() {
 /// os dispositivos conectados que têm a bateria lida
 pub fn bluetooth_batteries() -> Vec<BtDevice> {
     DET_LIST.lock().unwrap().1.iter().filter(|d| d.connected && d.battery >= 0).cloned().collect()
+}
+/// modo foto --medir: só repinta (o estado do foto() continua)
+pub fn foto_repinta() {
+    paint();
+}
+#[cfg(test)]
+mod testes_brilho {
+    use super::*;
+    /// arrastando: poucos valores vão para o monitor, e o último sempre chega (PR #27 do GitHub)
+    #[test]
+    fn fila_do_brilho() {
+        let t = std::thread::spawn(|| {
+            for i in 1..=100 {
+                BRIGHT_WANT.store((i as f32 / 100.0).to_bits(), Ordering::SeqCst);
+                std::thread::sleep(std::time::Duration::from_millis(3));
+            }
+        });
+        let mut v = Vec::new();
+        bright_fila(100, |x| v.push(x));
+        t.join().unwrap();
+        assert!(v.len() <= 20 && v.last() == Some(&1.0), "{v:?}");
+    }
 }

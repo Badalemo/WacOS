@@ -26,7 +26,7 @@ use comum::windows::Win32::UI::Input::KeyboardAndMouse::*;
 use comum::windows::Win32::UI::WindowsAndMessaging::*;
 use comum::*;
 
-use crate::{anim, apps, backdrop, liquid, log, shell, ui};
+use crate::{alertas, anim, apps, backdrop, liquid, log, shell, ui};
 
 const WM_PG_SHOWN: u32 = WM_APP + 90;
 const WM_PG_SNAP: u32 = WM_APP + 91;
@@ -95,6 +95,10 @@ struct Tile {
     item: String,
     pause_name: String,
     interrupted: bool,
+    /// "Substituir ou Ignorar" (IdTileKeepSource/IdTileKeepDest): vira o alerta do Mac com conflito_mac=1
+    conflito: bool,
+    /// "The destination already has a file named "x"" (para tirar o nome)
+    conflito_texto: String,
 }
 struct WinSnap {
     h: isize,
@@ -224,11 +228,19 @@ unsafe fn run_cmd(uia: &IUIAutomation, c: &Cmd) {
         return;
     }
     let Ok(root) = uia.ElementFromHandle(hw(c.win)) else { return };
-    let b = find_by_id(uia, &root, &c.tile).and_then(|t| find_by_id(uia, &t, c.button));
+    let mut b = find_by_id(uia, &root, &c.tile).and_then(|t| find_by_id(uia, &t, c.button));
+    // "Parar" na pergunta de substituir: o bloco do conflito não tem o eltCancelButton. Procura na janela toda e, sem
+    // ele, fecha a janela do Windows (fechar = cancelar a operação)
+    let parar = c.button == "eltCancelButton";
+    if b.is_none() && parar {
+        b = find_by_id(uia, &root, c.button);
+    }
     if let Some(b) = &b {
         invoke(b);
+    } else if parar {
+        let _ = PostMessageW(hw(c.win), WM_CLOSE, WPARAM(0), LPARAM(0));
     }
-    log!("progresso: {} em {} ({})", c.button, c.tile, if b.is_some() { "ok" } else { "não achou" });
+    log!("progresso: {} em {} ({})", c.button, c.tile, if b.is_some() { "ok" } else if parar { "não achou; janela fechada" } else { "não achou" });
 }
 /// botões da barra de título da janela (sem id; o nome muda com o idioma do Windows)
 fn botao_da_barra(id: &str, name: &str) -> bool {
@@ -266,6 +278,13 @@ unsafe fn read(uia: &IUIAutomation, cache: &IUIAutomationCacheRequest, all: &IUI
                     "eltItemName" => cur.item = name,
                     "eltPauseButton" => cur.pause_name = name,
                     _ if id.starts_with("eltInterrupt") => cur.interrupted = true,
+                    "IdTileKeepSource" => {
+                        cur.interrupted = true;
+                        cur.conflito = true;
+                    }
+                    "IdTileKeepDest" | "IdTileDecideForEach" => cur.interrupted = true,
+                    // a frase com o nome do arquivo em conflito
+                    _ if ty == UIA_TextControlTypeId && (name.contains('"') || name.contains('“')) => cur.conflito_texto = name,
                     // qualquer outro botão é uma pergunta (substituir, pular...): quem responde é a janela do Windows
                     // (menos os da barra de título, que no modo sem a DLL faziam toda cópia parecer uma pergunta)
                     _ if ty == UIA_ButtonControlTypeId && !["eltCancelButton", "Minimize", "Maximize", "Close", "Restore", "SmallIcon"].contains(&id.as_str()) && !botao_da_barra(&id, &name) => {
@@ -592,7 +611,7 @@ fn hit_test(x: f32, y: f32) -> i32 {
 fn trimmed(size: f32, wt: DWRITE_FONT_WEIGHT, a: DWRITE_TEXT_ALIGNMENT) -> IDWriteTextFormat {
     let tf = ui::format(size, wt, false, a);
     unsafe {
-        let _ = tf.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
+        let _ = comum::cjk::quebrar(&tf, DWRITE_WORD_WRAPPING_NO_WRAP);
         if let Ok(sign) = ui::dw().CreateEllipsisTrimmingSign(&tf) {
             let _ = tf.SetTrimming(&DWRITE_TRIMMING { granularity: DWRITE_TRIMMING_GRANULARITY_CHARACTER, delimiter: 0, delimiterCount: 0 }, &sign);
         }
@@ -784,7 +803,7 @@ fn motion() {
     }
     let k = sc();
     let (wpx, hpx) = ((ww() * k).round() as f32, (panel_h() * k).round() as f32);
-    let mo = if st.closing { anim::panel_out(anim::now() - st.close_at) } else { anim::panel_in(anim::now() - st.open_at) };
+    let mo = anim::painel(!st.closing, st.open_at, st.close_at, anim::now());
     if st.in_glass {
         backdrop::fade(st.back, mo.fade, mo.scale, wpx / 2.0, hpx / 2.0);
     } else {
@@ -881,6 +900,59 @@ fn hide_now() {
     st.press = -1;
 }
 /// leitura nova da thread: linhas, janelas do Windows para esconder ou devolver
+/// conflito -> quando foi respondido (0: alerta ainda aberto)
+static PERGUNTADOS: Global<Option<HashMap<String, u32>>> = Global::new(None);
+fn perguntados() -> &'static mut HashMap<String, u32> {
+    PERGUNTADOS.get().get_or_insert_with(HashMap::new)
+}
+/// o nome entre aspas da frase do conflito ("The destination already has a file named “x”")
+fn nome_entre_aspas(t: &str) -> Option<String> {
+    let a = t.find(['"', '“'])?;
+    let resto = &t[a + t[a..].chars().next()?.len_utf8()..];
+    let b = resto.rfind(['"', '”'])?;
+    (b > 0).then(|| resto[..b].to_string())
+}
+/// "Substituir ou Ignorar" do Windows no alerta do Mac (conflito_mac=1): Substituir (azul), Parar e Ignorar. A resposta
+/// aperta o botão do bloco na janela do Windows (que continua fora da tela) pela UI Automation. Cada conflito pergunta
+/// uma vez; com outro alerta na tela, ou se a resposta não pegar em 3 s, a janela do Windows volta, como antes.
+/// Porte de 363c1c8 (branch nativo, testado na VM).
+fn pergunta_do_mac(sn: &WinSnap) -> bool {
+    let Some(t) = sn.tiles.iter().find(|x| x.conflito) else { return false };
+    if shell::setting("conflito_mac", "0") != "1" || shell::setting("alertas_mac", "1") == "0" || crate::liquid::leopard() {
+        return false;
+    }
+    let chave = format!("{}|{}|{}|{}", sn.h, t.id, t.conflito_texto, t.item);
+    if let Some(&quando) = perguntados().get(&chave) {
+        // respondido há mais de 3 s e a pergunta continua: a resposta não pegou; a do Windows volta (rede de segurança)
+        return !(quando != 0 && unsafe { GetTickCount() }.wrapping_sub(quando) > 3000);
+    }
+    let nome = nome_entre_aspas(&t.conflito_texto).unwrap_or_else(|| t.item.clone());
+    let mover = has(&t.start, "Moving") || has(&t.start, "Movendo");
+    let titulo = if nome.is_empty() { tr("Já existe um item com este nome neste local.") } else { format!("{}{nome}{}", tr("Já existe um item chamado “"), tr("” neste local.")) };
+    let info = if mover { tr("Deseja substituí-lo pelo que você está movendo?") } else { tr("Deseja substituí-lo pelo que você está copiando?") };
+    let (win, tile, ch) = (t.win, t.id.clone(), chave.clone());
+    let ok = alertas::escolher_largo(
+        &titulo,
+        &info,
+        &tr("Substituir"),
+        &tr("Parar"),
+        &tr("Ignorar"),
+        Box::new(move |r| {
+            perguntados().insert(ch, unsafe { GetTickCount() }.max(1));
+            command(win, &tile, if r == 1 { "IdTileKeepSource" } else if r == 2 { "IdTileKeepDest" } else { "eltCancelButton" });
+        }),
+        &format!("doc:{nome}"),
+    );
+    if !ok {
+        return false;
+    }
+    if perguntados().len() > 200 {
+        perguntados().clear();
+    }
+    perguntados().insert(chave, 0);
+    log!("progresso: conflito \"{nome}\" no alerta do Mac");
+    true
+}
 fn on_snap(snap: Vec<WinSnap>) {
     let st = s();
     let mut rows = Vec::new();
@@ -910,8 +982,10 @@ fn on_snap(snap: Vec<WinSnap>) {
         } else if st.sem_blocos.get(&sn.h).is_some_and(|v| *v != 0) {
             st.sem_blocos.remove(&sn.h);
         }
-        if sn.interrupted {
-            show_original(h, true); // pergunta: responde na janela do Windows
+        if sn.interrupted && pergunta_do_mac(sn) {
+            hide_original(h); // Substituir ou Ignorar: alerta do Mac
+        } else if sn.interrupted {
+            show_original(h, true); // outra pergunta: responde na janela do Windows
         } else {
             hide_original(h);
         }
@@ -1210,8 +1284,8 @@ pub fn foto(tela_w: f32, tela_h: f32) {
     let st = s();
     st.foto = true;
     st.visible = true;
-    let t1 = Tile { start: "Copying 3 items from ".into(), from: "Downloads".into(), to: "Documentos".into(), summary: "44% complete".into(), time: "About 3 minutes".into(), remaining: "2 (509 MB)".into(), pause_name: "Pause".into(), ..Default::default() };
-    let t2 = Tile { start: "Moving 1 item from ".into(), from: "Mesa".into(), to: "Projetos".into(), item: "Relatorio.pdf".into(), ..Default::default() };
+    let t1 = Tile { start: "Copying 3 items from ".into(), from: "Downloads".into(), to: tr("Documentos"), summary: "44% complete".into(), time: "About 3 minutes".into(), remaining: "2 (509 MB)".into(), pause_name: "Pause".into(), ..Default::default() };
+    let t2 = Tile { start: "Moving 1 item from ".into(), from: tr("Mesa"), to: tr("Projetos"), item: "Relatorio.pdf".into(), ..Default::default() };
     st.rows = vec![make_row(&t1), make_row(&t2)];
     for r in st.rows.iter_mut() {
         r.shown = r.pct.max(0.0);

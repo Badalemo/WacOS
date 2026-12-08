@@ -239,7 +239,8 @@ pub fn contexto() -> String {
     }
     s += &agenda();
     if !d.memoria.is_empty() {
-        s += "\nThings the user asked you to remember:";
+        // GitLab #5: instruções guardadas ("sempre responda em turco") eram lidas como fatos e esquecidas
+        s += "\nThings the user asked you to remember (facts about them, and standing instructions: follow every instruction in this list in all your answers):";
         for m in &d.memoria {
             s += &format!("\n- {m}");
         }
@@ -285,7 +286,8 @@ pub const COMANDOS: &str = "@task add <text>   or   @task add <YYYY-MM-DD> <text
 @habit add <name> | @habit done <name> | @habit remove <name>\n\
 @remember [People|Work|Likes|Health|Places|Other] <fact about the user>   |   @forget <part of the fact>\n\
 @routine <trigger phrase> => <what to do>   |   @routine remove <trigger>\n\
-@event <YYYY-MM-DD HH:MM> <title>   or   @event <YYYY-MM-DD> <title> (all day)   (adds it to the WacOS Calendar)\n";
+@event <YYYY-MM-DD HH:MM> <title>   or   @event <YYYY-MM-DD> <title> (all day)   (adds it to the WacOS Calendar)\n\
+Use @remember, @forget and @routine only when the user's own words ask you to remember, forget or create a routine, and store what the user said (in their words), never your own reply. Choose the category that fits the fact; a standing instruction (\"always answer in English\") goes in Other.\n";
 
 pub fn eh_comando(cmd: &str) -> bool {
     matches!(cmd, "task" | "remind" | "habit" | "remember" | "forget" | "routine" | "event")
@@ -396,7 +398,9 @@ pub fn executa(cmd: &str, arg_bruto: &str) -> String {
                 r = tr("Hábito apagado");
             }
         }
-        "remember" if !arg.is_empty() => {
+        "remember" if !arg.trim_start_matches('@').trim().is_empty() => {
+            // GitLab #4: nada de "@comando" guardado na memória (ela volta em toda pergunta)
+            let arg = arg.trim_start_matches('@').trim().to_string();
             if !d.memoria.contains(&arg) {
                 d.memoria.push(arg.clone());
             }

@@ -17,6 +17,7 @@ use comum::windows::Win32::UI::Input::KeyboardAndMouse::*;
 use comum::windows::Win32::UI::Shell::*;
 use comum::windows::Win32::UI::WindowsAndMessaging::*;
 use comum::*;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 const TBAR: f32 = 40.0;
 const EM_GETMODIFY: u32 = 0x00B8;
@@ -28,6 +29,7 @@ const G_ROW_Y: f32 = 50.0;
 const G_RULER0: f32 = 68.0;
 const G_RULER1: f32 = 100.0;
 const STEPS: [i32; 12] = [9, 10, 11, 12, 13, 14, 18, 24, 36, 48, 64, 72];
+static SAVE_TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Clone, Copy, PartialEq)]
 enum B {
@@ -176,7 +178,7 @@ unsafe extern "system" fn write_cb(c: usize, buf: *mut u8, n: i32, got: *mut i32
     let mut g = 0u32;
     let r = WriteFile(HANDLE(c as *mut _), Some(std::slice::from_raw_parts(buf, n as usize)), Some(&mut g), None);
     *got = g as i32;
-    r.is_err() as u32
+    (r.is_err() || g != n as u32) as u32
 }
 fn layout() {
     unsafe {
@@ -212,22 +214,33 @@ fn load_file(p: &str) -> bool {
     unsafe {
         let w_ = wz(p);
         let Ok(f) = CreateFileW(pc(&w_), FILE_GENERIC_READ.0, FILE_SHARE_READ | FILE_SHARE_WRITE, None, OPEN_EXISTING, FILE_FLAGS_AND_ATTRIBUTES(0), None) else { return false };
-        a().plain = ext_lower(p) != "rtf";
-        let mut fmt = if a().plain { SF_TEXT | SF_USECODEPAGE | (65001 << 16) } else { SF_RTF };
-        if a().plain {
+        let plain = ext_lower(p) != "rtf";
+        let mut fmt = if plain { SF_TEXT | SF_USECODEPAGE | (65001 << 16) } else { SF_RTF };
+        if plain {
             let mut bom = [0u8; 2];
             let mut n = 0u32;
-            let _ = ReadFile(f, Some(&mut bom), Some(&mut n), None);
+            if ReadFile(f, Some(&mut bom), Some(&mut n), None).is_err() {
+                let _ = CloseHandle(f);
+                return false;
+            }
             if n == 2 && bom == [0xFF, 0xFE] {
                 fmt = SF_TEXT | SF_UNICODE;
             } else {
-                SetFilePointer(f, 0, None, FILE_BEGIN);
+                if SetFilePointer(f, 0, None, FILE_BEGIN) == u32::MAX {
+                    let _ = CloseHandle(f);
+                    return false;
+                }
             }
         }
-        send(EM_SETTEXTMODE, if a().plain { TM_PLAINTEXT.0 } else { TM_RICHTEXT.0 } as usize, 0);
+        send(EM_SETTEXTMODE, if plain { TM_PLAINTEXT.0 } else { TM_RICHTEXT.0 } as usize, 0);
         let mut es = EDITSTREAM { dwCookie: f.0 as usize, dwError: 0, pfnCallback: Some(read_cb) };
         send(EM_STREAMIN, fmt as usize, &mut es as *mut _ as isize);
-        let _ = CloseHandle(f);
+        let failed = es.dwError != 0;
+        let closed = CloseHandle(f).is_ok();
+        if failed || !closed {
+            return false;
+        }
+        a().plain = plain;
         a().path = p.to_string();
         apply_theme();
         send(EM_SETMODIFY, 0, 0);
@@ -240,18 +253,49 @@ fn load_file(p: &str) -> bool {
 fn save_to(p: &str) -> bool {
     unsafe {
         let w_ = wz(p);
-        let Ok(f) = CreateFileW(pc(&w_), FILE_GENERIC_WRITE.0, FILE_SHARE_MODE(0), None, CREATE_ALWAYS, FILE_FLAGS_AND_ATTRIBUTES(0), None) else {
+        let mut temp = String::new();
+        let mut output = None;
+        for _ in 0..32 {
+            let seq = SAVE_TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+            temp = format!("{p}.{}.{}.tmp", std::process::id(), seq);
+            let tw = wz(&temp);
+            match CreateFileW(pc(&tw), FILE_GENERIC_WRITE.0, FILE_SHARE_MODE(0), None, CREATE_NEW, FILE_FLAGS_AND_ATTRIBUTES(0), None) {
+                Ok(f) => {
+                    output = Some(f);
+                    break;
+                }
+                Err(e) if matches!(e.code().0 as u32, 0x80070050 | 0x800700B7) => continue,
+                Err(_) => break,
+            }
+        }
+        let Some(f) = output else {
             message_box(&tr("Não foi possível salvar o documento."), "TextEdit", MB_OK | MB_ICONERROR);
             return false;
         };
         let rtf = ext_lower(p) == "rtf";
+        let mut bom_ok = true;
         if !rtf {
             let mut wr = 0u32;
-            let _ = WriteFile(f, Some(&[0xEF, 0xBB, 0xBF]), Some(&mut wr), None);
+            bom_ok = WriteFile(f, Some(&[0xEF, 0xBB, 0xBF]), Some(&mut wr), None).is_ok() && wr == 3;
         }
         let mut es = EDITSTREAM { dwCookie: f.0 as usize, dwError: 0, pfnCallback: Some(write_cb) };
-        send(EM_STREAMOUT, if rtf { SF_RTF } else { SF_TEXT | SF_USECODEPAGE | (65001 << 16) } as usize, &mut es as *mut _ as isize);
-        let _ = CloseHandle(f);
+        if bom_ok {
+            send(EM_STREAMOUT, if rtf { SF_RTF } else { SF_TEXT | SF_USECODEPAGE | (65001 << 16) } as usize, &mut es as *mut _ as isize);
+        }
+        let stream_ok = bom_ok && es.dwError == 0;
+        let flush_ok = FlushFileBuffers(f).is_ok();
+        let close_ok = CloseHandle(f).is_ok();
+        if !stream_ok || !flush_ok || !close_ok {
+            let _ = std::fs::remove_file(&temp);
+            message_box(&tr("Não foi possível salvar o documento."), "TextEdit", MB_OK | MB_ICONERROR);
+            return false;
+        }
+        let tw = wz(&temp);
+        if MoveFileExW(pc(&tw), pc(&w_), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH).is_err() {
+            let _ = std::fs::remove_file(&temp);
+            message_box(&tr("Não foi possível salvar o documento."), "TextEdit", MB_OK | MB_ICONERROR);
+            return false;
+        }
         a().path = p.to_string();
         send(EM_SETMODIFY, 0, 0);
         SHAddToRecentDocs(SHARD_PATHW.0 as u32, Some(w_.as_ptr() as *const _));
@@ -852,7 +896,7 @@ fn main() {
     let italico = |fam: &str, s: f32| {
         let t = cjk::format(dw(), fam, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_STYLE_ITALIC, s, "").unwrap();
         unsafe {
-            let _ = t.SetTextAlignment(C);
+            let _ = comum::cjk::alinhar(&t, C);
             let _ = t.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
         }
         t

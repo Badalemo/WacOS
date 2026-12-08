@@ -131,6 +131,11 @@ struct Grav {
 }
 static GRAV: Mutex<Grav> = Mutex::new(Grav { mapa: None, ocupado: false });
 static GRAV_CV: Condvar = Condvar::new();
+/// muda a cada troca de ajuste (set_setting, releitura do arquivo, foto): para memorizar o que deriva dos ajustes
+pub static GERACAO: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+pub fn geracao() -> u64 {
+    GERACAO.load(std::sync::atomic::Ordering::Relaxed)
+}
 pub fn setting(key: &str, def: &str) -> String {
     SETTINGS.read().unwrap().get(key).cloned().unwrap_or_else(|| def.to_string())
 }
@@ -145,6 +150,7 @@ pub fn espera_ajustes() {
 /// o valor vale na hora; o arquivo segue logo depois, numa thread (várias mudanças seguidas viram uma gravação só)
 pub fn set_setting(key: &str, value: &str) {
     SETTINGS.write().unwrap().insert(key.to_string(), value.to_string());
+    GERACAO.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     if foto() {
         return; // a foto nunca grava o ajustes.txt da pessoa
     }
@@ -177,6 +183,7 @@ pub fn load_settings() {
     espera_ajustes();
     let Ok(novo) = ajustes::ler(&settings_path()) else { return };
     *SETTINGS.write().unwrap() = novo;
+    GERACAO.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     crate::backdrop::reload();
     crate::anim::REDUCE_MOTION.store(setting("reduzir_movimento", "0") == "1", Ordering::Relaxed);
 }
@@ -187,6 +194,7 @@ pub fn settings_foto(trocas: &[(&str, &str)]) {
         m.insert(k.to_string(), v.to_string());
     }
     *SETTINGS.write().unwrap() = m;
+    GERACAO.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     crate::backdrop::reload();
 }
 // ---------------------------------------------------------------------------
@@ -389,6 +397,9 @@ pub fn abrir(verb: Option<&str>, file: &str, args: &str, dir: &str, show: SHOW_W
     if foto() || file.is_empty() {
         return;
     }
+    if crate::configuracoes::desvia(file) {
+        return; // ms-settings: no nosso Ajustes (ajustes_no_lugar_windows)
+    }
     unsafe {
         let _ = AllowSetForegroundWindow(ASFW_ANY);
     }
@@ -424,8 +435,12 @@ pub fn abrir_simples(file: &str, args: &str) {
 fn exe_nosso(nome: &str) -> String {
     format!("{}\\{nome}", dir())
 }
-/// alvo é a Calculadora do Windows: abre a nossa; sem ela, segue a do Windows (false)
+/// alvo é a Calculadora do Windows: abre a nossa; sem ela (ou com calculadora_padrao=0, Apps Padrão), segue a do
+/// Windows (false)
 pub fn open_calculator(target: &str) -> bool {
+    if setting("calculadora_padrao", "1") == "0" {
+        return false;
+    }
     let t = target.to_lowercase();
     let calc = t.contains("microsoft.windowscalculator") || t == "calc.exe" || t == "calc" || t.ends_with("\\calc.exe") || t.ends_with("calculatorapp.exe") || t.ends_with("\\calculadora.exe") || t.ends_with("\\wacoscalculator.exe");
     if !calc {
@@ -438,10 +453,11 @@ pub fn open_calculator(target: &str) -> bool {
     abrir_simples(&exe, "");
     true
 }
-/// Monitor de Atividade; sem ele, o Gerenciador de Tarefas
+/// Monitor de Atividade; sem ele (ou com monitor_padrao=0, GitHub #14: Ajustes > Geral > Apps Padrão), o Gerenciador
+/// de Tarefas
 pub fn open_monitor() {
     let mut exe = exe_nosso(nomes::EXE_MONITOR);
-    if !std::path::Path::new(&exe).exists() {
+    if setting("monitor_padrao", "1") == "0" || !std::path::Path::new(&exe).exists() {
         exe = "taskmgr.exe".into();
     }
     abrir_simples(&exe, "");
@@ -494,6 +510,15 @@ pub fn pasta_protegida(path0: &str) -> bool {
 /// toca sons\mac\<name>.wav, sem esperar
 pub fn sound(name: &str) {
     if foto() {
+        return;
+    }
+    // Ajustes > Som > Efeitos Sonoros: o estalo do volume ("Pop") e os sons da interface têm cada um a sua chave; o aviso
+    // das notificações segue as Notificações
+    if name == "Pop" {
+        if setting("som_volume_feedback", "1") == "0" {
+            return;
+        }
+    } else if name != "notificacao" && setting("sons_interface", "1") == "0" {
         return;
     }
     let p = install_dir().join("sons").join("mac").join(format!("{name}.wav"));

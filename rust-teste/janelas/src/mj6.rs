@@ -348,6 +348,24 @@ fn registra_msgs() {
     }
 }
 static MSG_ABRIU: AtomicU32 = AtomicU32::new(0);
+/// o encaixe do WacOS desliga o do Windows (SPI_SETWINARRANGING) e, sem ele, o Windows não deixa arrastar uma janela
+/// maximizada pela barra (Giloca: Office, Firefox, apps da Loja e os outros que maximizam de verdade). Arrastou pela
+/// barra: sai do maximizado no ponto proporcional ao ponteiro e segue o arrasto, como no Mac. A barra própria do
+/// Chromium já faz isso no leve_proc; as janelas com a nossa barra não ficam maximizadas (viram "ampliadas")
+unsafe fn arrasta_maximizada(alvo: HWND, p: POINT) -> bool {
+    let h = GetAncestor(alvo, GA_ROOT);
+    if h.0.is_null() || !zoomed(h) || iconic(h) || get_style(h) as u32 & WS_THICKFRAME.0 == 0 || !GetPropW(h, PROP_LEVE).0.is_null() {
+        return false;
+    }
+    let mut arranjo = BOOL(1);
+    let _ = SystemParametersInfoW(SPI_GETWINARRANGING, 0, Some(&mut arranjo as *mut _ as *mut _), SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0));
+    if arranjo.as_bool() || !DragDetect(h, p).as_bool() {
+        return false;
+    }
+    arrasta_janela(h, p); // (volta quando o arrasto acaba)
+    let _ = RemovePropW(h, PROP_LEVE); // a marca do arrasto não é a do modo leve (só o Chromium tem)
+    true
+}
 /// o gancho por thread instalado pelo Shell (pela carregadora): a cada mensagem (no máximo a cada 400 ms) procura
 /// janelas novas desta thread e as transforma
 #[no_mangle]
@@ -360,6 +378,9 @@ pub unsafe extern "system" fn GetMsgProc(code: i32, w_: WPARAM, l: LPARAM) -> LR
             let msg = &*(l.0 as *const MSG);
             if msg.message == opened && opened != 0 && !msg.hwnd.0.is_null() {
                 open_reveal(msg.hwnd);
+            }
+            if msg.message == WM_NCLBUTTONDOWN && msg.wParam.0 as u32 == HTCAPTION && !msg.hwnd.0.is_null() && !G_FORA.load(Ordering::SeqCst) && arrasta_maximizada(msg.hwnd, POINT { x: get_x_lparam(msg.lParam), y: get_y_lparam(msg.lParam) }) {
+                (*(l.0 as *mut MSG)).message = WM_NULL; // o arrasto já aconteceu
             }
         }
         if code >= 0 && G_TLS.load(Ordering::SeqCst) != TLS_OUT_OF_INDEXES && !G_FORA.load(Ordering::SeqCst) {

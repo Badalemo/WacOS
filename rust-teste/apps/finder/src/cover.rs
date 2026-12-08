@@ -75,11 +75,9 @@ pub unsafe fn draw_list_header(rt: &ID2D1RenderTarget, pal: &Palette, b: &ID2D1S
             let (ax, cy) = (if right { r - 6.0 } else { r - 12.0 }, (top + bottom) / 2.0);
             b.SetColor(&pal.text2);
             if s().sort_asc {
-                line(rt, &bb, ax - 3.0, cy + 1.5, ax, cy - 1.5, 1.3);
-                line(rt, &bb, ax, cy - 1.5, ax + 3.0, cy + 1.5, 1.3);
+                polyline(rt, &bb, &[pt(ax - 3.0, cy + 1.5), pt(ax, cy - 1.5), pt(ax + 3.0, cy + 1.5)], 1.3, false);
             } else {
-                line(rt, &bb, ax - 3.0, cy - 1.5, ax, cy + 1.5, 1.3);
-                line(rt, &bb, ax, cy + 1.5, ax + 3.0, cy - 1.5, 1.3);
+                polyline(rt, &bb, &[pt(ax - 3.0, cy - 1.5), pt(ax, cy + 1.5), pt(ax + 3.0, cy - 1.5)], 1.3, false);
             }
         }
         if id != SortCol::Name {
@@ -146,14 +144,15 @@ pub unsafe fn draw_list_rows(rt: &ID2D1RenderTarget, pal: &Palette, b: &ID2D1Sol
         }
         n += 1;
         draw_entry_icon(rt, &e, to_view(icon_doc(i)), b);
-        let main = if sel_active { col(1.0, 1.0, 1.0, 1.0) } else { pal.text };
-        let second = if sel_active {
+        let df = if sel_active { 0.85 } else { 0.55 };
+        let main = dim_color(if sel_active { col(1.0, 1.0, 1.0, 1.0) } else { pal.text }, e.hidden, df);
+        let second = dim_color(if sel_active {
             col(1.0, 1.0, 1.0, 0.85)
         } else if leo {
             col(0.0, 0.0, 0.0, 0.85)
         } else {
             pal.text2
-        };
+        }, e.hidden, df);
         if i as i32 != s().rename_idx {
             let mut lr = to_view(label_doc(i));
             let dots = tag_dots_width(e.tags);
@@ -161,7 +160,7 @@ pub unsafe fn draw_list_rows(rt: &ID2D1RenderTarget, pal: &Palette, b: &ID2D1Sol
                 lr.right -= dots + 8.0;
             }
             b.SetColor(&main);
-            text(rt, &e.label, &tf_row, lr, &bb);
+            name_text(rt, &e.label, &tf_row, lr, &bb);
             if dots > 0.0 {
                 // etiquetas logo depois do nome
                 draw_tag_dots(rt, b, (lr.left + text_width(&e.label, &tf_row) + 6.0).min(lr.right + 6.0), (lr.top + lr.bottom) / 2.0, e.tags, if e.sel { if active { pal.accent } else { pal.inactive_sel } } else { pal.content });
@@ -195,8 +194,7 @@ pub unsafe fn draw_list_rows(rt: &ID2D1RenderTarget, pal: &Palette, b: &ID2D1Sol
 
 // ---- colunas
 fn chevron(rt: &ID2D1RenderTarget, b: &ID2D1Brush, x: f32, cy: f32) {
-    line(rt, b, x - 1.5, cy - 3.5, x + 2.0, cy, 1.4);
-    line(rt, b, x + 2.0, cy, x - 1.5, cy + 3.5, 1.4);
+    polyline(rt, b, &[pt(x - 1.5, cy - 3.5), pt(x + 2.0, cy), pt(x - 1.5, cy + 3.5)], 1.4, false);
 }
 /// Uma coluna. items: conteúdo; selected(j): destaque; active: azul (foco) ou cinza (caminho aberto).
 pub unsafe fn draw_column(rt: &ID2D1RenderTarget, pal: &Palette, b: &ID2D1SolidColorBrush, x: f32, items: &[Entry], scroll: f32, selected: &dyn Fn(usize) -> bool, active: bool, skip_label: i32) {
@@ -227,14 +225,14 @@ pub unsafe fn draw_column(rt: &ID2D1RenderTarget, pal: &Palette, b: &ID2D1SolidC
         }
         let dots = tag_dots_width(e.tags);
         if j as i32 != skip_label {
-            b.SetColor(&if blue { col(1.0, 1.0, 1.0, 1.0) } else { pal.text });
-            text(rt, &e.label, &tf_row, rf(x + if s().col_icons { 35.0 } else { 14.0 }, top, x + col_w() - 22.0 - if dots > 0.0 { dots + 6.0 } else { 0.0 }, top + ROW_H), &bb);
+            b.SetColor(&dim_color(if blue { col(1.0, 1.0, 1.0, 1.0) } else { pal.text }, e.hidden, if blue { 0.85 } else { 0.55 }));
+            name_text(rt, &e.label, &tf_row, rf(x + if s().col_icons { 35.0 } else { 14.0 }, top, x + col_w() - 22.0 - if dots > 0.0 { dots + 6.0 } else { 0.0 }, top + ROW_H), &bb);
         }
         if dots > 0.0 {
             draw_tag_dots(rt, b, x + col_w() - 24.0 - dots, cy, e.tags, if sel { if blue { pal.accent } else { pal.inactive_sel } } else { pal.content });
         }
         if e.dir {
-            b.SetColor(&if blue { col(1.0, 1.0, 1.0, 0.9) } else { pal.text2 });
+            b.SetColor(&dim_color(if blue { col(1.0, 1.0, 1.0, 0.9) } else { pal.text2 }, e.hidden, if blue { 0.85 } else { 0.55 }));
             chevron(rt, &bb, x + col_w() - 15.0, cy);
         }
     }
@@ -250,7 +248,7 @@ pub unsafe fn draw_preview(rt: &ID2D1RenderTarget, pal: &Palette, b: &ID2D1Solid
     let y = top + size + 16.0;
     let bb = br(b);
     let (pn, pi) = (s().f.preview_name.clone(), s().f.preview_info.clone());
-    b.SetColor(&pal.text);
+    b.SetColor(&dim_color(pal.text, e.hidden, 0.55));
     text(rt, &e.label, &pn, rf(area.left + 16.0, y, area.right - 16.0, y + 40.0), &bb);
     let info = if e.dir {
         let d = drive_info(&e.path);
@@ -468,7 +466,7 @@ pub unsafe fn draw_gallery_view(rt: &ID2D1RenderTarget, pal: &Palette, b: &ID2D1
         let lr = to_view(label_doc(f as usize));
         let (pn, pi) = (s().f.preview_name.clone(), s().f.preview_info.clone());
         if f != s().rename_idx {
-            b.SetColor(&pal.text);
+            b.SetColor(&dim_color(pal.text, e.hidden, 0.55));
             text(rt, &e.label, &pn, lr, &bb);
             let dots = tag_dots_width(e.tags);
             if dots > 0.0 {
@@ -527,16 +525,16 @@ pub unsafe fn draw_icon_grid(rt: &ID2D1RenderTarget, pal: &Palette, b: &ID2D1Sol
                 let h = m.height.min(lr.bottom - lr.top);
                 let pill = rf(lr.left + m.left - 4.0, lr.top + m.top - 1.0, lr.left + m.left + m.width + 4.0, lr.top + m.top + h + 1.0);
                 fill_rr(rt, b, pill, 4.0, if active { pal.accent } else { pal.inactive_sel });
-                b.SetColor(&if active { col(1.0, 1.0, 1.0, 1.0) } else { pal.text });
+                b.SetColor(&dim_color(if active { col(1.0, 1.0, 1.0, 1.0) } else { pal.text }, e.hidden, if active { 0.85 } else { 0.55 }));
             } else {
-                b.SetColor(&pal.text);
+                b.SetColor(&dim_color(pal.text, e.hidden, 0.55));
             }
             rt.DrawTextLayout(pt(lr.left, lr.top), &tl, b, D2D1_DRAW_TEXT_OPTIONS_CLIP);
             if s().tag_view == VIEW_COMPUTER {
                 // discos: o espaço livre embaixo do nome, em azul (issue #60)
                 let info = drive_info_k(&e.path, true);
                 if !info.is_empty() && m.lineCount == 1 {
-                    let _ = tf_label.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
+                    let _ = comum::cjk::alinhar(&tf_label, DWRITE_TEXT_ALIGNMENT_CENTER);
                     b.SetColor(&pal.accent);
                     let y = lr.top + m.top + m.height + 1.0;
                     text(rt, &info, &tf_label, rf(lr.left, y, lr.right, y + m.height * 2.0 + 2.0), &br(b));

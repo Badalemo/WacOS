@@ -130,17 +130,14 @@ pub unsafe fn draw_picker(rt: &ID2D1RenderTarget, pal: &Palette, b: &ID2D1SolidC
             }
             b.SetColor(&pal.text);
             text(rt, &t, &tfl, rf(tr_.left + 14.0, tr_.top, tr_.right - 28.0, tr_.bottom), &bb);
-            line(rt, &bb, cx - 3.0, cy - 2.0, cx, cy - 5.0, 1.3); // ⌃
-            line(rt, &bb, cx, cy - 5.0, cx + 3.0, cy - 2.0, 1.3);
-            line(rt, &bb, cx - 3.0, cy + 2.0, cx, cy + 5.0, 1.3); // ⌄
-            line(rt, &bb, cx, cy + 5.0, cx + 3.0, cy + 2.0, 1.3);
+            polyline(rt, &bb, &[pt(cx - 3.0, cy - 2.0), pt(cx, cy - 5.0), pt(cx + 3.0, cy - 2.0)], 1.3, false); // ⌃
+            polyline(rt, &bb, &[pt(cx - 3.0, cy + 2.0), pt(cx, cy + 5.0), pt(cx + 3.0, cy + 2.0)], 1.3, false); // ⌄
         } else {
             fill_rr(rt, b, tr_, 6.0, if s().dark { col(1.0, 1.0, 1.0, 0.10) } else { col(0.0, 0.0, 0.0, 0.06) });
             b.SetColor(&pal.text);
             text(rt, &t, &tfl, rf(tr_.left + 10.0, tr_.top, tr_.right - 22.0, tr_.bottom), &bb);
             cx = tr_.right - 12.0;
-            line(rt, &bb, cx - 3.5, cy - 1.5, cx, cy + 2.0, 1.3);
-            line(rt, &bb, cx, cy + 2.0, cx + 3.5, cy - 1.5, 1.3);
+            polyline(rt, &bb, &[pt(cx - 3.5, cy - 1.5), pt(cx, cy + 2.0), pt(cx + 3.5, cy - 1.5)], 1.3, false);
         }
     }
     button(rt, b, pal, cancel_rect(), &tr("Cancelar"), false);
@@ -191,7 +188,8 @@ pub fn picker_recall(start: &mut String) {
         s().view = crate::opcoes::view_from(s().pick_view);
     }
     let exe = owner_exe();
-    if exe.is_empty() {
+    // Discord (Ren!, 06/12): a pasta pedida pelo programa (a do projeto no FL Studio) ganha da lembrada
+    if exe.is_empty() || s().pick.fixed {
         return;
     }
     for (k, v) in memory() {

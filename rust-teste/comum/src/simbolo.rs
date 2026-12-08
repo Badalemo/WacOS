@@ -36,6 +36,12 @@ fn attr(t: &str, chave: &str) -> f32 {
 }
 
 unsafe fn carregar(f: &ID2D1Factory, nome: &str) -> Option<Sym> {
+    carregar_parte(f, nome, &[], None)
+}
+
+/// `secundarias`: índices das figuras (cada "M") que formam a camada secundária do símbolo. `parte`: None = tudo,
+/// Some(false) = só a camada principal, Some(true) = só a secundária. Os furos ficam na mesma camada da forma deles.
+unsafe fn carregar_parte(f: &ID2D1Factory, nome: &str, secundarias: &[usize], parte: Option<bool>) -> Option<Sym> {
     let t = std::fs::read_to_string(dir().join(format!("{nome}.svg"))).ok()?;
     let w = attr(&t, "width='");
     let h = attr(&t, "height='");
@@ -69,16 +75,25 @@ unsafe fn carregar(f: &ID2D1Factory, nome: &str) -> Option<Sym> {
         pt(x, h - y)
     };
     let mut aberto = false;
+    // figura atual (-1 antes do primeiro M) e se ela entra nesta parte; as fora pulam os números (o `_` anda um a um)
+    let mut fig: i32 = -1;
+    let mut usa = true;
     while i < b.len() {
         match b[i] {
             b'M' => {
                 i += 1;
                 if aberto {
                     sink.EndFigure(D2D1_FIGURE_END_OPEN);
+                    aberto = false;
                 }
-                sink.BeginFigure(ponto(&mut i), D2D1_FIGURE_BEGIN_FILLED);
-                aberto = true;
+                fig += 1;
+                usa = parte.map_or(true, |s| secundarias.contains(&(fig as usize)) == s);
+                if usa {
+                    sink.BeginFigure(ponto(&mut i), D2D1_FIGURE_BEGIN_FILLED);
+                    aberto = true;
+                }
             }
+            b'L' | b'Q' if !usa => i += 1,
             b'L' => {
                 i += 1;
                 sink.AddLine(ponto(&mut i));
@@ -131,6 +146,47 @@ pub unsafe fn draw(rt: &ID2D1RenderTarget, nome: &str, caixa: RectF, b: &ID2D1Br
     rt.SetTransform(&m);
     rt.FillGeometry(&s.geo, b, None);
     rt.DrawGeometry(&s.geo, b, 1.0, None);
+    rt.SetTransform(&old);
+    true
+}
+
+static CACHE_PARTES: Global<Option<HashMap<(usize, String, bool), Option<Sym>>>> = Global::new(None);
+
+/// Como `draw`, mas em camadas, como a renderização "hierárquica" dos SF Symbols: as figuras de `secundarias` saem com
+/// `opacidade2` (o resto, cheio). Centraliza pelo símbolo inteiro, para não mudar de lugar em relação ao `draw`.
+/// Pedido no Discord (Central de Controle): no Mac os símbolos têm partes mais apagadas (timer, ondas do som...).
+pub unsafe fn draw_camadas(rt: &ID2D1RenderTarget, nome: &str, caixa: RectF, b: &ID2D1Brush, secundarias: &[usize], opacidade2: f32) -> bool {
+    if secundarias.is_empty() || nome.is_empty() {
+        return draw(rt, nome, caixa, b);
+    }
+    let Ok(f) = rt.GetFactory() else { return false };
+    let fab = f.as_raw() as usize;
+    let cache = CACHE.get().get_or_insert_with(HashMap::new);
+    let todo = cache.entry((fab, nome.to_string())).or_insert_with(|| carregar(&f, nome));
+    let Some(todo) = todo else { return false };
+    let Ok(g) = todo.geo.GetBounds(None) else { return false };
+    let gw = (g.right - g.left).max(1.0);
+    let gh = (g.bottom - g.top).max(1.0);
+    let bw = caixa.right - caixa.left;
+    let bh = caixa.bottom - caixa.top;
+    let k = (bw / gw).min(bh / gh);
+    let x = caixa.left + (bw - gw * k) / 2.0 - g.left * k;
+    let y = caixa.top + (bh - gh * k) / 2.0 - g.top * k;
+    let partes = CACHE_PARTES.get().get_or_insert_with(HashMap::new);
+    let mut old = mat::ident();
+    rt.GetTransform(&mut old);
+    let m = mat::mul(&mat::mul(&mat::scale(k, k, 0.0, 0.0), &mat::trans(x, y)), &old);
+    rt.SetTransform(&m);
+    let op0 = b.GetOpacity();
+    for sec in [false, true] {
+        let p = partes.entry((fab, nome.to_string(), sec)).or_insert_with(|| carregar_parte(&f, nome, secundarias, Some(sec)));
+        if let Some(p) = p {
+            b.SetOpacity(op0 * if sec { opacidade2 } else { 1.0 });
+            rt.FillGeometry(&p.geo, b, None);
+            rt.DrawGeometry(&p.geo, b, 1.0, None);
+        }
+    }
+    b.SetOpacity(op0);
     rt.SetTransform(&old);
     true
 }

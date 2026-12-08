@@ -13,6 +13,20 @@ pub fn reduce_motion() -> bool {
     REDUCE_MOTION.load(Ordering::Relaxed)
 }
 pub const PANEL_OUT_MS: f64 = 150.0;
+/// Ajustes > Mesa e Dock > Velocidade das animações (anim_velocidade, em %: 100 = como sempre, 50 = na metade do tempo,
+/// 200 = no dobro): multiplica a duração do gênio/escala e das animações de abrir, fechar e ampliar janelas. Com Reduzir
+/// movimento essas animações já não rodam
+pub fn velocidade() -> f32 {
+    if reduce_motion() {
+        return 1.0;
+    }
+    crate::shell::setting("anim_velocidade", "100").trim().parse::<f32>().map(|v| (v / 100.0).clamp(0.5, 2.0)).unwrap_or(1.0)
+}
+/// opt-in (animacao_molas=1): Dock magnification and auto-hide follow an interruptible spring, and wheel scrolling in
+/// the Widgets gallery glides with momentum. Off: the original exponential ease, linear reveal and direct scrolling.
+pub fn springs_on() -> bool {
+    crate::shell::setting("animacao_molas", "0") == "1"
+}
 
 /// ms, QueryPerformanceCounter
 pub fn now() -> f64 {
@@ -141,8 +155,9 @@ pub fn panel_out(ms: f64) -> Panel {
         return Panel { fade: 1.0 - u, scale: 1.0, done: ms >= 120.0 };
     }
     if crate::liquid::on() {
-        let u = (ms / 100.0).min(1.0) as f32;
-        return Panel { fade: 1.0 - out_expo(u), scale: 0.98 + 0.02 * (1.0 - u), done: ms >= 100.0 };
+        // o out-expo da opacidade sumia em ~10 ms (parecia um corte): agora a curva de saída do sistema em 120 ms
+        let u = (ms / 120.0).min(1.0) as f32;
+        return Panel { fade: 1.0 - ease_out(u), scale: 0.98 + 0.02 * (1.0 - ease(u)), done: ms >= 120.0 };
     }
     let t = 1.0 - (ms / PANEL_OUT_MS).min(1.0) as f32;
     let fade = t * t;
@@ -157,11 +172,31 @@ pub fn cc_in(ms: f64) -> Panel {
         done: ms >= 260.0,
     }
 }
-/// fechando: fade linear de ~220 ms, encolhendo para ~88 %
+/// fechando: fade de ~220 ms na curva do sistema (era linear), encolhendo para ~88 %; Reduzir movimento: fade de 150 ms
 pub fn cc_out(ms: f64) -> Panel {
-    let d = if reduce_motion() { 270.0 } else { 220.0 };
+    let d = if reduce_motion() { 150.0 } else { 220.0 };
     let u = (ms / d).min(1.0) as f32;
-    Panel { fade: 1.0 - u, scale: if reduce_motion() { 1.0 } else { 1.0 - 0.12 * ease_in_out(u) }, done: ms >= d }
+    Panel { fade: 1.0 - ease(u), scale: if reduce_motion() { 1.0 } else { 1.0 - 0.12 * ease_in_out(u) }, done: ms >= d }
+}
+/// a saída partindo de onde a entrada estava (fechar no meio da abertura não pula para opaco antes de sumir)
+pub fn de_onde_estava(saida: Panel, de: Panel) -> Panel {
+    Panel { fade: saida.fade * de.fade, scale: saida.scale * de.scale, done: saida.done }
+}
+/// abrir e fechar de um painel com panel_in/panel_out, contínuo quando fecha durante a abertura
+pub fn painel(aberto: bool, aberto_em: f64, fechado_em: f64, agora: f64) -> Panel {
+    if aberto {
+        return panel_in(agora - aberto_em);
+    }
+    let de = if fechado_em > aberto_em { panel_in(fechado_em - aberto_em) } else { Panel::default() };
+    de_onde_estava(panel_out(agora - fechado_em), de)
+}
+/// o mesmo com as curvas da Central do Tahoe
+pub fn painel_cc(aberto: bool, aberto_em: f64, fechado_em: f64, agora: f64) -> Panel {
+    if aberto {
+        return cc_in(agora - aberto_em);
+    }
+    let de = if fechado_em > aberto_em { cc_in(fechado_em - aberto_em) } else { Panel::default() };
+    de_onde_estava(cc_out(agora - fechado_em), de)
 }
 /// quanto tempo a mola leva para assentar (|1 - x| < 0,1%)
 pub fn spring_duration(response: f32, damping: f32) -> f32 {
@@ -191,5 +226,182 @@ pub fn tick() -> f64 {
         let t = QueryInterruptTimePrecise();
         let off = *OFFSET.get().get_or_insert_with(|| t as f64 / 10000.0 - GetTickCount() as f64); // alinha uma vez
         t as f64 / 10000.0 - off
+    }
+}
+
+/// Critically damped spring that preserves velocity across mid-flight target reversals.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Spring {
+    pub value: f32,
+    pub velocity: f32,
+    pub target: f32,
+    pub omega: f32,
+}
+impl Default for Spring {
+    fn default() -> Self {
+        Self::at(0.0, 24.0)
+    }
+}
+impl Spring {
+    pub fn at(value: f32, omega: f32) -> Self {
+        Self { value, velocity: 0.0, target: value, omega }
+    }
+    pub fn is_settled(&self) -> bool {
+        self.value == self.target && self.velocity == 0.0
+    }
+    pub fn snap(&mut self, value: f32) {
+        self.value = value;
+        self.target = value;
+        self.velocity = 0.0;
+    }
+    pub fn step(&mut self, dt: f32) -> f32 {
+        if !self.target.is_finite() {
+            self.snap(0.0);
+            return 0.0;
+        }
+        if reduce_motion()
+            || !dt.is_finite()
+            || dt <= 0.0
+            || !self.value.is_finite()
+            || !self.velocity.is_finite()
+            || !self.omega.is_finite()
+            || self.omega <= 0.0
+        {
+            self.value = self.target;
+            self.velocity = 0.0;
+            return self.value;
+        }
+        let dt = dt.min(0.1);
+        let distance = self.value - self.target;
+        let c = self.velocity + self.omega * distance;
+        let decay = (-self.omega * dt).exp();
+        let next = (distance + c * dt) * decay;
+        self.velocity = (c - self.omega * (distance + c * dt)) * decay;
+        self.value = self.target + next;
+        if !self.value.is_finite() || !self.velocity.is_finite() {
+            self.value = self.target;
+            self.velocity = 0.0;
+        } else if next.abs() < 0.001 && self.velocity.abs() < 0.01 {
+            self.value = self.target;
+            self.velocity = 0.0;
+        }
+        self.value
+    }
+}
+
+/// Smooth inertial wheel-scroll helper backed by a critically damped spring.
+#[derive(Clone, Copy, Debug)]
+pub struct MomentumScroll {
+    pub spring: Spring,
+    pub max: f32,
+}
+impl Default for MomentumScroll {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+impl MomentumScroll {
+    pub fn new() -> Self {
+        Self { spring: Spring::at(0.0, 24.0), max: 0.0 }
+    }
+    pub fn reset(&mut self, pos: f32) {
+        let p = pos.clamp(0.0, self.max.max(0.0));
+        self.spring.snap(p);
+    }
+    pub fn set_max(&mut self, max: f32) {
+        self.max = max.max(0.0);
+        self.spring.target = self.spring.target.clamp(0.0, self.max);
+        self.spring.value = self.spring.value.clamp(0.0, self.max);
+        if self.spring.value == self.spring.target {
+            self.spring.velocity = 0.0;
+        }
+    }
+    pub fn impulse(&mut self, delta: f32, max: f32) {
+        self.max = max.max(0.0);
+        self.spring.target = (self.spring.target + delta).clamp(0.0, self.max);
+        if reduce_motion() {
+            self.spring.snap(self.spring.target);
+        }
+    }
+    pub fn step(&mut self, dt: f32) -> bool {
+        self.spring.step(dt);
+        self.spring.value = self.spring.value.clamp(0.0, self.max);
+        !self.spring.is_settled()
+    }
+    pub fn pos(&self) -> f32 {
+        self.spring.value
+    }
+}
+
+#[cfg(test)]
+mod spring_motion_tests {
+    use super::*;
+
+    #[test]
+    fn spring_settles_without_overshoot_and_is_framerate_independent() {
+        let mut s_slow = Spring::at(0.0, 28.0);
+        s_slow.target = 1.0;
+        for _ in 0..5 {
+            s_slow.step(1.0 / 50.0);
+            assert!(s_slow.value <= 1.0001);
+        }
+        let mut s_fast = Spring::at(0.0, 28.0);
+        s_fast.target = 1.0;
+        for _ in 0..20 {
+            s_fast.step(1.0 / 200.0);
+            assert!(s_fast.value <= 1.0001);
+        }
+        assert!((s_slow.value - s_fast.value).abs() < 1e-3);
+        for _ in 0..200 {
+            s_fast.step(1.0 / 200.0);
+        }
+        assert!(s_fast.is_settled());
+    }
+
+    #[test]
+    fn spring_preserves_velocity_on_midflight_reversal() {
+        let mut s = Spring::at(0.0, 24.0);
+        s.target = 1.0;
+        for _ in 0..4 {
+            s.step(0.016);
+        }
+        assert!(s.velocity > 0.0);
+        let prev_val = s.value;
+        s.target = 0.0;
+        s.step(0.016);
+        assert!(s.value.is_finite());
+        assert!(s.value >= 0.0 && prev_val > 0.0);
+    }
+
+    #[test]
+    fn momentum_scroll_clamps_and_settles() {
+        let mut m = MomentumScroll::new();
+        m.impulse(180.0, 120.0);
+        assert_eq!(m.spring.target, 120.0);
+        while m.step(0.016) {}
+        assert_eq!(m.pos(), 120.0);
+        m.impulse(-500.0, 120.0);
+        assert_eq!(m.spring.target, 0.0);
+        while m.step(0.016) {}
+        assert_eq!(m.pos(), 0.0);
+    }
+
+    #[test]
+    fn spring_rejects_non_finite_dt_and_state() {
+        for bad_dt in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, -0.016] {
+            let mut s = Spring::at(0.25, 24.0);
+            s.target = 1.0;
+            s.velocity = 3.0;
+            let v = s.step(bad_dt);
+            assert_eq!(v, 1.0);
+            assert_eq!(s.velocity, 0.0);
+            assert!(s.is_settled());
+        }
+        let mut s = Spring::at(f32::NAN, 24.0);
+        s.target = 0.5;
+        let v = s.step(0.016);
+        assert_eq!(v, 0.5);
+        assert_eq!(s.velocity, 0.0);
+        assert!(s.is_settled());
     }
 }

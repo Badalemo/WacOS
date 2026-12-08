@@ -133,3 +133,83 @@ pub unsafe fn squircle(f: &ID2D1Factory, r: RectF, radius: f32) -> Option<ID2D1P
     s.Close().ok()?;
     Some(g)
 }
+
+/// Windows 11 (build 22000 ou maior): o DWM já arredonda as janelas (DWMWA_WINDOW_CORNER_PREFERENCE); no Windows 10
+/// esse atributo não existe e o app precisa desenhar os cantos
+pub fn win11() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| unsafe {
+        type F = unsafe extern "system" fn(*mut windows::Win32::System::SystemInformation::OSVERSIONINFOW) -> i32;
+        let Ok(nt) = windows::Win32::System::LibraryLoader::GetModuleHandleW(windows::core::w!("ntdll.dll")) else { return true };
+        let Some(f) = windows::Win32::System::LibraryLoader::GetProcAddress(nt, windows::core::s!("RtlGetVersion")) else { return true };
+        let f: F = std::mem::transmute(f);
+        let mut os = windows::Win32::System::SystemInformation::OSVERSIONINFOW { dwOSVersionInfoSize: std::mem::size_of::<windows::Win32::System::SystemInformation::OSVERSIONINFOW>() as u32, ..Default::default() };
+        // sem resposta: como Windows 11 (não mexe em nada)
+        f(&mut os) != 0 || os.dwBuildNumber >= 22000
+    })
+}
+
+/// recorte w × h com os quatro cantos contínuos de raio r (px), linha por linha (o mesmo do Safari; o CreateRoundRectRgn do Windows é um
+/// arco simples e não é simétrico); o pixel entra quando o centro dele está dentro da curva
+pub fn regiao(w: i32, h: i32, r: i32) -> windows::Win32::Graphics::Gdi::HRGN {
+    let rr = sq_raio(r as f32, w as f32 / 2.0, h as f32 / 2.0);
+    let pf = perfil_sq(rr);
+    let e = if rr > 0.0 { pf.p } else { 0.0 };
+    let ei = e.ceil() as i32;
+    // quantos pixels ficam de fora no começo da linha (y a partir da borda mais perto)
+    let recuo = |yy: i32| -> i32 {
+        if rr <= 0.0 || yy as f32 >= e {
+            return 0;
+        }
+        let dy = yy as f32 + 0.5;
+        // a curva: na distância dx da borda esquerda ela está na altura y_at(dx); o pixel entra quando dy >= y_at(dx)
+        let mut k = 0;
+        while k < ei && dy < pf.y_at(k as f32 + 0.5) {
+            k += 1;
+        }
+        k
+    };
+    let mut rows: Vec<windows::Win32::Foundation::RECT> = Vec::new();
+    let mut y = 0;
+    while y < h {
+        if y >= ei && y < h - ei {
+            rows.push(windows::Win32::Foundation::RECT { left: 0, top: y, right: w, bottom: h - ei });
+            y = h - ei;
+            continue;
+        }
+        let yy = if y < ei { y } else { h - 1 - y };
+        let k = recuo(yy);
+        if 2 * k < w {
+            rows.push(windows::Win32::Foundation::RECT { left: k, top: y, right: w - k, bottom: y + 1 });
+        }
+        y += 1;
+    }
+    let hdr = std::mem::size_of::<windows::Win32::Graphics::Gdi::RGNDATAHEADER>();
+    let n = rows.len() * std::mem::size_of::<windows::Win32::Foundation::RECT>();
+    let mut buf = vec![0u8; hdr + n];
+    unsafe {
+        let rd = buf.as_mut_ptr() as *mut windows::Win32::Graphics::Gdi::RGNDATAHEADER;
+        *rd = windows::Win32::Graphics::Gdi::RGNDATAHEADER { dwSize: hdr as u32, iType: windows::Win32::Graphics::Gdi::RDH_RECTANGLES, nCount: rows.len() as u32, nRgnSize: n as u32, rcBound: windows::Win32::Foundation::RECT { left: 0, top: 0, right: w, bottom: h } };
+        std::ptr::copy_nonoverlapping(rows.as_ptr() as *const u8, buf.as_mut_ptr().add(hdr), n);
+        windows::Win32::Graphics::Gdi::ExtCreateRegion(None, buf.len() as u32, buf.as_ptr() as *const windows::Win32::Graphics::Gdi::RGNDATA)
+    }
+}
+/// Windows 10, janela comum (sem a Composição, então sem transparência nos cantos): recorte de cantos contínuos com
+/// raio `r` em px (0 = sem recorte), refeito só quando o tamanho muda (`ultimo`). O app desenha depois o contorno do
+/// Mac (tahoe::sequoia_rim) por cima da borda, que cobre o serrilhado do recorte. No Windows 11 não faz nada.
+pub fn recorte_win10(h: windows::Win32::Foundation::HWND, r: i32, ultimo: &mut (i32, i32, i32)) {
+    if win11() {
+        return;
+    }
+    unsafe {
+        let mut wr = windows::Win32::Foundation::RECT::default();
+        let _ = windows::Win32::UI::WindowsAndMessaging::GetWindowRect(h, &mut wr);
+        let k = if r <= 0 { (0, 0, 0) } else { (wr.right - wr.left, wr.bottom - wr.top, r) };
+        if *ultimo == k {
+            return;
+        }
+        *ultimo = k;
+        let rg = if r <= 0 { windows::Win32::Graphics::Gdi::HRGN::default() } else { regiao(k.0, k.1, r) };
+        let _ = windows::Win32::Graphics::Gdi::SetWindowRgn(h, rg, true); // a janela fica dona da região
+    }
+}

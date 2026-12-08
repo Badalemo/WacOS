@@ -2,3 +2,6 @@ target/
 *.bmp
 
 target-unica/
+
+# ferramentas de teste: o "bin/" do .gitignore da raiz (pasta de saída) pegava estes fontes por engano
+!ferramentas/src/bin/

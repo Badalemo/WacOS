@@ -47,7 +47,9 @@ fn run(c: usize) {
         "janelas" => unsafe {
             let fg = GetForegroundWindow();
             let root = if fg.0.is_null() { HWND::default() } else { GetAncestor(fg, GA_ROOTOWNER) };
-            apps::refresh();
+            if apps::refresh() {
+                crate::dock::update();
+            }
             if !root.0.is_null() && !apps::is_shell_window(root) {
                 if let Some(ap) = apps::of_window(root) {
                     missioncontrol::toggle_app(&apps::expose_id_of(&ap.id, &ap.exe), &ap.name.clone());
@@ -78,7 +80,11 @@ unsafe extern "system" fn tick(_: HWND, _: u32, _: usize, _: u32) {
     let m = mi.rcMonitor;
     // 50 ms perto de um canto (a menos de 240 px); longe, 150 ms (23/11/2026)
     let perto = (p.x <= m.left + 240 || p.x >= m.right - 240) && (p.y <= m.top + 240 || p.y >= m.bottom - 240);
-    let ms = if perto || PENDING.load(Ordering::Relaxed) >= 0 {
+    // nenhum canto com ação (o padrão, issue #439; "nota" é da Nota Rápida): só confere o ajuste a cada 1 s
+    let algum = (0..4).any(|c| !matches!(action_of(c).as_str(), "nada" | "nota"));
+    let ms = if !algum {
+        1000
+    } else if perto || PENDING.load(Ordering::Relaxed) >= 0 {
         50
     } else if crate::leve::economia() {
         300 // na bateria (issue #490)
@@ -99,7 +105,7 @@ unsafe extern "system" fn tick(_: HWND, _: u32, _: usize, _: u32) {
         (_, true, _, true) => 3,
         _ => -1,
     };
-    if c < 0 {
+    if c < 0 || !algum {
         ARMED.store(-1, Ordering::Relaxed);
         PENDING.store(-1, Ordering::Relaxed);
         return;

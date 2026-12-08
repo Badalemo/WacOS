@@ -364,7 +364,17 @@ pub fn ouvir(to: HWND, msg: u32) {
             return;
         }
         let tag = idioma_de_fala();
-        if let Err(e) = escuta(to, msg, gen, &tag) {
+        let mut res = escuta(to, msg, gen, &tag);
+        // Discord (kuronamii): o idioma do WacOS sem o pacote de fala certo no Windows dava "Não deu para ouvir";
+        // tenta de novo no idioma de fala do próprio Windows antes de mostrar o erro
+        if let Err(e) = &res {
+            let hr = e.code().0 as u32;
+            if !tag.is_empty() && ![0x8007_04C7, 0x8004_5509, 0x8007_0005].contains(&hr) && gen == GEN.load(Ordering::SeqCst) {
+                log!("voz: erro 0x{hr:08X} em {tag}; tentando no idioma de fala do Windows");
+                res = escuta(to, msg, gen, "");
+            }
+        }
+        if let Err(e) = res {
             let hr = e.code().0 as u32;
             // 0x800704C7: cancelada pela pessoa (clicou no microfone de novo, fechou o painel)
             if hr != 0x8007_04C7 {
