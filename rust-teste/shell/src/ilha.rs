@@ -171,6 +171,8 @@ enum Mode {
     Peek,
     Open,
     Ia,
+    /// o Claude Code trabalhando (ajuste ilha_claude, ilha_claude_ui.rs)
+    Claude,
 }
 const TAB_HOME: usize = 0;
 const TAB_TIMER: usize = 1;
@@ -178,7 +180,8 @@ const TAB_CLIP: usize = 2;
 const TAB_SHELF: usize = 3;
 const TAB_STATS: usize = 4;
 const TAB_IA: usize = 5; // só com a IA ligada (ilha_ia)
-const TAB_N: usize = 6;
+const TAB_CLAUDE: usize = 6; // só com ilha_claude ligado (ilha_claude_ui.rs)
+const TAB_N: usize = 7;
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Hud {
     Vol,
@@ -512,6 +515,9 @@ struct S {
     ola_tentativas: i32,
     /// modo foto: onde a janela estaria (px)
     foto: Option<(f32, f32)>,
+    /// o Claude na Ilha: o ajuste e o último estado lido (ilha_claude_ui.rs)
+    claude_on: bool,
+    cl: crate::ilha_claude::Estado,
 }
 static SS: Global<Option<S>> = Global::new(None);
 fn s() -> &'static mut S {
@@ -611,6 +617,8 @@ fn s() -> &'static mut S {
         theme: Theme::Sequoia,
         ola_tentativas: 0,
         foto: None,
+        claude_on: false,
+        cl: Default::default(),
     })
 }
 static WND: AtomicIsize = AtomicIsize::new(0);
@@ -1788,6 +1796,8 @@ fn want() -> Mode {
         Mode::Media
     } else if st.t_run {
         Mode::Timer
+    } else if claude_ativo() {
+        Mode::Claude
     } else if st.style == Style::Aviso && st.priv_ == 0 && !ia().mascote && !topo_revela() {
         Mode::Hidden
     } else {
@@ -1839,7 +1849,7 @@ fn size_of(m: Mode) -> Size {
             // o HUD do 10.5 pendurado reto da barra, cantos de painel 6/10
             return match m {
                 Mode::Idle => sz(NOTCH_W + pv, h, 0.0, 6.0),
-                Mode::Media | Mode::Timer => sz(NOTCH_W + 2.0 * WING_ACT + pv, h, 0.0, 6.0),
+                Mode::Media | Mode::Timer | Mode::Claude => sz(NOTCH_W + 2.0 * WING_ACT + pv, h, 0.0, 6.0),
                 Mode::Hud => sz(NOTCH_W + 2.0 * WING_HUD, h, 0.0, 6.0),
                 Mode::Peek => sz(320.0, h + 50.0, 0.0, 10.0),
                 Mode::Open => sz(OPEN_W, h + BODY_H + letra_h(), 0.0, 10.0),
@@ -1848,7 +1858,7 @@ fn size_of(m: Mode) -> Size {
         }
         return match m {
             Mode::Idle => sz(NOTCH_W + pv, h, 6.0, 9.0),
-            Mode::Media | Mode::Timer => sz(NOTCH_W + 2.0 * WING_ACT + pv, h, 6.0, 9.0),
+            Mode::Media | Mode::Timer | Mode::Claude => sz(NOTCH_W + 2.0 * WING_ACT + pv, h, 6.0, 9.0),
             Mode::Hud => sz(NOTCH_W + 2.0 * WING_HUD, h, 6.0, 9.0),
             Mode::Peek => sz(320.0 + 24.0, h + 50.0, 12.0, 20.0),
             Mode::Open => sz(OPEN_W + 38.0, h + BODY_H + letra_h(), 19.0, 24.0), // com as orelhas (19 em cima, 24 embaixo)
@@ -1857,7 +1867,7 @@ fn size_of(m: Mode) -> Size {
     }
     match m {
         Mode::Idle => sz(112.0 + pv, PILL_H, 11.0, 11.0),
-        Mode::Media | Mode::Timer => sz(150.0 + pv, PILL_H, 11.0, 11.0),
+        Mode::Media | Mode::Timer | Mode::Claude => sz(150.0 + pv, PILL_H, 11.0, 11.0),
         Mode::Hud => sz(176.0, PILL_H, 11.0, 11.0),
         Mode::Peek => sz(320.0, 54.0, 20.0, 20.0),
         Mode::Open => {
@@ -1925,6 +1935,7 @@ fn update_timers() {
             let _ = KillTimer(st.wnd, TM_IA);
         }
     }
+    claude_timers();
 }
 fn place() {
     let st = s();
@@ -3034,6 +3045,11 @@ unsafe fn glyph(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, g: u16, tf: 
     dc.DrawText(&[g], tf, &r, br, D2D1_DRAW_TEXT_OPTIONS_NONE, DWRITE_MEASURING_MODE_NATURAL);
 }
 unsafe fn sym(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, name: &str, r: RectF, c: Cor) {
+    if name == "claude.spark" {
+        // a estrela do Claude (não é um símbolo SF): desenhada parada
+        claude_spark(dc, br, pt((r.left + r.right) / 2.0, (r.top + r.bottom) / 2.0), (r.right - r.left).min(r.bottom - r.top) / 2.0, c, None);
+        return;
+    }
     br.SetColor(&tinta(&c));
     simbolo::draw(&dc.cast().unwrap(), name, r, &br.cast().unwrap());
 }
@@ -3201,7 +3217,7 @@ unsafe fn draw_progress(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, tr: 
         dc.FillRoundedRectangle(&comum::rr(rf(fill.left, fill.top, fill.right, (fill.top + fill.bottom) / 2.0), r / 2.0, r / 2.0), br);
     }
 }
-const TAB_GLYPH: [u16; TAB_N] = [0xE80F, 0xE916, 0xE77F, 0xE7B8, 0xE9D9, 0xE99A];
+const TAB_GLYPH: [u16; TAB_N] = [0xE80F, 0xE916, 0xE77F, 0xE7B8, 0xE9D9, 0xE99A, 0xE945];
 /// b = o corpo (no notch, sem as orelhas); o cabeçalho fica na faixa da barra de menus
 unsafe fn draw_header(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, b: RectF) {
     draw_header_com(dc, br, b, true);
@@ -3215,7 +3231,7 @@ unsafe fn draw_header_com(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, b:
         if !abas {
             break;
         }
-        if i == TAB_IA && !ia().on {
+        if (i == TAB_IA && !ia().on) || (i == TAB_CLAUDE && !claude_on()) {
             continue;
         }
         let r = rf(x, cy - 9.0, x + 24.0, cy + 9.0);
@@ -3232,9 +3248,11 @@ unsafe fn draw_header_com(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, b:
             chip(dc, br, r, chip_r(18.0), if on { 1.0 } else { 0.0 });
         }
         // os símbolos SF das abas (01/12/2026: no lugar dos glifos da fonte do Windows); o glifo fica de reserva
-        const TAB_SYM: [&str; TAB_N] = ["music.note", "timer", "paperclip", "folder.fill", "chart.bar.fill", "sparkles"];
+        const TAB_SYM: [&str; TAB_N] = ["music.note", "timer", "paperclip", "folder.fill", "chart.bar.fill", "sparkles", "claude.spark"];
         br.SetColor(&tinta(&if on { WHITE } else { GRAY }));
-        if !simbolo::draw(&dc.cast().unwrap(), TAB_SYM[i], around((r.left + r.right) / 2.0, (r.top + r.bottom) / 2.0, 12.0, 11.0), &br.cast().unwrap()) {
+        if i == TAB_CLAUDE {
+            sym(dc, br, TAB_SYM[i], around((r.left + r.right) / 2.0, (r.top + r.bottom) / 2.0, 12.0, 12.0), if on { CLAUDE_COR } else { GRAY });
+        } else if !simbolo::draw(&dc.cast().unwrap(), TAB_SYM[i], around((r.left + r.right) / 2.0, (r.top + r.bottom) / 2.0, 12.0, 11.0), &br.cast().unwrap()) {
             glyph(dc, br, *g, &f.icon_s, r, if on { WHITE } else { GRAY });
         }
         add_hit(HitId::Tab, r, i as i32);
@@ -5907,7 +5925,7 @@ unsafe fn draw_musica_grande(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush,
 // ---- o painel (ilha_tamanho=grande, pedido de 01/12/2026: "a ilha se expanda igual à do vídeo"): a ilha aberta vira o
 // app do assistente, com a barra lateral (mascote, nome, estado, nível e as seções) e a seção escolhida à direita. Cada
 // seção é uma aba ou lista que já existe, desenhada maior (hitxf leva os cliques junto com a escala).
-const SECOES: [(&str, &str, usize, usize); 18] = [
+const SECOES: [(&str, &str, usize, usize); 19] = [
     ("Início", "sparkles", TAB_IA, SUB_INICIO),
     ("Conversa", "captions.bubble.fill", TAB_IA, 0),
     ("Memória", "pin.fill", TAB_IA, SUB_MEMORIA),
@@ -5920,6 +5938,7 @@ const SECOES: [(&str, &str, usize, usize); 18] = [
     ("Copiados", "paperclip", TAB_CLIP, 0),
     ("Estante", "folder.fill", TAB_SHELF, 0),
     ("Meu PC", "desktopcomputer", TAB_STATS, 0),
+    ("Claude", "claude.spark", TAB_CLAUDE, 0),
     ("Controles", "switch.2", TAB_IA, SUB_CONTROLE),
     ("Personalizar", "slider.horizontal.3", TAB_IA, SUB_PERSONALIZAR),
     ("Vozes", "waveform", TAB_IA, SUB_VOZES),
@@ -5931,6 +5950,9 @@ fn secao_visivel(i: usize) -> bool {
     let (_, _, tab, sub) = SECOES[i];
     if px_pagina_oculta(i) {
         return false; // escondida nos Ajustes da Ilha
+    }
+    if tab == TAB_CLAUDE {
+        return claude_on();
     }
     if tab != TAB_IA {
         return true;
@@ -6545,6 +6567,7 @@ unsafe fn draw_painel_corpo(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, 
         TAB_CLIP => px_copiados(dc, br, ca),
         TAB_SHELF => aba(draw_shelf, BODY_H),
         TAB_STATS => px_pc(dc, br, ca),
+        TAB_CLAUDE => aba(draw_claude, BODY_H),
         TAB_IA => match a.sub {
             SUB_INICIO => px_inicio(dc, br, ca),
             SUB_MEMORIA => px_memoria(dc, br, ca),
@@ -6611,6 +6634,10 @@ unsafe fn draw_content(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, m: Mo
             draw_priv_dot(dc, br, closed_box)
         }
         Mode::Ia => draw_ia(dc, br, b),
+        Mode::Claude => {
+            draw_claude_fechada(dc, br, wing_l, wing_r, cy, closed_h);
+            draw_priv_dot(dc, br, closed_box);
+        }
         Mode::Media | Mode::Timer => {
             if m == Mode::Media {
                 // com o mascote: ele de fones ao lado da capa, balançando a cabeça (como no vídeo)
@@ -6641,6 +6668,9 @@ unsafe fn draw_content(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, m: Mo
             }
             if st.t_run {
                 text(dc, br, &clock(timer_left() / 1000.0), &f.wing_r, rf(wing_r - 60.0, cy - 8.0, wing_r, cy + 8.0), if st.t_paused { GRAY } else { ORANGE });
+            } else if claude_ativo() {
+                // música tocando e o Claude trabalhando: a estrela no lugar das barrinhas
+                claude_spark(dc, br, pt(wing_r - 8.0, cy), (closed_h * 0.32).clamp(5.0, 7.0), CLAUDE_COR, claude_tempo());
             } else {
                 draw_bars(dc, br, rf(wing_r - 18.0, cy - 6.0, wing_r, cy + 6.0));
             }
@@ -6764,6 +6794,7 @@ unsafe fn draw_content(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, m: Mo
                 TAB_CLIP => draw_clip(dc, br, b, y0),
                 TAB_SHELF => draw_shelf(dc, br, b, y0),
                 TAB_IA => draw_assist(dc, br, b, y0),
+                TAB_CLAUDE => draw_claude(dc, br, b, y0),
                 _ => draw_stats(dc, br, b, y0),
             }
             if e < 1.0 {
@@ -7531,6 +7562,10 @@ unsafe extern "system" fn proc_(h: HWND, m: u32, wp: WPARAM, l: LPARAM) -> LRESU
             }
             return LRESULT(0);
         }
+        WM_IL_CLAUDE => {
+            claude_chegou();
+            return LRESULT(0);
+        }
         WM_IL_CAPS => {
             SetTimer(h, TM_CAPS, 40, None); // o Windows ainda não trocou o estado da tecla
             return LRESULT(0);
@@ -7760,6 +7795,11 @@ unsafe extern "system" fn proc_(h: HWND, m: u32, wp: WPARAM, l: LPARAM) -> LRESU
                         paint();
                     }
                 }
+                TM_CLAUDE => {
+                    if !st.running {
+                        paint();
+                    }
+                }
                 TM_EQ => {
                     step_bars();
                     if !st.running {
@@ -7772,6 +7812,8 @@ unsafe extern "system" fn proc_(h: HWND, m: u32, wp: WPARAM, l: LPARAM) -> LRESU
                     if st.hover_in && !matches!(st.mode, Mode::Open | Mode::Peek | Mode::Ia) {
                         if st.mode == Mode::Timer {
                             st.tab = TAB_TIMER;
+                        } else if st.mode == Mode::Claude {
+                            st.tab = TAB_CLAUDE;
                         }
                         st.open_on = true;
                         DE_PASSAGEM.store(true, Ordering::Relaxed);
@@ -8254,6 +8296,9 @@ unsafe extern "system" fn proc_(h: HWND, m: u32, wp: WPARAM, l: LPARAM) -> LRESU
                 }
             } else if st.mode != Mode::Open {
                 let _ = KillTimer(h, TM_HOVER);
+                if st.mode == Mode::Claude {
+                    st.tab = TAB_CLAUDE;
+                }
                 st.open_on = true;
                 update();
             }
@@ -8665,6 +8710,8 @@ pub fn reload() {
     CONTORNO.store(shell::setting("ilha_contorno", "0") == "1", Ordering::Relaxed);
     TODOS.store(shell::setting("ilha_monitor", "principal") == "todos", Ordering::Relaxed);
     PRIV_SEM_WACOS.store(shell::setting("privacidade_sem_wacos", "0") == "1", Ordering::Relaxed);
+    st.claude_on = shell::setting("ilha_claude", "0") == "1";
+    claude_liga();
     let th = theme_now();
     if th != st.theme || st.fonts.is_none() {
         st.theme = th;
@@ -9046,6 +9093,25 @@ pub fn foto(tela_w: f32, estilo: &str, modo: &str) {
             st.peek = Peek { title: "olá".into(), ola: true, ..Default::default() };
             st.peek_on = true;
         }
+        // o Claude na Ilha: trabalhando (fechada), com música, a aba aberta e a seção do painel grande; com --exemplo,
+        // números inventados; sem, os do PC (uma leitura só dos arquivos locais)
+        "claude" | "claude-musica" | "claude-aberta" | "claude-painel" => {
+            st.claude_on = true;
+            st.cl = if crate::foto::exemplo() { crate::ilha_claude::exemplo() } else { crate::ilha_claude::ler_uma_vez() };
+            st.cl.ativo = true;
+            st.cl.n_ativos = st.cl.n_ativos.max(1);
+            if modo == "claude-musica" {
+                st.m = musica();
+            }
+            if modo == "claude-aberta" || modo == "claude-painel" {
+                st.open_on = true;
+                st.tab = TAB_CLAUDE;
+            }
+            if modo == "claude-painel" {
+                let a = ia();
+                (a.grande, a.panel_z) = (true, PANEL_Z_GRANDE);
+            }
+        }
         // o painel do assistente (ilha_tamanho=grande): o Início ou a Música
         m if m.starts_with("painel-") && m != "painel-musica" => px_foto(m),
         "painel" | "painel-musica" => {
@@ -9081,3 +9147,4 @@ pub fn foto(tela_w: f32, estilo: &str, modo: &str) {
 
 // ---- o painel: chat, memória, timer, copiados, Meu PC, Início, edição do campo e molas
 include!("ilha_painel.rs");
+include!("ilha_claude_ui.rs");
