@@ -154,6 +154,8 @@ struct S {
     /// os retângulos dos widgets da última arrumação (issue #504)
     widgets_vistos: Vec<RECT>,
     live: bool,
+    // janela posta na frente pelo botao direito com papel de parede animado: o menu abre com ela de dona
+    ctx_dono: HWND,
     live_last: u32,
     force_rebuild: bool,
     rebuild_later: bool,
@@ -226,6 +228,7 @@ fn s() -> &'static mut S {
         blocked: Vec::new(),
         widgets_vistos: Vec::new(),
         live: false,
+        ctx_dono: HWND::default(),
         live_last: 0,
         force_rebuild: false,
         rebuild_later: false,
@@ -3147,6 +3150,7 @@ unsafe extern "system" fn desk_proc(h: HWND, m: u32, wp: WPARAM, l: LPARAM) -> L
             } else {
                 focus_wallpaper_host(host);
             }
+            st.ctx_dono = host; // a frente ficou com o papel de parede: o menu abre com ele de dona (ctxmenu exige dona na frente)
             if !is_primary {
                 return LRESULT(0);
             }
@@ -3185,10 +3189,12 @@ unsafe extern "system" fn desk_proc(h: HWND, m: u32, wp: WPARAM, l: LPARAM) -> L
             if i >= 0 && st.items[i as usize].stack {
                 i = -1; // pilha: o menu da mesa (com "Usar Pilhas")
             }
+            let dono = std::mem::take(&mut st.ctx_dono);
+            let dono = if dono.0.is_null() { h } else { dono };
             if i >= 0 {
-                item_menu(h, sp, i as usize);
+                item_menu(dono, sp, i as usize);
             } else {
-                background_menu(h, sp);
+                background_menu(dono, sp);
             }
             return LRESULT(0);
         }
