@@ -144,7 +144,8 @@ pub fn tool_rect(k: usize) -> RectF {
         if k == TB_SHARE {
             return share;
         }
-        let group = bx(share.left - g_, b, b);
+        // 47 como no golden: em 36 a seta caía em cima da grade
+        let group = bx(share.left - g_, 47.0, b);
         if k == TB_GROUP {
             return group;
         }
