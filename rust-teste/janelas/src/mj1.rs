@@ -626,6 +626,17 @@ pub fn fundo_dwm(h: HWND) -> bool {
     let mut v = 0i32;
     unsafe { DwmGetWindowAttribute(h, DWMWINDOWATTRIBUTE(38), &mut v as *mut _ as *mut _, 4) }.is_ok() && (2..=4).contains(&v)
 }
+/// Alguns apps (NanaZip) aplicam Mica a toda janela criada na thread, inclusive as nossas janelas auxiliares.
+/// Limpa o fundo e a extensão do quadro só nas auxiliares, para que o DWM respeite a transparência delas.
+pub fn limpa_fundo_auxiliar(h: HWND) {
+    if h.0.is_null() || !fundo_dwm(h) {
+        return;
+    }
+    unsafe {
+        let _ = DwmSetWindowAttribute(h, DWMWA_SYSTEMBACKDROP_TYPE, &DWMSBT_NONE as *const _ as *const _, std::mem::size_of_val(&DWMSBT_NONE) as u32);
+        let _ = DwmExtendFrameIntoClientArea(h, &MARGINS::default());
+    }
+}
 /// GTK (GIMP 3, Inkscape) e quem desenha pela placa de vídeo (Windows Terminal, WinUI): a barra que o PaintNC pinta com
 /// GDI não aparece; a faixa pinta a cor dela (issues #20 e #26)
 pub fn pinta_barra_na_faixa(h: HWND) -> bool {
@@ -2007,6 +2018,7 @@ pub fn update_corners(i: &mut Info, vis: RECT) {
             if fw.0.is_null() {
                 return;
             }
+            limpa_fundo_auxiliar(fw);
             comum::util::set_wlp(fw, GWLP_USERDATA, h.0 as isize);
             let _ = SetPropW(h, w!("MacJanelaMoldura"), HANDLE(fw.0));
             SetTimer(fw, 1, 500, None);

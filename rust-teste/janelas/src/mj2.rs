@@ -145,6 +145,7 @@ pub fn show_preview(i: &mut Info, mut t: RECT) {
             if i.preview.0.is_null() {
                 return;
             }
+            limpa_fundo_auxiliar(i.preview);
         }
         let (ww, hh) = (t.right - t.left, t.bottom - t.top);
         if ww <= 0 || hh <= 0 {
