@@ -414,6 +414,7 @@ fn show_mac_menu(screen: POINT, folder: &str, paths: &[String]) {
     const M_ARCHIVE: i32 = 25;
     const M_EXPAND_TO: i32 = 26;
     const M_COMPRESS_AS: i32 = 27;
+    const M_AIRDROP: i32 = 28;
     const M_NEWFILE0: i32 = 300; // Novo Arquivo › tipos (issue #454)
     const M_ALWAYS0: i32 = 150; // Abrir Com › Sempre Abrir Com › app (issue #478)
     const M_DEFOPEN: i32 = 170; // Abrir Com › Sempre Abrir Com › o padrão do Windows
@@ -532,6 +533,9 @@ fn show_mac_menu(screen: POINT, folder: &str, paths: &[String]) {
         items.push(Item::sep());
         items.push(i_(tr("Copiar"), M_COPY, 0xE8C8));
         items.push(i_(copy_path_label(paths), M_COPYPATH, 0xE71B));
+        if !paths.is_empty() && comum::nekodrop::find_exe().is_some() {
+            items.push(i_(tr("Enviar por AirDrop…"), M_AIRDROP, 0xE72D));
+        }
         items.push(i_(tr("Compartilhar…"), M_SHARE, 0xE72D));
         if paths.len() == 1 && imagem_de_mesa(&paths[0]) {
             items.push(i_(tr("Usar como Imagem da Mesa"), M_WALLPAPER, 0xE91B)); // issue #58
@@ -710,6 +714,11 @@ fn show_mac_menu(screen: POINT, folder: &str, paths: &[String]) {
         M_QL => crate::quicklook::ql_toggle(),
         M_COPY => run_verb("copy"),
         M_COPYPATH => copy_pathnames(&if paths.is_empty() { vec![folder.to_string()] } else { paths.to_vec() }),
+        M_AIRDROP => {
+            if !comum::nekodrop::launch_send(paths) {
+                flash(&tr("Não foi possível abrir o AirDrop"));
+            }
+        }
         M_SHARE => run_verb("windows.modernshare"),
         M_WALLPAPER => usar_como_mesa(&paths[0]),
         M_TAGNONE => set_tag(paths, -1, false),
@@ -910,6 +919,28 @@ fn show_finder_action_menu() {
     }
     crate::invalidate();
 }
+pub fn share_selection(anchor: POINT, paths: &[String]) {
+    if paths.is_empty() {
+        return;
+    }
+    if comum::nekodrop::find_exe().is_some() {
+        let items = vec![
+            Item::new(tr("AirDrop…"), 1).icon(0xE72D),
+            Item::new(tr("Compartilhamento do Windows…"), 2).icon(0xE72D),
+        ];
+        match ctxmenu::show_items(s().hwnd, anchor, &items) {
+            1 => {
+                if !comum::nekodrop::launch_send(paths) {
+                    flash(&tr("Não foi possível abrir o AirDrop"));
+                }
+            }
+            2 => run_verb("windows.modernshare"),
+            _ => {}
+        }
+        return;
+    }
+    run_verb("windows.modernshare");
+}
 pub fn tool_click(k: usize) {
     match k {
         TB_BACK => go_back(),
@@ -950,8 +981,9 @@ pub fn tool_click(k: usize) {
             }
         }
         TB_SHARE => {
-            if sel_count() > 0 {
-                run_verb("windows.modernshare");
+            let paths = selected_paths();
+            if !paths.is_empty() {
+                share_selection(below_tool(TB_SHARE), &paths);
             }
         }
         TB_TRASH => {

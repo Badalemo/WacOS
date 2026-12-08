@@ -236,8 +236,80 @@ pub fn jogos() -> Page {
 
 // ================= Geral > AirDrop e Continuidade
 const CDP: &str = "Software\\Microsoft\\Windows\\CurrentVersion\\CDP";
+static ND_MODE_CACHE: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
 pub fn airdrop() -> Page {
     let mut p = Page::default();
+    let nd = if crate::modo_foto() {
+        comum::nekodrop::Status::default()
+    } else {
+        comum::nekodrop::query_status()
+    };
+    if nd.installed {
+        use comum::nekodrop::{NetMode, RadioState};
+        let mode_idx = if !nd.service_connected {
+            0
+        } else {
+            match nd.mode {
+                NetMode::OnDemand => 1,
+                NetMode::Concurrent => 2,
+                _ => 0,
+            }
+        };
+        ND_MODE_CACHE.store(mode_idx, std::sync::atomic::Ordering::Relaxed);
+        let status_note = if !nd.service_connected {
+            tr("Serviço NekoDrop parado.")
+        } else {
+            let state_lbl = match nd.radio {
+                RadioState::On => tr("Ativado"),
+                RadioState::Starting => tr("Ativando…"),
+                RadioState::Error => tr("Erro"),
+                _ => tr("Desativado"),
+            };
+            let mut s = if nd.card.is_empty() {
+                state_lbl
+            } else {
+                format!("{} · {state_lbl}", nd.card)
+            };
+            if nd.channel > 0 {
+                s.push_str(&format!(" · Ch {}", nd.channel));
+            }
+            s
+        };
+        p.groups.push(g(vec![
+            popup(
+                "Modo de rádio AirDrop",
+                &["Desativado", "Sob demanda", "Simultâneo"],
+                || ND_MODE_CACHE.load(std::sync::atomic::Ordering::Relaxed),
+                |i| {
+                    let target = match i {
+                        1 => NetMode::OnDemand,
+                        2 => NetMode::Concurrent,
+                        _ => NetMode::Off,
+                    };
+                    ND_MODE_CACHE.store(i.clamp(0, 2), std::sync::atomic::Ordering::Relaxed);
+                    std::thread::spawn(move || {
+                        let _ = comum::nekodrop::set_mode(target);
+                        std::thread::sleep(std::time::Duration::from_millis(150));
+                        crate::rebuild();
+                    });
+                },
+            ),
+            button("Radar AirDrop", "Abrir…", || { let _ = comum::nekodrop::launch_open(); }, "Enviar e receber com iPhone, iPad e Mac"),
+            button("Enviar Arquivos", "Escolher…", || { let _ = comum::nekodrop::launch_send(&[]); }, ""),
+            button("Preferências do NekoDrop", "Abrir…", || { let _ = comum::nekodrop::launch_settings("general"); }, "Conta Apple, pasta de recebimento e placa Wi‑Fi"),
+            button("Histórico de Transferências", "Abrir…", || { let _ = comum::nekodrop::launch_history(); }, ""),
+            note(&status_note),
+        ], "AirDrop (Apple · NekoDrop)", ""));
+    } else {
+        p.groups.push(g(vec![
+            button(
+                "AirDrop nativo (NekoDrop)",
+                "Baixar…",
+                || comum::nekodrop::open_releases_page(),
+                "Receba e envie via AirDrop com iPhone, iPad e Mac usando sua placa Wi‑Fi",
+            ),
+        ], "AirDrop (Apple · NekoDrop)", ""));
+    }
     p.groups.push(g(vec![
         popup("AirDrop", &["Ninguém", "Só os meus dispositivos", "Todos por perto"], || wc::dword_or(HKEY_CURRENT_USER, CDP, "NearShareChannelUserAuthzPolicy", 0).min(2) as i32, |i| {
             wc::set_dword(HKEY_CURRENT_USER, CDP, "NearShareChannelUserAuthzPolicy", i.clamp(0, 2) as u32);

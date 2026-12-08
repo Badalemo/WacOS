@@ -24,6 +24,7 @@ pub mod modernos; // comandos do menu moderno do Windows 11 (issue #559)
 pub mod gpu;
 pub mod idioma;
 pub mod leopard;
+pub mod nekodrop;
 pub mod nomes;
 pub mod novoarq; // Novo Arquivo (issue #454)
 pub mod pressao;
