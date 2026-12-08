@@ -291,6 +291,12 @@ fn wanted(h: HWND, vdm: Option<&IVirtualDesktopManager>) -> bool {
         if mesa::is_desk_class(&cls) || cls == "Shell_TrayWnd" {
             return false;
         }
+        // Barra de gravação (Ferramenta de Captura): sempre no topo e fora de captura; virava um retângulo preto no vídeo.
+        // Só sempre-no-topo, para gerenciadores de senha (protegidos, mas janelas normais) continuarem aparecendo
+        let mut afinidade = 0u32;
+        if ex & WS_EX_TOPMOST.0 != 0 && GetWindowDisplayAffinity(h, &mut afinidade).is_ok() && afinidade != 0 {
+            return false;
+        }
         if app_expose() {
             if apps::expose_id(h) != s().app_id {
                 return false;
