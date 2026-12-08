@@ -67,6 +67,15 @@ pub struct Estado {
     pub hoje: Uso,
     /// já leu as conversas ao menos uma vez
     pub pronto: bool,
+    /// o limite de verdade da janela de 5 h do plano, quando há uma leitura recente (ver `limite_5h`)
+    pub limite_5h: Option<Limite>,
+}
+
+/// o limite do plano: quanto já foi usado (%) e quando zera (ms, Unix)
+#[derive(Clone, Copy, Default, Debug, PartialEq)]
+pub struct Limite {
+    pub pct: u8,
+    pub zera_ms: i64,
 }
 
 /// preço por milhão de tokens (entrada, saída, leitura do cache), API da Anthropic (tabela de 03/11/2026); a escrita no
@@ -484,6 +493,11 @@ impl Leitor {
             est.janela = janela;
             est.janela_fim_ms = ini + H5;
         }
+        est.limite_5h = limite_5h(agora);
+        // com o limite de verdade, o fim da janela é o dele
+        if let Some(l) = est.limite_5h.filter(|l| l.zera_ms > 0) {
+            est.janela_fim_ms = l.zera_ms;
+        }
         est
     }
 }
@@ -506,8 +520,35 @@ pub fn exemplo() -> Estado {
         janela_fim_ms: agora_ms() + 2 * 3_600_000 + 13 * 60_000,
         hoje: u(9_800, 410_000, 1_700_000, 31_000_000, 27.85),
         pronto: true,
+        limite_5h: Some(Limite { pct: 31, zera_ms: agora_ms() + 2 * 3_600_000 + 13 * 60_000 }),
     }
 }
+/// O limite de verdade da janela de 5 h só o Claude Code sabe, e ele só os passa para a linha de status do
+/// terminal (`rate_limits` na entrada dela). A linha de status do Token Optimizer grava essa parte em
+/// `.claude/token-optimizer/rate-limits.json`; lido quando tem menos de 15 min (o app para desktop não roda linha de
+/// status, então o arquivo só anda com o Claude Code aberto num terminal). Sem ele, ficam só as estimativas.
+fn limite_5h(agora: i64) -> Option<Limite> {
+    const FRESCO_MS: i64 = 15 * 60_000;
+    let t = std::fs::read_to_string(pasta_claude().join("token-optimizer").join("rate-limits.json")).ok()?;
+    let quando = valor_num(&t, "timestamp") as i64;
+    if quando <= 0 || agora - quando > FRESCO_MS || quando - agora > FRESCO_MS {
+        return None;
+    }
+    let i = t.find("\"five_hour\":{")?;
+    let o = &t[i..];
+    let o = &o[..o.find('}')?];
+    if !o.contains("\"used_percentage\":") {
+        return None;
+    }
+    let pct = valor_num(o, "used_percentage").min(100) as u8;
+    let zera = valor_num(o, "resets_at") as i64 * 1000;
+    // já zerou depois da leitura: o número não vale mais
+    if zera > 0 && zera <= agora {
+        return None;
+    }
+    Some(Limite { pct, zera_ms: zera })
+}
+
 /// 1234 -> "1,2 mil"-style curto, sem locale: 950, 12k, 1.2M, 3.4B
 pub fn curto(n: u64) -> String {
     let f = n as f64;
@@ -554,6 +595,15 @@ mod testes {
         let e = &le.eventos["msg_1"];
         assert_eq!((e.entrada, e.cache_w, e.cache_r, e.saida), (2, 50, 1000, 7));
         assert_eq!(e.modelo, "claude-opus-5-5");
+    }
+    #[test]
+    fn limites_json() {
+        let t = r#"{"five_hour":{"used_percentage":31.5,"resets_at":1796602800},"timestamp":1796592322800,"source":"statusline"}"#;
+        let i = t.find("\"five_hour\":{").unwrap();
+        let o = &t[i..];
+        let o = &o[..o.find('}').unwrap()];
+        assert_eq!(valor_num(o, "used_percentage"), 31);
+        assert_eq!(valor_num(o, "resets_at"), 1796602800);
     }
     #[test]
     fn numeros() {
