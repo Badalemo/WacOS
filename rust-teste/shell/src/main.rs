@@ -36,6 +36,7 @@ mod fotojanela;
 mod genio;
 mod gestos; // três dedos no touchpad (pedido do Discord), gesto_tres_dedos
 mod icns; // .icns do macOS como ícone próprio do Dock
+mod iconpicker;
 mod ilha;
 mod espectro; // o espectro da música para o visualizador da Ilha
 mod spotify; // o volume do próprio Spotify pelo painel da Ilha (UI Automation)
@@ -76,6 +77,8 @@ mod cantos_tela; // cantos arredondados na tela (Discord), cantos_tela
 mod central;
 mod composicao;
 mod leve;
+mod ia_uso; // o uso do Claude Code e do Codex na barra de menus (barra_ia=1)
+mod ia_painel; // o painel aberto pelo item de IA da barra de menus
 mod neve; // a neve da barra de menus e do Dock (neve=1)
 mod limites;
 mod liquid;

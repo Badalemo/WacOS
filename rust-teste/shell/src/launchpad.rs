@@ -485,6 +485,9 @@ fn loader() {
         }
         let png = apps::pack_icon_by_name(&a.name, &exe_de(&a.parsing));
         if let Some(mut i) = if png.is_empty() { None } else { ui::load_png(&png) } {
+            if apps::is_custom_icon_path(&png) {
+                ui::normalize_mac_icon(&mut i);
+            }
             ui::downscale(&mut i, keep);
             (a.w, a.h, a.px, a.mac) = (i.w, i.h, i.px, true);
             continue;
@@ -1688,8 +1691,9 @@ unsafe fn desenha_pasta(dc: &ID2D1DeviceContext, rt: &ID2D1RenderTarget, br: &ID
     let grade = if membros.len() <= 4 { 2 } else { 3 };
     let m = a * 0.13;
     let cel = (a - m * 2.0) / grade as f32;
-    let ic = cel * 0.84;
     for (j, &ai) in membros.iter().take(grade * grade).enumerate() {
+        let mac = s().all.get(ai).is_some_and(|app| app.mac);
+        let ic = cel * if mac { 0.96 } else { 0.96 * 0.80 };
         let (cx, cy) = (dr.left + m + cel * ((j % grade) as f32 + 0.5), dr.top + m + cel * ((j / grade) as f32 + 0.5));
         if let Some(b) = bmp(rt, ai) {
             dc.DrawBitmap(&b, Some(&rf(cx - ic / 2.0, cy - ic / 2.0, cx + ic / 2.0, cy + ic / 2.0)), 1.0, D2D1_INTERPOLATION_MODE_LINEAR, None, None);

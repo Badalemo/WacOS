@@ -2683,6 +2683,9 @@ pub fn rodar(args: &[String]) -> i32 {
         if !crate::novidades::create(hi) {
             log!("novidades: janela não criada");
         }
+        if !crate::iconpicker::create(hi) {
+            log!("iconpicker: janela não criada");
+        }
         // "Só Dock e barra de menus": o que não é a barra nem o Dock fica de fora
         let so_dock = shell::so_dock();
         if so_dock {
@@ -2755,9 +2758,18 @@ pub fn rodar(args: &[String]) -> i32 {
     MONITOR_PADRAO.store(shell::setting("monitor_padrao", "1") != "0", Ordering::Relaxed);
         SPOT_ATALHO.store(le_atalho_spot(), Ordering::Relaxed);
         update_keyboard_remap();
-        CAPTURA_EXE.store(!so_dock && std::path::Path::new(&format!("{dir}\\{}", nomes::EXE_SCREENSHOT)).exists(), Ordering::Relaxed);
-        if !so_dock {
+        // captura_mac=0: Win+Shift+S/3/4/5 ficam com a ferramenta do Windows e a Captura residente fecha
+        let captura_mac = shell::setting("captura_mac", "1") != "0";
+        CAPTURA_EXE.store(!so_dock && captura_mac && std::path::Path::new(&format!("{dir}\\{}", nomes::EXE_SCREENSHOT)).exists(), Ordering::Relaxed);
+        if CAPTURA_EXE.load(Ordering::Relaxed) {
             ensure_screenshot();
+        } else {
+            unsafe {
+                if let Ok(w_) = FindWindowW(w!("SequoiaCapturaMsg"), None) {
+                    let _ = PostMessageW(w_, RegisterWindowMessageW(w!("SequoiaCaptura")), WPARAM(0), LPARAM(0));
+                    log!("Captura de Tela do WacOS desligada (captura_mac=0): residente fechada");
+                }
+            }
         }
         VOLUME_KEYS.store(shell::setting("volume_mac", "1") == "1", Ordering::Relaxed);
         ensure_key_thread((!so_dock && SELETOR_MAC.load(Ordering::Relaxed)) || FULL_HOOK.load(Ordering::Relaxed) || VOLUME_KEYS.load(Ordering::Relaxed) || SWAP_LEFT_MODS.load(Ordering::Relaxed) || MAC_SPACE_KEYS.load(Ordering::Relaxed) || (!so_dock && shell::setting("bloqueio", "1") != "0"));

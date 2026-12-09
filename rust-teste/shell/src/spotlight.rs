@@ -301,6 +301,7 @@ struct Icon {
     loading: bool,
     lowres: bool,
     failed: bool,
+    mac: bool,
 }
 struct IconJob {
     r: Res,
@@ -1353,10 +1354,17 @@ fn enfileira(j: IconJob) {
 }
 /// a imagem de um app (o pacote do Mac ou a do Windows, sem as margens); true: só existe pequena
 fn imagem_do_app(r: &Res, px: i32) -> Option<(ui::Img, bool)> {
+    imagem_do_app_mac(r, px).map(|(i, pequeno, _)| (i, pequeno))
+}
+/// a imagem do app, se é pequena e se é um ícone no formato do Mac (pacote ou ícone próprio, GitHub #69)
+fn imagem_do_app_mac(r: &Res, px: i32) -> Option<(ui::Img, bool, bool)> {
     let exe = if r.target.to_lowercase().ends_with(".exe") { r.target.clone() } else { String::new() };
     let png = apps::pack_icon_by_name(&r.name, &exe);
-    if let Some(i) = if png.is_empty() { None } else { ui::load_png(&png) } {
-        return Some((i, false));
+    if let Some(mut i) = if png.is_empty() { None } else { ui::load_png(&png) } {
+        if apps::is_custom_icon_path(&png) {
+            ui::normalize_mac_icon(&mut i);
+        }
+        return Some((i, false, true));
     }
     let t = format!("shell:AppsFolder\\{}", r.target);
     let mut i = ui::shell_image(&t, 256, true).or_else(|| ui::shell_image(&t, px, false)).or_else(|| if exe.is_empty() { None } else { ui::shell_image(&exe, 256, true) })?;
@@ -1371,15 +1379,16 @@ fn imagem_do_app(r: &Res, px: i32) -> Option<(ui::Img, bool)> {
         }
         lowres = true;
     }
-    Some((i, lowres))
+    Some((i, lowres, false))
 }
 fn load_icon(r: &Res, key: &str, px: i32) {
     let mut got: Option<ui::Img> = None;
     let mut lowres = false;
+    let mut mac = false;
     match r.kind {
         Kind::App => {
-            if let Some((i, pequeno)) = imagem_do_app(r, px) {
-                (got, lowres) = (Some(i), pequeno);
+            if let Some((i, pequeno, do_mac)) = imagem_do_app_mac(r, px) {
+                (got, lowres, mac) = (Some(i), pequeno, do_mac);
             }
         }
         Kind::Setting if eh_win(&r.target) => {
@@ -1394,6 +1403,12 @@ fn load_icon(r: &Res, key: &str, px: i32) {
         Kind::Setting => {
             let png = apps::pack_icon_by_name("System Settings", "");
             got = if png.is_empty() { None } else { ui::load_png(&png) };
+            if let Some(ref mut i) = got {
+                if apps::is_custom_icon_path(&png) {
+                    ui::normalize_mac_icon(i);
+                }
+                mac = true;
+            }
             if got.is_none() {
                 got = ui::shell_image(&format!("{}\\{}", shell::dir(), nomes::EXE_SETTINGS), px, true);
             }
@@ -1403,6 +1418,7 @@ fn load_icon(r: &Res, key: &str, px: i32) {
     with_icons(|i| {
         let ic = i.map.entry(key.into()).or_default();
         ic.loading = false;
+        ic.mac = mac;
         match got {
             Some(g) => {
                 ic.w = g.w;
@@ -1423,6 +1439,9 @@ fn icon_state(r: &Res) -> i32 {
         _ => 0,
     })
 }
+fn icon_is_mac(r: &Res) -> bool {
+    with_icons(|i| i.map.get(&icon_key(r)).is_some_and(|ic| ic.mac))
+}
 fn confere_alvo(rt: &ID2D1RenderTarget) {
     let st = s();
     // a chave é o dispositivo da GPU, não o contexto: a superfície do vidro devolve um contexto novo a cada BeginDraw,
@@ -1442,8 +1461,8 @@ fn icon_for(rt: &ID2D1RenderTarget, r: &Res) -> Option<ID2D1Bitmap> {
     if let Some(b) = st.bmps.get(&key) {
         return b.clone();
     }
-    let px = with_icons(|i| i.map.get_mut(&key).filter(|ic| !ic.px.is_empty()).map(|ic| (ic.w, ic.h, std::mem::take(&mut ic.px))));
-    let (w, h, mut px) = px?;
+    let px = with_icons(|i| i.map.get_mut(&key).filter(|ic| !ic.px.is_empty()).map(|ic| (ic.w, ic.h, ic.mac, std::mem::take(&mut ic.px))));
+    let (w, h, mac, mut px) = px?;
     let now = anim::now();
     if now - st.upload_frame > 8.0 {
         st.upload_frame = now;
@@ -1459,8 +1478,13 @@ fn icon_for(rt: &ID2D1RenderTarget, r: &Res) -> Option<ID2D1Bitmap> {
         return None;
     }
     st.uploads += 1;
-    if r.kind == Kind::App {
+    if r.kind == Kind::App && !mac {
         dock::cela(w, h, &mut px); // issue #45: o quadrado cinza também
+        let sty = ui::icon_style();
+        if sty != "padrao" {
+            ui::style_icon(w, h, &mut px, &sty);
+        }
+    } else if r.kind == Kind::App {
         let sty = ui::icon_style();
         if sty != "padrao" {
             ui::style_icon(w, h, &mut px, &sty);
@@ -2164,8 +2188,9 @@ unsafe fn draw_icon(rt: &ID2D1RenderTarget, br: &ID2D1SolidColorBrush, r: &Res, 
     if st_ != 0 {
         // Tahoe: ícone fora do padrão (ou nenhum) num quadrado arredondado cinza
         let sz = bx.right - bx.left;
-        let rad = sz * 0.225;
-        let q = rf(bx.left + sz * 0.04, bx.top + sz * 0.04, bx.right - sz * 0.04, bx.bottom - sz * 0.04);
+        let q = rf(bx.left + sz * 0.10, bx.top + sz * 0.10, bx.right - sz * 0.10, bx.bottom - sz * 0.10);
+        let qw = q.right - q.left;
+        let rad = qw * 0.225;
         if let Some(lg) = grad(rt, pt(0.0, q.top), pt(0.0, q.bottom), &[(0.0, col(0.93, 0.93, 0.94, 1.0)), (1.0, col(0.80, 0.80, 0.82, 1.0))]) {
             rt.FillRoundedRectangle(&comum::rr(q, rad, rad), &lg);
         }
@@ -2174,7 +2199,7 @@ unsafe fn draw_icon(rt: &ID2D1RenderTarget, br: &ID2D1SolidColorBrush, r: &Res, 
         let (cx, cy) = ((q.left + q.right) / 2.0, (q.top + q.bottom) / 2.0);
         if let Some(b) = if st_ == 1 { icon_for(rt, r) } else { None } {
             let bs = b.GetSize();
-            let k = sz * 0.58 / bs.width.max(bs.height);
+            let k = qw * 0.70 / bs.width.max(bs.height);
             let (dw, dh) = (bs.width * k, bs.height * k);
             rt.DrawBitmap(&b, Some(&rf(cx - dw / 2.0, cy - dh / 2.0, cx + dw / 2.0, cy + dh / 2.0)), 1.0, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, None);
         } else {
@@ -2206,10 +2231,18 @@ unsafe fn draw_icon(rt: &ID2D1RenderTarget, br: &ID2D1SolidColorBrush, r: &Res, 
             rt.PushAxisAlignedClip(&bx, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
             rt.DrawBitmap(&b, Some(&rf(cx - dw / 2.0, cy - dh / 2.0, cx + dw / 2.0, cy + dh / 2.0)), 1.0, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, None);
             rt.PopAxisAlignedClip();
-        } else if let Ok(dc) = rt.cast::<ID2D1DeviceContext>() {
-            dc.DrawBitmap(&b, Some(&bx), 1.0, D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC, None, None);
         } else {
-            rt.DrawBitmap(&b, Some(&bx), 1.0, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, None);
+            let dst = if matches!(r.kind, Kind::App | Kind::Setting) && !icon_is_mac(r) {
+                let m = (bx.right - bx.left) * 0.10;
+                rf(bx.left + m, bx.top + m, bx.right - m, bx.bottom - m)
+            } else {
+                bx
+            };
+            if let Ok(dc) = rt.cast::<ID2D1DeviceContext>() {
+                dc.DrawBitmap(&b, Some(&dst), 1.0, D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC, None, None);
+            } else {
+                rt.DrawBitmap(&b, Some(&dst), 1.0, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, None);
+            }
         }
         return;
     }
