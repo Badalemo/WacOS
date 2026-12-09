@@ -2734,6 +2734,7 @@ pub fn rodar(args: &[String]) -> i32 {
         if !so_dock {
             sombras::start();
         }
+        crate::fixas::start();
         hide_taskbars();
         SetWinEventHook(EVENT_OBJECT_SHOW, EVENT_OBJECT_SHOW, None, Some(on_barra_windows), 0, 0, WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS);
         if barra_secundaria() {
