@@ -354,6 +354,13 @@ pub fn mesa_dock() -> Page {
     // Discord (Mahdi): "Minimizar janelas usando" do Mac: o gênio ou a escala (a janela encolhe sem deformar)
     let mut min_efeito = popup("Minimizar janelas usando", &["Efeito gênio", "Efeito escala"], || if setting("minimizar_efeito", "genio") == "escala" { 1 } else { 0 }, |i| set_setting("minimizar_efeito", if i == 1 { "escala" } else { "genio" }));
     min_efeito.enabled = setting("genio", "1") == "1";
+    // como o macOS: o que o duplo clique na barra de título faz (titulo_duplo; o padrão é o zoom de sempre)
+    let titulo_duplo = popup("Clicar duas vezes na barra de título de uma janela para", &["Preencher", "Zoom", "Minimizar", "Não Fazer Nada"], || match setting("titulo_duplo", "zoom").as_str() {
+        "preencher" => 0,
+        "minimizar" => 2,
+        "nada" => 3,
+        _ => 1,
+    }, |i| set_setting("titulo_duplo", ["preencher", "zoom", "minimizar", "nada"][i.min(3) as usize]));
     // Discord (Mahdi): a duração do gênio/escala e de abrir, fechar e ampliar janelas (em %: 100 = normal, 200 = o dobro)
     let mut velocidade = def(slider("Velocidade das animações", 50.0, 200.0, || num_setting("anim_velocidade", 100.0), set_num("anim_velocidade"), "Rápida", "Lenta"), 100.0);
     velocidade.enabled = setting("reduzir_movimento", "0") != "1";
@@ -379,7 +386,7 @@ pub fn mesa_dock() -> Page {
     let pers = link("Personalizar o Dock…", || push_page("Personalizar o Dock", personalizar_dock), 0, 0);
     let mut linhas = vec![dock];
     if dock_on {
-        linhas.extend([size, mag, mag_size, pos, mon_row, barra_win, hide, barra, min_efeito, min_icon, anim, velocidade, ind, previa, previa_tam, previa_atraso, limites, dl, mesa_btn, pers]);
+        linhas.extend([size, mag, mag_size, pos, mon_row, barra_win, hide, barra, min_efeito, titulo_duplo, min_icon, anim, velocidade, ind, previa, previa_tam, previa_atraso, limites, dl, mesa_btn, pers]);
     }
     p.groups.push(g(linhas, "Dock", ""));
     // como no macOS 15/26 (Mesa e Dock > Área de Trabalho e Organizador Visual)
