@@ -427,6 +427,20 @@ fn with_icon(mut r: Row, icon: u16, color: u32) -> Row {
     r.icon_color = color;
     r
 }
+pub(crate) fn estilo_bateria() -> Row {
+    use comum::ajustes::{EstiloBateria, BARRA_BATERIA_ESTILO};
+
+    popup(
+        "Estilo da bateria na barra de menus",
+        &["Ícone com porcentagem dentro", "Ícone com porcentagem ao lado", "Só o ícone"],
+        || EstiloBateria::ler(&setting(BARRA_BATERIA_ESTILO, ""), crate::golden()).indice(),
+        |i| {
+            if let Some(estilo) = EstiloBateria::OPCOES.get(i as usize) {
+                set_setting(BARRA_BATERIA_ESTILO, estilo.valor());
+            }
+        },
+    )
+}
 pub fn central_controle() -> Page {
     let mut p = Page::default();
     // som e Bluetooth: fora da barra por padrão, como no Mac; a Siri no canto da barra
@@ -459,6 +473,10 @@ fn barra_menus() -> Page {
         p.groups.push(g(barra, "Barra de Menus", ""));
         return p;
     }
+    p.groups.push(g(vec![
+        show_hide("Bateria", "barra_bateria", "1", 0xE83F, C_GREEN),
+        estilo_bateria(),
+    ], "Bateria", ""));
     let clock = with_icon(popup("Relógio", &["Dia, data e hora", "Só a hora"], || (setting("relogio_curto", "0") == "1") as i32, |i| set_setting("relogio_curto", if i == 1 { "1" } else { "0" })), 0xE787, C_GRAY);
     // issue #43: 24 horas ou 12 horas (AM/PM); Automático segue o formato de hora do Windows
     let formato = with_icon(popup("Formato da hora", &["Automático", "24 horas", "12 horas (AM/PM)"], || match setting("relogio_formato", "auto").as_str() {

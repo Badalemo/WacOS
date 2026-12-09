@@ -6,6 +6,7 @@ mod abrir;
 mod previa; // prévia das janelas no Dock (issue #467)
 mod ampliar;
 mod clima_barra; // o painel do Tempo na barra de menus (barra_clima=1)
+mod wifi_barra; // o painel de Wi-Fi na barra de menus (Kind::Net)
 mod win_painel; // a tecla Windows com um painel do Shell em foco
 mod verde;
 mod ajudante;
@@ -25,6 +26,7 @@ mod copiados; // histórico da área de transferência no Win+V (pedido do Disco
 mod dashboard;
 mod desempenho; // medições de quadros, timers e CPU (diag_desempenho=1)
 mod dica;
+mod aviso_jogo; // o aviso "Modo Jogo ligado" no alto da tela
 mod dialogs;
 mod dock;
 mod encaixe;
