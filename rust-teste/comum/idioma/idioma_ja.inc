@@ -876,3 +876,5 @@
 { L"Opcional: cole sua chave grátis (50 pedidos/mês) do macosicons.com. Fica cifrada com DPAPI neste PC. Deixe vazio para remover.", L"オプション: macosicons.com の無料キー(月50リクエスト)を貼り付けます。この PC で DPAPI により暗号化して保存されます。空欄にすると削除します。" },
 { L"Cache de ícones", L"アイコンのキャッシュ" },
 { L"Limpar Cache", L"キャッシュを消去" },
+{ L"Nome escuro em papel de parede claro", L"明るい壁紙では名前を暗く表示" },
+{ L"Desligado, o nome fica sempre branco com sombra, como no Mac.", L"オフにすると、Macと同じように名前は常に影付きの白で表示されます。" },

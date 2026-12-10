@@ -1112,3 +1112,5 @@
 { L"Opcional: cole sua chave grátis (50 pedidos/mês) do macosicons.com. Fica cifrada com DPAPI neste PC. Deixe vazio para remover.", L"İsteğe bağlı: macosicons.com’daki ücretsiz anahtarınızı (ayda 50 istek) yapıştırın. Bu bilgisayarda DPAPI ile şifrelenmiş olarak saklanır. Kaldırmak için boş bırakın." },
 { L"Cache de ícones", L"Simge önbelleği" },
 { L"Limpar Cache", L"Önbelleği Temizle" },
+{ L"Nome escuro em papel de parede claro", L"Açık duvar kâğıdında koyu adlar" },
+{ L"Desligado, o nome fica sempre branco com sombra, como no Mac.", L"Kapalıyken adlar, Mac’teki gibi her zaman gölgeli beyaz olur." },

@@ -876,3 +876,5 @@
 { L"Opcional: cole sua chave grátis (50 pedidos/mês) do macosicons.com. Fica cifrada com DPAPI neste PC. Deixe vazio para remover.", L"선택 사항: macosicons.com의 무료 키(월 50회 요청)를 붙여 넣으세요. 이 PC에 DPAPI로 암호화되어 저장됩니다. 비워 두면 삭제됩니다." },
 { L"Cache de ícones", L"아이콘 캐시" },
 { L"Limpar Cache", L"캐시 지우기" },
+{ L"Nome escuro em papel de parede claro", L"밝은 배경화면에서 이름을 어둡게 표시" },
+{ L"Desligado, o nome fica sempre branco com sombra, como no Mac.", L"끄면 Mac처럼 이름이 항상 그림자가 있는 흰색으로 표시됩니다." },

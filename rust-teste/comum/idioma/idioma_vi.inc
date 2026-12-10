@@ -942,3 +942,5 @@
 { L"Opcional: cole sua chave grátis (50 pedidos/mês) do macosicons.com. Fica cifrada com DPAPI neste PC. Deixe vazio para remover.", L"Tùy chọn: dán khóa miễn phí (50 yêu cầu/tháng) từ macosicons.com. Khóa được mã hóa bằng DPAPI trên máy này. Để trống để xóa." },
 { L"Cache de ícones", L"Bộ nhớ đệm biểu tượng" },
 { L"Limpar Cache", L"Xóa bộ nhớ đệm" },
+{ L"Nome escuro em papel de parede claro", L"Tên tối trên hình nền sáng" },
+{ L"Desligado, o nome fica sempre branco com sombra, como no Mac.", L"Khi tắt, tên luôn có màu trắng với bóng đổ, giống như trên Mac." },

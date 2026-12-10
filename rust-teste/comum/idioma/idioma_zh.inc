@@ -1040,3 +1040,5 @@
 { L"Opcional: cole sua chave grátis (50 pedidos/mês) do macosicons.com. Fica cifrada com DPAPI neste PC. Deixe vazio para remover.", L"可选:粘贴你在 macosicons.com 的免费密钥(每月 50 次请求)。它会以 DPAPI 加密保存在这台电脑上。留空即可移除。" },
 { L"Cache de ícones", L"图标缓存" },
 { L"Limpar Cache", L"清除缓存" },
+{ L"Nome escuro em papel de parede claro", L"浅色墙纸上使用深色名称" },
+{ L"Desligado, o nome fica sempre branco com sombra, como no Mac.", L"关闭后，名称始终为带阴影的白色，与 Mac 相同。" },

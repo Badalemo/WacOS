@@ -9,7 +9,7 @@
 #![allow(dead_code)]
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicIsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicIsize, AtomicU8, Ordering};
 use std::sync::Mutex;
 
 use comum::ctxmenu::{self, Item as MItem};
@@ -1554,7 +1554,7 @@ unsafe fn draw_icons(rt: &ID2D1RenderTarget) {
         let it = &st.items[i];
         let lb = label_box(it);
         let Ok(lay) = ui::dw().CreateTextLayout(&w(&it.name), &tf, lb.right - lb.left, lb.bottom - lb.top) else { continue };
-        let claro = !it.sel && label_on_light(&lb);
+        let claro = !it.sel && nome_escuro() && label_on_light(&lb);
         let la = if it.hidden { if it.sel { 0.85 } else { 0.55 } } else { 1.0 };
         if it.sel {
             let mut tm = DWRITE_TEXT_METRICS::default();
@@ -1587,6 +1587,12 @@ unsafe fn draw_icons(rt: &ID2D1RenderTarget) {
 /// Papel de parede claro (branco, por exemplo): o nome branco do ícone sumia (issue #161). Mede o brilho médio do papel
 /// de parede atrás do nome: se for claro, o nome sai escuro. No papel de parede animado a mesa é transparente e o
 /// papel não está aqui; fica o nome branco.
+/// Ajustes > Mesa > "Nome escuro em papel de parede claro": desligado, o nome fica sempre branco com a sombra, como
+/// no Finder do Mac (que não troca a cor do nome)
+fn nome_escuro() -> bool {
+    shell::setting("mesa_nome_escuro", "1") != "0"
+}
+static NOME_ESCURO: AtomicU8 = AtomicU8::new(2); // 2: ainda não lido
 fn label_on_light(lb: &D2D_RECT_F) -> bool {
     struct Px {
         dc: HDC,
@@ -1831,7 +1837,8 @@ fn live_sampler() {
 fn refresh_live_labels() {
     let st = s();
     let Some(p) = primary() else { return };
-    if !st.live {
+    // sem o nome escuro não há o que medir: a thread para e nenhuma cópia da tela é feita
+    if !st.live || !nome_escuro() {
         LS_RODANDO.store(false, Ordering::SeqCst);
         LIVE_LIGHT.get().clear();
         if let Ok(mut g) = LS_PEDIDO.lock() {
@@ -4134,6 +4141,10 @@ pub fn settings_changed() {
     if aj >= 0 && aj != discos_aj() && primary().is_some() {
         DISCOS_SUJO.store(true, Ordering::Relaxed);
         reload();
+    }
+    let ne = nome_escuro() as u8;
+    if NOME_ESCURO.swap(ne, Ordering::Relaxed) != ne && primary().is_some() {
+        redraw();
     }
     if (shell::setting("mesa_pilhas", "0") == "1") != st.stacks && primary().is_some() {
         st.open_stacks.clear();

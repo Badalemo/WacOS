@@ -246,6 +246,7 @@ pub fn personalizar_mesa() -> Page {
         txt,
         flag1("Alinhar à grade", "mesa_grade", "0"),
         toggle("Usar Pilhas", || setting("mesa_pilhas", "0") == "1", |on| set_setting("mesa_pilhas", if on { "1" } else { "0" }), "Agrupa os arquivos da mesa por tipo."),
+        flag("Nome escuro em papel de parede claro", "mesa_nome_escuro", "1", "Desligado, o nome fica sempre branco com sombra, como no Mac."),
     ], "Ícones da Mesa", ""));
     // GitHub #10: como no Finder do Mac (Ajustes > Geral > Mostrar estes itens na mesa)
     p.groups.push(g(vec![

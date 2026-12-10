@@ -876,3 +876,5 @@
 { L"Opcional: cole sua chave grátis (50 pedidos/mês) do macosicons.com. Fica cifrada com DPAPI neste PC. Deixe vazio para remover.", L"Optional: Füge deinen kostenlosen Schlüssel (50 Anfragen/Monat) von macosicons.com ein. Er wird auf diesem PC mit DPAPI verschlüsselt. Leer lassen zum Entfernen." },
 { L"Cache de ícones", L"Symbol-Cache" },
 { L"Limpar Cache", L"Cache leeren" },
+{ L"Nome escuro em papel de parede claro", L"Dunkle Namen auf hellem Hintergrundbild" },
+{ L"Desligado, o nome fica sempre branco com sombra, como no Mac.", L"Wenn aus, sind die Namen immer weiß mit Schatten, wie auf dem Mac." },

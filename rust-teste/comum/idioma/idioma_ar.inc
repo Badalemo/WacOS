@@ -1315,3 +1315,5 @@
 { L"Opcional: cole sua chave grátis (50 pedidos/mês) do macosicons.com. Fica cifrada com DPAPI neste PC. Deixe vazio para remover.", L"اختياري: الصق مفتاحك المجاني (50 طلبًا شهريًا) من macosicons.com. يُحفظ مشفّرًا بـ DPAPI على هذا الكمبيوتر. اتركه فارغًا لإزالته." },
 { L"Cache de ícones", L"ذاكرة التخزين المؤقت للأيقونات" },
 { L"Limpar Cache", L"مسح ذاكرة التخزين المؤقت" },
+{ L"Nome escuro em papel de parede claro", L"أسماء داكنة على خلفية فاتحة" },
+{ L"Desligado, o nome fica sempre branco com sombra, como no Mac.", L"عند الإيقاف، تبقى الأسماء بيضاء دائمًا مع ظل، كما في Mac." },
