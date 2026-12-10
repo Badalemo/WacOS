@@ -476,7 +476,9 @@ pub fn id_of_window(h: HWND) -> String {
         return fe;
     }
     let cls = shell::class_name(h);
-    if (cls == "CabinetWClass" || cls == "ArquivosJanela") && !fe.is_empty() {
+    // "Só o Dock e a barra de menus": o Explorador continua sendo o gerenciador de arquivos e aparece como ele mesmo; só as
+    // janelas do próprio Finder contam para o ícone do Finder
+    if (cls == "ArquivosJanela" || (cls == "CabinetWClass" && !shell::so_dock())) && !fe.is_empty() {
         return fe; // janela do Explorador conta como do Finder
     }
     let a = aumid_of_window(h);

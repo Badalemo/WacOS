@@ -3274,7 +3274,7 @@ unsafe extern "system" fn bar_proc(h: HWND, m: u32, w_: WPARAM, l: LPARAM) -> LR
                     continue;
                 }
                 s().trocando = true;
-                ctxmenu::close();
+                ctxmenu::close_para_trocar();
                 let (cx, cy) = (((t.r.left + t.r.right) / 2.0 * sc).round() as i32, ((t.r.top + t.r.bottom) / 2.0 * sc).round() as i32);
                 let _ = PostMessageW(h, WM_LBUTTONDOWN, WPARAM(1), makelparam(cx, cy));
                 break;

@@ -964,6 +964,11 @@ fn load_apps() {
     }
     let selfp = format!("{dir}\\{}", nomes::EXE_SHELL).to_lowercase();
     found.retain(|a| a.parsing.to_lowercase() != selfp && a.name != "WacOS");
+    // abrir a Calculadora do Windows já abre a nossa (shell::open_calculator): as duas na lista eram a mesma, repetida.
+    // Com calculadora_padrao=0 (Apps Padrão) o usuário escolheu a do Windows: as duas ficam
+    if shell::setting("calculadora_padrao", "1") != "0" && std::path::Path::new(&format!("{dir}\\{}", nomes::EXE_CALCULATOR)).exists() {
+        found.retain(|a| !a.parsing.to_lowercase().contains("microsoft.windowscalculator"));
+    }
     load_learned();
     let ua = user_assist_counts();
     {
@@ -3681,9 +3686,11 @@ fn rebuild_keep() {
     rebuild();
     st.scroll = sc_;
     st.scroll_now = sc_;
-    if st.edit {
-        st.sel = -1;
-    }
+    // sem seleção: a lista refeita escolhia o primeiro app e o quadro seguinte rolava até ele (ocultar um app lá
+    // embaixo levava para o alto)
+    st.sel = -1;
+    st.shown_sel = -1;
+    st.shown_rows = st.rows.len();
     animate();
     paint();
 }
@@ -3939,7 +3946,7 @@ unsafe extern "system" fn proc_(h: HWND, m: u32, w: WPARAM, mut l: LPARAM) -> LR
                     }
                     // o Iniciar/Pesquisa do Windows na frente (um Win que o gancho não viu): fecha os dois na hora
                     let exe = if pid != 0 { crate::apps::exe_of_pid(pid).to_lowercase() } else { String::new() };
-                    if exe.ends_with("startmenuexperiencehost.exe") || exe.ends_with("searchhost.exe") {
+                    if e_iniciar_windows(&exe) {
                         log!("spotlight: o Iniciar/Pesquisa do Windows abriu por cima do Spotlight; fechando os dois");
                         fecha_iniciar_windows();
                         close(false);
@@ -4495,7 +4502,7 @@ unsafe extern "system" fn proc_(h: HWND, m: u32, w: WPARAM, mut l: LPARAM) -> LR
                 let mut pid = 0u32;
                 GetWindowThreadProcessId(to, Some(&mut pid));
                 let exe = crate::apps::exe_of_pid(pid).to_lowercase();
-                if st.open && (exe.ends_with("startmenuexperiencehost.exe") || exe.ends_with("searchhost.exe")) {
+                if st.open && e_iniciar_windows(&exe) {
                     log!("spotlight: o Win foi ao Windows ({}) com o Spotlight aberto; fechando os dois", exe.rsplit('\\').next().unwrap_or(""));
                     fecha_iniciar_windows();
                     close(false);
@@ -4532,7 +4539,7 @@ pub fn fecha_iniciar_windows_e(depois: impl FnOnce() + Send + 'static) {
             let mut pid = 0u32;
             GetWindowThreadProcessId(GetForegroundWindow(), Some(&mut pid));
             let exe = crate::apps::exe_of_pid(pid).to_lowercase();
-            exe.ends_with("startmenuexperiencehost.exe") || exe.ends_with("searchhost.exe")
+            e_iniciar_windows(&exe)
         };
         let mut fora = 0;
         for _ in 0..15 {
@@ -4830,4 +4837,10 @@ type RegistryValue = u32;
 /// modo foto --medir: só repinta (o estado do foto() continua)
 pub fn foto_repinta() {
     paint();
+}
+/// o Iniciar/Pesquisa do Windows que a tecla Win abre: no Windows 11 é o searchhost.exe (ou o
+/// startmenuexperiencehost.exe); no Windows 10 a pesquisa é o searchapp.exe, que antes não era reconhecido e ficava aberto
+/// por cima do Launchpad e do Spotlight
+pub fn e_iniciar_windows(exe: &str) -> bool {
+    exe.ends_with("startmenuexperiencehost.exe") || exe.ends_with("searchhost.exe") || exe.ends_with("searchapp.exe")
 }

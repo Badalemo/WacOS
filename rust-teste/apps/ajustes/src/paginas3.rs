@@ -400,9 +400,20 @@ pub fn mesa_dock() -> Page {
         set_setting("cantos_tela", if on { "1" } else { "0" });
         rebuild();
     }, "Arredonda os cantos de cada monitor, como nas telas do Mac.");
-    let mut cantos_raio = def(slider("Raio dos cantos", 4.0, 40.0, || num_setting("cantos_tela_raio", 12.0), set_num("cantos_tela_raio"), "Pequeno", "Grande"), 12.0);
+    let mut cantos_raio = def(slider("Raio dos cantos", 1.0, 100.0, || num_setting("cantos_tela_raio", 12.0), set_num("cantos_tela_raio"), "Pequeno", "Grande"), 12.0);
     cantos_raio.enabled = cantos_on;
-    p.groups.push(g(vec![cantos, cantos_raio], "Cantos da Tela", ""));
+    // no controle é difícil acertar o número: dá para digitar
+    let raio = || num_setting("cantos_tela_raio", 12.0).round();
+    let mut cantos_exato = link_v("Valor exato", move || {
+        crate::ask_text(&tr("Raio dos cantos em pt (de 1 a 100)"), "", "OK", false, Rc::new(|v: String| {
+            if let Some(pt) = le_raio(&v) {
+                set_setting("cantos_tela_raio", &pt.to_string());
+                rebuild();
+            }
+        }), &raio().to_string());
+    }, 0, 0, move || format!("{} pt", raio()));
+    cantos_exato.enabled = cantos_on;
+    p.groups.push(g(vec![cantos, cantos_raio, cantos_exato], "Cantos da Tela", ""));
     let spi_arranging = |on: bool| unsafe {
         let _ = SystemParametersInfoW(SYSTEM_PARAMETERS_INFO_ACTION(0x0083), on as u32, None, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0));
     };
@@ -1418,7 +1429,15 @@ pub fn experimental() -> Page {
     let mut direita = flag1("Botões da janela à direita", "semaforos_direita", "0");
     direita.detail = "Para quem vem do Windows: minimizar, ampliar e fechar ficam no canto direito da barra de título, com o fechar na ponta. Não vale nos apps com barra própria.".into();
     // pedido no Discord (IggY): escolher os apps que ficam sem os botões do Mac (janelas-excluidas.txt)
-    p.groups.push(g(vec![tit, propria, direita, crate::excluidas::linha()], "Janelas", ""));
+    // os cantos pelo próprio DWM (comum::cantos_dwm): liga pedindo o UAC para instalar o ajudante; recusado, volta
+    let cantos = toggle("Cantos do Mac em todos os apps", || setting("cantos_dwm", "0") == "1", |v| {
+        set_setting("cantos_dwm", if v { "1" } else { "0" });
+        if v && !comum::cantos_dwm::instalar_se_preciso() {
+            set_setting("cantos_dwm", "0");
+        }
+        rebuild();
+    }, "O Windows arredonda os cantos de todas as janelas com o raio do tema, inclusive no Chrome e nos apps Electron, com a borda e a sombra acompanhando. Pede permissão de administrador uma vez.");
+    p.groups.push(g(vec![tit, propria, direita, cantos, crate::excluidas::linha()], "Janelas", ""));
     // o Configurações do Windows trazido para cá (w_*.rs): os links ms-settings: e a janela dele viram este Ajustes
     let mut no_lugar = flag1("Abrir este Ajustes no lugar das Configurações do Windows", "ajustes_no_lugar_windows", "0");
     no_lugar.detail = "Os links para as Configurações do Windows (de apps, do Spotlight, do menu da área de trabalho) abrem a página equivalente daqui. O que só o Windows muda continua abrindo nele pelo botão \"Abrir no Windows…\".".into();
@@ -1753,4 +1772,17 @@ fn estilo_launchpad() -> Row {
     });
     r.detail = "Automático segue o tema: a grade em tela cheia no Sequoia e no Leopard, o painel Apps do Spotlight no Tahoe e no Golden Gate. O Painel Apps só existe no Tahoe e no Golden Gate; nos outros temas fica a grade.".into();
     r
+}
+/// "20", "20pt" ou "20 px", de 1 a 100
+fn le_raio(s: &str) -> Option<i32> {
+    s.trim().trim_end_matches(|c: char| c.is_ascii_alphabetic()).trim().parse::<i32>().ok().map(|v| v.clamp(1, 100))
+}
+
+#[cfg(test)]
+mod testes_cantos {
+    #[test]
+    fn raio_digitado() {
+        let v = ["20", " 8 px ", "15pt", "500", "0", "abc", ""].map(super::le_raio);
+        assert_eq!(v, [Some(20), Some(8), Some(15), Some(100), Some(1), None, None]);
+    }
 }
