@@ -3,6 +3,8 @@
 #![allow(dead_code)]
 
 mod abrir;
+mod airdrop;
+mod airdrop_ui;
 mod previa; // prévia das janelas no Dock (issue #467)
 mod ampliar;
 mod clima_barra; // o painel do Tempo na barra de menus (barra_clima=1)

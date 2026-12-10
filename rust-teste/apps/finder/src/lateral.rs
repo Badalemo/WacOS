@@ -209,6 +209,9 @@ pub fn build_sidebar() {
     }
     let favs = |out: &mut Vec<SideEntry>| {
         out.push(side(&tr("Favoritos"), "", 0, true));
+        if comum::nekodrop::is_available_cached() {
+            out.push(side("AirDrop", "wacos:airdrop", 0xE72D, false));
+        }
         for (i, f) in s().favs.iter().enumerate() {
             let mut e = side(&f.label, &f.path, f.glyph, false);
             e.fav = i as i32;

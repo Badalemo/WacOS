@@ -5,7 +5,7 @@
 #![allow(dead_code)]
 
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicIsize, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicIsize, AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering};
 use std::sync::Mutex;
 
 use comum::ctxmenu::{self, Item as MItem};
@@ -97,6 +97,7 @@ enum HitId {
     Wifi,
     BtBtn,
     Bt,
+    AirdropBtn,
     Airdrop,
     Focus,
     Mission,
@@ -142,6 +143,9 @@ struct State {
     bright: f32,
     focus: bool,
     airdrop: i32,
+    nekodrop: comum::nekodrop::Status,
+    airdrop_cc: crate::airdrop::CcSummary,
+    has_localsend: bool,
     title: String,
     artist: String,
     playing: bool,
@@ -227,6 +231,7 @@ enum Det {
     Foco = 2,
     Tela = 3,
     Som = 4,
+    Airdrop = 5,
 }
 #[derive(Clone)]
 struct Out {
@@ -777,6 +782,123 @@ fn localsend() -> Option<String> {
         achou
     }
 }
+fn launch_localsend(ls: &str) {
+    if ls.starts_with("shell:AppsFolder\\") {
+        apps::activate_packaged(ls, "");
+    } else {
+        let dir = std::path::Path::new(ls).parent().map(|d| d.to_string_lossy().into_owned()).unwrap_or_default();
+        shell::abrir(Some("open"), ls, "", &dir, SW_SHOWNORMAL);
+    }
+}
+static LAST_ND_MODE: AtomicU8 = AtomicU8::new(2);
+fn airdrop_tile_state(st: &State, tahoe_style: bool) -> (bool, String) {
+    use comum::nekodrop::{NetMode, RadioState};
+    if st.nekodrop.installed {
+        let on = st.nekodrop.is_on();
+        let vis = st.airdrop_cc.visibility.as_str();
+        let sub = if !st.nekodrop.service_connected {
+            tr("Desativado")
+        } else if st.nekodrop.radio == RadioState::Error {
+            tr("Erro")
+        } else if st.nekodrop.mode == NetMode::Off {
+            tr("Desativado")
+        } else if st.nekodrop.radio == RadioState::Starting || st.nekodrop.mode_changing {
+            tr("Ativando…")
+        } else if st.airdrop_cc.peer_count > 0 {
+            format!("{} {}", st.airdrop_cc.peer_count, if st.airdrop_cc.peer_count == 1 { tr("dispositivo") } else { tr("dispositivos") })
+        } else if vis == "ninguem" && st.airdrop_cc.runtime_present && !st.airdrop_cc.nekodrop_ui_running {
+            tr("Só envio")
+        } else if st.nekodrop.radio == RadioState::On || st.nekodrop.mode == NetMode::Concurrent {
+            if vis == "contatos" {
+                tr("Só Contatos")
+            } else {
+                tr("Todos")
+            }
+        } else if st.nekodrop.mode == NetMode::OnDemand {
+            tr("Sob demanda")
+        } else {
+            tr("Desativado")
+        };
+        (on, sub)
+    } else {
+        let sub = match st.airdrop {
+            2 => tr("Todos"),
+            1 => tr(if tahoe_style { "Só Contatos" } else { "Só Meus Dispositivos" }),
+            _ => tr("Desativado"),
+        };
+        (st.airdrop > 0, sub)
+    }
+}
+fn airdrop_detail_metrics(st: &State) -> (bool, bool, usize) {
+    use comum::nekodrop::{NetMode, RadioState};
+    if st.nekodrop.installed {
+        let show_wake = st.nekodrop.service_connected
+            && st.nekodrop.effective_mode == NetMode::OnDemand
+            && st.nekodrop.radio != RadioState::On;
+        let show_takeover = st.airdrop_cc.nekodrop_ui_running;
+        let action_rows = 2 + usize::from(show_wake) + usize::from(show_takeover) + usize::from(st.has_localsend);
+        (true, show_wake, action_rows)
+    } else {
+        let extra_rows = usize::from(st.has_localsend) + 1;
+        (false, false, extra_rows)
+    }
+}
+fn set_nekodrop_mode_async(mode: comum::nekodrop::NetMode, also_wake: bool) {
+    use comum::nekodrop::{NetMode, RadioState};
+    if matches!(mode, NetMode::OnDemand | NetMode::Concurrent) {
+        LAST_ND_MODE.store(if mode == NetMode::OnDemand { 1 } else { 2 }, Ordering::Relaxed);
+    }
+    with_st(|s| {
+        s.nekodrop.mode = mode;
+        s.nekodrop.mode_changing = true;
+        if mode == NetMode::Off {
+            s.nekodrop.radio = RadioState::Off;
+        }
+    });
+    paint();
+    if crate::airdrop::cc_summary().runtime_present && !crate::airdrop::cc_summary().nekodrop_ui_running {
+        crate::airdrop::set_mode(mode);
+        if also_wake {
+            crate::airdrop::wake();
+        }
+        return;
+    }
+    let w = c().wnd.0 as isize;
+    std::thread::spawn(move || {
+        let _ = comum::nekodrop::set_mode(mode);
+        if also_wake {
+            let _ = comum::nekodrop::wake();
+        }
+        std::thread::sleep(std::time::Duration::from_millis(150));
+        read_fast();
+        unsafe {
+            let _ = PostMessageW(HWND(w as *mut c_void), WM_CC_UPDATE, WPARAM(0), LPARAM(0));
+        }
+    });
+}
+fn toggle_airdrop_quick(st: &State) {
+    use comum::nekodrop::NetMode;
+    if st.nekodrop.installed && st.nekodrop.service_connected {
+        if st.nekodrop.is_on() {
+            set_nekodrop_mode_async(NetMode::Off, false);
+        } else {
+            let target = if LAST_ND_MODE.load(Ordering::Relaxed) == 1 {
+                NetMode::OnDemand
+            } else {
+                NetMode::Concurrent
+            };
+            set_nekodrop_mode_async(target, target == NetMode::OnDemand);
+        }
+    } else if st.nekodrop.installed {
+        close();
+        crate::airdrop::show(Vec::new());
+    } else {
+        let next = if st.airdrop > 0 { 0 } else { 2 };
+        reg_set_dw(CDP, "NearShareChannelUserAuthzPolicy", next as u32);
+        with_st(|s| s.airdrop = next);
+        paint();
+    }
+}
 pub(crate) fn toasts_do_windows_ligados() -> bool {
     reg_dw(PUSH, "ToastEnabled", 1) != 0
 }
@@ -1271,6 +1393,24 @@ fn read_fast_agora() {
         }
     }
     let mut bt_turned_on = false;
+    let (nd, cc_sum, has_ls) = if shell::foto() {
+        (comum::nekodrop::Status::default(), crate::airdrop::CcSummary::default(), false)
+    } else {
+        let sum = crate::airdrop::cc_summary();
+        let st_nd = if sum.runtime_present && !sum.nekodrop_ui_running && sum.status.service_connected {
+            sum.status.clone()
+        } else {
+            comum::nekodrop::query_status()
+        };
+        (st_nd, sum, localsend().is_some())
+    };
+    if nd.installed && nd.service_connected {
+        match nd.mode {
+            comum::nekodrop::NetMode::OnDemand => LAST_ND_MODE.store(1, Ordering::Relaxed),
+            comum::nekodrop::NetMode::Concurrent => LAST_ND_MODE.store(2, Ordering::Relaxed),
+            _ => {}
+        }
+    }
     with_st(|st| {
         st.ssid = s;
         st.volume = vol;
@@ -1285,6 +1425,9 @@ fn read_fast_agora() {
                 st.radio[k] = v;
             }
         }
+        st.nekodrop = nd;
+        st.airdrop_cc = cc_sum;
+        st.has_localsend = has_ls;
     });
     if bt_turned_on {
         notify_bluetooth_change();
@@ -1907,15 +2050,11 @@ unsafe fn paint_sequoia(dc: &ID2D1DeviceContext, _wpx: i32) {
         tr("Não conectado")
     };
     let bt_sub = bt_subtitle(st.radio[1], &cs.bts);
-    let air_sub = match st.airdrop {
-        2 => tr("Todos"),
-        1 => tr("Só Meus Dispositivos"),
-        _ => tr("Desativado"),
-    };
+    let (air_on, air_sub) = airdrop_tile_state(&st, false);
     let rows = [
         (HitId::WifiBtn, HitId::Wifi, "wifi", 0xE701u16, "Wi‑Fi".to_string(), wifi_sub, st.radio[0] == 1),
         (HitId::BtBtn, HitId::Bt, "proprio.bluetooth", 0xE702, "Bluetooth".into(), bt_sub, st.radio[1] == 1),
-        (HitId::Airdrop, HitId::Airdrop, "dot.radiowaves.left.and.right", 0xE72D, "AirDrop".into(), air_sub, st.airdrop > 0),
+        (HitId::AirdropBtn, HitId::Airdrop, "dot.radiowaves.left.and.right", 0xE72D, "AirDrop".into(), air_sub, air_on),
     ];
     for (i, row) in rows.iter().enumerate() {
         let cy = conn.top + 26.0 + i as f32 * 44.0;
@@ -2070,6 +2209,11 @@ fn detail_h() -> f32 {
         Some(Det::Foco) => h += 4.0 * DET_ROW,
         Some(Det::Tela) => h += if mons_visiveis() { mons().len() as f32 * (DET_HEAD + 30.0) } else { 30.0 } + 12.0 + 69.0,
         Some(Det::Som) => h += 30.0 + DET_HEAD + cs.det_outs.len().max(1) as f32 * DET_ROW,
+        Some(Det::Airdrop) => {
+            let st = snapshot();
+            let (nd_inst, _, extra_rows) = airdrop_detail_metrics(&st);
+            h += DET_HEAD + 3.0 * DET_ROW + DET_SEP + if nd_inst { DET_HEAD } else { 0.0 } + extra_rows as f32 * DET_ROW;
+        }
         None => return 0.0,
     }
     h + DET_SEP + DET_LINK + 10.0
@@ -2544,6 +2688,9 @@ fn open_detail(kind: Det, from: RectF) {
     if kind == Det::Tela && por_monitor() {
         mons_carregar(); // as telas podem ter mudado desde a última vez
     }
+    if kind == Det::Airdrop {
+        read_fast();
+    }
     place();
     ui::frame_clock(cs.wnd, WM_CC_FRAME, true);
 }
@@ -2698,11 +2845,7 @@ unsafe fn paint_tahoe_on(dc: &ID2D1DeviceContext, k: f32, w_: f32, fade: f32, pi
         tr("Não conectado")
     };
     let bt_sub = bt_subtitle(st.radio[1], &cs.bts);
-    let air_sub = match st.airdrop {
-        2 => tr("Todos"),
-        1 => tr("Só Contatos"),
-        _ => tr("Desativado"),
-    };
+    let (air_on, air_sub) = airdrop_tile_state(&st, true);
     #[allow(clippy::too_many_arguments)]
     let capsule = |r: RectF, btn: HitId, txt: HitId, sy: &str, fb: u16, title: &str, sub: &str, on: bool, on_color: Cor, pieces: &mut Vec<backdrop::Piece>| {
         piece(r, (r.bottom - r.top) / 2.0, pieces);
@@ -2722,9 +2865,11 @@ unsafe fn paint_tahoe_on(dc: &ID2D1DeviceContext, k: f32, w_: f32, fade: f32, pi
                 text(dc, &br, sub, rf(cc.x + 28.0, cc.y + 1.0, r.right - 10.0, cc.y + 16.0), &tf_small, white2);
             }
         }
-        hit(btn, rf(cc.x - 22.0, cc.y - 22.0, cc.x + 22.0, cc.y + 22.0), -1);
         if txt != btn {
+            hit(btn, rf(cc.x - 22.0, cc.y - 22.0, cc.x + 22.0, cc.y + 22.0), -1);
             hit(txt, rf(cc.x + 24.0, r.top, r.right, r.bottom), -1);
+        } else {
+            hit(btn, r, -1);
         }
     };
     let circle_c = |r: RectF, id: HitId, sy: &str, fb: u16, on: bool, on_color: Cor, arg: i32, pieces: &mut Vec<backdrop::Piece>| {
@@ -2854,7 +2999,7 @@ unsafe fn paint_tahoe_on(dc: &ID2D1DeviceContext, k: f32, w_: f32, fade: f32, pi
         // com o formato dos blocos (centrado, em cima) o nome ficava solto no meio (teste ao vivo, 27/11/2026)
         thread_local!(static TF_ROW: IDWriteTextFormat = ui::fmt(13.0, DWRITE_FONT_WEIGHT_NORMAL));
         let tf_row = TF_ROW.with(|t| t.clone());
-        let titles = ["Wi‑Fi", "Bluetooth", "Foco", "Tela", "Som"];
+        let titles = ["Wi‑Fi", "Bluetooth", "Foco", "Tela", "Som", "AirDrop"];
         text(dc, &br, &tr(titles[det as usize]), rf(l_, full.top + 10.0, r_ - 60.0, full.top + 34.0), &tf_t, white);
         let sw = |on: bool| {
             let s = rf(r_ - 54.0, full.top + 10.0, r_, full.top + 34.0);
@@ -2991,6 +3136,59 @@ unsafe fn paint_tahoe_on(dc: &ID2D1DeviceContext, k: f32, w_: f32, fade: f32, pi
                 }
                 tail(&tr("Ajustes de Som…"), &mut y);
             }
+            Det::Airdrop => {
+                use comum::nekodrop::NetMode;
+                sw(air_on);
+                let (nd_inst, show_wake, _) = airdrop_detail_metrics(&st);
+                if nd_inst {
+                    let hdr = if st.airdrop_cc.nekodrop_ui_running {
+                        tr("NekoDrop (externo)")
+                    } else if !st.nekodrop.service_connected {
+                        format!("AirDrop · {}", tr("Serviço parado"))
+                    } else if !st.nekodrop.card.is_empty() && st.nekodrop.channel > 0 {
+                        format!("{} · Ch {}", st.nekodrop.card, st.nekodrop.channel)
+                    } else if !st.nekodrop.card.is_empty() {
+                        st.nekodrop.card.clone()
+                    } else {
+                        "AirDrop".to_string()
+                    };
+                    head(&hdr, &mut y);
+                    let m = st.nekodrop.mode;
+                    let conn = st.nekodrop.service_connected;
+                    row(&tr("Desativado"), "dot.radiowaves.left.and.right", 0xE72D, !conn || m == NetMode::Off, blue, 0, false, &mut y);
+                    row(&tr("Sob demanda"), "dot.radiowaves.left.and.right", 0xE72D, conn && m == NetMode::OnDemand, blue, 1, false, &mut y);
+                    row(&tr("Simultâneo (Wi‑Fi + AirDrop)"), "dot.radiowaves.left.and.right", 0xE72D, conn && m == NetMode::Concurrent, blue, 2, false, &mut y);
+                    br.SetColor(&col(1.0, 1.0, 1.0, 0.14));
+                    dc.FillRectangle(&rf(l_, y + 5.0, r_, y + 5.0 + 1.0 / k), &br);
+                    y += DET_SEP;
+                    head(&tr("Ações"), &mut y);
+                    row(&tr("Abrir Radar AirDrop"), "dot.radiowaves.left.and.right", 0xE72D, false, blue, 10, false, &mut y);
+                    row(&tr("Enviar Arquivos…"), "square.and.arrow.up", 0xE72D, false, blue, 11, false, &mut y);
+                    if show_wake {
+                        row(&tr("Acordar Rádio"), "dot.radiowaves.left.and.right", 0xE72D, false, blue, 12, false, &mut y);
+                    }
+                    if st.airdrop_cc.nekodrop_ui_running {
+                        row(&tr("Assumir no WacOS"), "dot.radiowaves.left.and.right", 0xE72D, false, blue, 15, false, &mut y);
+                    }
+                    if st.has_localsend {
+                        row(&tr("Abrir o LocalSend"), "square.and.arrow.up", 0xE72D, false, blue, 13, false, &mut y);
+                    }
+                } else {
+                    head(&tr("Compartilhamento por Proximidade"), &mut y);
+                    row(&tr("Desativado"), "dot.radiowaves.left.and.right", 0xE72D, st.airdrop == 0, blue, 0, false, &mut y);
+                    row(&tr("Só os meus dispositivos"), "dot.radiowaves.left.and.right", 0xE72D, st.airdrop == 1, blue, 1, false, &mut y);
+                    row(&tr("Todos por perto"), "dot.radiowaves.left.and.right", 0xE72D, st.airdrop == 2, blue, 2, false, &mut y);
+                    br.SetColor(&col(1.0, 1.0, 1.0, 0.14));
+                    dc.FillRectangle(&rf(l_, y + 5.0, r_, y + 5.0 + 1.0 / k), &br);
+                    y += DET_SEP;
+                    if st.has_localsend {
+                        row(&tr("Abrir o LocalSend"), "square.and.arrow.up", 0xE72D, false, blue, 13, false, &mut y);
+                    }
+                    row(&tr("Instalar NekoDrop (AirDrop Apple)…"), "square.and.arrow.up", 0xE72D, false, blue, 14, false, &mut y);
+                }
+                let settings = if nd_inst { "Ajustes de AirDrop…" } else { "Ajustes do Compartilhamento por Proximidade…" };
+                tail(&tr(settings), &mut y);
+            }
         }
         dc.PopLayer();
     } else {
@@ -3009,12 +3207,12 @@ unsafe fn paint_tahoe_on(dc: &ID2D1DeviceContext, k: f32, w_: f32, fade: f32, pi
             match id {
                 "wifi" => capsule(r, HitId::WifiBtn, HitId::Wifi, sl.c.sym, sl.c.fb, "Wi‑Fi", &wifi_sub, st.radio[0] == 1, blue, pieces),
                 "bluetooth" => capsule(r, HitId::BtBtn, HitId::Bt, sl.c.sym, sl.c.fb, "Bluetooth", &bt_sub, st.radio[1] == 1, blue, pieces),
-                "airdrop" => capsule(r, HitId::Airdrop, HitId::Airdrop, sl.c.sym, sl.c.fb, "AirDrop", &air_sub, st.airdrop > 0, blue, pieces),
+                "airdrop" => capsule(r, HitId::AirdropBtn, HitId::Airdrop, sl.c.sym, sl.c.fb, "AirDrop", &air_sub, air_on, blue, pieces),
                 "foco" => capsule(r, HitId::Focus, HitId::FocusText, sl.c.sym, sl.c.fb, &tr("Foco"), "", st.focus, col(0.37, 0.36, 0.90, 1.0), pieces),
                 // tamanho pequeno: só o círculo, que liga e desliga (como o botão da cápsula)
                 "wifi_p" => circle_c(r, HitId::WifiBtn, sl.c.sym, sl.c.fb, st.radio[0] == 1, blue, -1, pieces),
                 "bluetooth_p" => circle_c(r, HitId::BtBtn, sl.c.sym, sl.c.fb, st.radio[1] == 1, blue, -1, pieces),
-                "airdrop_p" => circle_c(r, HitId::Airdrop, sl.c.sym, sl.c.fb, st.airdrop > 0, blue, -1, pieces),
+                "airdrop_p" => circle_c(r, HitId::AirdropBtn, sl.c.sym, sl.c.fb, air_on, blue, -1, pieces),
                 "foco_p" => circle_c(r, HitId::Focus, sl.c.sym, sl.c.fb, st.focus, col(0.37, 0.36, 0.90, 1.0), -1, pieces),
                 "tocando" => now_playing(r, pieces),
                 "tela" => bar(r, &tr("Tela"), HitId::Display, HitId::Bright, if st.bright >= 0.0 { st.bright } else { 1.0 }, "sun.min", 0xE706, "sun.max", 0xE706, false, pieces),
@@ -3780,11 +3978,20 @@ fn click(p: Ponto) {
                 if det == Det::Bt && st0.radio[1] >= 0 {
                     set_radio(1, st0.radio[1] != 1);
                 }
+                if det == Det::Airdrop {
+                    toggle_airdrop_quick(&st0);
+                    return;
+                }
                 paint();
                 return;
             }
             HitId::DetSet => {
-                open_settings(["wifi", "bluetooth", "notificacoes", "telas", "som"][det as usize]);
+                if det == Det::Airdrop && !st0.nekodrop.installed {
+                    fechar_ja();
+                    shell::abrir(Some("open"), "ms-settings:crossdevice", "", "", SW_SHOWNORMAL);
+                } else {
+                    open_settings(["wifi", "bluetooth", "notificacoes", "telas", "som", "airdrop"][det as usize]);
+                }
                 return;
             }
             HitId::DetRow => {
@@ -3820,6 +4027,57 @@ fn click(p: Ponto) {
                             read_fast();
                             cs.det_outs = outputs();
                             paint();
+                        }
+                    }
+                    Det::Airdrop => {
+                        use comum::nekodrop::NetMode;
+                        if st0.nekodrop.installed {
+                            match hit.arg {
+                                0 => set_nekodrop_mode_async(NetMode::Off, false),
+                                1 => set_nekodrop_mode_async(NetMode::OnDemand, false),
+                                2 => set_nekodrop_mode_async(NetMode::Concurrent, false),
+                                10 => {
+                                    close();
+                                    crate::airdrop::show(Vec::new());
+                                }
+                                11 => {
+                                    close();
+                                    crate::airdrop::show_and_pick();
+                                }
+                                12 => {
+                                    crate::airdrop::wake();
+                                }
+                                15 => {
+                                    crate::airdrop::take_over_from_nekodrop();
+                                    paint();
+                                }
+                                13 => {
+                                    if let Some(ls) = localsend() {
+                                        close();
+                                        launch_localsend(&ls);
+                                    }
+                                }
+                                _ => {}
+                            }
+                        } else {
+                            match hit.arg {
+                                0..=2 => {
+                                    reg_set_dw(CDP, "NearShareChannelUserAuthzPolicy", hit.arg as u32);
+                                    with_st(|s| s.airdrop = hit.arg);
+                                    paint();
+                                }
+                                13 => {
+                                    if let Some(ls) = localsend() {
+                                        close();
+                                        launch_localsend(&ls);
+                                    }
+                                }
+                                14 => {
+                                    close();
+                                    comum::nekodrop::open_releases_page();
+                                }
+                                _ => {}
+                            }
                         }
                     }
                     _ => {}
@@ -3893,47 +4151,103 @@ fn click(p: Ponto) {
                 paint();
                 return;
             }
-            open_settings(["wifi", "bluetooth", "notificacoes", "telas", "som"][det as usize]);
+            open_settings(["wifi", "bluetooth", "notificacoes", "telas", "som", "airdrop"][det as usize]);
             return;
         }
-        HitId::Airdrop => {
-            // Discord: com o LocalSend instalado, o AirDrop vira um menu com ele e os ajustes do Compartilhamento por
-            // Proximidade; sem ele, abre os ajustes direto, como antes
-            if let Some(ls) = localsend() {
-                let items = vec![MItem::new("AirDrop".to_string(), 0).disabled(true), MItem::new(tr("Abrir o LocalSend"), 1), MItem::sep(), MItem::new(tr("Ajustes do Compartilhamento por Proximidade…"), 2)];
-                let mut wr = RECT::default();
-                unsafe {
-                    let _ = GetWindowRect(cs.wnd, &mut wr);
-                }
-                let k = sc();
-                let pp = POINT { x: wr.left + (hit.r.left * k) as i32, y: wr.top + (hit.r.bottom * k) as i32 };
-                cs.menu = true;
-                let id = ctxmenu::show_items(cs.wnd, pp, &items);
-                cs.menu = false;
-                match id {
-                    1 => {
-                        close();
-                        if ls.starts_with("shell:AppsFolder\\") {
-                            apps::activate_packaged(&ls, "");
-                        } else {
-                            let dir = std::path::Path::new(&ls).parent().map(|d| d.to_string_lossy().into_owned()).unwrap_or_default();
-                            shell::abrir(Some("open"), &ls, "", &dir, SW_SHOWNORMAL);
-                        }
-                        return;
-                    }
-                    2 => {
-                        fechar_ja();
-                        shell::abrir(Some("open"), "ms-settings:crossdevice", "", "", SW_SHOWNORMAL);
-                        return;
-                    }
-                    _ => unsafe {
-                        let _ = SetForegroundWindow(cs.wnd);
-                    },
-                }
+        HitId::AirdropBtn if st.nekodrop.installed => {
+            toggle_airdrop_quick(&st);
+            return;
+        }
+        HitId::Airdrop | HitId::AirdropBtn => {
+            use comum::nekodrop::NetMode;
+            if tahoe() {
+                open_detail(Det::Airdrop, hit.r);
+                paint();
                 return;
             }
-            fechar_ja();
-            shell::abrir(Some("open"), "ms-settings:crossdevice", "", "", SW_SHOWNORMAL);
+            let mut items = Vec::new();
+            let ls_opt = localsend();
+            if st.nekodrop.installed {
+                let conn = st.nekodrop.service_connected;
+                let m = st.nekodrop.mode;
+                items.push(MItem::new("AirDrop · NekoDrop".to_string(), 0).disabled(true));
+                items.push(MItem::new(tr("Abrir Radar AirDrop"), 1));
+                items.push(MItem::new(tr("Enviar Arquivos…"), 2));
+                items.push(MItem::sep());
+                items.push(MItem::new(tr("Desativado"), 10).checked(!conn || m == NetMode::Off));
+                items.push(MItem::new(tr("Sob demanda"), 11).checked(conn && m == NetMode::OnDemand));
+                items.push(MItem::new(tr("Simultâneo (Wi‑Fi + AirDrop)"), 12).checked(conn && m == NetMode::Concurrent));
+                if ls_opt.is_some() {
+                    items.push(MItem::sep());
+                    items.push(MItem::new(tr("Abrir o LocalSend"), 20));
+                }
+                items.push(MItem::sep());
+                items.push(MItem::new(tr("Ajustes de AirDrop…"), 30));
+            } else {
+                items.push(MItem::new("AirDrop".to_string(), 0).disabled(true));
+                items.push(MItem::new(tr("Desativado"), 10).checked(st.airdrop == 0));
+                items.push(MItem::new(tr("Só os meus dispositivos"), 11).checked(st.airdrop == 1));
+                items.push(MItem::new(tr("Todos por perto"), 12).checked(st.airdrop == 2));
+                if ls_opt.is_some() {
+                    items.push(MItem::sep());
+                    items.push(MItem::new(tr("Abrir o LocalSend"), 20));
+                }
+                items.push(MItem::sep());
+                items.push(MItem::new(tr("Instalar NekoDrop (AirDrop Apple)…"), 21));
+                items.push(MItem::new(tr("Ajustes do Compartilhamento por Proximidade…"), 30));
+            }
+            let mut wr = RECT::default();
+            unsafe {
+                let _ = GetWindowRect(cs.wnd, &mut wr);
+            }
+            let k = sc();
+            let pp = POINT { x: wr.left + (hit.r.left * k) as i32, y: wr.top + (hit.r.bottom * k) as i32 };
+            cs.menu = true;
+            let id = ctxmenu::show_items(cs.wnd, pp, &items);
+            cs.menu = false;
+            match id {
+                1 => {
+                    close();
+                    crate::airdrop::show(Vec::new());
+                }
+                2 => {
+                    close();
+                    crate::airdrop::show_and_pick();
+                }
+                10..=12 => {
+                    if st.nekodrop.installed {
+                        let target = match id {
+                            10 => NetMode::Off,
+                            11 => NetMode::OnDemand,
+                            _ => NetMode::Concurrent,
+                        };
+                        set_nekodrop_mode_async(target, false);
+                    } else {
+                        let v = id - 10;
+                        reg_set_dw(CDP, "NearShareChannelUserAuthzPolicy", v as u32);
+                        with_st(|s| s.airdrop = v);
+                        paint();
+                    }
+                }
+                20 => {
+                    if let Some(ls) = ls_opt {
+                        close();
+                        launch_localsend(&ls);
+                    }
+                }
+                21 => {
+                    close();
+                    comum::nekodrop::open_releases_page();
+                }
+                30 if st.nekodrop.installed => open_settings("airdrop"),
+                30 => {
+                    fechar_ja();
+                    shell::abrir(Some("open"), "ms-settings:crossdevice", "", "", SW_SHOWNORMAL);
+                }
+                _ => unsafe {
+                    let _ = SetForegroundWindow(cs.wnd);
+                },
+            }
             return;
         }
         HitId::Focus => {
@@ -4564,6 +4878,7 @@ pub fn foto(tela_w: f32, detalhe: Option<&str>, editando: bool) {
             "foco" => Some(Det::Foco),
             "tela" => Some(Det::Tela),
             "som" => Some(Det::Som),
+            "airdrop" => Some(Det::Airdrop),
             _ => None,
         };
         if let (Some(det), true) = (det, tahoe()) {

@@ -1995,7 +1995,11 @@ unsafe fn on_lbutton_up(h: HWND, w: WPARAM, l: LPARAM) {
         if (row as usize) < s().side.len() && hit_side_row(p) == row {
             acoes::focus_search(false);
             let e = s().side[row as usize].clone();
-            if e.tag >= 0 {
+            if e.path == "wacos:airdrop" {
+                if !comum::nekodrop::shell_open_airdrop(&[]) {
+                    let _ = comum::nekodrop::launch_open();
+                }
+            } else if e.tag >= 0 {
                 vistas::navigate_tag(e.tag);
             } else {
                 navigate(&e.path, true, "", false);
