@@ -198,9 +198,27 @@ pub fn valor<'a>(m: &'a BTreeMap<String, String>, chave: &str, padrao: &'a str) 
     m.get(chave).map(String::as_str).unwrap_or(padrao)
 }
 
+pub const VOLUME_PASSO: &str = "volume_passo";
+pub const VOLUME_PASSO_MAX: u8 = 100;
+
+/// Passo em pontos percentuais. Zero ou um valor inválido mantém o padrão.
+pub fn volume_passo(valor: &str) -> Option<u8> {
+    valor.trim().parse().ok().filter(|passo| (1..=VOLUME_PASSO_MAX).contains(passo))
+}
+
 #[cfg(test)]
 mod testes {
     use super::*;
+
+    #[test]
+    fn valida_passo_do_volume() {
+        assert_eq!(volume_passo("1"), Some(1));
+        assert_eq!(volume_passo(" 5 "), Some(5));
+        assert_eq!(volume_passo("100"), Some(100));
+        for invalido in ["", "0", "101", "-1", "1.5", "NaN"] {
+            assert_eq!(volume_passo(invalido), None);
+        }
+    }
 
     #[test]
     fn le_como_o_cpp() {

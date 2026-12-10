@@ -1206,6 +1206,33 @@ static SOUND_TAB: Global<i32> = Global::new(0);
 pub fn som() -> Page {
     let mut p = Page::default();
     p.groups.push(crate::w_mac::efeitos_sonoros()); // som de alerta, volume, som ao ligar, sons da interface
+    const PASSO_PADRAO: f32 = 100.0 / 16.0;
+    let mut passo = slider(
+        &tr_pick("Passo das teclas de volume", "Volume key step"),
+        1.0,
+        f32::from(ajustes::VOLUME_PASSO_MAX),
+        || ajustes::volume_passo(&setting(ajustes::VOLUME_PASSO, "")).map_or(PASSO_PADRAO, f32::from),
+        set_num(ajustes::VOLUME_PASSO),
+        "",
+        "",
+    );
+    passo.height = 65.0;
+    passo.slider_readout = Some(Rc::new(|valor| {
+        if valor == PASSO_PADRAO { tr("Padrão") } else { format!("{}%", valor.round()) }
+    }));
+    let restaurar = button(
+        &tr_pick("Passo padrão (6,25%)", "Default step (6.25%)"),
+        "Usar o Padrão",
+        || {
+            set_setting(ajustes::VOLUME_PASSO, "0");
+            rebuild();
+        },
+        "",
+    );
+    p.groups.push(g(vec![passo, restaurar], "", &tr_pick(
+        "O passo personalizado vale para as teclas de volume e para a rolagem sobre o ícone Som.",
+        "A custom step applies to the volume keys and scrolling over the Sound icon.",
+    )));
     let tabs = custom(44.0, |c, rr| unsafe {
         let (w_, cx) = (160.0, (rr.left + rr.right) / 2.0);
         let seg = rf(cx - w_ / 2.0, rr.top + 10.0, cx + w_ / 2.0, rr.top + 34.0);
@@ -1861,7 +1888,7 @@ pub fn sidebar_items() -> &'static mut Vec<SideItem> {
         it("Spotlight", 0xE721, C_GRAY, spotlight, 1, "pesquisa busca índice atalhos palavra-chave keyword shortcuts", "spotlight"),
         it("Imagem de Fundo", 0xE771, C_TEAL, fundo, 1, "papel de parede wallpaper", "fundo"),
         it("Notificações", 0xEA8F, C_RED, notificacoes, 2, "avisos alertas notificações dos apps tela bloqueada dicas", "notificacoes"),
-        it("Som", 0xE767, C_PINK, som, 2, "volume saída entrada alto-falante microfone mixer volume por app", "som"),
+        it("Som", 0xE767, C_PINK, som, 2, "volume saída entrada alto-falante microfone mixer volume por app passo teclas volume key step", "som"),
         it("Foco", 0xE708, C_INDIGO, foco, 2, "não incomodar", "foco"),
         it("Tempo de Uso", 0xE916, C_INDIGO, tempo_uso, 2, "família limites", "tempo"),
         it("Tela Bloqueada", 0xE72E, 0x1C1C1E, tela_bloqueada, 3, "bloqueio senha protetor", "bloqueio"),
