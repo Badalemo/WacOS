@@ -1051,6 +1051,8 @@
 { L"Expandindo “%ls” para “%ls”", L"“%ls”, “%ls” konumuna genişletiliyor" },
 { L"Comprimindo %ls", L"%ls sıkıştırılıyor" },
 { L"Comprimindo…", L"Sıkıştırılıyor…" },
+{ L"Cancelado", L"İptal edildi" },
+{ L"Esc cancela", L"İptal için Esc" },
 { L"Pausado", L"Duraklatıldı" },
 { L"Pausado — faltam %ls", L"Duraklatıldı — %ls kaldı" },
 { L"Preparando para copiar…", L"Kopyalamaya hazırlanıyor…" },

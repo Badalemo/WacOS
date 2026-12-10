@@ -1052,6 +1052,8 @@
 { L"Expandindo “%ls” para “%ls”", L"Expandiendo “%ls” en “%ls”" },
 { L"Comprimindo %ls", L"Comprimiendo %ls" },
 { L"Comprimindo…", L"Comprimiendo…" },
+{ L"Cancelado", L"Cancelado" },
+{ L"Esc cancela", L"Esc para cancelar" },
 { L"Pausado", L"En pausa" },
 { L"Pausado — faltam %ls", L"En pausa — faltan %ls" },
 { L"Preparando para copiar…", L"Preparando para copiar…" },

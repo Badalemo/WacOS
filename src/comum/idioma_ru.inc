@@ -1051,6 +1051,8 @@
 { L"Expandindo “%ls” para “%ls”", L"Распаковка “%ls” в “%ls”" },
 { L"Comprimindo %ls", L"Сжатие: %ls" },
 { L"Comprimindo…", L"Сжатие…" },
+{ L"Cancelado", L"Отменено" },
+{ L"Esc cancela", L"Esc — отмена" },
 { L"Pausado", L"Приостановлено" },
 { L"Pausado — faltam %ls", L"Приостановлено — осталось %ls" },
 { L"Preparando para copiar…", L"Подготовка к копированию…" },

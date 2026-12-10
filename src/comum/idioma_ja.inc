@@ -1051,6 +1051,8 @@
 { L"Expandindo “%ls” para “%ls”", L"“%ls”を“%ls”に展開中" },
 { L"Comprimindo %ls", L"%lsを圧縮中" },
 { L"Comprimindo…", L"圧縮中…" },
+{ L"Cancelado", L"キャンセルしました" },
+{ L"Esc cancela", L"Esc でキャンセル" },
 { L"Pausado", L"一時停止中" },
 { L"Pausado — faltam %ls", L"一時停止中 — 残り%ls" },
 { L"Preparando para copiar…", L"コピーの準備中…" },

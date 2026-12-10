@@ -1064,6 +1064,8 @@
 { L"Expandindo “%ls” para “%ls”", L"Đang giải nén “%ls” vào “%ls”" },
 { L"Comprimindo %ls", L"Đang nén %ls" },
 { L"Comprimindo…", L"Đang nén…" },
+{ L"Cancelado", L"Đã hủy" },
+{ L"Esc cancela", L"Nhấn Esc để hủy" },
 { L"Pausado", L"Đã tạm dừng" },
 { L"Pausado — faltam %ls", L"Đã tạm dừng — còn %ls" },
 { L"Preparando para copiar…", L"Đang chuẩn bị sao chép…" },

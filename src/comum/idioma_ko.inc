@@ -1051,6 +1051,8 @@
 { L"Expandindo “%ls” para “%ls”", L"“%ls”을(를) “%ls”(으)로 확장 중" },
 { L"Comprimindo %ls", L"%ls 압축 중" },
 { L"Comprimindo…", L"압축 중…" },
+{ L"Cancelado", L"취소됨" },
+{ L"Esc cancela", L"Esc로 취소" },
 { L"Pausado", L"일시 정지됨" },
 { L"Pausado — faltam %ls", L"일시 정지됨 — %ls 남음" },
 { L"Preparando para copiar…", L"복사 준비 중…" },

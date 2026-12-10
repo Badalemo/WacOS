@@ -1051,6 +1051,8 @@
 { L"Expandindo “%ls” para “%ls”", L"Rozpakowywanie “%ls” do “%ls”" },
 { L"Comprimindo %ls", L"Kompresowanie: %ls" },
 { L"Comprimindo…", L"Kompresowanie…" },
+{ L"Cancelado", L"Anulowano" },
+{ L"Esc cancela", L"Esc, aby anulować" },
 { L"Pausado", L"Wstrzymano" },
 { L"Pausado — faltam %ls", L"Wstrzymano — pozostało %ls" },
 { L"Preparando para copiar…", L"Przygotowywanie do kopiowania…" },

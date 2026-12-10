@@ -1054,6 +1054,8 @@
 { L"Expandindo “%ls” para “%ls”", L"正在将“%ls”展开到“%ls”" },
 { L"Comprimindo %ls", L"正在压缩 %ls" },
 { L"Comprimindo…", L"正在压缩…" },
+{ L"Cancelado", L"已取消" },
+{ L"Esc cancela", L"按 Esc 取消" },
 { L"Pausado", L"已暂停" },
 { L"Pausado — faltam %ls", L"已暂停 — 剩余 %ls" },
 { L"Preparando para copiar…", L"正在准备拷贝…" },
