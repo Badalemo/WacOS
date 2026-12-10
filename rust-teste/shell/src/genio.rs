@@ -1856,3 +1856,16 @@ pub fn restore(h: HWND, from_slot: RECT) -> bool {
     start(h, from_slot, true);
     true
 }
+/// última posição visível lembrada antes de minimizar (mesmo se minimizada encaixada)
+pub fn remembered_rect(h: HWND) -> Option<RECT> {
+    unsafe {
+        let mut wp = WINDOWPLACEMENT { length: std::mem::size_of::<WINDOWPLACEMENT>() as u32, ..Default::default() };
+        GetWindowPlacement(h, &mut wp).ok()?;
+        let l = s().lembradas.get(&(h.0 as isize))?;
+        if l.normal == wp.rcNormalPosition && l.vis.right > l.vis.left && l.vis.bottom > l.vis.top {
+            Some(l.vis)
+        } else {
+            None
+        }
+    }
+}

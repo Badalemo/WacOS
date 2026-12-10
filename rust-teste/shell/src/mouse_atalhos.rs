@@ -105,6 +105,34 @@ fn is_modern_scroll_window(pt: POINT) -> bool {
     }
 }
 
+fn is_middle_close_surface(pt: POINT) -> bool {
+    unsafe {
+        let h = WindowFromPoint(pt);
+        if h.0.is_null() {
+            return false;
+        }
+        let root = GetAncestor(h, GA_ROOT);
+        for w in [h, root] {
+            if w.0.is_null() {
+                continue;
+            }
+            let cls = shell::class_name(w);
+            if matches!(
+                cls.as_str(),
+                "ShellDock"
+                    | "ShellDockFundo"
+                    | "ShellDockMinimizadas"
+                    | "WacOSDockPrevia"
+                    | "ShellMissionControl"
+                    | "ShellMissionControlFechar"
+            ) {
+                return true;
+            }
+        }
+        false
+    }
+}
+
 unsafe extern "system" fn mouse_hook(code: i32, w_: WPARAM, l: LPARAM) -> LRESULT {
     let hk = HHOOK(HOOK.load(Ordering::Relaxed) as *mut _);
     if code != HC_ACTION as i32 || PAUSED.load(Ordering::Relaxed) {
@@ -123,7 +151,7 @@ unsafe extern "system" fn mouse_hook(code: i32, w_: WPARAM, l: LPARAM) -> LRESUL
     match msg {
         WM_MBUTTONDOWN => {
             let act = MOUSE_ACT_MEIO.load(Ordering::Relaxed);
-            if act != 0 && !wnd.0.is_null() {
+            if act != 0 && !wnd.0.is_null() && !is_middle_close_surface(ms.pt) {
                 EAT_MASK.fetch_or(1, Ordering::Relaxed);
                 let _ = PostMessageW(wnd, WM_MOUSE_ACT, WPARAM(act as usize), LPARAM(0));
                 return LRESULT(1);
