@@ -267,6 +267,9 @@ struct D {
     last_badge: HashMap<String, i32>,
     sb: ui::Surface,
     gi: ui::GpuSurface,
+    drag_wnd: HWND,
+    drag_gi: ui::GpuSurface,
+    drag_bm: Option<ID2D1Bitmap>,
     win: RECT,
     last_bg: RectF,
     items: Vec<It>,
@@ -424,6 +427,9 @@ fn new_d() -> D {
         last_badge: HashMap::new(),
         sb: ui::Surface::default(),
         gi: ui::GpuSurface::default(),
+        drag_wnd: HWND::default(),
+        drag_gi: ui::GpuSurface::default(),
+        drag_bm: None,
         win: RECT::default(),
         last_bg: rf(0.0, 0.0, 0.0, 0.0),
         items: Vec::new(),
@@ -708,6 +714,64 @@ fn to_screen(x: f32, y: f32) -> POINT {
     let (s, k) = (strip(), sc());
     let p = to_win(x, y);
     POINT { x: s.left + (p.x * k).round() as i32, y: s.top + (p.y * k).round() as i32 }
+}
+/// ícone sendo arrastado: uma janela própria, em camadas, que segue o ponteiro (issue #208). Antes ele era
+/// pintado dentro da faixa do Dock e sumia assim que o ponteiro saía da faixa
+unsafe fn arrasta_paint() {
+    let st = d();
+    if st.press < 0 || (st.press as usize) >= st.items.len() || st.items[st.press as usize].kind != Kind::App {
+        return;
+    }
+    let ai = st.items[st.press as usize].app as usize;
+    let k = sc();
+    let art = st.tile * if st.custom_icon.get(&apps::list()[ai].id) == Some(&true) || apps::list()[ai].mac { art_pack() } else { art_win() };
+    let label = st.drag_out && !apps::list()[ai].finder;
+    let lh = if label { 34.0 } else { 0.0 };
+    let (ww, wh) = (((art * k).ceil() as i32).max(1), (((art + lh) * k).ceil() as i32).max(1));
+    if st.drag_wnd.0.is_null() {
+        let hi = HINSTANCE(comum::windows::Win32::System::LibraryLoader::GetModuleHandleW(None).map(|m| m.0).unwrap_or_default());
+        st.drag_wnd = CreateWindowExW(WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TRANSPARENT | WS_EX_NOREDIRECTIONBITMAP, w!("ShellDockArrasto"), w!(""), WS_POPUP, 0, 0, ww, wh, None, None, hi, None).unwrap_or_default();
+        if st.drag_wnd.0.is_null() {
+            return; // sem a janela, o desenho de sempre dentro da faixa continua
+        }
+        st.drag_gi.hwnd = st.drag_wnd;
+    }
+    let mut c = POINT::default();
+    let _ = GetCursorPos(&mut c);
+    let _ = SetWindowPos(st.drag_wnd, HWND_TOPMOST, c.x - ww / 2, c.y - ((lh + art / 2.0) * k) as i32, ww, wh, SWP_NOACTIVATE | SWP_SHOWWINDOW);
+    let Some(dc) = ui::gpu_begin(&mut st.drag_gi, ww, wh, k) else { return };
+    let rt: ID2D1RenderTarget = dc.cast().unwrap();
+    if st.drag_bm.is_none() {
+        let a = &mut apps::list()[ai];
+        apps::ensure_icon(a, (art * k) as i32);
+        st.drag_bm = ui::bitmap(&rt, a.iw, a.ih, &a.icon);
+    }
+    if let Some(b) = &st.drag_bm {
+        rt.DrawBitmap(b, Some(&rf(0.0, lh, art, lh + art)), if st.drag_out { 0.5 } else { 1.0 }, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, None);
+    }
+    if label {
+        if let (Some(tfl), Ok(br)) = (st.tf_label.clone(), rt.CreateSolidColorBrush(&col(1.0, 1.0, 1.0, 0.92), None)) {
+            let t = tr("Remover");
+            let tw = ui::text_width(&tfl, &t) + 22.0;
+            let cx = ww as f32 / k / 2.0;
+            let r = rf(cx - tw / 2.0, 2.0, cx + tw / 2.0, 26.0);
+            br.SetColor(&col(0.17, 0.17, 0.18, 0.92));
+            rt.FillRoundedRectangle(&comum::rr(r, 6.0, 6.0), &br);
+            br.SetColor(&col(1.0, 1.0, 1.0, 0.92));
+            rt.DrawText(&w_(&t), &tfl, &r, &br, D2D1_DRAW_TEXT_OPTIONS_NONE, DWRITE_MEASURING_MODE_NATURAL);
+        }
+    }
+    ui::gpu_end(&mut st.drag_gi);
+}
+/// fim do arrasto: esconde a janela do ícone e solta o bitmap (recriado no arrasto seguinte)
+fn arrasta_fim() {
+    let st = d();
+    st.drag_bm = None;
+    if !st.drag_wnd.0.is_null() {
+        unsafe {
+            let _ = ShowWindow(st.drag_wnd, SW_HIDE);
+        }
+    }
 }
 fn to_screen_rect(local: RectF) -> RECT {
     let (s, k) = (strip(), sc());
@@ -2246,6 +2310,9 @@ pub fn paint() {
 }
 fn paint_v() {
     let st = d();
+    if st.dragging {
+        unsafe { arrasta_paint() };
+    }
     if !st.icons.0.is_null() && st.desligado && st.foto.is_none() {
         // Dock desligado (issue #179): tudo escondido, sem reserva na área de trabalho
         unsafe {
@@ -2754,7 +2821,7 @@ unsafe fn paint_on(rt: &ID2D1RenderTarget, k: f32, lbox: Option<LabelBox>) {
         }
     }
     // ícone sendo arrastado
-    if st.dragging && st.press >= 0 && (st.press as usize) < st.items.len() && st.items[st.press as usize].kind == Kind::App {
+    if st.drag_wnd.0.is_null() && st.dragging && st.press >= 0 && (st.press as usize) < st.items.len() && st.items[st.press as usize].kind == Kind::App {
         if let Some(a) = usize::try_from(st.items[st.press as usize].app).ok().and_then(|idx| l.get_mut(idx)) {
             let strip = strip();
             let mut c = POINT::default();
@@ -3548,6 +3615,7 @@ unsafe fn icons_proc_v(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT {
                 let it = st.items[st.press as usize];
                 if ((c.x - st.press_pt.x).abs() + (c.y - st.press_pt.y).abs()) as f32 > 6.0 * k && it.kind == Kind::App && !apps::list()[it.app as usize].finder {
                     st.dragging = true;
+                    st.drag_bm = None;
                     ui::frame_clock(st.icons, WM_DOCKFRAME, true);
                 }
             }
@@ -3637,6 +3705,7 @@ unsafe fn icons_proc_v(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT {
             st.press = -1;
             if st.dragging {
                 st.dragging = false;
+                arrasta_fim();
                 if p >= 0 && st.items[p as usize].kind == Kind::App {
                     let ai = st.items[p as usize].app;
                     let a = &apps::list()[ai as usize];
@@ -4049,6 +4118,7 @@ fn reload_settings_v() {
         if st.resizing || st.dragging || st.press >= 0 {
             st.resizing = false;
             st.dragging = false;
+            arrasta_fim();
             st.drag_out = false;
             st.press = -1;
             unsafe {
@@ -4206,6 +4276,7 @@ pub fn create(hi: HINSTANCE) -> bool {
         RegisterClassW(&WNDCLASSW { lpfnWndProc: Some(back_proc), hInstance: hi, lpszClassName: w!("ShellDockFundo"), ..Default::default() });
         RegisterClassW(&WNDCLASSW { lpfnWndProc: Some(icons_proc), hInstance: hi, lpszClassName: w!("ShellDock"), hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(), ..Default::default() });
         RegisterClassW(&WNDCLASSW { lpfnWndProc: Some(def_proc), hInstance: hi, lpszClassName: w!("ShellDockDono"), ..Default::default() });
+        RegisterClassW(&WNDCLASSW { lpfnWndProc: Some(def_proc), hInstance: hi, lpszClassName: w!("ShellDockArrasto"), ..Default::default() });
         RegisterClassW(&WNDCLASSW { lpfnWndProc: Some(thumb_proc), hInstance: hi, lpszClassName: w!("ShellDockMinimizadas"), ..Default::default() });
         if !create_windows(hi) {
             return false;
