@@ -150,7 +150,7 @@ pub fn transparencia_efeitos() -> Page {
     frosted.enabled = liquid;
     // o vidro real desenhado por um shader do Direct3D 11 (backdrop_gpu.rs no Shell); falhou, volta sozinho ao de sempre
     let mut gpu = toggle("Vidro pela GPU (DirectX)", is1("vidro_gpu", "0"), flag_set_rb("vidro_gpu"), "Desenha o vidro real com um shader do Direct3D: a lente é calculada em cada ponto da borda, as cores se separam na beirada e o brilho ganha reflexo. Se a placa de vídeo recusar, volta sozinho ao vidro de sempre.");
-    gpu.enabled = liquid && !is1("vidro_fosco", "0") && !reduce && !leve_on && setting("vidro_real", "1") == "1";
+    gpu.enabled = liquid && setting("vidro_fosco", "0") != "1" && !reduce && !leve_on && setting("vidro_real", "1") == "1";
     let mut refr = slider("Refração nas bordas", 0.0, 1.0, || num("liquid_refracao", "0.6"), set_num2("liquid_refracao"), "Nenhum", "Forte");
     refr.enabled = liquid && !reduce;
     refr.has_def = true;
