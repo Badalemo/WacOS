@@ -2700,6 +2700,31 @@ impl IDropTarget_Impl for DeskDrop_Impl {
         Ok(())
     }
 }
+/// GitHub #165: sem imagem no arraste, o Windows montava a dele (o ícone do sistema num quadro branco e o "Mover").
+/// Vai o ícone que a mesa já desenhou (BGRA pré-multiplicado, o que o IDragSourceHelper espera), preso no ponto onde
+/// foi pego. Sem o DSH_ALLOWDROPDESCRIPTIONTEXT o Windows também não escreve o "Mover" embaixo, como no Mac.
+unsafe fn imagem_do_arraste(obj: &IDataObject, it: &Item, grab: POINT, lado: f32) {
+    let (w, h) = (it.iw as i32, it.ih as i32);
+    if w <= 0 || h <= 0 || it.px.len() < (w * h * 4) as usize {
+        return; // o ícone ainda não carregou: fica a imagem do Windows
+    }
+    let Ok(helper) = CoCreateInstance::<_, IDragSourceHelper>(&CLSID_DragDropHelper, None, CLSCTX_INPROC_SERVER) else { return };
+    let bi = BITMAPINFO { bmiHeader: BITMAPINFOHEADER { biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32, biWidth: w, biHeight: -h, biPlanes: 1, biBitCount: 32, biCompression: BI_RGB.0, ..Default::default() }, ..Default::default() };
+    let mut bits: *mut core::ffi::c_void = std::ptr::null_mut();
+    let Ok(hb) = CreateDIBSection(None, &bi, DIB_RGB_COLORS, &mut bits, None, 0) else { return };
+    if bits.is_null() {
+        let _ = DeleteObject(hb);
+        return;
+    }
+    std::ptr::copy_nonoverlapping(it.px.as_ptr(), bits as *mut u8, (w * h * 4) as usize);
+    // o ponto pego vem na caixa do ícone (lado x lado na tela); o desenho tem w x h
+    let f = if lado > 0.0 { w as f32 / lado } else { 1.0 };
+    let off = POINT { x: ((grab.x as f32 * f) as i32).clamp(0, w - 1), y: ((grab.y as f32 * f) as i32).clamp(0, h - 1) };
+    let di = SHDRAGIMAGE { sizeDragImage: SIZE { cx: w, cy: h }, ptOffset: off, hbmpDragImage: hb, crColorKey: COLORREF(0xFFFFFFFF) };
+    if helper.InitializeFromBitmap(&di, obj).is_err() {
+        let _ = DeleteObject(hb); // o helper só fica com o bitmap se aceitar
+    }
+}
 fn start_drag(idx: usize) {
     let st = s();
     let Some(p) = primary() else { return };
@@ -2715,6 +2740,7 @@ fn start_drag(idx: usize) {
         let _ = GetCursorPos(&mut c);
         let ib = icon_box(&st.items[idx]);
         st.grab = POINT { x: c.x - p.r.left - ib.left as i32, y: c.y - p.r.top - ib.top as i32 };
+        imagem_do_arraste(&obj, &st.items[idx], st.grab, ib.right - ib.left);
         let _ = SHDoDragDrop(p.h, &obj, None, DROPEFFECT_COPY | DROPEFFECT_MOVE | DROPEFFECT_LINK);
     }
     st.drag_src = false;
