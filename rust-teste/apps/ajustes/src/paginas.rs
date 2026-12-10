@@ -1069,6 +1069,17 @@ pub fn geral() -> Page {
         toggle("Abrir a App Store no lugar da Microsoft Store", || setting("appstore_padrao", "0") == "1", |on| set_setting("appstore_padrao", if on { "1" } else { "0" }), "A Microsoft Store e os links ms-windows-store: abrem na App Store do WacOS."),
     ], "Apps Padrão", ""));
     p.groups.push(g(vec![
+        toggle(
+            &tr_pick("Busca instantânea", "Instant Search"),
+            || setting(ajustes::FINDER_INSTANT_SEARCH, "0") == "1",
+            |on| set_setting(ajustes::FINDER_INSTANT_SEARCH, if on { "1" } else { "0" }),
+            &tr_pick(
+                "Usa o Everything quando disponível e adiciona filtros de busca. Vale na próxima busca do Finder.",
+                "Uses Everything when available and adds search filters. Applies to the next Finder search.",
+            ),
+        ),
+    ], "Finder", ""));
+    p.groups.push(g(vec![
         toggle("Abrir ao entrar no Windows", shell_auto_start_cached, set_shell_auto_start_async, ""),
         // pedido no Discord (04/12): cada pasta abre na visão em que foi deixada (o Finder lê na hora)
         toggle("Lembrar a visão de cada pasta no Finder", || setting("finder_vista_por_pasta", "0") == "1", |on| set_setting("finder_vista_por_pasta", if on { "1" } else { "0" }), "Ícones, lista, colunas ou galeria, por pasta. As pastas sem escolha abrem na visão padrão."),

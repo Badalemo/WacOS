@@ -24,7 +24,7 @@ use crate::desenho::*;
 use crate::estado::*;
 use crate::media;
 use crate::pasta::*;
-use crate::vistas::child_items;
+use crate::vistas::child_item_count;
 
 const QL_ANIM_MS: f32 = 240.0;
 const QL_CLOSE_MS: f32 = 190.0;
@@ -563,8 +563,11 @@ unsafe fn draw_quick_look_leopard(rt: &ID2D1RenderTarget, b: &ID2D1SolidColorBru
         let mut info = if audio { s().ql_media_artist.clone() } else { kind_name(e) };
         if !audio {
             if e.dir {
-                let n = child_items(&e.path).len();
-                info += &format!(" · {n}{}", tr(if n == 1 { " item" } else { " itens" }));
+                if let Some(n) = child_item_count(&e.path) {
+                    info += &format!(" · {n}{}", tr(if n == 1 { " item" } else { " itens" }));
+                } else {
+                    info += " · …";
+                }
             } else {
                 info += &format!(" · {}", size_text(e));
             }
@@ -777,8 +780,11 @@ pub unsafe fn draw_quick_look(rt: &ID2D1RenderTarget, pal: &Palette, b: &ID2D1So
         text(rt, &e.label, &pn, rf(body.left + 20.0, y, body.right - 20.0, y + 40.0), &bb);
         let mut info = kind_name(&e);
         if e.dir {
-            let n = child_items(&e.path).len();
-            info += &format!(" · {n}{}", tr(if n == 1 { " item" } else { " itens" }));
+            if let Some(n) = child_item_count(&e.path) {
+                info += &format!(" · {n}{}", tr(if n == 1 { " item" } else { " itens" }));
+            } else {
+                info += " · …";
+            }
         } else {
             info += &format!(" · {}", size_text(&e));
         }

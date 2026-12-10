@@ -154,6 +154,12 @@ pub fn parent(p: &str) -> String {
     if p.chars().count() <= 3 {
         return String::new();
     }
+    if p.starts_with("\\\\") && !p.starts_with("\\\\?\\") {
+        let rest = p.trim_end_matches('\\').trim_start_matches('\\');
+        if rest.split('\\').filter(|s| !s.is_empty()).count() <= 2 {
+            return String::new();
+        }
+    }
     match p.rfind('\\') {
         None => String::new(),
         Some(k) => {
@@ -179,11 +185,29 @@ pub fn sh_display_name(path: &str) -> String {
     path.to_string()
 }
 pub fn display_name(path: &str) -> String {
-    if path.chars().count() <= 3 {
+    if crate::listing::normalize_drive_root(path).is_some() {
+        if !crate::modo_foto() && s_pronto() && !s().hwnd.0.is_null() {
+            if let Some(root) = crate::listing::normalize_drive_root(path) {
+                let now = unsafe { comum::windows::Win32::System::SystemInformation::GetTickCount() };
+                if let Some(meta) = s().drive_cache.get(&root) {
+                    if now.wrapping_sub(meta.probed_at_ms) > 15_000 {
+                        crate::listing::request_drive_probe(s().hwnd, &root, false);
+                    }
+                    if !meta.label.is_empty() {
+                        return meta.label.clone();
+                    }
+                } else {
+                    crate::listing::request_drive_probe(s().hwnd, &root, false);
+                }
+                return root;
+            }
+        }
         return sh_display_name(path); // raiz de disco: "Disco Local (C:)"
     }
-    if let Some(e) = s().side.iter().find(|e| !e.header && same_path(&e.path, path)) {
-        return e.label.clone();
+    if s_pronto() {
+        if let Some(e) = s().side.iter().find(|e| !e.header && same_path(&e.path, path)) {
+            return e.label.clone();
+        }
     }
     file_name(path)
 }
@@ -400,25 +424,169 @@ pub fn group_of_by(e: &Entry, gb: GroupBy) -> (i32, String) {
         GroupBy::None => (0, String::new()),
     }
 }
-/// comparação "lógica" do Windows (números em ordem numérica), como no Explorador
+/// Ordem numérica pura do grupo sem acessar `tr()` / dicionários globais (seguro em thread de fundo).
+pub fn group_order_by(e: &Entry, gb: GroupBy) -> i32 {
+    match gb {
+        GroupBy::Kind => {
+            if e.dir {
+                return 0;
+            }
+            let x = ext_of(e);
+            let is = |l: &[&str]| l.contains(&x.as_str());
+            if is(&["exe", "msi", "lnk", "url", "appref-ms", "bat", "cmd", "com"]) {
+                1
+            } else if is(&["png", "jpg", "jpeg", "gif", "bmp", "webp", "heic", "tif", "tiff", "svg", "ico", "raw"]) {
+                2
+            } else if is(&["mp4", "mov", "mkv", "avi", "webm", "wmv", "m4v"]) {
+                3
+            } else if is(&["wav", "mp3", "flac", "aac", "m4a", "ogg", "aif", "aiff", "wma", "mid", "midi"]) {
+                4
+            } else if x == "pdf" {
+                5
+            } else if is(&["txt", "md", "rtf", "doc", "docx", "odt", "log", "csv", "json", "xml"]) {
+                6
+            } else if is(&["zip", "rar", "7z", "tar", "gz", "bz2", "xz", "cab", "iso"]) {
+                7
+            } else {
+                8
+            }
+        }
+        GroupBy::Date => {
+            let n = now_ft();
+            let days = (n - n.min(e.mtime)) as f64 / (10_000_000.0 * 86400.0);
+            if days < 1.0 {
+                0
+            } else if days < 2.0 {
+                1
+            } else if days < 7.0 {
+                2
+            } else if days < 30.0 {
+                3
+            } else if days < 365.0 {
+                4
+            } else {
+                5
+            }
+        }
+        GroupBy::Added => {
+            let t = if e.ctime != 0 { e.ctime } else { e.mtime };
+            let st = local_st(t);
+            let now = unsafe { GetLocalTime() };
+            let d = day_num(&now) - day_num(&st);
+            if d <= 0 {
+                0
+            } else if d == 1 {
+                1
+            } else if d < 7 {
+                2
+            } else if d < 30 {
+                3
+            } else if st.wYear == now.wYear {
+                4 + (now.wMonth as i32 - st.wMonth as i32)
+            } else {
+                100 + (now.wYear as i32 - st.wYear as i32)
+            }
+        }
+        GroupBy::Size => {
+            if e.dir {
+                0
+            } else if e.size < 1_000_000 {
+                1
+            } else if e.size < 100_000_000 {
+                2
+            } else if e.size < 1_000_000_000 {
+                3
+            } else {
+                4
+            }
+        }
+        GroupBy::None => 0,
+    }
+}
+/// comparação "lógica" pura em Rust (números em ordem numérica, sem alocações nem FFI por par)
 pub fn cmp_logical(a: &str, b: &str) -> std::cmp::Ordering {
-    let (aw, bw) = (wz(a), wz(b));
-    let r = unsafe { StrCmpLogicalW(pc(&aw), pc(&bw)) };
-    r.cmp(&0)
+    use std::cmp::Ordering;
+    let mut ai = 0usize;
+    let mut bi = 0usize;
+    let ab = a.as_bytes();
+    let bb = b.as_bytes();
+    while ai < ab.len() && bi < bb.len() {
+        let ba = ab[ai];
+        let b_b = bb[bi];
+        if ba.is_ascii_digit() && b_b.is_ascii_digit() {
+            let mut ae = ai + 1;
+            while ae < ab.len() && ab[ae].is_ascii_digit() {
+                ae += 1;
+            }
+            let mut be = bi + 1;
+            while be < bb.len() && bb[be].is_ascii_digit() {
+                be += 1;
+            }
+            let da = &ab[ai..ae];
+            let db = &bb[bi..be];
+            let sa = &da[da.iter().position(|&c| c != b'0').unwrap_or(da.len())..];
+            let sb = &db[db.iter().position(|&c| c != b'0').unwrap_or(db.len())..];
+            let o = sa.len().cmp(&sb.len()).then_with(|| sa.cmp(sb)).then_with(|| da.len().cmp(&db.len()));
+            if o != Ordering::Equal {
+                return o;
+            }
+            ai = ae;
+            bi = be;
+            continue;
+        }
+        if ba < 0x80 && b_b < 0x80 {
+            let o = ba.to_ascii_lowercase().cmp(&b_b.to_ascii_lowercase());
+            if o != Ordering::Equal {
+                return o;
+            }
+            ai += 1;
+            bi += 1;
+        } else {
+            let ca = a[ai..].chars().next().unwrap();
+            let cb = b[bi..].chars().next().unwrap();
+            let o = ca.to_lowercase().cmp(cb.to_lowercase());
+            if o != Ordering::Equal {
+                return o;
+            }
+            ai += ca.len_utf8();
+            bi += cb.len_utf8();
+        }
+    }
+    (ai < ab.len()).cmp(&(bi < bb.len())).then_with(|| a.cmp(b))
 }
-/// Ordena items na ordem em que aparecem (grupo, depois a coluna escolhida).
-pub fn sort_items() {
-    let items = std::mem::take(&mut s().items);
-    s().items = sort_entries(items, group_by());
-    s().child_path.clear(); // a ordem pode ter mudado: a coluna da direita é lida de novo, na ordem nova
+/// Nome do tipo usando mapa pré-carregado (para ordenar fora da thread da interface).
+pub fn kind_name_cached(e: &Entry, kind_map: &std::collections::HashMap<String, String>) -> String {
+    if e.dir {
+        return tr("Pasta");
+    }
+    let ext = ext_of(e);
+    if let Some(v) = kind_map.get(&ext) {
+        return v.clone();
+    }
+    if ext.is_empty() {
+        tr("Documento")
+    } else {
+        format!("{}{ext}", tr("Arquivo "))
+    }
 }
-/// Ordena uma lista de itens com o agrupamento `gb` e a ordem escolhida (coluna e sentido).
-/// GitHub #11: a coluna da direita (a pasta selecionada no modo Colunas) também passa por aqui; antes ela vinha
-/// na ordem da leitura (pastas primeiro, por nome) e só mudava quando a pessoa entrava nela.
-pub fn sort_entries(mut items: Vec<Entry>, gb: GroupBy) -> Vec<Entry> {
-    let (col, asc) = (s().sort_col, s().sort_asc);
-    // as chaves de grupo e de tipo, uma vez por item
-    let keys: Vec<(i32, String)> = items.iter().map(|e| (if gb != GroupBy::None { group_of_by(e, gb).0 } else { 0 }, if col == SortCol::Kind { kind_name(e) } else { String::new() })).collect();
+/// Ordena uma lista de itens sem ler estado global (pode rodar em thread de fundo).
+pub fn sort_entries_with(
+    mut items: Vec<Entry>,
+    gb: GroupBy,
+    col: SortCol,
+    asc: bool,
+    computer_view: bool,
+    kind_map: &std::collections::HashMap<String, String>,
+) -> Vec<Entry> {
+    let keys: Vec<(i32, String)> = items
+        .iter()
+        .map(|e| {
+            (
+                if gb != GroupBy::None { group_order_by(e, gb) } else { 0 },
+                if col == SortCol::Kind { kind_name_cached(e, kind_map).to_lowercase() } else { String::new() },
+            )
+        })
+        .collect();
     let mut idx: Vec<usize> = (0..items.len()).collect();
     idx.sort_by(|&ia, &ib| {
         let (a, b) = (&items[ia], &items[ib]);
@@ -426,50 +594,36 @@ pub fn sort_entries(mut items: Vec<Entry>, gb: GroupBy) -> Vec<Entry> {
             return keys[ia].0.cmp(&keys[ib].0);
         }
         use std::cmp::Ordering::*;
-        // GitLab #15: agrupado por data (a Downloads vem agrupada por Data de Adição) e ordenado por Nome, o padrão,
-        // cada grupo ficava em ordem alfabética e o arquivo mais novo se perdia no meio. Como no Mac, dentro dos
-        // grupos de data vem o mais novo primeiro. Discord (Recentes/My Songs): ordenado por Tamanho ou Tipo, o maior
-        // ficava no alto de "Hoje" e o arquivo mais novo aparecia embaixo dele; agora só uma ordem por data (Data de
-        // Modificação, Data de Criação, com o sentido escolhido) muda a ordem dentro dos grupos de data.
         if !matches!(col, SortCol::Date | SortCol::Created) && matches!(gb, GroupBy::Date | GroupBy::Added) {
             let t = |e: &Entry| if gb == GroupBy::Added && e.ctime != 0 { e.ctime } else { e.mtime };
             return t(b).cmp(&t(a)).then_with(|| cmp_logical(&a.label, &b.label));
         }
         let mut c = match col {
-            SortCol::Letter if s().tag_view == VIEW_COMPUTER => {
+            SortCol::Letter if computer_view => {
                 let up = |p: &str| p.chars().next().map(|c| c.to_ascii_uppercase()).unwrap_or(' ');
                 up(&a.path).cmp(&up(&b.path))
             }
             SortCol::Name | SortCol::Letter => {
-                // fora de "Este Computador" a ordem por letra vira a por nome
                 if a.dir != b.dir && gb == GroupBy::None {
-                    return if a.dir { Less } else { Greater }; // pastas primeiro (hábito do Windows)
+                    return if a.dir { Less } else { Greater };
                 }
                 cmp_logical(&a.label, &b.label)
             }
             SortCol::Size => {
                 if a.dir != b.dir {
-                    if a.dir {
-                        Less
-                    } else {
-                        Greater
-                    }
+                    if a.dir { Less } else { Greater }
                 } else {
                     a.size.cmp(&b.size)
                 }
             }
-            SortCol::Kind => keys[ia].1.to_lowercase().cmp(&keys[ib].1.to_lowercase()),
+            SortCol::Kind => keys[ia].1.cmp(&keys[ib].1),
             SortCol::Date => a.mtime.cmp(&b.mtime),
             SortCol::Created => a.ctime.cmp(&b.ctime),
         };
         if c == Equal {
             c = cmp_logical(&a.label, &b.label);
         }
-        if asc {
-            c
-        } else {
-            c.reverse()
-        }
+        if asc { c } else { c.reverse() }
     });
     let mut out = Vec::with_capacity(items.len());
     let mut taken: Vec<Option<Entry>> = items.drain(..).map(Some).collect();
@@ -477,6 +631,24 @@ pub fn sort_entries(mut items: Vec<Entry>, gb: GroupBy) -> Vec<Entry> {
         out.push(taken[i].take().unwrap());
     }
     out
+}
+/// Ordena items na ordem em que aparecem (grupo, depois a coluna escolhida).
+pub fn sort_items() {
+    let items = std::mem::take(&mut s().items);
+    s().items = sort_entries(items, group_by());
+    crate::vistas::clear_child(); // a ordem pode ter mudado: a coluna da direita é lida de novo, na ordem nova
+}
+/// Ordena uma lista de itens com o agrupamento `gb` e a ordem escolhida (coluna e sentido).
+/// GitHub #11: a coluna da direita (a pasta selecionada no modo Colunas) também passa por aqui; antes ela vinha
+/// na ordem da leitura (pastas primeiro, por nome) e só mudava quando a pessoa entrava nela.
+pub fn sort_entries(items: Vec<Entry>, gb: GroupBy) -> Vec<Entry> {
+    let (col, asc, computer) = (s().sort_col, s().sort_asc, s().tag_view == VIEW_COMPUTER);
+    if col == SortCol::Kind {
+        for e in &items {
+            let _ = kind_name(e); // garante que todas as extensões estão no kind_cache antes do sort
+        }
+    }
+    sort_entries_with(items, gb, col, asc, computer, &s().kind_cache)
 }
 /// Linhas da lista: cabeçalhos de grupo e itens, com a posição vertical de cada uma.
 #[derive(Clone)]
@@ -997,3 +1169,117 @@ pub fn toggle_section(header: usize) {
 }
 #[allow(unused)]
 fn _uso(_: PCWSTR) {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::cmp::Ordering;
+    use std::collections::HashMap;
+
+    #[test]
+    fn cmp_logical_matches_natural_order_and_invariants() {
+        let mut names = vec![
+            "file10.txt",
+            "file2.txt",
+            "file1.txt",
+            "file01.txt",
+            "File3.txt",
+            "a99999999999999999999999999999.txt",
+            "a100000000000000000000000000000.txt",
+            "Álbum 2.jpg",
+            "álbum 10.jpg",
+            "readme",
+            "readme.md",
+        ];
+        names.sort_by(|a, b| cmp_logical(a, b));
+        let pos = |s: &str| names.iter().position(|&x| x == s).unwrap();
+        assert!(pos("file1.txt") < pos("file01.txt"));
+        assert!(pos("file01.txt") < pos("file2.txt"));
+        assert!(pos("file2.txt") < pos("File3.txt"));
+        assert!(pos("File3.txt") < pos("file10.txt"));
+        assert!(pos("a99999999999999999999999999999.txt") < pos("a100000000000000000000000000000.txt"));
+        assert!(pos("Álbum 2.jpg") < pos("álbum 10.jpg"));
+        assert!(pos("readme") < pos("readme.md"));
+
+        // Antisymmetry & transitivity over all pairs
+        for i in 0..names.len() {
+            assert_eq!(cmp_logical(names[i], names[i]), Ordering::Equal);
+            for j in (i + 1)..names.len() {
+                assert_eq!(cmp_logical(names[i], names[j]), Ordering::Less, "{} vs {}", names[i], names[j]);
+                assert_eq!(cmp_logical(names[j], names[i]), Ordering::Greater, "{} vs {}", names[j], names[i]);
+            }
+        }
+    }
+
+    #[test]
+    fn sort_entries_with_20k_items_dirs_first_and_fast() {
+        let mut entries = Vec::with_capacity(20_000);
+        for i in (0..20_000).rev() {
+            let dir = i % 10 == 0;
+            let name = if dir { format!("dir_{i}") } else { format!("file_{i}.txt") };
+            entries.push(Entry { name: name.clone(), label: name, dir, ..Default::default() });
+        }
+        let t0 = std::time::Instant::now();
+        let sorted = sort_entries_with(entries, GroupBy::None, SortCol::Name, true, false, &HashMap::new());
+        let elapsed = t0.elapsed();
+        assert_eq!(sorted.len(), 20_000);
+        assert!(sorted[0].dir);
+        assert!(!sorted[19_999].dir);
+        assert_eq!(sorted[0].name, "dir_0");
+        assert!(elapsed.as_millis() < 2000, "sort took {:?}", elapsed);
+    }
+
+    #[test]
+    fn cmp_logical_unicode_length_diff_is_strict_weak_order() {
+        // '\u{212A}' (Kelvin sign, 3 bytes) folds to 'k' (1 byte); comparing total UTF-8 len would break transitivity
+        let mut items = vec![
+            "\u{212A}a_kelvin_3bytes",
+            "ka_ascii",
+            "k_short",
+            "\u{212A}_kelvin",
+            "Kb",
+            "a\u{212A}2",
+            "ak10",
+            "ak2",
+            "A",
+            "a",
+        ];
+        items.sort_by(|a, b| cmp_logical(a, b));
+        for i in 0..items.len() {
+            assert_eq!(cmp_logical(items[i], items[i]), Ordering::Equal);
+            for j in (i + 1)..items.len() {
+                assert_eq!(cmp_logical(items[i], items[j]), Ordering::Less, "{} vs {}", items[i], items[j]);
+                assert_eq!(cmp_logical(items[j], items[i]), Ordering::Greater, "{} vs {}", items[j], items[i]);
+                for k in (j + 1)..items.len() {
+                    assert_eq!(cmp_logical(items[i], items[k]), Ordering::Less, "{} vs {}", items[i], items[k]);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn group_order_by_matches_group_of_by() {
+        let now = now_ft();
+        let samples = vec![
+            Entry { name: "dir".into(), dir: true, mtime: now, ctime: now, ..Default::default() },
+            Entry { name: "app.exe".into(), size: 500, mtime: now, ctime: now, ..Default::default() },
+            Entry { name: "pic.png".into(), size: 2_000_000, mtime: now.saturating_sub(3 * 864_000_000_000), ctime: now.saturating_sub(3 * 864_000_000_000), ..Default::default() },
+            Entry { name: "doc.pdf".into(), size: 200_000_000, mtime: now.saturating_sub(40 * 864_000_000_000), ctime: 0, ..Default::default() },
+            Entry { name: "big.bin".into(), size: 2_000_000_000, mtime: now.saturating_sub(400 * 864_000_000_000), ctime: now.saturating_sub(400 * 864_000_000_000), ..Default::default() },
+        ];
+        for gb in [GroupBy::None, GroupBy::Kind, GroupBy::Date, GroupBy::Size, GroupBy::Added] {
+            for e in &samples {
+                assert_eq!(group_order_by(e, gb), group_of_by(e, gb).0);
+            }
+        }
+    }
+
+    #[test]
+    fn parent_stops_at_unc_share_root() {
+        assert_eq!(parent("\\\\192.168.208.131\\PublicShare"), "");
+        assert_eq!(parent("\\\\192.168.208.131\\PublicShare\\"), "");
+        assert_eq!(parent("\\\\192.168.208.131\\PublicShare\\Sub"), "\\\\192.168.208.131\\PublicShare");
+        assert_eq!(parent("C:\\"), "");
+        assert_eq!(parent("C:\\Users"), "C:\\");
+    }
+}

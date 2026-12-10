@@ -27,8 +27,10 @@ mod desenho;
 mod drop;
 mod escolher;
 mod estado;
+mod everything;
 mod info;
 mod lateral;
+mod listing;
 mod media;
 mod opcoes;
 mod padrao;
@@ -42,6 +44,7 @@ mod shellmenu;
 mod tags;
 mod thumbs;
 mod vistas;
+mod watch;
 mod zipar; // GitLab #11: Comprimir/Expandir sem o tar.exe
 
 use std::collections::BTreeMap;
@@ -100,6 +103,13 @@ pub const WM_APP_TAGS: u32 = WM_APP + 4;
 pub const WM_APP_MEDIA: u32 = WM_APP + 5;
 pub const WM_APP_WARMUP: u32 = WM_APP + 6;
 pub const WM_APP_INFO: u32 = WM_APP + 7;
+pub const WM_APP_LIST: u32 = WM_APP + 8;
+pub const WM_APP_WATCH: u32 = WM_APP + 9;
+pub const WM_APP_TAGVIEW: u32 = WM_APP + 10;
+pub const WM_APP_SIDEBAR: u32 = WM_APP + 11;
+pub const WM_APP_CHILD: u32 = WM_APP + 12;
+pub const WM_APP_DRIVE: u32 = WM_APP + 13;
+pub const WM_APP_WATCH_PIDL: u32 = WM_APP + 14;
 
 // ---------------------------------------------------------------------------
 // tema (ajustes.txt, como o tahoe.cpp): Liquid Glass, Golden Gate, Leopard, cor das pastas e de destaque
@@ -1552,8 +1562,7 @@ unsafe extern "system" fn wnd_proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRE
             return LRESULT(0);
         }
         WM_APP_SEARCH => {
-            let b = Box::from_raw(l.0 as *mut busca::SearchBatch);
-            busca::on_search_batch(w.0 as i32, *b);
+            busca::on_search_ready(w.0 as i32);
             return LRESULT(0);
         }
         WM_DEVICECHANGE => {
@@ -1587,6 +1596,41 @@ unsafe extern "system" fn wnd_proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRE
             get_info(vec![s().folder.clone()]);
             return LRESULT(0);
         }
+        WM_APP_LIST => {
+            let r = Box::from_raw(l.0 as *mut listing::ListResult);
+            pasta::on_list_result(*r);
+            return LRESULT(0);
+        }
+        WM_APP_WATCH => {
+            let m = Box::from_raw(l.0 as *mut watch::WatchMsg);
+            pasta::on_watch_msg(*m);
+            return LRESULT(0);
+        }
+        WM_APP_TAGVIEW => {
+            let r = Box::from_raw(l.0 as *mut listing::TagViewResult);
+            vistas::on_tag_view_result(*r);
+            return LRESULT(0);
+        }
+        WM_APP_SIDEBAR => {
+            let r = Box::from_raw(l.0 as *mut listing::SidebarResult);
+            lateral::on_sidebar_result(*r);
+            return LRESULT(0);
+        }
+        WM_APP_CHILD => {
+            let r = Box::from_raw(l.0 as *mut listing::ChildResult);
+            vistas::on_child_result(*r);
+            return LRESULT(0);
+        }
+        WM_APP_DRIVE => {
+            let r = Box::from_raw(l.0 as *mut listing::DriveProbeResult);
+            vistas::on_drive_probe(*r);
+            return LRESULT(0);
+        }
+        WM_APP_WATCH_PIDL => {
+            let r = Box::from_raw(l.0 as *mut pasta::WatchPidlResult);
+            pasta::on_watch_pidl(*r);
+            return LRESULT(0);
+        }
         WM_COPYDATA => {
             if l.0 != 0 {
                 return on_launch_request(&*(l.0 as *const COPYDATASTRUCT));
@@ -1603,11 +1647,14 @@ unsafe extern "system" fn wnd_proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRE
             return LRESULT(0);
         }
         WM_DESTROY => {
+            busca::bump_search_gen();
+            listing::cancel();
+            listing::cancel_tag_view();
+            listing::cancel_sidebar();
+            listing::cancel_child();
+            pasta::stop_watching();
             if let Some(sh) = SOMBRA.get().as_mut() {
                 sh.destroy();
-            }
-            if s().notify_id != 0 {
-                let _ = SHChangeNotifyDeregister(s().notify_id);
             }
             let _ = RevokeDragDrop(h);
             media::close();
@@ -1863,11 +1910,8 @@ unsafe fn on_lbutton_down(h: HWND, w: WPARAM, l: LPARAM) {
             // coluna da direita (pasta aberta)
             let j = ((p.y - c.top - 4.0) / col_lay::ROW_H) as i32;
             let kids = vistas::child_items(&s().items[si as usize].path.clone());
-            let pick = if j >= 0 && (j as usize) < kids.len() { kids[j as usize].path.clone() } else { String::new() };
-            vistas::column_enter(si, false);
-            if let Some(i) = s().items.iter().position(|e| !pick.is_empty() && same_path(&e.path, &pick)) {
-                select_only(i as i32);
-            }
+            let pick = if j >= 0 && (j as usize) < kids.len() { kids[j as usize].name.clone() } else { String::new() };
+            vistas::column_enter_select(si, false, &pick);
             invalidate();
             return;
         }
@@ -1997,7 +2041,7 @@ unsafe fn on_lbutton_up(h: HWND, w: WPARAM, l: LPARAM) {
             let e = s().side[row as usize].clone();
             if e.tag >= 0 {
                 vistas::navigate_tag(e.tag);
-            } else {
+            } else if !e.path.is_empty() {
                 navigate(&e.path, true, "", false);
             }
         }
@@ -2095,8 +2139,17 @@ unsafe fn on_timer(h: HWND, id: usize) {
                 vistas::refresh_tag_view();
             }
             // a pasta aberta era da unidade tirada: vai para "Este Computador"
-            if s().tag_view < 0 && !s().folder.is_empty() && !std::path::Path::new(&s().folder).exists() {
-                vistas::navigate_tag(VIEW_COMPUTER);
+            if s().tag_view < 0 && !s().folder.is_empty() {
+                if let Some(root) = crate::listing::drive_prefix_root(&s().folder) {
+                    let letter = root.as_bytes()[0];
+                    let bit = 1u32 << (letter - b'A');
+                    let mask = comum::windows::Win32::Storage::FileSystem::GetLogicalDrives();
+                    if mask & bit == 0 {
+                        vistas::navigate_tag(VIEW_COMPUTER);
+                    } else {
+                        crate::listing::request_drive_probe(h, &root, true);
+                    }
+                }
             }
             invalidate();
         }
@@ -2611,9 +2664,10 @@ fn resolve_start(l: &mut Launch) -> bool {
     true
 }
 fn apply_launch(l: &Launch) {
-    navigate(&l.start, false, &l.select_arg, false);
     if l.start_tag >= 0 {
-        vistas::navigate_tag(l.start_tag);
+        vistas::navigate_tag_ex(l.start_tag, false);
+    } else {
+        navigate(&l.start, false, &l.select_arg, false);
     }
     for t in &l.extra_tabs {
         painel::new_tab(t);
@@ -2652,11 +2706,10 @@ fn apply_launch(l: &Launch) {
             s().caret_on = true;
             set_timer(T_CARET, 530);
         }
-        reload(); // aplica o filtro de tipo
     }
     if !l.ql_arg.is_empty() {
         let k = l.ql_arg.rfind('\\').unwrap_or(0);
-        navigate(&l.ql_arg[..k], false, &l.ql_arg[k + 1..], false);
+        pasta::navigate_sync(&l.ql_arg[..k], false, &l.ql_arg[k + 1..], false);
         quicklook::ql_toggle();
     }
     if !l.search_arg.is_empty() {
@@ -2811,7 +2864,40 @@ unsafe fn foto_gfx(out: &str, fw: f32, fh: f32) -> Result<()> {
     let bmp = wic.CreateBitmapFromMemory(w_, h_, &GUID_WICPixelFormat32bppPBGRA, w_ * 4, &px)?;
     app2d::salvar_png(&bmp, out)
 }
+fn instala_panico() {
+    std::panic::set_hook(Box::new(|info| {
+        use std::io::Write;
+        let st = unsafe { comum::windows::Win32::System::SystemInformation::GetLocalTime() };
+        let quando = format!("{:04}-{:02}-{:02} {:02}:{:02}:{:02}", st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond);
+        let thread = std::thread::current().name().unwrap_or("?").to_string();
+        let pilha = std::backtrace::Backtrace::force_capture();
+        let versao = std::env::current_exe().ok().and_then(|e| std::fs::read_to_string(e.with_file_name("versao.txt")).ok()).unwrap_or_default();
+        let base = unsafe { GetModuleHandleW(None).map(|m| m.0 as usize).unwrap_or(0) };
+        let txt = format!("=== {quando} pânico na thread {thread}\n{info}\nversão: {}\nbase do WacOSFinder.exe: {base:#x}\n{pilha}\n\n", versao.trim().replace('\n', " / "));
+        let write_log = |p: &std::path::Path| -> bool {
+            if std::fs::metadata(p).map(|m| m.len() > 1024 * 1024).unwrap_or(false) {
+                let _ = std::fs::remove_file(p);
+            }
+            if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(p) {
+                let _ = f.write_all(txt.as_bytes());
+                let _ = f.flush();
+                return true;
+            }
+            false
+        };
+        let wrote_exe = std::env::current_exe().ok().map(|e| write_log(&e.with_file_name("finder-panico.log"))).unwrap_or(false);
+        if !wrote_exe {
+            if let Ok(ap) = std::env::var("APPDATA") {
+                let d = std::path::PathBuf::from(ap).join("Arquivos");
+                let _ = std::fs::create_dir_all(&d);
+                let _ = write_log(&d.join("finder-panico.log"));
+            }
+        }
+        eprintln!("PÂNICO: {info}");
+    }));
+}
 fn main() {
+    instala_panico();
     let args: Vec<String> = std::env::args().skip(1).collect();
     let standalone = args.iter().any(|arg| arg == "--new-instance");
     STANDALONE.store(standalone, Ordering::Relaxed);
@@ -2990,7 +3076,7 @@ fn main() {
         let _ = RegisterDragDrop(h, &drop);
         if em_reserva() {
             // pronto e escondido: espera um pedido (WM_COPYDATA) e já carrega os menus
-            navigate(&known_folder(&FOLDERID_Profile), false, "", false);
+            pasta::navigate_sync(&known_folder(&FOLDERID_Profile), false, "", false);
             let _ = SetWindowTextW(h, pc(&wz(RESERVA_TITLE))); // navigate troca o título; é por ele que a reserva é achada
             paint();
             let _ = PostMessageW(h, WM_APP_WARMUP, WPARAM(0), LPARAM(0));

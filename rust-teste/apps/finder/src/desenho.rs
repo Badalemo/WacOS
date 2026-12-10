@@ -1357,6 +1357,17 @@ pub fn free_size(n: u64) -> String {
     let dec = if k > 1 { from_w(&sep[..k as usize - 1]) } else { ".".into() };
     format!("{:.1} {uni}", num).replace('.', &dec)
 }
+/// Formata espaço livre/total já sondado (sem chamadas de disco na thread da UI).
+pub fn format_drive_info(drive_type: u32, free_bytes: u64, total_bytes: u64, curto: bool) -> String {
+    if (drive_type != 3 && drive_type != 2) || total_bytes == 0 {
+        return String::new();
+    }
+    if curto {
+        cf!(tr("%ls disponíveis"), free_size(free_bytes))
+    } else {
+        cf!(tr("%ls disponíveis de %ls"), free_size(free_bytes), byte_size(total_bytes))
+    }
+}
 /// issue #60: o espaço dos discos ("120 GB disponíveis de 476 GB"). Só discos locais.
 pub fn drive_info(path: &str) -> String {
     drive_info_k(path, false)
@@ -1364,6 +1375,21 @@ pub fn drive_info(path: &str) -> String {
 /// curto: só o livre (embaixo do ícone)
 pub fn drive_info_k(path: &str, curto: bool) -> String {
     if !is_drive_root(path) || !path.ends_with('\\') {
+        return String::new();
+    }
+    if !crate::modo_foto() && s_pronto() && !s().hwnd.0.is_null() {
+        let Some(root) = crate::listing::normalize_drive_root(path) else { return String::new() };
+        let now = unsafe { GetTickCount() };
+        if let Some(meta) = s().drive_cache.get(&root) {
+            if now.wrapping_sub(meta.probed_at_ms) > 15_000 {
+                crate::listing::request_drive_probe(s().hwnd, &root, false);
+            }
+            if !meta.exists {
+                return String::new();
+            }
+            return format_drive_info(meta.drive_type, meta.free_bytes, meta.total_bytes, curto);
+        }
+        crate::listing::request_drive_probe(s().hwnd, &root, false);
         return String::new();
     }
     let pw = wz(path);
@@ -1376,11 +1402,7 @@ pub fn drive_info_k(path: &str, curto: bool) -> String {
         if comum::windows::Win32::Storage::FileSystem::GetDiskFreeSpaceExW(pc(&pw), Some(&mut fr), Some(&mut total), None).is_err() || total == 0 {
             return String::new();
         }
-        if curto {
-            cf!(tr("%ls disponíveis"), free_size(fr))
-        } else {
-            cf!(tr("%ls disponíveis de %ls"), free_size(fr), byte_size(total))
-        }
+        format_drive_info(t, fr, total, curto)
     }
 }
 pub fn size_text(e: &Entry) -> String {
@@ -1465,5 +1487,14 @@ mod testes_nome {
     fn espaco_minusculo_nao_quebra() {
         assert_eq!(middle_trim("abcdefghij.txt", 3.0, w), "\u{2026}");
         assert!(w(&middle_trim("abcdefghij.txt", 30.0, w)) <= 30.0);
+    }
+    #[test]
+    fn format_drive_info_skips_remote_and_formats_local() {
+        assert_eq!(super::format_drive_info(4, 1024, 2048, false), "");
+        assert_eq!(super::format_drive_info(3, 0, 0, true), "");
+        let short = super::format_drive_info(3, 10 * 1024 * 1024 * 1024, 100 * 1024 * 1024 * 1024, true);
+        assert!(!short.is_empty());
+        let long = super::format_drive_info(2, 10 * 1024 * 1024 * 1024, 100 * 1024 * 1024 * 1024, false);
+        assert!(long.len() > short.len());
     }
 }

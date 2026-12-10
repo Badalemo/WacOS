@@ -68,6 +68,8 @@ fn travar_ajustes() -> io::Result<TravaAjustes> {
     }
 }
 
+pub const FINDER_INSTANT_SEARCH: &str = "finder_busca_instantanea";
+
 /// `%APPDATA%\Shell\ajustes.txt` (o mesmo caminho do Shell). None se a variável não existir.
 pub fn caminho_padrao() -> Option<PathBuf> {
     let appdata = std::env::var_os("APPDATA")?;
