@@ -3358,6 +3358,7 @@ unsafe extern "system" fn bar_proc(h: HWND, m: u32, w_: WPARAM, l: LPARAM) -> LR
             if l.0 != 0 && PCWSTR(l.0 as *const u16).to_string().unwrap_or_default().eq_ignore_ascii_case("ImmersiveColorSet") {
                 apply_theme();
                 crate::dock::apply_theme();
+                crate::principal::dynamic_wallpaper(); // papel de parede dinâmico segue o tema na hora
             }
         }
         WM_DPICHANGED | WM_DISPLAYCHANGE => {

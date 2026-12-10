@@ -1753,7 +1753,7 @@ fn changed() {
 }
 /// Aparência "Automático": claro das 7h às 19h, escuro no resto do dia
 // papel de parede dinâmico: par claro|escuro escolhido na página Papel de Parede; segue o tema Claro/Escuro
-fn dynamic_wallpaper() {
+pub(crate) fn dynamic_wallpaper() {
     let din = shell::setting("fundo_dinamico", "");
     let Some((l, d)) = din.split_once('|') else { return };
     let key = "Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize";
@@ -1765,7 +1765,7 @@ fn dynamic_wallpaper() {
     if std::path::Path::new(f).exists() {
         let w = wz(f);
         unsafe {
-            let _ = SystemParametersInfoW(SPI_SETDESKWALLPAPER, 0, Some(w.as_ptr() as *mut _), SPIF_UPDATEINIFILE | SPIF_SENDWININICHANGE);
+            let _ = SystemParametersInfoW(SPI_SETDESKWALLPAPER, 0, Some(w.as_ptr() as *mut _), SPIF_UPDATEINIFILE);
         }
         mesa::wallpaper_now(f);
         shell::set_setting("fundo_dyn_tema", &claro);
