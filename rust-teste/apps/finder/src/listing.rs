@@ -281,6 +281,21 @@ pub fn ler_recentes_with(favs: &[String], recent_folder: &str, emblems: &[(Strin
 
 pub fn entry_from_path_with(p: &str, emblems: &[(String, u16)]) -> Option<Entry> {
     let md = std::fs::metadata(p).ok()?;
+    let mut entry = entry_from_metadata(p, &md, emblems);
+    entry.tags = crate::tags::read(p);
+    Some(entry)
+}
+
+pub fn search_entry(p: &str, md: &std::fs::Metadata, emblems: &[(String, u16)], show_hidden: bool) -> Option<Entry> {
+    use std::os::windows::fs::MetadataExt;
+    let attributes = md.file_attributes();
+    if is_protected_system(attributes) || (!show_hidden && is_hidden_entry(attributes, &file_name(p))) {
+        return None;
+    }
+    Some(entry_from_metadata(p, md, emblems))
+}
+
+fn entry_from_metadata(p: &str, md: &std::fs::Metadata, emblems: &[(String, u16)]) -> Entry {
     use std::os::windows::fs::MetadataExt;
     let name = file_name(p);
     let hidden = is_hidden_entry(md.file_attributes(), &name);
@@ -299,8 +314,7 @@ pub fn entry_from_path_with(p: &str, emblems: &[(String, u16)]) -> Option<Entry>
     if e.dir {
         e.emblem = emblem_for_slice(emblems, &e.path);
     }
-    e.tags = crate::tags::read(p);
-    Some(e)
+    e
 }
 
 pub fn read_entries_sync(folder: &str, show_hidden: bool, recent_folder: &str, favs: &[String], emblems: &[(String, u16)]) -> Vec<Entry> {

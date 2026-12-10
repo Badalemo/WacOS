@@ -33,7 +33,11 @@ pub fn save_cur_tab() {
     let can_cache = !s().searching && s().tag_view < 0 && !s().loading && !s().folder.is_empty();
     let t = TabState {
         folder: if s().searching { s().search_home.clone() } else { s().folder.clone() },
-        tag_view: s().tag_view,
+        tag_view: if s().searching && s().search_home.is_empty() {
+            VIEW_COMPUTER
+        } else {
+            s().tag_view
+        },
         back: s().back.clone(),
         fwd: s().fwd.clone(),
         view: s().view,
@@ -316,7 +320,8 @@ pub unsafe fn draw_scope_bar(rt: &ID2D1RenderTarget, pal: &Palette, b: &ID2D1Sol
     b.SetColor(&pal.text2);
     text(rt, &tr("Buscar:"), &tf, rf(sw + 14.0, y, sw + 62.0, y + SCOPE_H), &bb);
     let labels = [tr("Este Computador"), format!("“{}”", display_name(&s().search_home))];
-    for k in 0..2 {
+    let scopes = if s().search_home.is_empty() { 1 } else { 2 };
+    for k in 0..scopes {
         let r = scope_btn_rect(k);
         let on = s().search_scope == k;
         if on {

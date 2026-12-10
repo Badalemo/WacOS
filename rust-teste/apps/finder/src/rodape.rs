@@ -143,6 +143,9 @@ pub fn status_text() -> String {
         }
         if s().search_busy {
             t += &tr(" \u{2014} buscando\u{2026}");
+        } else if s().search_limited {
+            t += " · ";
+            t += &tr("A análise com tempo limitado retornou resultados parciais.");
         } else if n >= 3000 {
             t += &tr(" (limite)");
         }
