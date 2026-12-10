@@ -578,13 +578,17 @@ fn barra_menus() -> Page {
     p.groups.push(g(vec![with_icon(toggle("Tempo", is1("barra_clima", "0"), flag_set("barra_clima"), ""), 0xE753, C_BLUE), with_icon(toggle("Ícones coloridos no painel", not0("clima_painel_cor", "1"), flag_set("clima_painel_cor"), ""), 0xE790, C_GRAY)], "Tempo na Barra de Menus", "Mostra o tempo e a temperatura de agora na barra de menus, no local do app Tempo. Clique para abrir o Tempo."));
     // uso do Claude Code e do Codex, lido dos logs deles no PC; desligado por padrão. As outras opções só valem com ele
     let ia_on = setting("barra_ia", "0") == "1";
-    let ia_estilo = with_icon(popup("Rótulo na barra de menus", &["Texto e porcentagem", "Só as porcentagens", "Só o ícone"], || match setting("barra_ia_estilo", "nomes").as_str() {
+    let ia_estilo = with_icon(popup("Modo de exibição", &["Texto completo", "Texto em porcentagem", "Texto compacto", "Anel de progresso", "Barra de progresso"], || match setting("barra_ia_estilo", "nomes").as_str() {
         "porcentagens" => 1,
-        "icone" => 2,
+        "texto" => 2,
+        "anel" => 3,
+        "barra" => 4,
         _ => 0,
     }, |i| set_setting("barra_ia_estilo", match i {
         1 => "porcentagens",
-        2 => "icone",
+        2 => "texto",
+        3 => "anel",
+        4 => "barra",
         _ => "nomes",
     })), 0xE8C1, C_GRAY);
     let ia_5h = with_icon(toggle("Mostrar a cota de 5 horas", not0("barra_ia_5h", "1"), flag_set("barra_ia_5h"), ""), 0xE916, C_GRAY);
@@ -593,7 +597,7 @@ fn barra_menus() -> Page {
     for r in ia_rows.iter_mut().skip(1) {
         r.enabled = ia_on;
     }
-    p.groups.push(g(ia_rows, "Uso de IA na Barra de Menus", "Mostra quanto o Claude Code e o Codex estão gastando: tokens por segundo, as últimas 24 horas, as sessões e os limites. Lido só dos arquivos deles neste PC; nada é enviado pela rede. O Codex informa os próprios limites; o Claude Code não, então o Claude aparece só com os tokens."));
+    p.groups.push(g(ia_rows, "Uso de IA na Barra de Menus", "Mostra quanto o Claude Code, o Codex e o Antigravity estão gastando: tokens por segundo, as últimas 24 horas, as sessões e os limites. Lido só dos arquivos deles neste PC; nada é enviado pela rede. O Codex informa os próprios limites; Claude Code e Antigravity não, então aparecem só com os tokens."));
     p
 }
 
