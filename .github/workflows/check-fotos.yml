@@ -1,0 +1,15 @@
+name: check-fotos
+on:
+  push:
+    branches: [fotos-miniaturas-video]
+jobs:
+  check:
+    runs-on: windows-2022
+    steps:
+      - uses: actions/checkout@v4
+      - name: Placeholder do idioma ar
+        shell: cmd
+        run: copy /y nul src\comum\idioma_ar.inc
+      - name: cargo check wacos-fotos
+        run: cargo check -p wacos-fotos --manifest-path rust-teste/Cargo.toml
+
