@@ -6,6 +6,7 @@ mod abrir;
 mod previa; // prévia das janelas no Dock (issue #467)
 mod ampliar;
 mod clima_barra; // o painel do Tempo na barra de menus (barra_clima=1)
+mod wifi_barra; // o painel de Wi-Fi na barra de menus (Kind::Net)
 mod win_painel; // a tecla Windows com um painel do Shell em foco
 mod verde;
 mod ajudante;
@@ -25,16 +26,21 @@ mod copiados; // histórico da área de transferência no Win+V (pedido do Disco
 mod dashboard;
 mod desempenho; // medições de quadros, timers e CPU (diag_desempenho=1)
 mod dica;
+mod aviso_jogo; // o aviso "Modo Jogo ligado" no alto da tela
 mod dialogs;
 mod dock;
 mod encaixe;
+mod espaco_slide;
+mod fixas; // a barra de menus, o Dock e a mesa voltam na hora se alguém minimizar tudo
 mod espacos;
 mod foto;
 mod fotojanela;
 mod genio;
 mod gestos; // três dedos no touchpad (pedido do Discord), gesto_tres_dedos
 mod icns; // .icns do macOS como ícone próprio do Dock
+mod iconpicker;
 mod ilha;
+mod ilha_claude; // o uso e a atividade do Claude Code na Ilha (ajuste ilha_claude)
 mod espectro; // o espectro da música para o visualizador da Ilha
 mod spotify; // o volume do próprio Spotify pelo painel da Ilha (UI Automation)
 mod assistente;
@@ -52,9 +58,11 @@ mod mesas;
 mod memoria;
 mod migrar;
 mod missioncontrol;
+mod mouse_atalhos;
 mod notarapida;
 mod notificacoes;
 mod palco;
+mod palco_gpu;
 mod pastas;
 mod pilhas;
 mod ponteiro;
@@ -74,6 +82,8 @@ mod cantos_tela; // cantos arredondados na tela (Discord), cantos_tela
 mod central;
 mod composicao;
 mod leve;
+mod ia_uso; // o uso do Claude Code e do Codex na barra de menus (barra_ia=1)
+mod ia_painel; // o painel aberto pelo item de IA da barra de menus
 mod neve; // a neve da barra de menus e do Dock (neve=1)
 mod limites;
 mod liquid;

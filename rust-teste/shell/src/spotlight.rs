@@ -19,7 +19,7 @@ use comum::windows::Win32::Graphics::Direct2D::Common::*;
 use comum::windows::Win32::Graphics::Direct2D::*;
 use comum::windows::Win32::Graphics::DirectWrite::*;
 use comum::windows::Win32::Graphics::Dwm::*;
-use comum::windows::Win32::Graphics::Gdi::{BeginPaint, EndPaint, GetMonitorInfoW, MonitorFromPoint, MONITORINFO, MONITOR_DEFAULTTOPRIMARY, PAINTSTRUCT};
+use comum::windows::Win32::Graphics::Gdi::{BeginPaint, EndPaint, GetMonitorInfoW, MonitorFromPoint, MonitorFromWindow, MONITORINFO, MONITOR_DEFAULTTOPRIMARY, PAINTSTRUCT};
 use comum::windows::Win32::Networking::WinHttp::*;
 use comum::windows::Win32::System::Com::*;
 use comum::windows::Win32::System::DataExchange::*;
@@ -28,6 +28,7 @@ use comum::windows::Win32::System::Ole::*;
 use comum::windows::Win32::System::Registry::*;
 use comum::windows::Win32::System::SystemInformation::{GetTickCount, GetTickCount64};
 use comum::windows::Win32::System::SystemServices::MODIFIERKEYS_FLAGS;
+use comum::windows::Win32::System::Diagnostics::ToolHelp::{CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS};
 use comum::windows::Win32::System::Threading::*;
 use comum::windows::Win32::UI::Input::Ime::ISC_SHOWUICOMPOSITIONWINDOW;
 use comum::windows::Win32::UI::Input::KeyboardAndMouse::*;
@@ -43,6 +44,9 @@ use crate::voz;
 use crate::launchpad;
 use crate::quicklook;
 use crate::{anim, apps, backdrop, dock, liquid, log, menubar, shell, ui, vidro};
+
+#[path = "apps_grade.rs"]
+mod grade;
 
 // ---- medidas (pt): Sequoia 720 × 60; Tahoe 640 × 56 (seções 39 e 56); Golden Gate barra de 520 × 85 e painel separado
 const RADIUS: f32 = 22.0;
@@ -298,11 +302,14 @@ struct Icon {
     loading: bool,
     lowres: bool,
     failed: bool,
+    mac: bool,
 }
 struct IconJob {
     r: Res,
     key: String,
     px: i32,
+    /// ícone da grade de Apps: a medida e a chave de quem não tem ícone
+    grade: Option<(grade::Medida, String)>,
 }
 struct Icons {
     map: HashMap<String, Icon>,
@@ -393,11 +400,24 @@ struct S {
     bmp_rt: usize,
     uploads: i32,
     upload_frame: f64,
+    /// ícones da grade que faltavam num quadro já mostrado, e quando cada um chegou (aparecem aos poucos)
+    falta: BTreeSet<String>,
+    chegou: HashMap<String, f64>,
+    /// o último desenho foi dentro do vidro: abrindo e fechando, só a escala e a opacidade dele mudam
+    no_vidro: bool,
+    /// o último passo mexeu no conteúdo (e não só na abertura)
+    mexeu: bool,
     comp: Composicao,
     shown_sel: i32,
     shown_rows: usize,
     /// modo foto: onde o Spotlight estaria (px de tela)
     foto: Option<(f32, f32)>,
+    /// atalho de palavra-chave ativo ("kl" + Tab: encerrar processo; os outros em Ajustes > Spotlight)
+    kw: Option<palavras::Atalho>,
+    /// modo encerrar: (pid, detalhe original) de cada resultado, pelo índice em res
+    kill: Vec<(u32, String)>,
+    /// resultado armado pelo primeiro Enter (o segundo encerra); -1 = nenhum
+    kill_armed: i32,
 }
 static SS: Global<Option<S>> = Global::new(None);
 fn s() -> &'static mut S {
@@ -473,10 +493,17 @@ fn s() -> &'static mut S {
         bmp_rt: 0,
         uploads: 0,
         upload_frame: 0.0,
+        falta: BTreeSet::new(),
+        chegou: HashMap::new(),
+        no_vidro: false,
+        mexeu: true,
         comp: Composicao::default(),
         shown_sel: -2,
         shown_rows: 0,
         foto: None,
+        kw: None,
+        kill: Vec::new(),
+        kill_armed: -1,
     })
 }
 static GEN: AtomicI32 = AtomicI32::new(0);
@@ -947,6 +974,11 @@ fn load_apps() {
     }
     let selfp = format!("{dir}\\{}", nomes::EXE_SHELL).to_lowercase();
     found.retain(|a| a.parsing.to_lowercase() != selfp && a.name != "WacOS");
+    // abrir a Calculadora do Windows já abre a nossa (shell::open_calculator): as duas na lista eram a mesma, repetida.
+    // Com calculadora_padrao=0 (Apps Padrão) o usuário escolheu a do Windows: as duas ficam
+    if shell::setting("calculadora_padrao", "1") != "0" && std::path::Path::new(&format!("{dir}\\{}", nomes::EXE_CALCULATOR)).exists() {
+        found.retain(|a| !a.parsing.to_lowercase().contains("microsoft.windowscalculator"));
+    }
     load_learned();
     let ua = user_assist_counts();
     {
@@ -1268,6 +1300,7 @@ fn framed(sz: u32, px: &[u8]) -> bool {
     }
     edge as f32 > n as f32 * 4.0 * 0.85 && inn as f32 > (n - 2 * k as i32) as f32 * 4.0 * 0.6
 }
+static ICONES_VEM: AtomicBool = AtomicBool::new(false);
 fn icon_worker() {
     unsafe {
         let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
@@ -1283,7 +1316,10 @@ fn icon_worker() {
                 g = ICON_CV.wait(g).unwrap();
             }
         };
-        load_icon(&j.r, &j.key, j.px);
+        match &j.grade {
+            Some((m, sem_icone)) => grade::guarda(&j.r, &j.key, sem_icone, grade::prepara(&j.r, m)),
+            None => load_icon(&j.r, &j.key, j.px),
+        }
     }
 }
 fn request_icon(r: &Res, px: i32) {
@@ -1307,7 +1343,15 @@ fn request_icon(r: &Res, px: i32) {
             return false;
         }
         ic.loading = true;
-        i.q.push_back(IconJob { r: r.clone(), key: key.clone(), px });
+        true
+    });
+    if novo {
+        enfileira(IconJob { r: r.clone(), key, px, grade: None });
+    }
+}
+fn enfileira(j: IconJob) {
+    with_icons(|i| {
+        i.q.push_back(j);
         while i.q.len() > 64 {
             // pedidos velhos demais saem da fila (voltam a ser pedidos se aparecerem)
             if let Some(o) = i.q.pop_front() {
@@ -1320,39 +1364,46 @@ fn request_icon(r: &Res, px: i32) {
             i.workers += 1;
             std::thread::spawn(icon_worker);
         }
-        true
     });
-    if novo {
-        ICON_CV.notify_one();
+    ICON_CV.notify_one();
+}
+/// a imagem de um app (o pacote do Mac ou a do Windows, sem as margens); true: só existe pequena
+fn imagem_do_app(r: &Res, px: i32) -> Option<(ui::Img, bool)> {
+    imagem_do_app_mac(r, px).map(|(i, pequeno, _)| (i, pequeno))
+}
+/// a imagem do app, se é pequena e se é um ícone no formato do Mac (pacote ou ícone próprio, GitHub #69)
+fn imagem_do_app_mac(r: &Res, px: i32) -> Option<(ui::Img, bool, bool)> {
+    let exe = if r.target.to_lowercase().ends_with(".exe") { r.target.clone() } else { String::new() };
+    let png = apps::pack_icon_by_name(&r.name, &exe);
+    if let Some(mut i) = if png.is_empty() { None } else { ui::load_png(&png) } {
+        if apps::is_custom_icon_path(&png) {
+            ui::normalize_mac_icon(&mut i);
+        }
+        return Some((i, false, true));
     }
+    let t = format!("shell:AppsFolder\\{}", r.target);
+    let mut i = ui::shell_image(&t, 256, true).or_else(|| ui::shell_image(&t, px, false)).or_else(|| if exe.is_empty() { None } else { ui::shell_image(&exe, 256, true) })?;
+    let before = i.w;
+    ui::trim_to_square(&mut i);
+    let mut lowres = i.w < 96 && i.w < before;
+    if !lowres && framed(i.w, &i.px) {
+        // só ícone pequeno: no tamanho grande o Windows põe uma moldura; vale o de 48 no quadrado cinza
+        if let Some(mut s48) = ui::shell_image(&t, 48, true) {
+            ui::trim_to_square(&mut s48);
+            i = s48;
+        }
+        lowres = true;
+    }
+    Some((i, lowres, false))
 }
 fn load_icon(r: &Res, key: &str, px: i32) {
     let mut got: Option<ui::Img> = None;
     let mut lowres = false;
+    let mut mac = false;
     match r.kind {
         Kind::App => {
-            let exe = if r.target.to_lowercase().ends_with(".exe") { r.target.clone() } else { String::new() };
-            let png = apps::pack_icon_by_name(&r.name, &exe);
-            if !png.is_empty() {
-                got = ui::load_png(&png);
-            }
-            if got.is_none() {
-                let t = format!("shell:AppsFolder\\{}", r.target);
-                got = ui::shell_image(&t, 256, true).or_else(|| ui::shell_image(&t, px, false)).or_else(|| if exe.is_empty() { None } else { ui::shell_image(&exe, 256, true) });
-                if let Some(mut i) = got.take() {
-                    let before = i.w;
-                    ui::trim_to_square(&mut i);
-                    lowres = i.w < 96 && i.w < before;
-                    if !lowres && framed(i.w, &i.px) {
-                        // só ícone pequeno: no tamanho grande o Windows põe uma moldura; vale o de 48 no quadrado cinza
-                        if let Some(mut s48) = ui::shell_image(&t, 48, true) {
-                            ui::trim_to_square(&mut s48);
-                            i = s48;
-                        }
-                        lowres = true;
-                    }
-                    got = Some(i);
-                }
+            if let Some((i, pequeno, do_mac)) = imagem_do_app_mac(r, px) {
+                (got, lowres, mac) = (Some(i), pequeno, do_mac);
             }
         }
         Kind::Setting if eh_win(&r.target) => {
@@ -1367,6 +1418,12 @@ fn load_icon(r: &Res, key: &str, px: i32) {
         Kind::Setting => {
             let png = apps::pack_icon_by_name("System Settings", "");
             got = if png.is_empty() { None } else { ui::load_png(&png) };
+            if let Some(ref mut i) = got {
+                if apps::is_custom_icon_path(&png) {
+                    ui::normalize_mac_icon(i);
+                }
+                mac = true;
+            }
             if got.is_none() {
                 got = ui::shell_image(&format!("{}\\{}", shell::dir(), nomes::EXE_SETTINGS), px, true);
             }
@@ -1376,6 +1433,7 @@ fn load_icon(r: &Res, key: &str, px: i32) {
     with_icons(|i| {
         let ic = i.map.entry(key.into()).or_default();
         ic.loading = false;
+        ic.mac = mac;
         match got {
             Some(g) => {
                 ic.w = g.w;
@@ -1396,8 +1454,10 @@ fn icon_state(r: &Res) -> i32 {
         _ => 0,
     })
 }
-/// no máximo 3 ícones novos sobem para a GPU por quadro (cada um de 256 px custa ~1 ms)
-fn icon_for(rt: &ID2D1RenderTarget, r: &Res) -> Option<ID2D1Bitmap> {
+fn icon_is_mac(r: &Res) -> bool {
+    with_icons(|i| i.map.get(&icon_key(r)).is_some_and(|ic| ic.mac))
+}
+fn confere_alvo(rt: &ID2D1RenderTarget) {
     let st = s();
     // a chave é o dispositivo da GPU, não o contexto: a superfície do vidro devolve um contexto novo a cada BeginDraw,
     // e o cache era jogado fora a cada quadro (os ícones dos Apps piscavam recarregando, teste ao vivo de 27/11/2026);
@@ -1407,12 +1467,17 @@ fn icon_for(rt: &ID2D1RenderTarget, r: &Res) -> Option<ID2D1Bitmap> {
         st.bmps.clear();
         st.bmp_rt = k;
     }
+}
+/// no máximo 3 ícones novos sobem para a GPU por quadro (cada um de 256 px custa ~1 ms)
+fn icon_for(rt: &ID2D1RenderTarget, r: &Res) -> Option<ID2D1Bitmap> {
+    confere_alvo(rt);
+    let st = s();
     let key = icon_key(r);
     if let Some(b) = st.bmps.get(&key) {
         return b.clone();
     }
-    let px = with_icons(|i| i.map.get_mut(&key).filter(|ic| !ic.px.is_empty()).map(|ic| (ic.w, ic.h, std::mem::take(&mut ic.px))));
-    let (w, h, mut px) = px?;
+    let px = with_icons(|i| i.map.get_mut(&key).filter(|ic| !ic.px.is_empty()).map(|ic| (ic.w, ic.h, ic.mac, std::mem::take(&mut ic.px))));
+    let (w, h, mac, mut px) = px?;
     let now = anim::now();
     if now - st.upload_frame > 8.0 {
         st.upload_frame = now;
@@ -1428,8 +1493,13 @@ fn icon_for(rt: &ID2D1RenderTarget, r: &Res) -> Option<ID2D1Bitmap> {
         return None;
     }
     st.uploads += 1;
-    if r.kind == Kind::App {
+    if r.kind == Kind::App && !mac {
         dock::cela(w, h, &mut px); // issue #45: o quadrado cinza também
+        let sty = ui::icon_style();
+        if sty != "padrao" {
+            ui::style_icon(w, h, &mut px, &sty);
+        }
+    } else if r.kind == Kind::App {
         let sty = ui::icon_style();
         if sty != "padrao" {
             ui::style_icon(w, h, &mut px, &sty);
@@ -1756,9 +1826,267 @@ fn build_mode() {
         _ => {}
     }
     st.sel = st.rows.iter().position(|r| r.res >= 0).map(|x| x as i32).unwrap_or(-1);
-    let pedidos: Vec<Res> = st.rows.iter().filter(|r| r.res >= 0).take(25).map(|r| st.res[r.res as usize].clone()).collect();
+    let na_grade = st.mode == 1 && !st.apps_list;
+    let pedidos: Vec<Res> = st.rows.iter().filter(|r| r.res >= 0).take(if na_grade { 35 } else { 25 }).map(|r| st.res[r.res as usize].clone()).collect();
+    if na_grade {
+        let m = grade::medida(sc());
+        // a fila serve o último pedido primeiro: de trás para a frente, a primeira fileira chega antes
+        for r in pedidos.iter().rev() {
+            grade::pede(r, &m);
+        }
+        return;
+    }
     for r in pedidos {
         request_icon(&r, 96);
+    }
+}
+// ---- palavras-chave (como no Fluent Search): "kl" + Tab encerra um processo pelo nome, "yt" + Tab pesquisa no
+// YouTube... A lista é da pessoa (Ajustes > Spotlight > Atalhos de Palavra-Chave), lida a cada uso.
+/// o atalho que o texto do campo chama, se for um
+fn keyword(q: &str) -> Option<palavras::Atalho> {
+    let l = palavras::ler(&shell::setting(palavras::CHAVE, palavras::PADRAO));
+    palavras::achar(&l, q).cloned()
+}
+fn kw_label(k: &palavras::Atalho) -> String {
+    if k.acao != palavras::Acao::Url {
+        return k.acao.nome();
+    }
+    let host = k.arg.split("://").last().unwrap_or("").split('/').next().unwrap_or("").trim_start_matches("www.");
+    format!("{}{}", tr_pick("Pesquisar em ", "Search "), host)
+}
+fn kw_placeholder(k: &palavras::Atalho) -> String {
+    match k.acao {
+        palavras::Acao::Kill => tr_pick("Nome do processo", "Process name"),
+        palavras::Acao::Run => tr_pick("Programa, pasta ou endereço", "Program, folder or address"),
+        palavras::Acao::Siri => tr_pick("Pergunta", "Question"),
+        _ => tr_pick("Pesquisar", "Search"),
+    }
+}
+fn kill_mode() -> bool {
+    s().kw.as_ref().is_some_and(|k| k.acao == palavras::Acao::Kill)
+}
+/// Tab com uma palavra-chave no campo: os modos e a área de transferência rodam já; as outras esperam o texto
+fn enter_keyword(k: palavras::Atalho) {
+    let st = s();
+    st.query.clear();
+    st.sel_all = false;
+    st.cur.fim();
+    match k.acao {
+        palavras::Acao::Apps | palavras::Acao::Files | palavras::Acao::Settings => {
+            query_changed();
+            set_mode(match k.acao {
+                palavras::Acao::Apps => 1,
+                palavras::Acao::Files => 2,
+                _ => 3,
+            });
+        }
+        palavras::Acao::Clipboard => {
+            close(false);
+            win_v();
+        }
+        _ => {
+            st.kw = Some(k);
+            query_changed();
+        }
+    }
+}
+/// a linha única dos atalhos de texto (pesquisa, Siri, executar): Enter roda com o texto digitado
+fn build_keyword(k: &palavras::Atalho, q: &str) {
+    if q.is_empty() {
+        return;
+    }
+    let nome = format!("{} \u{201C}{}\u{201D}", kw_label(k), q);
+    let r = match k.acao {
+        palavras::Acao::Siri => res(Kind::Ai, &nome, q, "", 0),
+        palavras::Acao::Run => res(Kind::Other, &nome, &run_target(q).0, "", 0),
+        _ => res(Kind::Web, &nome, q, "", 0),
+    };
+    push_res(r, RowType::Row);
+}
+/// "notepad a.txt" → ("notepad", "a.txt"); "\"C:\\Program Files\\x.exe\" -y" → ("C:\\Program Files\\x.exe", "-y")
+fn run_target(q: &str) -> (String, String) {
+    let q = q.trim();
+    if let Some(rest) = q.strip_prefix('"') {
+        if let Some((f, a)) = rest.split_once('"') {
+            return (f.to_string(), a.trim().to_string());
+        }
+        return (rest.to_string(), String::new());
+    }
+    match q.split_once(' ') {
+        Some((f, a)) => (f.to_string(), a.trim().to_string()),
+        None => (q.to_string(), String::new()),
+    }
+}
+fn run_keyword(k: &palavras::Atalho, q: &str) {
+    if q.is_empty() {
+        return;
+    }
+    unsafe {
+        let _ = AllowSetForegroundWindow(ASFW_ANY);
+    }
+    close(false);
+    match k.acao {
+        palavras::Acao::Siri => siri::perguntar(q),
+        palavras::Acao::Run => {
+            // como o Executar do Windows: programa, pasta, documento ou endereço, com argumentos depois do espaço
+            let (f, a) = run_target(q);
+            shell::abrir(Some("open"), &f, &a, "", SW_SHOWNORMAL);
+        }
+        _ => {
+            if let Some(u) = palavras::url_para(k, &url_encode(q)) {
+                shell::abrir(Some("open"), &u, "", "", SW_SHOWNORMAL);
+            }
+        }
+    }
+    log!("spotlight: atalho {} ({})", k.palavra, k.acao.id());
+}
+struct Proc {
+    pid: u32,
+    exe: String,
+    path: String,
+    title: String,
+}
+/// os processos que casam com o texto: nome do executável contém o texto (sem acento, sem ".exe");
+/// os que têm janela vêm primeiro, depois por nome e pid
+fn kill_order(procs: &[Proc], q: &str) -> Vec<usize> {
+    let q = fold(q.trim());
+    let mut v: Vec<usize> = (0..procs.len())
+        .filter(|&i| {
+            let n = fold(&procs[i].exe);
+            q.is_empty() || n.trim_end_matches(".exe").contains(&q)
+        })
+        .collect();
+    v.sort_by(|&a, &b| {
+        let (pa, pb) = (&procs[a], &procs[b]);
+        pa.title.is_empty().cmp(&pb.title.is_empty()).then_with(|| pa.exe.to_lowercase().cmp(&pb.exe.to_lowercase())).then(pa.pid.cmp(&pb.pid))
+    });
+    v
+}
+fn list_processes() -> Vec<Proc> {
+    // o título da primeira janela visível de cada processo, para distinguir os do mesmo nome
+    unsafe extern "system" fn cb(h: HWND, l: LPARAM) -> BOOL {
+        let m = &mut *(l.0 as *mut HashMap<u32, String>);
+        if IsWindowVisible(h).as_bool() {
+            let mut b = [0u16; 256];
+            let n = GetWindowTextW(h, &mut b);
+            if n > 0 {
+                let mut pid = 0u32;
+                GetWindowThreadProcessId(h, Some(&mut pid));
+                m.entry(pid).or_insert_with(|| String::from_utf16_lossy(&b[..n as usize]));
+            }
+        }
+        TRUE
+    }
+    let mut titles: HashMap<u32, String> = HashMap::new();
+    let mut out = Vec::new();
+    unsafe {
+        let _ = EnumWindows(Some(cb), LPARAM(&mut titles as *mut _ as isize));
+        let me = GetCurrentProcessId();
+        let Ok(snap) = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) else { return out };
+        let mut pe = PROCESSENTRY32W { dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32, ..Default::default() };
+        let mut ok = Process32FirstW(snap, &mut pe).is_ok();
+        while ok {
+            let pid = pe.th32ProcessID;
+            if pid > 4 && pid != me {
+                let mut path = String::new();
+                if let Ok(hp) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) {
+                    let mut b = [0u16; 1024];
+                    let mut n = b.len() as u32;
+                    if QueryFullProcessImageNameW(hp, PROCESS_NAME_WIN32, PWSTR(b.as_mut_ptr()), &mut n).is_ok() {
+                        path = String::from_utf16_lossy(&b[..n as usize]);
+                    }
+                    let _ = CloseHandle(hp);
+                }
+                let title = titles.get(&pid).cloned().unwrap_or_default();
+                out.push(Proc { pid, exe: from_w(&pe.szExeFile), path, title });
+            }
+            ok = Process32NextW(snap, &mut pe).is_ok();
+        }
+        let _ = CloseHandle(snap);
+    }
+    out
+}
+fn kill_detail(p: &Proc) -> String {
+    // o acessório mostra o que vem depois da última barra invertida: o título não pode ter uma
+    let t = p.title.replace('\\', "/");
+    if t.is_empty() {
+        format!("PID {}", p.pid)
+    } else {
+        format!("{t} · PID {}", p.pid)
+    }
+}
+fn build_kill(q: &str) {
+    let st = s();
+    st.kill.clear();
+    st.kill_armed = -1;
+    let procs = list_processes();
+    let order = kill_order(&procs, q);
+    if !liquid::golden() {
+        st.rows.push(row(&tr_pick("Processos", "Processes"), -1, RowType::Head));
+    }
+    for i in order.into_iter().take(300) {
+        let p = &procs[i];
+        let d = kill_detail(p);
+        push_res(res(Kind::Other, &p.exe, &p.path, &d, 0), RowType::Row);
+        st.kill.push((p.pid, d));
+    }
+}
+fn kill_disarm() {
+    let st = s();
+    let a = st.kill_armed;
+    st.kill_armed = -1;
+    if a >= 0 && (a as usize) < st.res.len() && (a as usize) < st.kill.len() {
+        st.res[a as usize].detail = st.kill[a as usize].1.clone();
+    }
+}
+/// encerra o processo; espera um pouco para ele sumir da lista ao refazer
+fn terminate(pid: u32) -> bool {
+    unsafe {
+        let Ok(h) = OpenProcess(PROCESS_TERMINATE | PROCESS_SYNCHRONIZE, false, pid) else { return false };
+        let ok = TerminateProcess(h, 1).is_ok();
+        if ok {
+            let _ = WaitForSingleObject(h, 1000);
+        }
+        let _ = CloseHandle(h);
+        ok
+    }
+}
+/// Enter no modo encerrar: o primeiro arma a linha, o segundo (na mesma linha) encerra o processo
+fn kill_enter(rowi: i32) {
+    let st = s();
+    if rowi < 0 || rowi as usize >= st.rows.len() || st.rows[rowi as usize].res < 0 {
+        return;
+    }
+    let ri = st.rows[rowi as usize].res;
+    if ri as usize >= st.kill.len() {
+        return;
+    }
+    if st.kill_armed != ri {
+        kill_disarm();
+        st.kill_armed = ri;
+        st.res[ri as usize].detail = tr_pick("Enter de novo para encerrar", "Press Enter again to kill");
+        paint();
+        return;
+    }
+    let (pid, name) = (st.kill[ri as usize].0, st.res[ri as usize].name.clone());
+    if terminate(pid) {
+        log!("spotlight: encerrou {name} (pid {pid})");
+        refresh();
+        // a seleção fica perto de onde estava
+        let st = s();
+        if !st.rows.is_empty() {
+            let alvo = (rowi as usize).min(st.rows.len() - 1);
+            if let Some(i) = (0..=alvo).rev().find(|&i| st.rows[i].res >= 0) {
+                st.sel = i as i32;
+                animate();
+                paint();
+            }
+        }
+    } else {
+        log!("spotlight: não encerrou {name} (pid {pid})");
+        st.kill_armed = -1;
+        st.res[ri as usize].detail = tr_pick("Sem permissão para encerrar", "Access denied");
+        paint();
     }
 }
 fn rebuild() {
@@ -1769,6 +2097,20 @@ fn rebuild() {
     st.sel = -1;
     st.scroll = 0.0;
     let q = fold(&st.query).trim_end().to_string();
+    if kill_mode() {
+        build_kill(&q);
+        st.sel = st.rows.iter().position(|r| r.res >= 0).map(|x| x as i32).unwrap_or(-1);
+        let pedidos: Vec<Res> = st.rows.iter().filter(|r| r.res >= 0).take(16).map(|r| st.res[r.res as usize].clone()).collect();
+        for r in pedidos.iter().filter(|r| !r.target.is_empty()) {
+            request_icon(r, 64);
+        }
+        return;
+    }
+    if let Some(k) = st.kw.clone() {
+        build_keyword(&k, st.query.trim());
+        st.sel = st.rows.iter().position(|r| r.res >= 0).map(|x| x as i32).unwrap_or(-1);
+        return;
+    }
     if q.is_empty() {
         if mode_panel() {
             build_mode();
@@ -2051,7 +2393,12 @@ fn sc() -> f32 {
     if s().foto.is_some() {
         return ui::foto_scale();
     }
-    ui::scale(s().wnd)
+    // a escala do monitor onde a janela esta (a da janela pode ser a do monitor antigo ate o WM_DPICHANGED)
+    let w = s().wnd;
+    if w.0.is_null() {
+        return ui::scale(w);
+    }
+    ui::scale_mon(unsafe { MonitorFromWindow(w, MONITOR_DEFAULTTOPRIMARY) })
 }
 #[derive(Clone, Copy)]
 struct Pal {
@@ -2124,8 +2471,9 @@ unsafe fn draw_icon(rt: &ID2D1RenderTarget, br: &ID2D1SolidColorBrush, r: &Res, 
     if st_ != 0 {
         // Tahoe: ícone fora do padrão (ou nenhum) num quadrado arredondado cinza
         let sz = bx.right - bx.left;
-        let rad = sz * 0.225;
-        let q = rf(bx.left + sz * 0.04, bx.top + sz * 0.04, bx.right - sz * 0.04, bx.bottom - sz * 0.04);
+        let q = rf(bx.left + sz * 0.10, bx.top + sz * 0.10, bx.right - sz * 0.10, bx.bottom - sz * 0.10);
+        let qw = q.right - q.left;
+        let rad = qw * 0.225;
         if let Some(lg) = grad(rt, pt(0.0, q.top), pt(0.0, q.bottom), &[(0.0, col(0.93, 0.93, 0.94, 1.0)), (1.0, col(0.80, 0.80, 0.82, 1.0))]) {
             rt.FillRoundedRectangle(&comum::rr(q, rad, rad), &lg);
         }
@@ -2134,7 +2482,7 @@ unsafe fn draw_icon(rt: &ID2D1RenderTarget, br: &ID2D1SolidColorBrush, r: &Res, 
         let (cx, cy) = ((q.left + q.right) / 2.0, (q.top + q.bottom) / 2.0);
         if let Some(b) = if st_ == 1 { icon_for(rt, r) } else { None } {
             let bs = b.GetSize();
-            let k = sz * 0.58 / bs.width.max(bs.height);
+            let k = qw * 0.70 / bs.width.max(bs.height);
             let (dw, dh) = (bs.width * k, bs.height * k);
             rt.DrawBitmap(&b, Some(&rf(cx - dw / 2.0, cy - dh / 2.0, cx + dw / 2.0, cy + dh / 2.0)), 1.0, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, None);
         } else {
@@ -2166,10 +2514,18 @@ unsafe fn draw_icon(rt: &ID2D1RenderTarget, br: &ID2D1SolidColorBrush, r: &Res, 
             rt.PushAxisAlignedClip(&bx, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
             rt.DrawBitmap(&b, Some(&rf(cx - dw / 2.0, cy - dh / 2.0, cx + dw / 2.0, cy + dh / 2.0)), 1.0, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, None);
             rt.PopAxisAlignedClip();
-        } else if let Ok(dc) = rt.cast::<ID2D1DeviceContext>() {
-            dc.DrawBitmap(&b, Some(&bx), 1.0, D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC, None, None);
         } else {
-            rt.DrawBitmap(&b, Some(&bx), 1.0, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, None);
+            let dst = if matches!(r.kind, Kind::App | Kind::Setting) && !icon_is_mac(r) {
+                let m = (bx.right - bx.left) * 0.10;
+                rf(bx.left + m, bx.top + m, bx.right - m, bx.bottom - m)
+            } else {
+                bx
+            };
+            if let Ok(dc) = rt.cast::<ID2D1DeviceContext>() {
+                dc.DrawBitmap(&b, Some(&dst), 1.0, D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC, None, None);
+            } else {
+                rt.DrawBitmap(&b, Some(&dst), 1.0, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, None);
+            }
         }
         return;
     }
@@ -2459,6 +2815,7 @@ pub fn paint() {
     // desenho dentro do vidro (mesmo quadro que ele); a janela de cima fica vazia, só para o mouse e o teclado
     let mut dc = if st.glass && st.foto.is_none() { backdrop::content_begin(st.back, wpx, hpx, k) } else { None };
     let in_glass = dc.is_some();
+    st.no_vidro = in_glass;
     static SWAP_CLEARED: AtomicBool = AtomicBool::new(false);
     if in_glass && !SWAP_CLEARED.swap(true, Ordering::Relaxed) {
         if ui::gpu_begin(&mut st.s, wpx, hpx, k).is_some() {
@@ -2535,7 +2892,7 @@ pub fn paint() {
     backdrop::fade(st.back, fade, scale, st.w * k / 2.0, st.field_h * k / 2.0);
 }
 #[allow(clippy::too_many_lines)]
-unsafe fn paint_on(dc: &ID2D1DeviceContext, in_glass: bool, fade: f32, scale: f32, _k: f32, _pieces: &mut Vec<backdrop::Piece>) {
+unsafe fn paint_on(dc: &ID2D1DeviceContext, in_glass: bool, fade: f32, scale: f32, k_: f32, _pieces: &mut Vec<backdrop::Piece>) {
     let st = s();
     let rt: ID2D1RenderTarget = dc.cast().unwrap();
     let p = colors();
@@ -2661,7 +3018,18 @@ unsafe fn paint_on(dc: &ID2D1DeviceContext, in_glass: bool, fade: f32, scale: f3
     } else if st.query.is_empty() && st.mode != 0 {
         sym(&rt, mode_symbol(st.mode), rf(13.5, fh / 2.0 - 12.0, 37.5, fh / 2.0 + 12.0), &br);
     }
-    let field = if gg { rf(if st.query.is_empty() && st.mode != 0 { 58.0 } else { 20.0 }, 0.0, fpw - 38.0, fh) } else { rf(56.0, 0.0, fpw - 20.0, fh) };
+    let mut field = if gg { rf(if st.query.is_empty() && st.mode != 0 { 58.0 } else { 20.0 }, 0.0, fpw - 38.0, fh) } else { rf(56.0, 0.0, fpw - 20.0, fh) };
+    if let Some(k) = st.kw.as_ref() {
+        // a palavra-chave ativa vira uma etiqueta no começo do campo; o texto segue depois dela
+        let lbl = kw_label(k);
+        let tfk = tf(TF_ROW);
+        let tw = ui::text_width(&tfk, &lbl);
+        let tag = rf(field.left, fh / 2.0 - 15.0, field.left + tw + 22.0, fh / 2.0 + 15.0);
+        br.SetColor(&col(p.sel.r, p.sel.g, p.sel.b, 0.9));
+        dc.FillRoundedRectangle(&comum::rr(tag, 8.0, 8.0), &br);
+        text(&rt, &lbl, &tfk, rf(tag.left + 11.0, tag.top, tag.right, tag.bottom), &br, col(1.0, 1.0, 1.0, 1.0));
+        field.left = tag.right + 10.0;
+    }
     thread_local!(static TF_GG: IDWriteTextFormat = {
         let f = ui::fmt(22.0, DWRITE_FONT_WEIGHT_NORMAL);
         unsafe { let _ = f.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER); let _ = comum::cjk::quebrar(&f, DWRITE_WORD_WRAPPING_NO_WRAP); }
@@ -2670,7 +3038,7 @@ unsafe fn paint_on(dc: &ID2D1DeviceContext, in_glass: bool, fade: f32, scale: f3
     let tf_f = if gg { TF_GG.with(|t| t.clone()) } else { tf(TF_FIELD) };
     st.mic_r = rf(0.0, 0.0, 0.0, 0.0);
     let ouvindo = voz::ouvindo();
-    if (st.query.is_empty() && st.mode == 0) || ouvindo {
+    if (st.query.is_empty() && st.mode == 0 && st.kw.is_none()) || ouvindo {
         // o microfone (contorno) à direita: clique dita a busca
         let (mx, my) = (if gg { fpw - 50.0 - 18.0 } else { fpw - 36.0 }, fh / 2.0);
         let off = if gg { fx0 + 18.0 } else { 0.0 };
@@ -2694,7 +3062,9 @@ unsafe fn paint_on(dc: &ID2D1DeviceContext, in_glass: bool, fade: f32, scale: f3
         dc.DrawLine(pt(mx, my + 5.0), pt(mx, my + 10.0), &br, 1.6, None);
         dc.DrawLine(pt(mx - 4.0, my + 10.5), pt(mx + 4.0, my + 10.5), &br, 1.6, None);
     }
-    if st.query.is_empty() {
+    if let (true, Some(k)) = (st.query.is_empty(), st.kw.as_ref()) {
+        text(&rt, &kw_placeholder(k), &tf_f, field, &br, pf.place);
+    } else if st.query.is_empty() {
         text(&rt, &mode_name(st.mode), &tf_f, field, &br, pf.place);
         if (1..=3).contains(&st.mode) && !gg {
             thread_local!(static TF_KEY: IDWriteTextFormat = {
@@ -2718,7 +3088,14 @@ unsafe fn paint_on(dc: &ID2D1DeviceContext, in_glass: bool, fade: f32, scale: f3
         let no_fim = st.cur.pos(&st.query) == st.query.chars().count();
         // completa o melhor resultado em cinza ("saf" → "ari"), como no Mac
         let mut completou = false;
-        if selecao.is_none() && no_fim && st.sel >= 0 && st.rows[st.sel as usize].res >= 0 {
+        let dica = st.kw.is_none() && selecao.is_none() && keyword(&st.query).is_some();
+        if dica {
+            // o texto é uma palavra-chave: mostra que o Tab entra no modo dela
+            if let Some(k) = keyword(&st.query) {
+                text(&rt, &format!("   Tab \u{21E5} {}", kw_label(&k)), &tf(TF_ROW), rf(field.left + tw + 6.0, 0.0, field.right, fh), &br, pf.place);
+            }
+        }
+        if !dica && st.kw.is_none() && selecao.is_none() && no_fim && st.sel >= 0 && st.rows[st.sel as usize].res >= 0 {
             let r = &st.res[st.rows[st.sel as usize].res as usize];
             let (ln, lq) = (r.name.to_lowercase(), st.query.to_lowercase());
             if !matches!(r.kind, Kind::Web | Kind::Calc | Kind::Ai) && ln.starts_with(&lq) && r.name.chars().count() > st.query.chars().count() {
@@ -2819,7 +3196,10 @@ unsafe fn paint_on(dc: &ID2D1DeviceContext, in_glass: bool, fade: f32, scale: f3
                 edge = true;
             }
         }
-        let oy = lt - st.scroll_now;
+        // no vidro a lista para sempre em pixel inteiro: ícones e nomes não ficam moles no meio da rolagem
+        let oy = lt - if liquid::on() { (st.scroll_now * k_).round() / k_ } else { st.scroll_now };
+        let (ai, at_) = (app_icon(), app_icon_top());
+        let med = if st.mode == 1 { Some(grade::medida(k_)) } else { None };
         // destaque que desliza entre as linhas
         if st.sel >= 0 && st.rows[st.sel as usize].ty == RowType::Row && st.sel_bot > st.sel_top {
             br.SetColor(&if gg {
@@ -2841,11 +3221,12 @@ unsafe fn paint_on(dc: &ID2D1DeviceContext, in_glass: bool, fade: f32, scale: f3
             dc.FillRoundedRectangle(&comum::rr(rf(PAD, st.sel_top + oy, w_ - PAD, st.sel_bot + oy), hr, hr), &br);
         }
         for i in 0..st.rows.len() {
-            let rw = st.rows[i].clone();
-            let mut r = rf(rw.r.left, rw.r.top + oy, rw.r.right, rw.r.bottom + oy);
+            let r0 = st.rows[i].r;
+            let mut r = rf(r0.left, r0.top + oy, r0.right, r0.bottom + oy);
             if r.bottom < lt || r.top > h {
                 continue;
             }
+            let rw = st.rows[i].clone();
             let sel = i as i32 == st.sel;
             if rw.ty == RowType::Mode {
                 // macOS 27: símbolo de 24 a 36 da borda, nome de 17 a 70 e o atalho em cinza à direita
@@ -2896,8 +3277,7 @@ unsafe fn paint_on(dc: &ID2D1DeviceContext, in_glass: bool, fade: f32, scale: f3
                     dc.FillRoundedRectangle(&comum::rr(rf(r.left + 6.0, r.top + 4.0, r.right - 6.0, r.bottom - 4.0), 16.0, 16.0), &br);
                 }
                 let cx = (r.left + r.right) / 2.0;
-                let (ai, at) = (app_icon(), app_icon_top());
-                let ir = rf(cx - ai / 2.0, r.top + at, cx + ai / 2.0, r.top + at + ai);
+                let ir = rf(cx - ai / 2.0, r.top + at_, cx + ai / 2.0, r.top + at_ + ai);
                 let mut b0 = Matrix3x2::default();
                 dc.GetTransform(&mut b0);
                 if edit {
@@ -2906,10 +3286,9 @@ unsafe fn paint_on(dc: &ID2D1DeviceContext, in_glass: bool, fade: f32, scale: f3
                     let ang = 2.0 * (tt * 6.2832 * 3.4 + i as f32 * 1.7).sin();
                     dc.SetTransform(&mat::mul(&mat::rot(ang, cx, (ir.top + ir.bottom) / 2.0), &b0));
                 }
-                if icon_for(&rt, &rs).is_none() {
-                    request_icon(&rs, 96);
+                if let Some(m) = &med {
+                    grade::desenha(dc, &br, &rs, ir, &p, m, k_, edit, i as i32 == st.press && !edit);
                 }
-                draw_icon(&rt, &br, &rs, ir, &p);
                 if edit {
                     let xc = pt(ir.left + 7.0, ir.top + 7.0);
                     br.SetColor(&col(0.30, 0.30, 0.32, 0.95));
@@ -3032,9 +3411,11 @@ unsafe fn paint_on(dc: &ID2D1DeviceContext, in_glass: bool, fade: f32, scale: f3
             }
         }
         if st.dragging && st.press >= 0 && (st.press as usize) < st.rows.len() && st.rows[st.press as usize].res >= 0 {
-            let kk = app_icon() * 1.12;
+            let kk = ai * 1.12;
             let rs = st.res[st.rows[st.press as usize].res as usize].clone();
-            draw_icon(&rt, &br, &rs, rf(st.drag_pt.x - kk / 2.0, st.drag_pt.y - kk / 2.0, st.drag_pt.x + kk / 2.0, st.drag_pt.y + kk / 2.0), &p);
+            if let Some(m) = &med {
+                grade::desenha(dc, &br, &rs, rf(st.drag_pt.x - kk / 2.0, st.drag_pt.y - kk / 2.0, st.drag_pt.x + kk / 2.0, st.drag_pt.y + kk / 2.0), &p, m, k_, true, false);
+            }
         }
         if edge {
             dc.PopLayer();
@@ -3142,7 +3523,8 @@ fn step() -> bool {
         *v += d * (1.0 - (-dt / tau).exp());
         true
     };
-    let mut moving = false;
+    let mut moving = grade::surgindo(now);
+    let mut roda = false;
     if let Some((alvo, ult)) = st.rola {
         if ult != st.scroll {
             st.rola = None; // outra parte mexeu na rolagem (teclado, abrir, busca): ela vale
@@ -3152,6 +3534,7 @@ fn step() -> bool {
             st.scroll = v;
             st.rola = if anda { Some((alvo, v)) } else { None };
             moving |= anda;
+            roda = true;
         }
     }
     let fh = st.field_h;
@@ -3226,11 +3609,19 @@ fn step() -> bool {
         st.sel_bot = -1.0;
     }
     let sct = st.scroll;
-    moving |= ease(&mut st.scroll_now, sct, 0.06);
+    if roda && st.scroll_now != sct {
+        // a roda já vem suavizada: suavizar de novo deixava a lista atrás do dedo
+        st.scroll_now = sct;
+        moving = true;
+    } else {
+        moving |= ease(&mut st.scroll_now, sct, 0.06);
+    }
+    st.mexeu = moving;
     if st.open {
         moving |= now - st.open_at < 520.0;
         if liquid::on() {
             moving |= goo_animating();
+            st.mexeu |= goo_animating();
         }
     } else if st.visible {
         if now - st.close_at >= 160.0 {
@@ -3263,7 +3654,7 @@ fn query_changed() {
     refresh();
     unsafe {
         let _ = KillTimer(st.wnd, T_SEARCH);
-        if fold(&st.query).chars().count() >= 2 {
+        if st.kw.is_none() && fold(&st.query).chars().count() >= 2 {
             SetTimer(st.wnd, T_SEARCH, 140, None);
         }
         st.caret_on = true;
@@ -3297,11 +3688,14 @@ fn close(restore: bool) {
     st.comp.cancela(st.wnd, &mut q);
     st.query = q;
     st.open = false;
+    st.kw = None;
+    st.kill_armed = -1;
     menubar::sound_changed(false);
     st.edit = false;
     st.dragging = false;
     st.press = -1;
     st.cell_at.clear();
+    st.falta.clear();
     unsafe {
         let _ = KillTimer(st.wnd, T_REGRAB);
         let _ = KillTimer(st.wnd, T_FRENTE);
@@ -3344,6 +3738,15 @@ fn copy_text(t: &str) {
 fn open_row(rowi: i32, reveal: bool) {
     let st = s();
     if rowi < 0 || rowi as usize >= st.rows.len() || st.rows[rowi as usize].res < 0 {
+        return;
+    }
+    if let Some(k) = st.kw.clone() {
+        if k.acao == palavras::Acao::Kill {
+            kill_enter(rowi);
+        } else {
+            let q = st.query.trim().to_string();
+            run_keyword(&k, &q);
+        }
         return;
     }
     let r = st.res[st.rows[rowi as usize].res as usize].clone();
@@ -3416,7 +3819,8 @@ fn open_row(rowi: i32, reveal: bool) {
 /// caminho no disco do resultado da linha (arquivo, pasta, app com .exe/.lnk); vazio = não é arquivo
 fn row_path(i: i32) -> String {
     let st = s();
-    if i < 0 || i as usize >= st.rows.len() || st.rows[i as usize].res < 0 {
+    // no modo encerrar as linhas são processos: nada de arrastar o .exe
+    if st.kw.is_some() || i < 0 || i as usize >= st.rows.len() || st.rows[i as usize].res < 0 {
         return String::new();
     }
     let r = &st.res[st.rows[i as usize].res as usize];
@@ -3476,6 +3880,7 @@ fn move_sel(dir: i32) {
     if st.rows.is_empty() {
         return;
     }
+    kill_disarm();
     let mut i = st.sel;
     for _ in 0..st.rows.len() {
         i += dir;
@@ -3558,6 +3963,15 @@ fn row_at(p: Ponto) -> i32 {
     let y = p.y - list_top() + st.scroll;
     st.rows.iter().position(|r| r.res >= 0 && p.x >= r.r.left && p.x < r.r.right && y >= r.r.top && y < r.r.bottom).map(|x| x as i32).unwrap_or(-1)
 }
+/// Um clique abre o app, como no Mac (antes o primeiro só selecionava). Arquivos e pastas: o primeiro seleciona
+fn abre_ao_soltar(k: Kind, na_mesma: bool, ja_era: bool) -> bool {
+    na_mesma && (k == Kind::App || ja_era)
+}
+fn solta_abre(i: i32, p: Ponto) -> bool {
+    let st = s();
+    let Some(rw) = st.rows.get(i as usize).filter(|r| r.res >= 0) else { return false };
+    st.open && abre_ao_soltar(st.res[rw.res as usize].kind, row_at(p) == i, st.press_was_sel)
+}
 fn start_edit() {
     let st = s();
     st.edit = true;
@@ -3583,9 +3997,11 @@ fn rebuild_keep() {
     rebuild();
     st.scroll = sc_;
     st.scroll_now = sc_;
-    if st.edit {
-        st.sel = -1;
-    }
+    // sem seleção: a lista refeita escolhia o primeiro app e o quadro seguinte rolava até ele (ocultar um app lá
+    // embaixo levava para o alto)
+    st.sel = -1;
+    st.shown_sel = -1;
+    st.shown_rows = st.rows.len();
     animate();
     paint();
 }
@@ -3659,6 +4075,7 @@ fn win_v() {
 }
 fn set_mode(m: i32) {
     let st = s();
+    st.kw = None;
     st.mode = m;
     st.chip = 0;
     st.scroll = 0.0;
@@ -3669,6 +4086,9 @@ fn set_mode(m: i32) {
 /// no Finder" e (painel Apps) "Ocultar do Launchpad" por cima
 fn row_menu(h: HWND, l: LPARAM, i: i32) {
     let st = s();
+    if st.kw.is_some() {
+        return;
+    }
     st.sel = i;
     animate();
     paint();
@@ -3737,19 +4157,34 @@ unsafe extern "system" fn proc_(h: HWND, m: u32, w: WPARAM, mut l: LPARAM) -> LR
             return LRESULT(0);
         }
         WM_SP_APPS => {
+            if AQUECER.load(Ordering::Relaxed) {
+                grade::aquece(); // app novo, ou a lista que ainda não estava pronta
+            }
             if st.open && (!st.query.is_empty() || mode_panel()) {
                 refresh();
             }
             return LRESULT(0);
         }
         WM_SP_ICON => {
-            SetTimer(h, T_ICONS, 24, None); // ícones chegam aos montes: um redesenho só para vários
+            // ícones chegam aos montes: um redesenho só para vários. O relógio não recomeça a cada um (com eles chegando
+            // sem parar, o redesenho ficava para o fim)
+            if st.visible && !ICONES_VEM.swap(true, Ordering::Relaxed) {
+                SetTimer(h, T_ICONS, 24, None);
+            }
             return LRESULT(0);
         }
         WM_SP_FRAME => {
             ui::frame_ack(h, WM_SP_FRAME);
+            let mexia = st.mexeu;
             if !step() {
                 ui::frame_clock(h, WM_SP_FRAME, false);
+            }
+            // abrindo ou fechando com o conteúdo parado: o compositor só muda a escala e a opacidade (o quadro logo
+            // depois de um movimento ainda é pintado, para o último passo aparecer)
+            if st.no_vidro && st.glass && mode_panel() && st.visible && !st.mexeu && !mexia {
+                let (f, e) = transition();
+                backdrop::fade(st.back, f, e, st.w * sc() / 2.0, st.field_h * sc() / 2.0);
+                return LRESULT(0);
             }
             paint();
             return LRESULT(0);
@@ -3826,7 +4261,7 @@ unsafe extern "system" fn proc_(h: HWND, m: u32, w: WPARAM, mut l: LPARAM) -> LR
                     }
                     // o Iniciar/Pesquisa do Windows na frente (um Win que o gancho não viu): fecha os dois na hora
                     let exe = if pid != 0 { crate::apps::exe_of_pid(pid).to_lowercase() } else { String::new() };
-                    if exe.ends_with("startmenuexperiencehost.exe") || exe.ends_with("searchhost.exe") {
+                    if e_iniciar_windows(&exe) {
                         log!("spotlight: o Iniciar/Pesquisa do Windows abriu por cima do Spotlight; fechando os dois");
                         fecha_iniciar_windows();
                         close(false);
@@ -3839,6 +4274,7 @@ unsafe extern "system" fn proc_(h: HWND, m: u32, w: WPARAM, mut l: LPARAM) -> LR
                 }
                 T_ICONS => {
                     let _ = KillTimer(h, T_ICONS);
+                    ICONES_VEM.store(false, Ordering::Relaxed);
                     paint();
                 }
                 T_HOLD => {
@@ -3896,6 +4332,10 @@ unsafe extern "system" fn proc_(h: HWND, m: u32, w: WPARAM, mut l: LPARAM) -> LR
                     } else if !st.query.is_empty() {
                         st.query.clear();
                         st.sel_all = false;
+                        st.cur.fim();
+                        query_changed();
+                    } else if st.kw.is_some() {
+                        st.kw = None;
                         query_changed();
                     } else if st.mode != 0 {
                         st.mode = 0;
@@ -3906,6 +4346,14 @@ unsafe extern "system" fn proc_(h: HWND, m: u32, w: WPARAM, mut l: LPARAM) -> LR
                     }
                 }
                 VK_RETURN => open_row(st.sel, ctrl),
+                VK_TAB => {
+                    // "kl" + Tab: entra no modo da palavra-chave, o campo fica livre para o nome
+                    if st.kw.is_none() {
+                        if let Some(k) = keyword(&st.query) {
+                            enter_keyword(k);
+                        }
+                    }
+                }
                 VK_UP | VK_DOWN => {
                     st.key_nav = true;
                     let dir = if VIRTUAL_KEY(vk) == VK_UP { -1 } else { 1 };
@@ -3952,9 +4400,13 @@ unsafe extern "system" fn proc_(h: HWND, m: u32, w: WPARAM, mut l: LPARAM) -> LR
                     }
                 }
                 VK_BACK => {
-                    if st.sel_all {
+                    if st.kw.is_some() && st.query.is_empty() {
+                        // Backspace com o campo vazio sai da palavra-chave
+                        st.kw = None;
+                    } else if st.sel_all {
                         st.query.clear();
                         st.sel_all = false;
+                        st.cur.fim();
                     } else {
                         st.cur.apaga(&mut st.query, -1, ctrl);
                     }
@@ -3976,7 +4428,7 @@ unsafe extern "system" fn proc_(h: HWND, m: u32, w: WPARAM, mut l: LPARAM) -> LR
                         // ⌘Y do Mac: Quick Look do arquivo escolhido
                         if st.sel >= 0 && st.rows[st.sel as usize].res >= 0 {
                             let r = &st.res[st.rows[st.sel as usize].res as usize];
-                            if matches!(r.kind, Kind::Doc | Kind::Image | Kind::Media | Kind::Other) {
+                            if st.kw.is_none() && matches!(r.kind, Kind::Doc | Kind::Image | Kind::Media | Kind::Other) {
                                 quicklook::toggle(&r.target);
                             }
                         }
@@ -4010,6 +4462,8 @@ unsafe extern "system" fn proc_(h: HWND, m: u32, w: WPARAM, mut l: LPARAM) -> LR
             }
             return LRESULT(0);
         }
+        // fechando: o segundo clique de quem clica duas vezes não abre o app de novo
+        WM_LBUTTONDOWN | WM_LBUTTONDBLCLK if !st.open => return LRESULT(0),
         WM_LBUTTONDOWN | WM_LBUTTONDBLCLK => {
             let p = lp_pt(l);
             if compact() && st.reveal {
@@ -4122,21 +4576,14 @@ unsafe extern "system" fn proc_(h: HWND, m: u32, w: WPARAM, mut l: LPARAM) -> LR
                 if st.edit {
                     return LRESULT(0);
                 }
-                if m == WM_LBUTTONDBLCLK {
-                    let _ = ReleaseCapture();
-                    st.press = -1;
-                    open_row(i, ctrl);
-                    return LRESULT(0);
-                }
                 SetTimer(h, T_HOLD, 550, None);
-                if st.sel != i {
-                    st.sel = i;
-                    paint();
-                }
+                st.sel = i;
+                paint(); // o ícone escurece
                 return LRESULT(0);
             }
-            if !row_path(i).is_empty() {
-                if m == WM_LBUTTONDBLCLK {
+            let app = st.rows[i as usize].res >= 0 && st.res[st.rows[i as usize].res as usize].kind == Kind::App;
+            if app || !row_path(i).is_empty() {
+                if m == WM_LBUTTONDBLCLK && !app {
                     open_row(i, ctrl);
                     return LRESULT(0);
                 }
@@ -4256,7 +4703,7 @@ unsafe extern "system" fn proc_(h: HWND, m: u32, w: WPARAM, mut l: LPARAM) -> LR
                 if GetCapture() == h {
                     let _ = ReleaseCapture();
                 }
-                if row_at(p) == i && st.press_was_sel {
+                if solta_abre(i, p) {
                     open_row(i, ctrl);
                 }
                 return LRESULT(0);
@@ -4289,8 +4736,10 @@ unsafe extern "system" fn proc_(h: HWND, m: u32, w: WPARAM, mut l: LPARAM) -> LR
                 }
                 return LRESULT(0);
             }
-            if row_at(p) == i && st.press_was_sel {
+            if solta_abre(i, p) {
                 open_row(i, ctrl);
+            } else {
+                paint(); // soltou fora: o ícone volta a clarear
             }
             return LRESULT(0);
         }
@@ -4316,8 +4765,12 @@ unsafe extern "system" fn proc_(h: HWND, m: u32, w: WPARAM, mut l: LPARAM) -> LR
                 _ => st.scroll,
             };
             let alvo = (base - dz * ROW_H * 2.0).clamp(0.0, max);
+            if st.rola.is_none() {
+                st.scroll = st.scroll_now; // sai de onde a lista está na tela
+            }
             if anim::reduce_motion() {
                 st.scroll = alvo;
+                st.scroll_now = alvo;
                 st.rola = None;
             } else {
                 st.rola = Some((alvo, st.scroll));
@@ -4380,7 +4833,7 @@ unsafe extern "system" fn proc_(h: HWND, m: u32, w: WPARAM, mut l: LPARAM) -> LR
                 let mut pid = 0u32;
                 GetWindowThreadProcessId(to, Some(&mut pid));
                 let exe = crate::apps::exe_of_pid(pid).to_lowercase();
-                if st.open && (exe.ends_with("startmenuexperiencehost.exe") || exe.ends_with("searchhost.exe")) {
+                if st.open && e_iniciar_windows(&exe) {
                     log!("spotlight: o Win foi ao Windows ({}) com o Spotlight aberto; fechando os dois", exe.rsplit('\\').next().unwrap_or(""));
                     fecha_iniciar_windows();
                     close(false);
@@ -4406,12 +4859,18 @@ unsafe extern "system" fn proc_(h: HWND, m: u32, w: WPARAM, mut l: LPARAM) -> LR
 /// fecha o Iniciar/Pesquisa do Windows que um Win não visto pelo gancho abriu por cima do nosso painel: Esc enquanto ele
 /// estiver na frente (o 1º Esc às vezes chega antes de ele aceitar teclas), por até ~1,5 s
 pub fn fecha_iniciar_windows() {
-    std::thread::spawn(|| unsafe {
+    fecha_iniciar_windows_e(|| {});
+}
+/// o mesmo, e faz `depois` só quando o do Windows saiu da frente: aberto junto, o Spotlight não ganhava o teclado e os
+/// dois fechavam
+pub fn fecha_iniciar_windows_e(depois: impl FnOnce() + Send + 'static) {
+    std::thread::spawn(move || unsafe {
+        let mut depois = Some(depois);
         let do_windows = || {
             let mut pid = 0u32;
             GetWindowThreadProcessId(GetForegroundWindow(), Some(&mut pid));
             let exe = crate::apps::exe_of_pid(pid).to_lowercase();
-            exe.ends_with("startmenuexperiencehost.exe") || exe.ends_with("searchhost.exe")
+            e_iniciar_windows(&exe)
         };
         let mut fora = 0;
         for _ in 0..15 {
@@ -4426,11 +4885,19 @@ pub fn fecha_iniciar_windows() {
                 std::thread::sleep(std::time::Duration::from_millis(250));
             } else {
                 fora += 1;
+                if fora == 2 {
+                    if let Some(f) = depois.take() {
+                        f();
+                    }
+                }
                 if fora >= 4 {
                     break;
                 }
                 std::thread::sleep(std::time::Duration::from_millis(100));
             }
+        }
+        if let Some(f) = depois {
+            f(); // ele não saiu em ~1,5 s: faz mesmo assim
         }
     });
 }
@@ -4460,10 +4927,11 @@ fn formats() {
         let _ = tfs[TF_HEAD].SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_NEAR);
         let _ = tfs[TF_CHIP].SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
         let _ = tfs[TF_CHIP].SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
-        // nome embaixo do ícone: até duas linhas, cortado com reticências
+        // nome embaixo do ícone: uma linha com reticências (só cabe uma: quebrando, "Ajustes do Sistema" virava "Ajustes do")
         let _ = tfs[TF_CELL].SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_NEAR);
-        let _ = tfs[TF_CELL].SetWordWrapping(DWRITE_WORD_WRAPPING_WRAP);
-        let _ = tfs[TF_CELL].SetTrimming(&t, None);
+        let _ = comum::cjk::quebrar(&tfs[TF_CELL], DWRITE_WORD_WRAPPING_NO_WRAP);
+        let pontos = ui::dw().CreateEllipsisTrimmingSign(&tfs[TF_CELL]).ok();
+        let _ = tfs[TF_CELL].SetTrimming(&t, pontos.as_ref());
     }
     s().tf = Some(tfs);
 }
@@ -4521,9 +4989,10 @@ pub fn rescan() {
 /// Ícone próprio escolhido ou restaurado: o "Apps" do Tahoe/Golden Gate (este painel) guardava o ícone velho para
 /// sempre, e só o Launchpad do Sequoia e o Dock trocavam (#397). Os dos apps saem do cache e são lidos de novo.
 pub fn icons_changed() {
-    with_icons(|i| i.map.retain(|k, ic| !k.starts_with("app:") || ic.loading));
+    let de_app = |k: &str| k.starts_with("app:") || k.starts_with("grade:");
+    with_icons(|i| i.map.retain(|k, ic| !de_app(k) || ic.loading));
     let st = s();
-    st.bmps.retain(|k, _| !k.starts_with("app:"));
+    st.bmps.retain(|k, _| !de_app(k));
     if st.open {
         post(WM_SP_ICON, 0, 0);
     }
@@ -4617,6 +5086,9 @@ fn open_with(mode: i32) {
         st.scroll_now = 0.0;
         st.pill = st.w;
         mode_changed();
+        if st.mode == 1 && !was_visible {
+            st.list_in = -1e9; // a grade cresce junto com o vidro (deslizava sozinha por 240 ms)
+        }
     }
     if st.foto.is_some() {
         return;
@@ -4643,7 +5115,16 @@ fn open_with(mode: i32) {
     grab(st.wnd);
     st.caret_on = true;
     unsafe { SetTimer(st.wnd, T_CARET, 530, None) };
+    if st.mode == 1 {
+        grade::aquece(); // o resto da lista, antes de alguém rolar até lá
+    }
 }
+/// depois de o Shell abrir: os ícones da grade de Apps ficam prontos antes do primeiro clique
+pub fn warm() {
+    AQUECER.store(true, Ordering::Relaxed);
+    grade::aquece();
+}
+static AQUECER: AtomicBool = AtomicBool::new(false);
 /// modo foto: o Spotlight aberto (Tahoe: `circulos` mostra a cápsula já com os quatro círculos), `busca` digitada, ou
 /// um modo (1 Aplicativos, 2 Arquivos, 3 Ações)
 pub fn foto(tela_w: f32, tela_h: f32, busca: &str, modo: i32, circulos: bool) {
@@ -4687,4 +5168,38 @@ type RegistryValue = u32;
 /// modo foto --medir: só repinta (o estado do foto() continua)
 pub fn foto_repinta() {
     paint();
+}
+/// o Iniciar/Pesquisa do Windows que a tecla Win abre: no Windows 11 é o searchhost.exe (ou o
+/// startmenuexperiencehost.exe); no Windows 10 a pesquisa é o searchapp.exe, que antes não era reconhecido e ficava aberto
+/// por cima do Launchpad e do Spotlight
+pub fn e_iniciar_windows(exe: &str) -> bool {
+    exe.ends_with("startmenuexperiencehost.exe") || exe.ends_with("searchhost.exe") || exe.ends_with("searchapp.exe")
+}
+
+#[cfg(test)]
+mod kill_tests {
+    use super::*;
+    fn p(pid: u32, exe: &str, title: &str) -> Proc {
+        Proc { pid, exe: exe.into(), path: String::new(), title: title.into() }
+    }
+    #[test]
+    fn run_target_splits_program_and_args() {
+        assert_eq!(run_target("notepad a.txt"), ("notepad".to_string(), "a.txt".to_string()));
+        assert_eq!(run_target(r#""C:\Program Files\x.exe" -y"#), (r"C:\Program Files\x.exe".to_string(), "-y".to_string()));
+        assert_eq!(run_target(" cmd "), ("cmd".to_string(), String::new()));
+    }
+    #[test]
+    fn kill_order_filters_by_name_and_puts_windows_first() {
+        let v = vec![p(30, "chrome.exe", ""), p(10, "notepad.exe", "x"), p(20, "chrome.exe", "Google - Chrome"), p(5, "Chrome.exe", "")];
+        let o = kill_order(&v, "chrome");
+        assert_eq!(o.iter().map(|&i| v[i].pid).collect::<Vec<_>>(), vec![20, 5, 30]);
+        // ".exe" não casa: o texto procura no nome sem a extensão
+        assert!(kill_order(&v, "exe").is_empty());
+        assert_eq!(kill_order(&v, "").len(), 4);
+    }
+    #[test]
+    fn kill_detail_has_no_backslash() {
+        assert_eq!(kill_detail(&p(7, "a.exe", r"C:\dir\f.txt")), "C:/dir/f.txt · PID 7");
+        assert_eq!(kill_detail(&p(7, "a.exe", "")), "PID 7");
+    }
 }
