@@ -3087,8 +3087,26 @@ fn lp_dip(h: HWND, l: LPARAM) -> Ponto {
     let sc = ui::scale(h);
     pt(get_x_lparam(l) as f32 / sc, get_y_lparam(l) as f32 / sc)
 }
+/// imersivo com a barra revelada por cima da maximizada (issue #254): o que não é item da barra deixa o clique
+/// chegar na barra de título do app embaixo, em vez de o vazio da barra engolir o clique
+fn clique_passa(h: HWND, l: LPARAM) -> bool {
+    if !imersivo() || !s().revelada || s().open >= 0 || ctxmenu::is_open() {
+        return false;
+    }
+    if s().max_mon != unsafe { MonitorFromWindow(h, MONITOR_DEFAULTTONEAREST) } {
+        return false;
+    }
+    let mut sp = POINT { x: get_x_lparam(l), y: get_y_lparam(l) };
+    unsafe {
+        let _ = ScreenToClient(h, &mut sp);
+    }
+    let sc = ui::scale(h);
+    let p = pt(sp.x as f32 / sc, sp.y as f32 / sc);
+    !s().state.get(&(h.0 as isize)).is_some_and(|b| b.hits.iter().any(|t| p.x >= t.r.left && p.x < t.r.right && p.y >= t.r.top && p.y < t.r.bottom))
+}
 unsafe extern "system" fn bar_proc(h: HWND, m: u32, w_: WPARAM, l: LPARAM) -> LRESULT {
     match m {
+        WM_NCHITTEST if clique_passa(h, l) => return LRESULT(HTTRANSPARENT as isize),
         WM_PAINT => {
             let mut ps = PAINTSTRUCT::default();
             BeginPaint(h, &mut ps);
