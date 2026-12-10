@@ -1448,7 +1448,7 @@ pub fn aparencia_golden() -> Page {
                     c.rt.FillGeometry(&pg, &c.br, None);
                 }
             } else {
-                fill_ellipse(c, m, 11.75, gg_rgb(GG_COLS[k]));
+                fill_ellipse(c, m, 11.75, gg_rgb(comum::accent_rgb(GG_KEYS[k], c.dark, true).unwrap_or(GG_COLS[k])));
             }
             if k == sel {
                 // anel na cor de destaque, com um respiro da cor da caixa
