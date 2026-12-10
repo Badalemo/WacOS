@@ -51,10 +51,12 @@ pub struct Style {
     pub real: bool,
     /// vidro_gpu (com o vidro real): o vidro desenhado pelo shader do Direct3D 11 (backdrop_gpu.rs)
     pub gpu: bool,
+    /// vidro_fosco (opcional): vidro fosco mais suave com saturação e brilho ajustados para Claro/Escuro
+    pub frosted: bool,
 }
 impl Default for Style {
     fn default() -> Self {
-        Style { liquid: false, golden: false, leopard: false, tinted: false, refraction: 0.6, reduce: false, tint_k: 0.5, real: false, gpu: false }
+        Style { liquid: false, golden: false, leopard: false, tinted: false, refraction: 0.6, reduce: false, tint_k: 0.5, real: false, gpu: false, frosted: false }
     }
 }
 /// peça de vidro (px, nas coordenadas da janela); goo: a cápsula `cap` unida aos círculos `circ` (o Spotlight)
@@ -71,7 +73,7 @@ pub struct Piece {
     /// deles apaga o que está atrás; com a transparência no mínimo eles ficavam quase invisíveis). 0 = só o ajuste
     pub piso: f32,
 }
-static STYLE: Global<Style> = Global::new(Style { liquid: false, golden: false, leopard: false, tinted: false, refraction: 0.6, reduce: false, tint_k: 0.5, real: false, gpu: false });
+static STYLE: Global<Style> = Global::new(Style { liquid: false, golden: false, leopard: false, tinted: false, refraction: 0.6, reduce: false, tint_k: 0.5, real: false, gpu: false, frosted: false });
 /// a opacidade da tinta dos menus de contexto conforme Ajustes > Transparência e Efeitos (backdrop.cpp, mg.alpha)
 fn menu_alpha(a: f32) -> f32 {
     let st = *STYLE.get();
@@ -155,11 +157,8 @@ fn blur_fx_sigma(src: IGraphicsEffectSource, sigma: f32) -> Result<IGraphicsEffe
     ];
     Ok(Fx { name: std::cell::RefCell::new(HSTRING::from("fosco")), id: CLSID_D2D1GaussianBlur, src, props }.into())
 }
-fn blur_fx(src: IGraphicsEffectSource) -> Result<IGraphicsEffect> {
-    blur_fx_sigma(src, FROST)
-}
-fn sat_fx(src: IGraphicsEffectSource) -> Result<IGraphicsEffect> {
-    let props = vec![(D2D1_SATURATION_PROP_SATURATION.0 as u32, PropertyValue::CreateSingle(VIBRANCE)?)];
+fn sat_fx(src: IGraphicsEffectSource, sat: f32) -> Result<IGraphicsEffect> {
+    let props = vec![(D2D1_SATURATION_PROP_SATURATION.0 as u32, PropertyValue::CreateSingle(sat)?)];
     Ok(Fx { name: std::cell::RefCell::new(HSTRING::from("vibra")), id: CLSID_D2D1Saturation, src, props }.into())
 }
 // ---------------------------------------------------------------------------
@@ -213,12 +212,13 @@ struct Estado {
     entries: HashMap<isize, Entry>,
     frost_fx: Vec<Option<CompositionEffectFactory>>,
     frost_ok: i32,
+    frost_key: (bool, bool),
     leve_fosco: bool,
     content_gfx: Option<CompositionGraphicsDevice>,
 }
 static ST: Global<Option<Estado>> = Global::new(None);
 fn st() -> &'static mut Estado {
-    ST.get().get_or_insert_with(|| Estado { dq: None, comp: None, entries: HashMap::new(), frost_fx: Vec::new(), frost_ok: -1, leve_fosco: false, content_gfx: None })
+    ST.get().get_or_insert_with(|| Estado { dq: None, comp: None, entries: HashMap::new(), frost_fx: Vec::new(), frost_ok: -1, frost_key: (false, false), leve_fosco: false, content_gfx: None })
 }
 fn ucol(r: f32, g: f32, b: f32, a: f32) -> Color {
     let c8 = |v: f32| (v.clamp(0.0, 1.0) * 255.0).round() as u8;
@@ -227,13 +227,22 @@ fn ucol(r: f32, g: f32, b: f32, a: f32) -> Color {
 fn v2(x: f32, y: f32) -> Vector2 {
     Vector2 { X: x, Y: y }
 }
+fn solid_fallback_color(dark: bool, frosted: bool) -> Color {
+    if frosted {
+        if dark { ucol(0.157, 0.157, 0.165, 1.0) } else { ucol(0.925, 0.925, 0.925, 1.0) }
+    } else if dark {
+        ucol(0.14, 0.14, 0.15, 1.0)
+    } else {
+        ucol(0.92, 0.92, 0.93, 1.0)
+    }
+}
 /// o vidro do Tahoe: fosco + vibrância; se o Windows recusar a receita, só a vibrância e, por fim, o fundo puro
 /// O fundo das janelas sem o Liquid Glass (Sequoia, Sobre Este Mac...): o desfoque do Windows, ou um cinza sólido
 /// quando ele não vem (Economia de energia, transparência desligada). Antes ficava preto (issue #400, modo leve).
 fn fundo_sequoia(host: &CompositionBrush) -> CompositionBrush {
     if SEM_TRANSP.load(std::sync::atomic::Ordering::Relaxed) {
         if let Some(comp) = st().comp.clone() {
-            let c = if crate::ui::dark() { ucol(0.14, 0.14, 0.15, 1.0) } else { ucol(0.92, 0.92, 0.93, 1.0) };
+            let c = solid_fallback_color(crate::ui::dark(), current().frosted);
             if let Ok(b) = comp.CreateColorBrushWithColor(c).and_then(|b| b.cast::<CompositionBrush>()) {
                 return b;
             }
@@ -244,15 +253,29 @@ fn fundo_sequoia(host: &CompositionBrush) -> CompositionBrush {
 fn make_frost() -> Result<CompositionBrush> {
     let s = st();
     let comp = s.comp.clone().ok_or(Error::from(E_FAIL))?;
+    let dark = crate::ui::dark();
+    let frosted = current().frosted;
     // Issue #335: com a Economia de energia (notebook na bateria) ou a transparência do Windows desligada o fundo
     // desfocado não vem e o fosco ficava preto: como o "Reduzir transparência" do Mac, vira um cinza sólido
     if SEM_TRANSP.load(std::sync::atomic::Ordering::Relaxed) {
-        let c = if crate::ui::dark() { ucol(0.14, 0.14, 0.15, 1.0) } else { ucol(0.92, 0.92, 0.93, 1.0) };
+        let c = solid_fallback_color(dark, frosted);
         return Ok(comp.CreateColorBrushWithColor(c)?.cast()?);
     }
+    let key = (frosted, dark);
+    if s.frost_key != key {
+        s.frost_key = key;
+        s.frost_fx.clear();
+        s.frost_ok = -1;
+    }
+    let sigma = if frosted { 18.0 } else { FROST };
+    let sat = if frosted { if dark { 1.6 } else { 1.8 } } else { VIBRANCE };
     if s.frost_fx.is_empty() && s.frost_ok == -1 {
         let src = || -> Result<IGraphicsEffectSource> { CompositionEffectSourceParameter::Create(&HSTRING::from("fundo"))?.cast() };
-        let receitas: [Box<dyn Fn() -> Result<IGraphicsEffect>>; 3] = [Box::new(move || sat_fx(blur_fx(src()?)?.cast()?)), Box::new(move || blur_fx(src()?)), Box::new(move || sat_fx(src()?))];
+        let receitas: [Box<dyn Fn() -> Result<IGraphicsEffect>>; 3] = [
+            Box::new(move || sat_fx(blur_fx_sigma(src()?, sigma)?.cast()?, sat)),
+            Box::new(move || blur_fx_sigma(src()?, sigma)),
+            Box::new(move || sat_fx(src()?, sat)),
+        ];
         for r in receitas.iter() {
             let f = r().and_then(|fx| comp.CreateEffectFactory(&fx));
             if let Err(e) = &f {
@@ -551,6 +574,7 @@ pub fn reload() {
     s.refraction = set("liquid_refracao", "0.6").parse::<f32>().unwrap_or(0.6).clamp(0.0, 1.0);
     s.reduce = set("reduzir_transparencia", "0") == "1";
     s.tint_k = set("vidro_tinta", "0.5").parse::<f32>().unwrap_or(0.5).clamp(0.0, 1.0);
+    s.frosted = set("vidro_fosco", "0") == "1";
     comum::vidro::set_contorno(&set("vidro_contorno", "100")); // o aro do Liquid Glass (GitHub #3); os apply abaixo refazem
     let pedido = s.liquid && !s.reduce && set("vidro_real", "1") == "1";
     s.real = pedido && !rg::sem_captura(); // aparece nas gravações (montado pelas janelas)
@@ -559,7 +583,7 @@ pub fn reload() {
         s.real = false;
     }
     rg::set_sem_ritmo(set("vidro_ritmo", "1") == "0");
-    s.gpu = s.real && set("vidro_gpu", "0") == "1";
+    s.gpu = s.real && !s.frosted && set("vidro_gpu", "0") == "1";
     if s.gpu && !STYLE.get().gpu {
         rg::gpu::reiniciar(); // religado nos Ajustes: tenta o shader de novo mesmo se falhou antes
     }
@@ -583,14 +607,8 @@ pub fn reload() {
         }
     }
     st().leve_fosco = crate::leve::ativo();
-    if leve_mudou && st().comp.is_some() {
-        for e in st().entries.values_mut() {
-            if e.liquid_built {
-                e.base_brush = make_frost().ok();
-            } else if let Some(h) = e.host_brush.clone() {
-                let _ = e.blur.SetBrush(&fundo_sequoia(&h)); // #400: sem transparência, cinza em vez de preto
-            }
-        }
+    if st().frost_key != (s.frosted, crate::ui::dark()) {
+        leve_mudou = true;
     }
     if crate::leve::ativo() && !(manter_vidro_economia() && shell::setting("modo_leve", "auto") != "1") {
         s.real = false; // modo leve: sem o vidro real (com o vidro mantido na economia, só o modo leve forçado tira)
@@ -612,6 +630,15 @@ pub fn reload() {
         }
     }
     *STYLE.get() = s;
+    if leve_mudou && st().comp.is_some() {
+        for e in st().entries.values_mut() {
+            if e.liquid_built {
+                e.base_brush = make_frost().ok();
+            } else if let Some(h) = e.host_brush.clone() {
+                let _ = e.blur.SetBrush(&fundo_sequoia(&h)); // #400: sem transparência, cinza em vez de preto
+            }
+        }
+    }
     if st().comp.is_some() {
         rg::set_active(s.real);
     }
@@ -622,7 +649,7 @@ pub fn reload() {
             log!("vidro: erro ao reaplicar ({:08X} {})", x.code().0 as u32, x.message());
         }
     }
-    log!("vidro: liquid={} estilo={} refração={:.2} reduzir={} tinta={:.2} real={} gpu={} ({} janelas)", s.liquid as i32, if s.tinted { "tingido" } else { "nítido" }, s.refraction, s.reduce as i32, s.tint_k, s.real as i32, s.gpu as i32, st().entries.len());
+    log!("vidro: liquid={} estilo={} refração={:.2} reduzir={} tinta={:.2} real={} gpu={} fosco={} ({} janelas)", s.liquid as i32, if s.tinted { "tingido" } else { "nítido" }, s.refraction, s.reduce as i32, s.tint_k, s.real as i32, s.gpu as i32, s.frosted as i32, st().entries.len());
 }
 /// opacidade da tinta conforme os ajustes
 pub fn adjust_alpha(mut a: f32) -> f32 {

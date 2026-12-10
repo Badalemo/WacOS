@@ -1182,3 +1182,5 @@
 { L"nenhuma aberta", L"none open" },
 { L"Esta sessão", L"This session" },
 { L"Janela de 5 h", L"5-hour window" },
+{ L"Vidro fosco", L"Frosted glass" },
+{ L"Desfoque mais suave e ajuste de saturação e brilho nos modos Claro e Escuro. Desligado, usa o Liquid Glass padrão.", L"Softer frost blur with tuned Light and Dark mode saturation and brightness. Off uses the stock Liquid Glass." },
