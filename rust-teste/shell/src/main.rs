@@ -3,6 +3,8 @@
 #![allow(dead_code)]
 
 mod abrir;
+mod airdrop;
+mod airdrop_ui;
 mod previa; // prévia das janelas no Dock (issue #467)
 mod ampliar;
 mod bateria_barra; // o painel da Bateria na barra de menus

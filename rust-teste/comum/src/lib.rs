@@ -32,6 +32,7 @@ pub mod icones_online;
 pub mod kit; // botão, interruptor, caixa, progresso e segmentos que todos os apps usam
 pub mod idioma;
 pub mod leopard;
+pub mod nekodrop;
 pub mod nomes;
 pub mod palavras; // atalhos de palavra-chave do Spotlight
 pub mod novoarq; // Novo Arquivo (issue #454)
