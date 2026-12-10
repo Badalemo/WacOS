@@ -92,6 +92,7 @@ pub const T_WARMUP: usize = 9;
 pub const T_TAHOE: usize = 10;
 pub const T_DRIVES: usize = 11;
 pub const T_FRENTE: usize = 12;
+pub const T_ZIP: usize = 13; // redesenha o progresso do Comprimir/Expandir
 pub const WM_APP_THUMB: u32 = WM_APP + 1;
 pub const WM_APP_CHANGE: u32 = WM_APP + 2;
 pub const WM_APP_SEARCH: u32 = WM_APP + 3;
@@ -554,6 +555,7 @@ unsafe fn render_gfx(dc: &ID2D1DeviceContext) {
     } else {
         b.SetColor(&pal.text2);
         text(&rt, &rodape::status_text(), &s().f.status.clone(), rf(sw, h - s().lay.status_h, w_, h), &bb);
+        rodape::draw_zip_progress(&rt, &pal, &b, sw, w_, h);
     }
     rodape::draw_path_bar(&rt, &pal, &b);
     if s().view == View::Icons && !s().pick.on {
@@ -667,6 +669,7 @@ unsafe fn render(rt: &ID2D1RenderTarget) {
     } else {
         b.SetColor(&pal.text2);
         text(rt, &rodape::status_text(), &s().f.status.clone(), rf(sw, h - s().lay.status_h, w_, h), &bb);
+        rodape::draw_zip_progress(rt, &pal, &b, sw, w_, h);
     }
     rodape::draw_path_bar(rt, &pal, &b);
     if s().view == View::Icons && !s().pick.on {
@@ -950,6 +953,10 @@ fn handle_key(mut vk: u16, lparam: isize) -> bool {
         }
         return false;
     }
+    if v == VK_ESCAPE && zipar::progresso().is_some() && !s().ql && !s().view_opts && !s().searching && s().rename_idx < 0 {
+        zipar::cancela(); // Esc cancela o Comprimir/Expandir em andamento (GitLab #29)
+        return true;
+    }
     if v == VK_ESCAPE && s().ql {
         quicklook::ql_close();
         return true;
@@ -1208,6 +1215,9 @@ unsafe fn hit_test_nc(h: HWND, l: LPARAM) -> LRESULT {
     LRESULT(HTCLIENT as isize)
 }
 fn toggle_max(h: HWND) {
+    if ampliacao::alternar_cantos(h, false) {
+        return;
+    }
     unsafe {
         let _ = ShowWindow(h, if IsZoomed(h).as_bool() { SW_RESTORE } else { SW_MAXIMIZE });
     }
@@ -1290,7 +1300,15 @@ unsafe extern "system" fn wnd_proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRE
             mm.ptMinTrackSize = POINT { x: (640.0 * s().scale) as i32, y: (420.0 * s().scale) as i32 };
             return LRESULT(0);
         }
+        // issue #169: o Abrir/Salvar é modal (o programa fica desativado até ele fechar) e, como uma folha do Mac, não
+        // minimiza: minimizado, sumia sem jeito de voltar e o navegador só apitava a cada clique
+        WM_SYSCOMMAND if s().pick.on && (w.0 & 0xFFF0) == SC_MINIMIZE as usize => return LRESULT(0),
         WM_SIZE => {
+            if w.0 == SIZE_MINIMIZED as usize && s().pick.on {
+                // minimizado por fora (ShowWindow de outro programa, Win+↓...): volta na hora
+                let _ = PostMessageW(h, WM_SYSCOMMAND, WPARAM(SC_RESTORE as usize), LPARAM(0));
+                return LRESULT(0);
+            }
             if w.0 != SIZE_MINIMIZED as usize {
                 if let Some(g) = GFX.get().as_mut() {
                     g.resize(loword(l.0 as usize), hiword(l.0 as usize));
@@ -1497,6 +1515,12 @@ unsafe extern "system" fn wnd_proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRE
         }
         WM_TIMER => {
             on_timer(h, w.0);
+            return LRESULT(0);
+        }
+        // tema trocado nos Ajustes (comum::tema::avisar): o mesmo do temporizador que confere o tema, já
+        _ if comum::tema::mudou(m) => {
+            on_timer(h, T_TAHOE);
+            let _ = InvalidateRect(h, None, FALSE);
             return LRESULT(0);
         }
         quicklook::WM_APP_QLTEXT => {
@@ -1909,6 +1933,7 @@ unsafe fn on_lbutton_up(h: HWND, w: WPARAM, l: LPARAM) {
                 0 => {
                     let _ = PostMessageW(h, WM_CLOSE, WPARAM(0), LPARAM(0));
                 }
+                1 if s().pick.on => {} // issue #169: Abrir/Salvar não minimiza (a bolinha amarela fica apagada)
                 1 => {
                     let _ = ShowWindow(h, SW_MINIMIZE);
                 }
@@ -2057,6 +2082,12 @@ unsafe fn on_wheel(h: HWND, w: WPARAM, l: LPARAM) {
 }
 unsafe fn on_timer(h: HWND, id: usize) {
     match id {
+        T_ZIP => {
+            if zipar::progresso().is_none() {
+                let _ = KillTimer(h, T_ZIP);
+            }
+            invalidate();
+        }
         T_DRIVES => {
             let _ = KillTimer(h, T_DRIVES);
             lateral::build_sidebar();
@@ -2326,7 +2357,17 @@ fn forward_to_reserve() -> Option<i32> {
         let w16 = wz(&cmd);
         let cd = COPYDATASTRUCT { dwData: COPY_LAUNCH, cbData: (w16.len() * 2) as u32, lpData: w16.as_ptr() as *mut _ };
         let mut r = 0usize;
-        if SendMessageTimeoutW(spare, WM_COPYDATA, WPARAM(0), LPARAM(&cd as *const _ as isize), SMTO_ABORTIFHUNG, 3000, Some(&mut r)).0 == 0 || r == 0 {
+        // Ableton (10/12): duas janelas de Salvar. A reserva tinha acabado de abrir e ainda se preparava: o pedido esgotava
+        // os 3 s, este processo abria a janela dele e a reserva, depois, atendia o pedido que ficou na fila dela (a
+        // segunda janela). Agora primeiro só pergunta se ela responde (sem pedido nenhum na fila); respondendo, o
+        // pedido vai com prazo longo, e quem decide é a resposta dela
+        if SendMessageTimeoutW(spare, WM_NULL, WPARAM(0), LPARAM(0), SMTO_ABORTIFHUNG, 3000, None).0 == 0 {
+            if let Some(h) = hp {
+                let _ = CloseHandle(h);
+            }
+            return None;
+        }
+        if SendMessageTimeoutW(spare, WM_COPYDATA, WPARAM(0), LPARAM(&cd as *const _ as isize), SMTO_ABORTIFHUNG, 30000, Some(&mut r)).0 == 0 || r == 0 {
             if let Some(h) = hp {
                 let _ = CloseHandle(h);
             }
@@ -2586,6 +2627,16 @@ fn apply_launch(l: &Launch) {
         }
     }
     if s().pick.on {
+        if !modo_foto() && !s().hwnd.0.is_null() {
+            unsafe {
+                // issue #169: sem o botão de minimizar (menu da janela, duplo clique no título com "minimizar", Win+↓)
+                let st = GetWindowLongW(s().hwnd, GWL_STYLE) as u32;
+                if st & WS_MINIMIZEBOX.0 != 0 {
+                    SetWindowLongW(s().hwnd, GWL_STYLE, (st & !WS_MINIMIZEBOX.0) as i32);
+                    let _ = SetWindowPos(s().hwnd, None, 0, 0, 0, 0, SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+                }
+            }
+        }
         if !s().pick.owner.0.is_null() && !modo_foto() {
             unsafe {
                 SetWindowLongPtrW(s().hwnd, GWLP_HWNDPARENT, s().pick.owner.0 as isize); // fica na frente do programa
@@ -2925,7 +2976,7 @@ fn main() {
         *SOMBRA.get() = Some(comum::tahoe::Shadow::create(h));
         s().hwnd = h;
         app2d::s().wnd = h;
-        ampliacao::janela(h); // abrir e fechar animados (o Shell anima)
+        ampliacao::janela_com_cantos(h);
         s().scale = GetDpiForWindow(h) as f32 / 96.0;
         let mg = MARGINS { cxLeftWidth: -1, cxRightWidth: -1, cyTopHeight: -1, cyBottomHeight: -1 }; // o "vidro" do DWM ocupa a janela inteira
         let _ = DwmExtendFrameIntoClientArea(h, &mg);
