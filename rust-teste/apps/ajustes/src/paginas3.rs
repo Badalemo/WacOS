@@ -125,6 +125,20 @@ pub fn personalizar_dock() -> Page {
         flag("Física do Dock como no Mac", "dock_fisica", "0", "Ampliação mais suave e saltos que sempre terminam no chão."),
         // opt-in: mola interrompível na ampliação e no ocultar automático, rolagem com inércia na galeria de widgets
         flag("Animações com mola", "animacao_molas", "0", "A ampliação e o ocultar automático seguem uma mola que pode ser interrompida; a rolagem da galeria de widgets desliza com inércia."),
+        popup_v(
+            &tr_pick("Motor do efeito Gênio", "Genie animation engine"),
+            vec![
+                tr_pick("Compositor (padrão)", "Compositor (default)"),
+                tr_pick("GPU 4x MSAA + Sombra", "GPU 4x MSAA + Shadow"),
+                tr_pick("Clássico (DWM)", "Classic (DWM)"),
+            ],
+            || match setting("genio_motor", "composicao").as_str() {
+                "gpu" => 1,
+                "antigo" => 2,
+                _ => 0,
+            },
+            |i| set_setting("genio_motor", ["composicao", "gpu", "antigo"][i.clamp(0, 2) as usize]),
+        ),
     ], "Itens e Animações", ""));
     let online_nota = tr_pick(
         "Desligado por padrão. Quando ligado, Alterar Ícone… busca o catálogo do GitHub sob demanda.",
