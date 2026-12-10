@@ -1505,6 +1505,42 @@ pub fn toggle(icon: RECT) {
     animate();
     menubar::sound_changed(false); // destaque do ícone
 }
+fn volume_com_passo(volume: f32, direcao: f32, fino: bool, personalizado: Option<u8>) -> f32 {
+    let divisor = if fino { 4.0 } else { 1.0 };
+    let novo = if let Some(passo) = personalizado {
+        volume + direcao * f32::from(passo) / (100.0 * divisor)
+    } else {
+        let passos = 16.0 * divisor;
+        ((volume * passos + 0.5).floor() + direcao) / passos
+    };
+    novo.clamp(0.0, 1.0)
+}
+
+#[cfg(test)]
+mod testes_passo {
+    use super::volume_com_passo;
+
+    #[test]
+    fn passo_padrao_arredonda_para_a_grade() {
+        assert_eq!(volume_com_passo(0.51, 1.0, false, None), 9.0 / 16.0);
+        assert_eq!(volume_com_passo(0.51, -1.0, false, None), 7.0 / 16.0);
+        assert_eq!(volume_com_passo(0.51, 1.0, true, None), 34.0 / 64.0);
+    }
+
+    #[test]
+    fn passo_personalizado_soma_ao_volume_atual_e_respeita_os_limites() {
+        assert!((volume_com_passo(0.37, 1.0, false, Some(5)) - 0.42).abs() < 1e-6);
+        assert!((volume_com_passo(0.37, -1.0, false, Some(5)) - 0.32).abs() < 1e-6);
+        assert!((volume_com_passo(0.37, 1.0, true, Some(5)) - 0.3825).abs() < 1e-6);
+        assert_eq!(volume_com_passo(0.99, 1.0, false, Some(5)), 1.0);
+        assert_eq!(volume_com_passo(0.01, -1.0, false, Some(5)), 0.0);
+    }
+}
+
+pub(crate) fn passo_personalizado() -> Option<u8> {
+    ajustes::volume_passo(&shell::setting(ajustes::VOLUME_PASSO, ""))
+}
+
 /// tecla de volume/mudo (fino: Shift+Alt, quartos de passo, como Shift+Option no Mac)
 pub fn key(vk: u32, fine: bool) {
     let st = s();
@@ -1512,19 +1548,15 @@ pub fn key(vk: u32, fine: bool) {
     if !st.ok {
         return;
     }
-    let steps = if fine { 64.0 } else { 16.0 };
+    let com_passo = |direcao| volume_com_passo(st.vol, direcao, fine, passo_personalizado());
     let vk = VIRTUAL_KEY(vk as u16);
     if vk == VK_VOLUME_MUTE {
         set_mute(!st.mute);
     } else if vk == VK_VOLUME_UP {
-        let mut v = (((st.vol * steps + 0.5).floor() + 1.0) / steps).min(1.0);
-        if st.mute && st.vol > 0.001 {
-            v = st.vol; // estava mudo: volta ao volume de antes
-        }
+        let v = if st.mute && st.vol > 0.001 { st.vol } else { com_passo(1.0) };
         set_volume(v);
     } else if vk == VK_VOLUME_DOWN {
-        let v = (((st.vol * steps + 0.5).floor() - 1.0) / steps).max(0.0);
-        set_volume(if st.mute { 0.0 } else { v });
+        set_volume(if st.mute { 0.0 } else { com_passo(-1.0) });
     }
     // Discord (judah1232, Windows 26H2): mesmo com a tecla engolida pelo gancho, o aviso de volume do Windows aparecia
     // junto com o nosso. Procura e esconde também aqui, não só no volume mudado por fora.
