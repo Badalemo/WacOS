@@ -150,6 +150,7 @@ struct State {
     runtime_dir: Option<PathBuf>,
     nekodrop_ui_running: bool,
     service: Status,
+    radio_start_failed: bool,
     engine_running: bool,
     link_up: bool,
     receiving_on: bool,
@@ -173,6 +174,37 @@ struct State {
     last_notice: Option<(String, Option<String>)>,
     temp_zips: HashMap<String, Vec<PathBuf>>,
     history: Vec<HistoryEntry>,
+}
+
+impl State {
+    fn update_service(&mut self, status: Status) {
+        if status.service_connected {
+            match status.radio {
+                RadioState::On => self.radio_start_failed = false,
+                RadioState::Error => self.radio_start_failed = true,
+                RadioState::Off
+                    if self.service.service_connected
+                        && self.service.radio == RadioState::Starting
+                        && self.service.mode == status.mode
+                        && matches!(status.mode, NetMode::OnDemand | NetMode::Concurrent)
+                        && !status.mode_changing =>
+                {
+                    self.radio_start_failed = true;
+                }
+                _ => {}
+            }
+        }
+        self.service = status;
+    }
+
+    fn can_wake_automatically(&self) -> bool {
+        !self.radio_start_failed
+            && !self.nekodrop_ui_running
+            && self.service.service_connected
+            && !self.service.mode_changing
+            && matches!(self.service.mode, NetMode::OnDemand | NetMode::Concurrent)
+            && matches!(self.service.radio, RadioState::Off | RadioState::On)
+    }
 }
 
 type EngineKey = (ReceivePolicy, bool, bool);
@@ -1245,17 +1277,23 @@ fn on_service_state(mut status: Status) {
                 _ => {}
             }
         }
-        g.service = status;
+        g.update_service(status);
     }
     bump_gen();
     airdrop_ui::notify_update();
+}
+
+fn wake_automatically() {
+    if st().lock().unwrap().can_wake_automatically() {
+        let _ = nekodrop::wake();
+    }
 }
 
 fn on_ble_wake() {
     let now = unsafe { GetTickCount64() };
     let cooldown = {
         let g = st().lock().unwrap();
-        if !g.service.service_connected || g.nekodrop_ui_running || g.service.mode == NetMode::Off {
+        if !g.can_wake_automatically() {
             return;
         }
         if g.service.radio == RadioState::Off {
@@ -1275,7 +1313,7 @@ fn on_ble_wake() {
     }
     LAST_BLE_WAKE.store(now, Ordering::Relaxed);
     std::thread::spawn(|| {
-        let _ = nekodrop::wake();
+        wake_automatically();
         WAKE_IN_FLIGHT.store(false, Ordering::Release);
     });
 }
@@ -1443,7 +1481,7 @@ fn supervisor_loop() {
         let (enabled, vis, cfg, radar_open, cfg_changed) = sync_settings_into_state();
         let want_engine = rt.is_some() && !ui_running && (radar_open || (enabled && vis != "ninguem"));
         let mut changed = cfg_changed;
-        let svc_copy = {
+        let (svc_copy, can_wake) = {
             let mut g = st().lock().unwrap();
             if g.runtime_dir != rt || g.nekodrop_ui_running != ui_running {
                 changed = true;
@@ -1463,9 +1501,9 @@ fn supervisor_loop() {
                 {
                     changed = true;
                 }
-                g.service = new_svc;
+                g.update_service(new_svc);
             }
-            g.service.clone()
+            (g.service.clone(), g.can_wake_automatically())
         };
         if changed {
             bump_gen();
@@ -1496,7 +1534,7 @@ fn supervisor_loop() {
                 }
             }
             ensure_host_running(runtime, &cfg);
-            if radar_open && svc_copy.service_connected && svc_copy.mode != NetMode::Off {
+            if radar_open && can_wake {
                 let now = unsafe { GetTickCount64() };
                 let last = LAST_RADAR_WAKE.load(Ordering::Relaxed);
                 let due = (svc_copy.radio == RadioState::Off
@@ -1506,7 +1544,7 @@ fn supervisor_loop() {
                         && now.saturating_sub(last) >= 30_000);
                 if due {
                     LAST_RADAR_WAKE.store(now, Ordering::Relaxed);
-                    wake();
+                    std::thread::spawn(wake_automatically);
                 }
             }
         }
@@ -1689,7 +1727,7 @@ pub fn show(files: Vec<String>) {
     ensure_supervisor_started();
     airdrop_ui::show();
     std::thread::spawn(|| {
-        let _ = nekodrop::wake();
+        wake_automatically();
         let h = host().lock().unwrap();
         if let Some(ref eng) = h.engine {
             let _ = eng.look(true);
@@ -2026,4 +2064,60 @@ pub fn handle_copydata(payload: &str) {
         .map(str::to_string)
         .collect();
     show(files);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn on_demand(radio: RadioState) -> Status {
+        Status {
+            service_connected: true,
+            mode: NetMode::OnDemand,
+            radio,
+            ..Status::default()
+        }
+    }
+
+    #[test]
+    fn radio_error_blocks_automatic_wake_across_rollback_and_reconnect() {
+        let mut state = State::default();
+        state.update_service(on_demand(RadioState::Error));
+        state.update_service(on_demand(RadioState::Off));
+        assert!(!state.can_wake_automatically());
+        state.update_service(Status::default());
+        state.update_service(on_demand(RadioState::Off));
+        assert!(!state.can_wake_automatically());
+
+        state.update_service(on_demand(RadioState::Starting));
+        assert!(!state.can_wake_automatically());
+        state.update_service(on_demand(RadioState::On));
+        assert!(state.can_wake_automatically());
+        state.update_service(on_demand(RadioState::Off));
+        assert!(state.can_wake_automatically());
+    }
+
+    #[test]
+    fn radio_rollback_blocks_automatic_wake_without_an_error_snapshot() {
+        let mut state = State::default();
+        state.update_service(on_demand(RadioState::Off));
+        assert!(state.can_wake_automatically());
+        state.update_service(on_demand(RadioState::Starting));
+        assert!(!state.can_wake_automatically());
+        state.update_service(on_demand(RadioState::Off));
+        assert!(!state.can_wake_automatically());
+    }
+
+    #[test]
+    fn turning_airdrop_off_during_startup_allows_automatic_wake_when_reenabled() {
+        let mut state = State::default();
+        state.update_service(on_demand(RadioState::Starting));
+        state.update_service(Status {
+            mode: NetMode::Off,
+            ..on_demand(RadioState::Off)
+        });
+        assert!(!state.can_wake_automatically());
+        state.update_service(on_demand(RadioState::Off));
+        assert!(state.can_wake_automatically());
+    }
 }
