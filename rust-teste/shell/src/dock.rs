@@ -3941,25 +3941,69 @@ unsafe fn icons_proc_v(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT {
             return LRESULT(0);
         }
         WM_MBUTTONUP => {
-            // botão do meio: uma janela nova do app (como na barra do Windows)
             let lp = local_of(l);
             let i = hit_test(lp.x, lp.y);
-            if i < 0 {
+            if i < 0 || (i as usize) >= st.items.len() {
                 return LRESULT(0);
             }
             let it = st.items[i as usize];
             match it.kind {
-                Kind::App => {
-                    let a = &mut apps::list()[it.app as usize];
-                    let exe = a.exe.rsplit('\\').next().unwrap_or("").to_lowercase();
-                    let chromium = ["chrome.exe", "msedge.exe", "brave.exe", "vivaldi.exe", "opera.exe", "thorium.exe"].contains(&exe.as_str());
-                    if a.finder {
-                        open_finder("");
-                    } else {
-                        apps::launch(a, if chromium { "--new-window" } else { "" });
+                Kind::MinWin if middle_click_closes_windows() => {
+                    let hw = it.win;
+                    if !hw.0.is_null() && IsWindow(hw).as_bool() {
+                        crate::previa::esconde();
+                        crate::previa::marcar_fechada(hw);
+                        let _ = PostMessageW(hw, WM_CLOSE, WPARAM(0), LPARAM(0));
+                        log!("dock: fechando janela minimizada (botão do meio)");
                     }
-                    log!("dock: nova janela de {} (botão do meio)", a.name);
-                    ui::frame_clock(st.icons, WM_DOCKFRAME, true);
+                }
+                Kind::App => {
+                    if it.app < 0 || (it.app as usize) >= apps::list().len() {
+                        return LRESULT(0);
+                    }
+                    if middle_click_closes_windows() {
+                        let (app_name, wins): (String, Vec<(HWND, String)>) = {
+                            let a = &apps::list()[it.app as usize];
+                            let w = a
+                                .wins
+                                .iter()
+                                .filter(|w| IsWindow(w.hwnd).as_bool() && !crate::previa::esta_fechada(w.hwnd))
+                                .map(|w| (w.hwnd, w.title.clone()))
+                                .collect();
+                            (a.name.clone(), w)
+                        };
+                        let ids: Vec<isize> = wins.iter().map(|w| w.0 .0 as isize).collect();
+                        match decide_app_middle_click(&ids, crate::previa::aberta_para(&wins)) {
+                            MiddleClickAction::None => {}
+                            MiddleClickAction::HideFlyout => {
+                                crate::previa::esconde();
+                            }
+                            MiddleClickAction::CloseOne(raw) => {
+                                let hw = HWND(raw as *mut _);
+                                crate::previa::esconde();
+                                crate::previa::marcar_fechada(hw);
+                                let _ = PostMessageW(hw, WM_CLOSE, WPARAM(0), LPARAM(0));
+                                log!("dock: fechando {} (botão do meio)", app_name);
+                            }
+                            MiddleClickAction::ShowFlyout => {
+                                let topo = st.bg.top + pad_top() + st.tile - it.size.max(st.tile);
+                                crate::previa::abrir_agora(wins, to_screen(it.cx, topo - 4.0), pos(), sc());
+                                log!("dock: prévia de {} para fechar janela (botão do meio)", app_name);
+                            }
+                        }
+                    } else {
+                        // botão do meio: uma janela nova do app (como na barra do Windows)
+                        let a = &mut apps::list()[it.app as usize];
+                        let exe = a.exe.rsplit('\\').next().unwrap_or("").to_lowercase();
+                        let chromium = ["chrome.exe", "msedge.exe", "brave.exe", "vivaldi.exe", "opera.exe", "thorium.exe"].contains(&exe.as_str());
+                        if a.finder {
+                            open_finder("");
+                        } else {
+                            apps::launch(a, if chromium { "--new-window" } else { "" });
+                        }
+                        log!("dock: nova janela de {} (botão do meio)", a.name);
+                        ui::frame_clock(st.icons, WM_DOCKFRAME, true);
+                    }
                 }
                 Kind::Trash => open_finder("shell:RecycleBinFolder"),
                 Kind::Downloads => open_finder("shell:Downloads"),
@@ -4129,6 +4173,42 @@ pub fn hwnd() -> HWND {
 }
 pub fn fundo() -> HWND {
     d().back
+}
+pub fn is_dock_hwnd(h: HWND) -> bool {
+    if h.0.is_null() {
+        return false;
+    }
+    let p = primary();
+    if p.icons == h || p.back == h || p.thumb_wnd == h {
+        return true;
+    }
+    EXTRA.get().iter().any(|b| b.icons == h || b.back == h || b.thumb_wnd == h)
+}
+pub fn has_on_monitor(hm: HMONITOR) -> bool {
+    let Some(v) = view_of_monitor(hm) else {
+        return false;
+    };
+    let _g = UseView::new(v);
+    let st = d();
+    !st.icons.0.is_null() && !st.autohide && !st.desligado
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MiddleClickAction {
+    None,
+    CloseOne(isize),
+    ShowFlyout,
+    HideFlyout,
+}
+pub(crate) fn middle_click_closes_windows() -> bool {
+    shell::setting("dock_meio_fechar", "1") != "0"
+}
+fn decide_app_middle_click(open_wins: &[isize], flyout_showing_same: bool) -> MiddleClickAction {
+    match open_wins.len() {
+        0 => MiddleClickAction::None,
+        1 => MiddleClickAction::CloseOne(open_wins[0]),
+        _ if flyout_showing_same => MiddleClickAction::HideFlyout,
+        _ => MiddleClickAction::ShowFlyout,
+    }
 }
 /// o vidro do Dock na tela (o que o último desenho guardou em "WacOSDockVidro"); None = fora da tela/oculto
 pub fn vidro() -> Option<RECT> {
@@ -4871,5 +4951,18 @@ mod dock_physics_tests {
         assert!(!st.bmps.contains_key("proprio:app:changed"));
         assert!(st.custom_icon.contains_key("app:keep"));
         assert!(!st.custom_icon.contains_key("app:changed"));
+    }
+}
+
+#[cfg(test)]
+mod dock_middle_close_tests {
+    use super::*;
+
+    #[test]
+    fn middle_click_decides_none_close_show_and_hide() {
+        assert_eq!(decide_app_middle_click(&[], false), MiddleClickAction::None);
+        assert_eq!(decide_app_middle_click(&[101], false), MiddleClickAction::CloseOne(101));
+        assert_eq!(decide_app_middle_click(&[101, 202], false), MiddleClickAction::ShowFlyout);
+        assert_eq!(decide_app_middle_click(&[101, 202], true), MiddleClickAction::HideFlyout);
     }
 }

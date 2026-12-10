@@ -2095,6 +2095,10 @@ pub fn is_hidden(h: HWND) -> bool {
     }
     true
 }
+/// remove o estado "oculto pelo Ocultar" quando a janela é restaurada por fora
+pub fn unhide(h: HWND) {
+    s().hidden.remove(&(h.0 as isize));
+}
 /// traz todas as janelas para frente (ou abre)
 pub fn activate(a: &mut App) {
     if a.wins.is_empty() {
