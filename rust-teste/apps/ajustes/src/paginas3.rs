@@ -139,6 +139,8 @@ pub fn personalizar_dock() -> Page {
             },
             |i| set_setting("genio_motor", ["composicao", "gpu", "antigo"][i.clamp(0, 2) as usize]),
         ),
+        flag("Pular como no Mac", "dock_pulo_mac", "0", "O app que pede atenção pula 60 segundos e depois 3 segundos a cada minuto, até você abri-lo."),
+        flag("Ampliação com a curva do Mac", "dock_curva_mac", "0", "Usa o alcance e a curva da ampliação do Dock do macOS 27."),
     ], "Itens e Animações", ""));
     let online_nota = tr_pick(
         "Desligado por padrão. Quando ligado, Alterar Ícone… busca o catálogo do GitHub sob demanda.",
