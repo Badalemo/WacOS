@@ -28,13 +28,14 @@ use std::sync::Mutex;
 
 use comum::windows::core::*;
 use comum::windows::Win32::Foundation::*;
+use comum::windows::Win32::Graphics::Gdi::IntersectRect;
 use comum::windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use comum::windows::Win32::System::Registry::*;
 use comum::windows::Win32::System::SystemInformation::GetTickCount;
 use comum::windows::Win32::System::Threading::GetCurrentThreadId;
 use comum::windows::Win32::UI::WindowsAndMessaging::*;
 
-use crate::{anim, apps, espaco_slide, jogo, launchpad, log, mesa, missioncontrol, shell};
+use crate::{anim, apps, espaco_slide, jogo, launchpad, log, mesa, missioncontrol, shell, ui};
 
 const T_SCRUB_END: usize = 0x4754;
 const FLICKER_GRACE_MS: f64 = 45.0;
@@ -549,6 +550,7 @@ struct TrocaState {
     ordem: Vec<String>,
     pos: usize,
     ult_gesto: u32,
+    monitor: Option<RECT>,
 }
 static TROCA: comum::Global<Option<TrocaState>> = comum::Global::new(None);
 fn troca_s() -> &'static mut TrocaState {
@@ -1178,7 +1180,7 @@ unsafe fn relatorio(st: &mut InputState, dev_key: isize, rep: &[u8]) {
 }
 
 /// os apps com janela na ordem de uso (a mesma regra do seletor: os visíveis por Z-order, depois os minimizados)
-pub(crate) fn ordem_de_uso() -> Vec<String> {
+fn ordem_de_uso() -> Vec<String> {
     let mut v: Vec<String> = Vec::new();
     if apps::list().is_empty() {
         apps::refresh();
@@ -1206,6 +1208,21 @@ pub(crate) fn ordem_de_uso() -> Vec<String> {
     }
     v
 }
+pub(crate) fn ordem_no_monitor(mon: RECT) -> Vec<String> {
+    let all = ordem_de_uso();
+    let local: Vec<String> = all.iter().filter(|id| {
+        apps::find_by_id(id).is_some_and(|app| app.wins.iter().any(|win| unsafe {
+            if win.minimized {
+                return false;
+            }
+            let mut rect = RECT::default();
+            let mut overlap = RECT::default();
+            GetWindowRect(win.hwnd, &mut rect).is_ok() && IntersectRect(&mut overlap, &rect, &mon).as_bool()
+        }))
+    }).cloned().collect();
+    if local.len() >= 2 { local } else { all }
+}
+
 pub fn should_reset_sequence(elapsed_ms: u32, empty: bool, fg_matches: bool) -> bool {
     elapsed_ms > 3000 || empty || (elapsed_ms > 350 && !fg_matches)
 }
@@ -1230,13 +1247,12 @@ fn troca(dir: i32) {
     let frente = apps::of_window(root).or_else(|| apps::of_window(fg)).map(|a| a.id.clone());
     // sequência nova: passou tempo, ou o usuário trocou de app por outro caminho no meio (com 350 ms de folga pro async)
     let elapsed = agora.wrapping_sub(st.ult_gesto);
-    let nova = should_reset_sequence(elapsed, st.ordem.is_empty(), frente.as_ref() == st.ordem.get(st.pos));
+    let mon = ui::cursor_monitor_rect();
+    let nova = st.monitor != Some(mon) || should_reset_sequence(elapsed, st.ordem.is_empty(), frente.as_ref() == st.ordem.get(st.pos));
     if nova {
-        st.ordem = ordem_de_uso();
-        st.pos = frente.as_ref().and_then(|f| st.ordem.iter().position(|x| x == f)).unwrap_or(0);
-        if frente.is_none() && !st.ordem.is_empty() {
-            st.pos = usize::MAX;
-        }
+        st.monitor = Some(mon);
+        st.ordem = ordem_no_monitor(mon);
+        st.pos = frente.as_ref().and_then(|f| st.ordem.iter().position(|x| x == f)).unwrap_or(usize::MAX);
     }
     st.ult_gesto = agora;
     let Some(alvo) = wrap_step(st.pos, dir, st.ordem.len()) else {
@@ -1260,18 +1276,8 @@ fn vertical(cima: bool) {
         missioncontrol::toggle();
         return;
     }
-    unsafe {
-        let fg = GetForegroundWindow();
-        let root = if fg.0.is_null() { HWND::default() } else { GetAncestor(fg, GA_ROOTOWNER) };
-        apps::refresh();
-        if !root.0.is_null() && !apps::is_shell_window(root) {
-            if let Some(a) = apps::of_window(root) {
-                let (id, nome) = (apps::expose_id_of(&a.id, &a.exe), a.name.clone());
-                log!("gestos: três dedos para baixo -> Exposé de {nome}");
-                missioncontrol::toggle_app(&id, &nome);
-            }
-        }
-    }
+    log!("gestos: três dedos para baixo -> Exposé do app");
+    missioncontrol::toggle_front_app();
 }
 
 unsafe extern "system" fn proc_(h: HWND, m: u32, w_: WPARAM, l: LPARAM) -> LRESULT {

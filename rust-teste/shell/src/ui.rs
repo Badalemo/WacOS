@@ -136,6 +136,21 @@ pub fn scale(h: HWND) -> f32 {
     }
     unsafe { GetDpiForWindow(h) as f32 / 96.0 }
 }
+/// Retângulo do monitor sob o cursor, em pixels do desktop virtual.
+pub(crate) fn cursor_monitor_rect() -> RECT {
+    unsafe {
+        let mut pt = POINT::default();
+        let monitor = if GetCursorPos(&mut pt).is_ok() {
+            MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST)
+        } else {
+            MonitorFromPoint(POINT::default(), MONITOR_DEFAULTTOPRIMARY)
+        };
+        let mut info = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
+        let _ = GetMonitorInfoW(monitor, &mut info);
+        info.rcMonitor
+    }
+}
+
 /// a escala de um monitor. Um painel que vai abrir em outro monitor mede o tamanho por ela: a da janela ainda é a do
 /// monitor antigo (Discord: no monitor de 200 % o Spotlight e os alertas abriam cortados na 1ª vez)
 pub fn scale_mon(hm: HMONITOR) -> f32 {
