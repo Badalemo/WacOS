@@ -143,7 +143,10 @@ fn atualiza_previa(hv: i32) {
         crate::previa::solta();
         return;
     }
-    let it = st.items[hv as usize];
+    let Some(&it) = st.items.get(hv as usize) else {
+        crate::previa::solta();
+        return;
+    };
     if it.kind != Kind::App {
         crate::previa::solta();
         return;
@@ -876,6 +879,14 @@ fn build_items() {
         st.items.push(It::new(Kind::Mesa, -1));
     }
     st.items.push(It::new(Kind::Trash, -1));
+    // a lista pode ter encolhido (uma janela minimizada que saiu do Dock): o ícone sob o ponteiro e o apertado não podem
+    // apontar para além do fim, senão a prévia e o arrastar liam fora da lista e o Shell caía
+    if st.hover >= st.items.len() as i32 {
+        st.hover = -1;
+    }
+    if st.press >= st.items.len() as i32 {
+        st.press = -1;
+    }
     pedir_lixeira();
     fit_tile();
 }
