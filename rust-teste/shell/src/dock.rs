@@ -68,10 +68,12 @@ struct It {
     ghost: i32,
     /// índice em FOLDERS (Folder)
     folder: i32,
+    /// índice em DIVISORIAS (Sep de usuário); -1 nas demais
+    sep: i32,
 }
 impl It {
     fn new(kind: Kind, app: i32) -> It {
-        It { kind, app, cx: 0.0, size: 0.0, win: HWND::default(), leaving: false, ghost: -1, folder: -1 }
+        It { kind, app, cx: 0.0, size: 0.0, win: HWND::default(), leaving: false, ghost: -1, folder: -1, sep: -1 }
     }
 }
 
@@ -120,6 +122,51 @@ fn save_folders() {
     let tmp = format!("{arq}.tmp");
     if std::fs::write(&tmp, format!("\u{feff}{s}")).is_ok() && std::fs::rename(&tmp, &arq).is_err() {
         let _ = std::fs::remove_file(&tmp);
+    }
+}
+// ---- divisórias extras (pedido do usuário): uma por linha em %APPDATA%\Shell\dock-divisorias.txt. Cada linha é o id
+// do app fixo que a divisória segue ("*" = antes do primeiro app fixo). Botão direito num espaço vazio do Dock >
+// "Adicionar divisória" a põe onde está o ponteiro; sem app fixo, ela vai depois dos apps abertos. Se o app fixo é
+// desafixado, a divisória some do Dock mas continua na linha, e volta quando o app é fixado de novo.
+static DIVISORIAS: Global<Vec<String>> = Global::new(Vec::new());
+fn divisorias() -> &'static mut Vec<String> {
+    DIVISORIAS.get()
+}
+fn divisorias_file() -> String {
+    let d = format!("{}\\Shell", menubar::known_folder(&FOLDERID_RoamingAppData));
+    let _ = std::fs::create_dir_all(&d);
+    format!("{d}\\dock-divisorias.txt")
+}
+fn load_divisorias() {
+    let v = divisorias();
+    v.clear();
+    let Ok(t) = std::fs::read_to_string(divisorias_file()) else { return };
+    for line in t.trim_start_matches('\u{feff}').lines() {
+        let s = line.trim();
+        if !s.is_empty() {
+            v.push(s.to_string());
+        }
+    }
+}
+fn save_divisorias() {
+    if shell::foto() {
+        return;
+    }
+    let s: String = divisorias().iter().map(|p| format!("{p}\n")).collect();
+    let arq = divisorias_file();
+    let tmp = format!("{arq}.tmp");
+    if std::fs::write(&tmp, format!("\u{feff}{s}")).is_ok() && std::fs::rename(&tmp, &arq).is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+}
+/// as divisórias que seguem o app `ancora` (ou o início do Dock, com "*")
+fn push_divisorias(items: &mut Vec<It>, ancora: &str) {
+    for (k, a) in divisorias().iter().enumerate() {
+        if a == ancora {
+            let mut s = It::new(Kind::Sep, -1);
+            s.sep = k as i32;
+            items.push(s);
+        }
     }
 }
 /// Fixa pastas no lado direito do Dock (issue #469: arrastar uma pasta para o Dock, ou "Adicionar ao Dock" no Finder
@@ -743,13 +790,26 @@ fn build_items() {
     let st = d();
     st.items.clear();
     let l = apps::list();
+    // as divisórias do usuário: depois do app fixo que seguem ("*": antes do primeiro app fixo)
+    let mut tem_star = false;
     for (i, a) in l.iter().enumerate() {
+        let fixo = a.pinned && !a.finder;
+        if fixo && !tem_star {
+            push_divisorias(&mut st.items, "*");
+            tem_star = true;
+        }
         if !(a.finder && !st.mostra_finder && a.wins.is_empty()) {
             st.items.push(It::new(Kind::App, i as i32));
         }
         if a.finder && !leo() && st.mostra_launchpad {
             st.items.push(It::new(Kind::Launchpad, -1));
         }
+        if fixo {
+            push_divisorias(&mut st.items, &a.id);
+        }
+    }
+    if !tem_star {
+        push_divisorias(&mut st.items, "*");
     }
     // quem entrou e quem saiu desde a última vez
     let now0 = anim::now();
@@ -2787,7 +2847,7 @@ fn hit_sep(x: f32, y: f32) -> bool {
     if y < st.bg.top || y > st.bg.bottom {
         return false;
     }
-    st.items.iter().any(|it| it.kind == Kind::Sep && (x - it.cx).abs() < sep_w() / 2.0)
+    st.items.iter().any(|it| it.kind == Kind::Sep && it.sep < 0 && (x - it.cx).abs() < sep_w() / 2.0)
 }
 fn hit_test(x: f32, y: f32) -> i32 {
     if itens_velhos() {
@@ -3154,7 +3214,20 @@ fn context_menu(i: usize) {
         }
     }
 }
-fn background_menu() {
+/// o app fixo mais à esquerda do ponteiro (x em pt, ao longo do Dock): a divisória nova segue ele; "*" se nenhum
+fn anchor_at(x: f32) -> String {
+    let mut a = "*".to_string();
+    for it in &d().items {
+        if it.kind == Kind::App && it.cx < x {
+            let ap = &apps::list()[it.app as usize];
+            if ap.pinned && !ap.finder {
+                a = ap.id.clone();
+            }
+        }
+    }
+    a
+}
+fn background_menu(x: f32) {
     let mut c = POINT::default();
     unsafe {
         let _ = GetCursorPos(&mut c);
@@ -3167,7 +3240,14 @@ fn background_menu() {
     }
     let tema = shell::setting("tema", "auto");
     let st = d();
-    let items = [
+    // "Remover" só com o ponteiro sobre uma divisória do usuário
+    let sob = st.items.iter().find(|it| it.kind == Kind::Sep && it.sep >= 0 && (x - it.cx).abs() < sep_w() / 2.0).map(|it| it.sep);
+    let mut items = vec![mi(&tr("Add Divider"), 8)];
+    if sob.is_some() {
+        items.push(mi(&tr("Remove Divider"), 9));
+    }
+    items.push(MItem::sep());
+    items.extend([
         mi(&tr("Ativar Ocultação"), 1).checked(st.autohide && !st.smart),
         mi(&tr("Ocultação Inteligente"), 7).checked(st.smart),
         mi(&tr("Ativar Ampliação"), 2).checked(st.magnify),
@@ -3177,7 +3257,7 @@ fn background_menu() {
         mi(&tr("Aparência Escura"), 6).checked(tema == "escuro"),
         MItem::sep(),
         mi(&tr("Ajustes do Dock…"), 3),
-    ];
+    ]);
     let id = ctxmenu::show_items(st.owner, c, &items);
     unsafe {
         let _ = ShowWindow(st.owner, SW_HIDE);
@@ -3187,6 +3267,16 @@ fn background_menu() {
         apply_theme();
         menubar::apply_theme();
         return;
+    }
+    if id == 8 || id == 9 {
+        if id == 8 {
+            let a = anchor_at(x);
+            divisorias().push(a);
+        } else if let Some(k) = sob {
+            divisorias().remove(k as usize);
+        }
+        save_divisorias();
+        build_items();
     }
     if id == 1 || id == 7 {
         let smart = if id == 7 { !st.smart } else { false };
@@ -3715,7 +3805,7 @@ unsafe fn icons_proc_v(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT {
             if i >= 0 {
                 context_menu(i as usize);
             } else if lp.y >= st.bg.top {
-                background_menu();
+                background_menu(lp.x);
             }
             paint();
             return LRESULT(0);
@@ -3906,6 +3996,7 @@ pub fn reserved_height() -> i32 {
 }
 fn read_settings() {
     load_folders(); // o dock-pastas.txt pode ter mudado (issue #108)
+    load_divisorias();
     let st = d();
     let num = |k: &str, def: f32| {
         let v = shell::setting(k, "");
