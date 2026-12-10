@@ -62,6 +62,7 @@ pub struct Gfx {
     #[allow(dead_code)]
     visual: IDCompositionVisual,
     backbuffer: Option<ID2D1Bitmap1>,
+    janela: HWND,
 }
 impl Gfx {
     /// D3D11 (com suporte a vídeo: o Quick Look toca vídeo neste dispositivo) na placa que liga a tela, D2D e a swap
@@ -116,7 +117,7 @@ impl Gfx {
             visual.SetContent(&swap).ok()?;
             target.SetRoot(&visual).ok()?;
             dcomp.Commit().ok()?;
-            let mut g = Gfx { d3d, d2d, dc, swap, dcomp, target, visual, backbuffer: None };
+            let mut g = Gfx { d3d, d2d, dc, swap, dcomp, target, visual, backbuffer: None, janela: hwnd };
             g.bind();
             Some(g)
         }
@@ -174,11 +175,21 @@ impl Gfx {
     /// já com BeginDraw; desenhe em DIPs
     pub fn begin(&self, dpi: f32) -> Option<ID2D1DeviceContext> {
         self.backbuffer.as_ref()?;
+        // minimizada, a área do cliente é minúscula: o quadro desenhado ali ficava guardado e, ao restaurar, aparecia por um
+        // instante no canto de cima à esquerda (uma janelinha de cantos quase retos: a "ponta")
+        if self.minimizada() {
+            return None;
+        }
         unsafe {
             self.dc.SetDpi(dpi, dpi);
             self.dc.BeginDraw();
         }
         Some(self.dc.clone())
+    }
+    /// a janela está minimizada: begin() não desenha (quem tem outro caminho de desenho também espera, para não desenhar
+    /// por baixo da Composição)
+    pub fn minimizada(&self) -> bool {
+        unsafe { IsIconic(self.janela).as_bool() }
     }
     /// EndDraw + Present
     pub fn end(&self) -> Result<()> {
@@ -565,6 +576,11 @@ pub fn scene_error() -> String {
     SCENE_ERR.get().clone()
 }
 /// None: desenhe direto
+/// texto da cena em tons de cinza (o Ajustes pede: o resto da janela dele já é assim); os outros apps Tahoe ficam como estão
+static TEXTO_CINZA: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+pub fn texto_cinza(on: bool) {
+    TEXTO_CINZA.store(on, std::sync::atomic::Ordering::Relaxed);
+}
 pub unsafe fn scene_begin(main: &ID2D1DeviceContext, slot: usize, w_dip: f32, h_dip: f32, dpi: f32) -> Option<ID2D1DeviceContext> {
     if slot >= 4 {
         return None;
@@ -579,6 +595,9 @@ pub unsafe fn scene_begin(main: &ID2D1DeviceContext, slot: usize, w_dip: f32, h_
         *s = Scene { dev: Some(dev.clone()), ..Default::default() };
         match dev.CreateDeviceContext(D2D1_DEVICE_CONTEXT_OPTIONS_NONE) {
             Ok(dc) => {
+                if TEXTO_CINZA.load(std::sync::atomic::Ordering::Relaxed) {
+                    dc.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
+                }
                 s.blur = dc.CreateEffect(&CLSID_D2D1GaussianBlur).ok();
                 s.dc = Some(dc);
             }
@@ -650,13 +669,27 @@ pub unsafe fn scene_draw(dc: &ID2D1DeviceContext, slot: usize, area: RectF, band
     let rt: ID2D1RenderTarget = dc.cast().unwrap();
     let edge = area.top + band;
     let img: ID2D1Image = bmp.cast().unwrap();
-    // nítida: some na metade de baixo da faixa
-    if let Some(m) = gradient(&rt, &[(0.0, col(0.0, 0.0, 0.0, 0.0)), (1.0, col(0.0, 0.0, 0.0, 1.0))], (0.0, edge - band * 0.45), (0.0, edge)) {
-        layer_mask(dc, area, &m);
-        dc.DrawImage(&img, None, None, D2D1_INTERPOLATION_MODE_LINEAR, D2D1_COMPOSITE_MODE_SOURCE_OVER);
-        dc.PopLayer();
+    // nítida: some na metade de baixo da faixa (camada com máscara só na faixa; abaixo dela, desenho direto com clip)
+    let fade_top = (edge - band * 0.45).max(area.top);
+    if band > 0.0 && fade_top < edge {
+        if let Some(m) = gradient(&rt, &[(0.0, col(0.0, 0.0, 0.0, 0.0)), (1.0, col(0.0, 0.0, 0.0, 1.0))], (0.0, fade_top), (0.0, edge)) {
+            layer_mask(dc, rf(area.left, fade_top, area.right, edge), &m);
+            dc.DrawImage(&img, None, None, D2D1_INTERPOLATION_MODE_NEAREST_NEIGHBOR, D2D1_COMPOSITE_MODE_SOURCE_OVER);
+            dc.PopLayer();
+            if edge < area.bottom {
+                dc.PushAxisAlignedClip(&rf(area.left, edge, area.right, area.bottom), D2D1_ANTIALIAS_MODE_ALIASED);
+                dc.DrawImage(&img, None, None, D2D1_INTERPOLATION_MODE_NEAREST_NEIGHBOR, D2D1_COMPOSITE_MODE_SOURCE_OVER);
+                dc.PopAxisAlignedClip();
+            }
+        } else {
+            dc.PushAxisAlignedClip(&area, D2D1_ANTIALIAS_MODE_ALIASED);
+            dc.DrawImage(&img, None, None, D2D1_INTERPOLATION_MODE_NEAREST_NEIGHBOR, D2D1_COMPOSITE_MODE_SOURCE_OVER);
+            dc.PopAxisAlignedClip();
+        }
     } else {
-        dc.DrawImage(&img, None, None, D2D1_INTERPOLATION_MODE_LINEAR, D2D1_COMPOSITE_MODE_SOURCE_OVER);
+        dc.PushAxisAlignedClip(&area, D2D1_ANTIALIAS_MODE_ALIASED);
+        dc.DrawImage(&img, None, None, D2D1_INTERPOLATION_MODE_NEAREST_NEIGHBOR, D2D1_COMPOSITE_MODE_SOURCE_OVER);
+        dc.PopAxisAlignedClip();
     }
     // desfocada na faixa, mais fraca bem no alto (onde ficam o título e os botões)
     let Some(blur) = &s.blur else { return };

@@ -658,11 +658,12 @@ fn paint_content(x0: f32, sz: (f32, f32), dark: bool, text_c: Cor, gray: Cor, re
 }
 
 fn check(box_: RectF) {
-    unsafe {
-        br().SetColor(&rgb(255, 255, 255, 1.0));
-        app2d::rt().DrawLine(pt(box_.left + 3.0, box_.top + 6.8), pt(box_.left + 5.5, box_.top + 9.3), br(), 1.6, None);
-        app2d::rt().DrawLine(pt(box_.left + 5.5, box_.top + 9.3), pt(box_.left + 10.0, box_.top + 3.8), br(), 1.6, None);
-    }
+    app2d::polyline(
+        &[pt(box_.left + 3.0, box_.top + 6.8), pt(box_.left + 5.5, box_.top + 9.3), pt(box_.left + 10.0, box_.top + 3.8)],
+        rgb(255, 255, 255, 1.0),
+        1.6,
+        false,
+    );
 }
 
 fn paint_golden() {
@@ -772,10 +773,8 @@ fn paint_golden() {
     text(&tr("Hoje"), tf("seg"), td, text_c);
     let cy = 81.0;
     let (px, nxx) = ((pv.left + pv.right) / 2.0, (nx.left + nx.right) / 2.0);
-    line(pt(px + 2.0, cy - 5.0), pt(px - 3.0, cy), text_c, 1.6);
-    line(pt(px - 3.0, cy), pt(px + 2.0, cy + 5.0), text_c, 1.6);
-    line(pt(nxx - 2.0, cy - 5.0), pt(nxx + 3.0, cy), text_c, 1.6);
-    line(pt(nxx + 3.0, cy), pt(nxx - 2.0, cy + 5.0), text_c, 1.6);
+    app2d::polyline(&[pt(px + 2.0, cy - 5.0), pt(px - 3.0, cy), pt(px + 2.0, cy + 5.0)], text_c, 1.6, false);
+    app2d::polyline(&[pt(nxx - 2.0, cy - 5.0), pt(nxx + 3.0, cy), pt(nxx - 2.0, cy + 5.0)], text_c, 1.6, false);
     hit(3, -1, 0, pv);
     hit(3, 0, 0, td);
     hit(3, 1, 0, nx);
@@ -970,6 +969,22 @@ fn nav(dir: i32) {
     invalidate();
 }
 
+fn ics_property_time(key: &str, value: &str) -> (i64, bool) {
+    use chrono::TimeZone;
+    let zone = key.split(';').find_map(|part| part.strip_prefix("TZID="));
+    match zone {
+        Some(zone) if value.len() != 8 && !value.ends_with('Z') => {
+            let date = chrono::NaiveDateTime::parse_from_str(value, "%Y%m%dT%H%M%S").ok();
+            let zone = zone.trim_matches('"').parse::<chrono_tz::Tz>().ok();
+            let minutes = date.zip(zone).and_then(|(date, zone)| {
+                zone.from_local_datetime(&date).earliest().map(|t| t.timestamp().div_euclid(60))
+            });
+            (minutes.unwrap_or(0), false)
+        }
+        _ => ics_time(value),
+    }
+}
+
 fn ics_time(v: &str) -> (i64, bool) {
     let all_day = v.len() == 8;
     if v.len() < 8 {
@@ -1060,11 +1075,11 @@ fn import_ics() {
                 n += 1;
             }
         } else if dentro && k == "DTSTART" {
-            let (t, ad) = ics_time(val);
+            let (t, ad) = ics_property_time(key, val);
             cur.start = t;
             cur.all_day = ad || key.contains("VALUE=DATE");
         } else if dentro && k == "DTEND" {
-            cur.end = ics_time(val).0;
+            cur.end = ics_property_time(key, val).0;
         } else if dentro && k == "DURATION" {
             duration = ics_duration(val);
         } else if dentro && k == "SUMMARY" {
@@ -1453,7 +1468,7 @@ fn main() {
     t.insert("minid", f(12.5, DWRITE_FONT_WEIGHT_MEDIUM, C, None));
     t.insert("miniw", f(11.5, DWRITE_FONT_WEIGHT_SEMI_BOLD, C, None));
     set_bar_wanted(52.0);
-    let aq = semaforo::aqua();
+    let aq = comum::tema::vidro(); // Tahoe e Golden Gate: o desenho novo (barra unificada)
     if aq {
         a().tb = 112.0;
         a().side_w = 218.5;

@@ -16,7 +16,8 @@ pub unsafe extern "system" fn overlay_proc(h: HWND, m: u32, w_: WPARAM, l: LPARA
                 let sc = scale(i.owner);
                 if i.custom {
                     // só as duas faixas pintadas; o resto deixa o clique passar para a barra do app (abas, arrastar)
-                    if p.x as f32 / sc < patch_left(i) || p.x as f32 / sc > (r.right - r.left) as f32 / sc - patch_r(i) {
+                    let pr = patch_r(i);
+                    if p.x as f32 / sc < patch_left(i) || (pr > 0.0 && p.x as f32 / sc > (r.right - r.left) as f32 / sc - pr) {
                         return LRESULT(HTCLIENT as isize);
                     }
                     return LRESULT(HTTRANSPARENT as isize);
@@ -68,6 +69,12 @@ pub unsafe extern "system" fn overlay_proc(h: HWND, m: u32, w_: WPARAM, l: LPARA
                     }
                     return LRESULT(0);
                 }
+                if w_.0 == 12 {
+                    if let Some(i) = inf {
+                        zen_compact_check(i);
+                    }
+                    return LRESULT(0);
+                }
                 if w_.0 == 7 {
                     // ponteiro parado no botão verde: o menu de encaixe do Shell (como no macOS Sequoia)
                     let _ = KillTimer(h, 7);
@@ -85,6 +92,8 @@ pub unsafe extern "system" fn overlay_proc(h: HWND, m: u32, w_: WPARAM, l: LPARA
                     return LRESULT(0);
                 }
                 if let Some(i) = inf {
+                    // o dono some da captura (o "ocultar as janelas ao gravar" do OBS): a faixa herda a regra
+                    espelha_captura(i.owner, i.overlay);
                     // o Shell fechou (ou caiu) e não voltou em 20 s: a janela volta a ser do Windows (os botões do Mac
                     // ficavam depois de fechar o WacOS; Austin, Discord). Reiniciando, o Shell novo volta antes disso
                     let undo = G_MSG_UNDO.load(Ordering::SeqCst);
@@ -271,7 +280,10 @@ pub unsafe extern "system" fn overlay_proc(h: HWND, m: u32, w_: WPARAM, l: LPARA
                         let duplo = agora.wrapping_sub(ultimo) <= GetDoubleClickTime() && (sp.x - onde.x).abs() <= GetSystemMetrics(SM_CXDOUBLECLK) && (sp.y - onde.y).abs() <= GetSystemMetrics(SM_CYDOUBLECLK);
                         *G_DUPLO.get() = (if duplo { 0 } else { agora }, sp);
                         if duplo {
-                            if i.style as u32 & WS_MAXIMIZEBOX.0 != 0 {
+                            if comum::ampliacao::duplo_clique_barra(i.owner, i.style as u32) {
+                                return LRESULT(0); // Mesa e Dock: preencher, minimizar ou nada
+                            }
+                            if i.style as u32 & WS_MAXIMIZEBOX.0 != 0 && !comum::ampliacao::alternar_cantos(i.owner, false) {
                                 let _ = ShowWindow(i.owner, if zoomed(i.owner) { SW_RESTORE } else { SW_MAXIMIZE });
                             }
                             return LRESULT(0);
@@ -320,7 +332,9 @@ pub unsafe extern "system" fn overlay_proc(h: HWND, m: u32, w_: WPARAM, l: LPARA
                     } else if k == 1 && st & WS_MINIMIZEBOX.0 != 0 {
                         let _ = ShowWindow(i.owner, SW_MINIMIZE);
                     } else if k == 2 && st & WS_MAXIMIZEBOX.0 != 0 && i.custom {
-                        let _ = ShowWindow(i.owner, if zoomed(i.owner) { SW_RESTORE } else { SW_MAXIMIZE }); // (o Chromium ignora o SC_MAXIMIZE postado)
+                        if !comum::ampliacao::alternar_cantos(i.owner, false) {
+                            let _ = ShowWindow(i.owner, if zoomed(i.owner) { SW_RESTORE } else { SW_MAXIMIZE }); // (o Chromium ignora o SC_MAXIMIZE postado)
+                        }
                     } else if k == 2 && st & WS_MAXIMIZEBOX.0 != 0 {
                         toggle_zoom(i);
                     }
@@ -378,7 +392,7 @@ pub fn place_overlay(i: &mut Info) {
         if !GetPropW(i.owner, w!("MacJanelaPintando")).0.is_null() {
             return; // aparecendo: a barra espera a janela pintar
         }
-        let show = !(i.custom && i.recusa) && visible(i.owner) && !iconic(i.owner) && !fullscreen(i.owner) && !controles::is_alert(i.owner) && !taken_by_shell(i.owner);
+        let show = !(i.custom && (i.recusa || i.oculto_compact)) && visible(i.owner) && !iconic(i.owner) && !fullscreen(i.owner) && !controles::is_alert(i.owner) && !taken_by_shell(i.owner);
         // a faixa filha some e volta junto com a janela: minimizada, fica como está, e ao restaurar já está lá
         // (escondê-la e mostrá-la de novo depois fazia os botões do Windows piscarem; PR #263)
         if !show && i.filho && iconic(i.owner) && !(i.custom && i.recusa) {
@@ -533,13 +547,30 @@ pub fn sample_caption(i: &mut Info) {
         if GetForegroundWindow() != i.owner || iconic(i.owner) {
             return;
         }
+        // antes de o app pintar a janela, a tela ali ainda mostra o que está atrás dela: no diálogo de exportar do Ableton
+        // os clipes teal de trás viravam a cor da barra, do quadro e dos botões apagados (09/12/2026)
+        if i.pintou_at == 0 || tick().wrapping_sub(i.pintou_at) < 300 {
+            return;
+        }
         let c = client_origin(i.owner);
         let cr = client_rect(i.owner);
         if cr.right < 60 || cr.bottom < 30 {
             return;
         }
+        // a faixa dos botões do Mac (por cima) pode descer sobre o topo da área do app: lendo ali, a DLL relia a própria
+        // cor da barra e uma cor errada nunca mais saía. Lê logo abaixo dela
+        let mut y = c.y + 1;
+        if !i.overlay.0.is_null() && visible(i.overlay) {
+            let ov = win_rect(i.overlay);
+            if ov.left < c.x + cr.right && ov.right > c.x && ov.top <= y && ov.bottom > y {
+                y = ov.bottom + 1;
+            }
+        }
+        if y > c.y + cr.bottom - 8 {
+            return;
+        }
         let screen = GetDC(None);
-        let cor = strip_color(screen, c.x, c.y + 1, cr.right);
+        let cor = strip_color(screen, c.x, y, cr.right);
         ReleaseDC(None, screen);
         use_color(i, cor);
     }
@@ -692,7 +723,10 @@ pub fn sample_bar(i: &mut Info) {
         }
         // (só se não for mais baixa que os botões do Windows do próprio app: mais baixa é um desenho do app na coluna
         // medida, não o fim da barra)
-        if bar_h_esq > 0 && bar_h_esq >= i.botoes_h.max((30.0 * sc) as i32) && bar_h_esq < bar_h {
+        if i.sem_botoes_dir {
+            // Zen Browser sem botões do Windows à direita: o topo direito é a página web, então a altura acompanha a linha superior da barra lateral
+            bar_h = (40.0 * sc) as i32;
+        } else if bar_h_esq > 0 && bar_h_esq >= i.botoes_h.max((30.0 * sc) as i32) && bar_h_esq < bar_h {
             if i.bar_h_esq_avisada != bar_h_esq {
                 i.bar_h_esq_avisada = bar_h_esq;
                 conta(i.owner, &format!("altura da barra pela esquerda {} px (pela direita {})", bar_h_esq, bar_h));
@@ -700,7 +734,7 @@ pub fn sample_bar(i: &mut Info) {
             bar_h = bar_h_esq;
         }
         i.bar_cor = bar_h;
-        if i.bar_glyph != 0 {
+        if !i.sem_botoes_dir && i.bar_glyph != 0 {
             bar_h = i.bar_glyph; // a medida pelos botões do app vale mais (medir_barra)
         }
         let lc = if ver_esq { bgr_to_cor(left) } else { i.left_color };

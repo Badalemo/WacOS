@@ -21,7 +21,7 @@ use comum::windows::Win32::System::Threading::*;
 use comum::windows::Win32::UI::Accessibility::*;
 use comum::windows::Win32::UI::HiDpi::*;
 use comum::windows::Win32::UI::Input::KeyboardAndMouse::*;
-use comum::windows::Win32::UI::Input::{GetRawInputData, RegisterRawInputDevices, HRAWINPUT, RAWINPUT, RAWINPUTDEVICE, RAWINPUTHEADER, RIDEV_INPUTSINK, RID_INPUT, RIM_TYPEKEYBOARD};
+use comum::windows::Win32::UI::Input::{GetRawInputData, RegisterRawInputDevices, HRAWINPUT, RAWINPUT, RAWINPUTDEVICE, RAWINPUTHEADER, RIDEV_INPUTSINK, RIDEV_REMOVE, RID_INPUT, RIM_TYPEKEYBOARD};
 use comum::windows::Win32::UI::Shell::*;
 use comum::windows::Win32::UI::WindowsAndMessaging::*;
 use comum::*;
@@ -52,6 +52,8 @@ const WM_APP_MACKEY: u32 = WM_APP + 43;
 const WM_APP_EXPOSE: u32 = WM_APP + 44;
 const WM_APP_SIRI: u32 = WM_APP + 45;
 const WM_APP_CICLA: u32 = WM_APP + 47; // GitLab #12: Alt+` (wParam 1 = para trás)
+/// do processo vigia do teclado (--teclado-vigia) para a janela ShellVigiaTeclado: uma tecla vista pelo Raw Input
+const WM_APP_TECLA_CRUA: u32 = WM_APP + 101;
 /// alternar_janelas_app (padrão ligado), lido com os ajustes
 static ALT_CRASE: AtomicBool = AtomicBool::new(true);
 /// monitor_padrao (GitHub #14, padrão ligado): Ctrl+Shift+Esc abre o nosso Monitor de Atividade; desligado, o Windows
@@ -73,6 +75,13 @@ static MAC_KEYS: AtomicBool = AtomicBool::new(true);
 static WIN_H_VOZ: AtomicBool = AtomicBool::new(false);
 /// issue #91: Ajustes > Teclado > "Alt+Tab: seletor de apps do Mac" (seletor_mac=0 deixa o Alt+Tab para o Windows)
 static SELETOR_MAC: AtomicBool = AtomicBool::new(true);
+/// Ajustes > Teclado > "Alt+Tab: seletor do Mac também em jogos" (07/12/2026, pedido do usuário). Desligado (seletor_jogo=0)
+/// volta ao comportamento do issue #360: com um jogo na frente, o Alt+Tab fica com o Windows
+static SELETOR_JOGO: AtomicBool = AtomicBool::new(true);
+/// o Alt+Tab vai ao seletor do Windows porque um jogo está na frente e o seletor do Mac em jogos está desligado
+fn alt_tab_do_windows_no_jogo() -> bool {
+    !SELETOR_JOGO.load(Ordering::Relaxed) && crate::jogo::na_frente()
+}
 static SPOT_ATALHO: AtomicI32 = AtomicI32::new(0);
 static FULL_HOOK: AtomicBool = AtomicBool::new(true);
 static VOLUME_KEYS: AtomicBool = AtomicBool::new(true);
@@ -213,7 +222,7 @@ fn remap_mac_keyboard(k: &KBDLLHOOKSTRUCT, down: bool) -> bool {
             inject(VK_TAB.0 as u32, false);
             return true;
         }
-        if sa && !sc && (!SELETOR_MAC.load(Ordering::Relaxed) || (!ALT_TAB.load(Ordering::Relaxed) && crate::jogo::na_frente())) {
+        if sa && !sc && (!SELETOR_MAC.load(Ordering::Relaxed) || (!ALT_TAB.load(Ordering::Relaxed) && alt_tab_do_windows_no_jogo())) {
             if !REMAP_CMD_TAB_WIN.swap(true, Ordering::Relaxed) {
                 inject(VK_LCONTROL.0 as u32, true);
                 inject(VK_LMENU.0 as u32, false);
@@ -469,10 +478,12 @@ unsafe extern "system" fn key_hook(code: i32, w: WPARAM, l: LPARAM) -> LRESULT {
         // a tecla segue para o Windows desde que desce (AltSnap e afins a veem segurada); ao soltar, a tecla muda (0xE8)
         // antes do Win: o Windows não vê um Win "sozinho" e o Iniciar não abre
         if down {
+            GANCHO_WIN_AT.store(GetTickCount().max(1), Ordering::Relaxed);
             if !st.win_down {
                 // o 2º toque do Win, o que fecha o Launchpad/Spotlight (build-65): o Win que descia para o Windows com o
                 // nosso painel na frente e o painel fechando no soltar abria também o Iniciar. Com o painel aberto, o Win
                 // inteiro fica com o Shell (o Windows não o vê, então não tem Iniciar para abrir)
+                win_marca_desceu();
                 let painel = crate::launchpad::is_open() || crate::spotlight::is_open();
                 *st = Kb { win_down: true, win_combo: mods(), win_vk: vk, win_at: k.time, cap_key: st.cap_key, mac_key_vk: st.mac_key_vk, spot_segura: st.spot_segura, finder_held: st.finder_held, win_engolido: painel, win_segurado: !painel && mesa::is_desk_window(GetForegroundWindow()), ..Default::default() };
             }
@@ -493,13 +504,13 @@ unsafe extern "system" fn key_hook(code: i32, w: WPARAM, l: LPARAM) -> LRESULT {
                 let ja_fechou = GetTickCount().wrapping_sub(crate::shell::FECHADO_PELO_WIN.load(Ordering::Relaxed)) < 700;
                 let toque = k.time.wrapping_sub(st.win_at) <= 1000 || mesa::is_desk_window(GetForegroundWindow());
                 if !ja_fechou && !st.win_combo && toque {
-                    dispara_acao(crate::teclas::win_sozinha());
+                    dispara_win_sozinha();
                 }
                 return LRESULT(1);
             }
             if !st.win_combo && k.time.wrapping_sub(st.win_at) <= 1000 {
                 // sozinha: a ação escolhida em Ajustes > Teclado (padrão: Launchpad; issue #568 pediu o Spotlight)
-                dispara_acao(crate::teclas::win_sozinha());
+                dispara_win_sozinha();
             }
             // combinação que foi para o Windows (Win+V, Win+.): ele mesmo não abre o Iniciar (issue #27)
             if st.win_passed && !st.win_eaten {
@@ -533,14 +544,14 @@ unsafe extern "system" fn key_hook(code: i32, w: WPARAM, l: LPARAM) -> LRESULT {
         }
         ALT_SEGURO.store(down, Ordering::Relaxed);
     }
-    if SELETOR_MAC.load(Ordering::Relaxed) && is(VK_TAB) && down && !st.win_down && alt && !ctrl && !ALT_TAB.load(Ordering::Relaxed) && (ALT_TAB_WIN.load(Ordering::Relaxed) || crate::jogo::na_frente()) {
+    if SELETOR_MAC.load(Ordering::Relaxed) && is(VK_TAB) && down && !st.win_down && alt && !ctrl && !ALT_TAB.load(Ordering::Relaxed) && (ALT_TAB_WIN.load(Ordering::Relaxed) || alt_tab_do_windows_no_jogo()) {
         if !ALT_TAB_WIN.swap(true, Ordering::Relaxed) {
             log_fora("Alt+Tab com o Windows: jogo na frente (issue #360)".into());
         }
         return next();
     }
     let cmd_tab = SWAPPED_ALT.load(Ordering::Relaxed) && !SWAPPED_CTRL.load(Ordering::Relaxed) && !down_now(VK_RMENU) && !down_now(VK_RCONTROL);
-    if SELETOR_MAC.load(Ordering::Relaxed) && is(VK_TAB) && down && !st.win_down && ((alt && !ctrl) || cmd_tab) && (ALT_TAB.load(Ordering::Relaxed) || !crate::jogo::na_frente()) {
+    if SELETOR_MAC.load(Ordering::Relaxed) && is(VK_TAB) && down && !st.win_down && ((alt && !ctrl) || cmd_tab) && (ALT_TAB.load(Ordering::Relaxed) || !alt_tab_do_windows_no_jogo()) {
         // Alt+Tab: o seletor de apps do Mac. A tecla muda evita que o app da frente veja um Alt sozinho ao soltar
         if !ALT_TAB.load(Ordering::Relaxed) && !cmd_tab {
             inject(0xE8, false);
@@ -656,10 +667,13 @@ unsafe extern "system" fn key_hook(code: i32, w: WPARAM, l: LPARAM) -> LRESULT {
         post(WM_APP_SNAP, vk as usize, 0);
         return LRESULT(1);
     }
-    if st.win_down && down && !st.win_combo && (is(VK_UP) || is(VK_DOWN)) && !GetPropW(GetForegroundWindow(), w!("MacJanela")).is_invalid() {
-        eat(st);
-        post(WM_APP_SNAP, vk as usize, 0);
-        return LRESULT(1);
+    if st.win_down && down && !st.win_combo && !ctrl && !alt && !shift && (is(VK_UP) || is(VK_DOWN)) {
+        let fg = GetForegroundWindow();
+        if [w!("MacJanela"), w!("MacJanelaLeve"), w!("WacOSZoomWindow")].into_iter().any(|p| !GetPropW(fg, p).is_invalid()) {
+            eat(st);
+            post(WM_APP_SNAP, vk as usize, 0);
+            return LRESULT(1);
+        }
     }
     if st.win_down && down && vk == 'Q' as u32 && ctrl && !alt {
         // Ctrl+Win+Q: bloquear (Control+Command+Q do Mac)
@@ -688,6 +702,16 @@ unsafe extern "system" fn key_hook(code: i32, w: WPARAM, l: LPARAM) -> LRESULT {
         // Win+Q encerra o app da frente, Win+H oculta, Win+W fecha a janela (como Cmd no Mac)
         if st.mac_key_vk != vk {
             post(WM_APP_MACKEY, vk as usize, 0);
+        }
+        st.mac_key_vk = vk;
+        eat(st);
+        return LRESULT(1);
+    }
+    if MAC_KEYS.load(Ordering::Relaxed) && st.win_down && down && k.scanCode == 0x29 && !ctrl && !alt {
+        // Win+` (Cmd+` do Mac): a próxima janela do mesmo app, pelo mesmo ciclo do Alt+` (a tecla acima do Tab, scan code
+        // 0x29 em qualquer layout; com Shift, para trás). Repetindo a tecla segurada não anda de novo
+        if st.mac_key_vk != vk {
+            post(WM_APP_CICLA, shift as usize, 0);
         }
         st.mac_key_vk = vk;
         eat(st);
@@ -792,12 +816,29 @@ fn dispara_acao(a: u8) {
         }
     }
 }
+/// a ação do Win sozinho já foi pedida neste aperto? (zera quando o Win desce: o gancho e o vigia do Raw Input marcam)
+static WIN_ACAO_FEITA: AtomicBool = AtomicBool::new(false);
+fn win_marca_desceu() {
+    WIN_ACAO_FEITA.store(false, Ordering::Relaxed);
+}
+/// a ação do Win sozinho, no máximo UMA vez por aperto. O gancho (soltar do Win), o vigia do Raw Input e o vigia do
+/// Iniciar (iniciar_evento) podem ver o mesmo aperto; launchpad::is_open() só vira true quando a thread da interface
+/// roda o toggle, então o teste dele não basta e a segunda chamada fechava o que a primeira abriu (ou abria os dois)
+fn dispara_win_sozinha() {
+    if WIN_ACAO_FEITA.swap(true, Ordering::Relaxed) {
+        log_fora("teclado: a ação do Win já foi feita neste aperto; ignorada".into());
+        return;
+    }
+    dispara_acao(crate::teclas::win_sozinha());
+}
 fn mods_agora() -> bool {
     down_now(VK_CONTROL) || down_now(VK_SHIFT) || down_now(VK_MENU)
 }
 /// Win que chegou como WM_KEYDOWN a uma janela nossa em foco, sem passar pelo gancho (o vk; 0 = nenhum) e quando
 static WIN_JANELA: AtomicU32 = AtomicU32::new(0);
 static WIN_JANELA_AT: AtomicU32 = AtomicU32::new(0);
+/// quando o gancho viu o Win descer por último (GetTickCount; 0 = nunca)
+static GANCHO_WIN_AT: AtomicU32 = AtomicU32::new(0);
 /// pedido de 07/12/2026: com a Central de Notificações aberta (janela nossa em primeiro plano), a tecla Windows e a
 /// Captura (Win+Shift+S/3/4) iam para o Windows: o gancho do teclado não recebe as teclas enquanto uma janela do Shell
 /// está em foco (o mesmo do Spotlight/Launchpad, ver shell::win_no_painel; o log mostra "o gancho do teclado parou de
@@ -811,6 +852,13 @@ pub fn win_na_janela(vk: u16) -> bool {
     }
     if !FULL_HOOK.load(Ordering::Relaxed) || bloqueio::active() {
         return false; // a tecla Windows deixada para o Windows (tecla_windows_launchpad=0): como com a janela fechada
+    }
+    // GitHub #85 (PR #102): com o Raw Input fora do Shell, o gancho vê as teclas com uma janela nossa na frente; se ele
+    // já viu este Win descer (o WM_KEYDOWN chega à janela logo depois do gancho, e a repetição da tecla também passa
+    // por ele), o Win é dele: nada de tecla muda a mais nem de tirar a janela da frente
+    let visto = GANCHO_WIN_AT.load(Ordering::Relaxed);
+    if visto != 0 && unsafe { GetTickCount() }.wrapping_sub(visto) < 500 {
+        return false;
     }
     inject(0xE8, false);
     inject(0xE8, true);
@@ -919,38 +967,35 @@ unsafe extern "system" fn iniciar_evento(_: HWINEVENTHOOK, _ev: u32, h: HWND, ob
     let mut pid = 0u32;
     GetWindowThreadProcessId(h, Some(&mut pid));
     let exe = crate::apps::exe_of_pid(pid).to_lowercase();
-    if !(exe.ends_with("startmenuexperiencehost.exe") || exe.ends_with("searchhost.exe")) {
+    if !crate::spotlight::e_iniciar_windows(&exe) {
         return;
     }
     ULTIMO_WIN.store(0, Ordering::Relaxed);
     log_fora("teclado: o Iniciar/Pesquisa do Windows abriu com o Win; fechado".into());
-    crate::spotlight::fecha_iniciar_windows();
     if !PAINEL_NO_WIN.load(Ordering::Relaxed) && !crate::launchpad::is_open() && !crate::spotlight::is_open() {
-        dispara_acao(crate::teclas::win_sozinha());
+        // uma vez por aperto (#122), e só depois que o Iniciar do Windows saiu da frente (#183): a vez é marcada já,
+        // para outro vigia do mesmo aperto não disparar enquanto o Iniciar fecha
+        if !WIN_ACAO_FEITA.swap(true, Ordering::Relaxed) {
+            let acao = crate::teclas::win_sozinha();
+            crate::spotlight::fecha_iniciar_windows_e(move || dispara_acao(acao));
+        } else {
+            log_fora("teclado: a ação do Win já foi feita neste aperto; ignorada".into());
+            crate::spotlight::fecha_iniciar_windows();
+        }
+    } else {
+        crate::spotlight::fecha_iniciar_windows();
     }
 }
-unsafe extern "system" fn vigia_proc(h: HWND, m: u32, w_: WPARAM, l: LPARAM) -> LRESULT {
-    if m != WM_INPUT {
-        return DefWindowProcW(h, m, w_, l);
-    }
-    let mut buf = [0u8; 64];
-    let mut n = buf.len() as u32;
-    let hdr = std::mem::size_of::<RAWINPUTHEADER>() as u32;
-    if GetRawInputData(HRAWINPUT(l.0 as *mut _), RID_INPUT, Some(buf.as_mut_ptr() as *mut _), &mut n, hdr) == u32::MAX || n < hdr {
-        return DefWindowProcW(h, m, w_, l);
-    }
-    let ri = &*(buf.as_ptr() as *const RAWINPUT);
-    if ri.header.dwType != RIM_TYPEKEYBOARD.0 {
-        return DefWindowProcW(h, m, w_, l);
-    }
-    let kb = ri.data.keyboard;
-    let solta = kb.Flags as u32 & RI_KEY_BREAK != 0;
+/// GitHub #85 (PR #102, qivarnq3g): uma tecla vista pelo Raw Input do processo vigia (--teclado-vigia), repassada à
+/// janela ShellVigiaTeclado da thread do gancho. `t` é o GetMessageTime do WM_INPUT lá
+unsafe fn trata_tecla_crua(vkey: u16, solta: bool, dispositivo_real: bool, t: u32) {
     // pedido de 02/12/2026: o Win sozinho (desceu e subiu sem outra tecla), visto pelo Raw Input mesmo quando o gancho não
     // o viu. O vigia do Iniciar (iniciar_evento) fecha o Iniciar/Pesquisa do Windows que abrir logo depois dele
-    if kb.VKey != 0xFF && kb.VKey != 0xE8 {
-        let e_win = kb.VKey == VK_LWIN.0 || kb.VKey == VK_RWIN.0;
+    if vkey != 0xFF && vkey != 0xE8 {
+        let e_win = vkey == VK_LWIN.0 || vkey == VK_RWIN.0;
         if e_win && !solta {
             if !WIN_SOZINHO.swap(true, Ordering::Relaxed) {
+                win_marca_desceu();
                 PAINEL_NO_WIN.store(crate::launchpad::is_open() || crate::spotlight::is_open(), Ordering::Relaxed);
             }
         } else if e_win && solta {
@@ -959,7 +1004,7 @@ unsafe extern "system" fn vigia_proc(h: HWND, m: u32, w_: WPARAM, l: LPARAM) -> 
                 // o Win que desceu numa janela nossa (win_na_janela) e nem o soltar passou pelo gancho (o gancho roda
                 // antes do Raw Input da mesma tecla e teria tirado o aviso): a ação do Win sozinho é feita daqui
                 if WIN_JANELA.swap(0, Ordering::Relaxed) != 0 && GetTickCount().wrapping_sub(WIN_JANELA_AT.load(Ordering::Relaxed)) <= 1500 {
-                    dispara_acao(crate::teclas::win_sozinha());
+                    dispara_win_sozinha();
                 }
             }
         } else if !solta {
@@ -967,14 +1012,14 @@ unsafe extern "system" fn vigia_proc(h: HWND, m: u32, w_: WPARAM, l: LPARAM) -> 
         }
     }
     // teclas falsas (0xFF) e as nossas injetadas (a tecla muda 0xE8) não contam
-    if solta || kb.VKey == 0xFF || kb.VKey == 0xE8 || ri.header.hDevice.0.is_null() {
-        return DefWindowProcW(h, m, w_, l);
+    if solta || vkey == 0xFF || vkey == 0xE8 || !dispositivo_real {
+        return;
     }
-    let t = GetMessageTime() as u32;
     let visto = GANCHO_VISTO.load(Ordering::Relaxed);
-    // o gancho roda antes do Raw Input desta mesma tecla (mesma thread): visto há mais de 300 ms = não passou por ele
+    // o gancho roda antes do Raw Input desta mesma tecla (o Windows só segue com a tecla depois dos ganchos): visto há
+    // mais de 300 ms = não passou por ele
     if (t.wrapping_sub(visto) as i32) <= 300 {
-        return DefWindowProcW(h, m, w_, l);
+        return;
     }
     // build-63 (#539 #530 #535): repor o gancho a cada duas teclas perdidas punha o WacOS na frente de outras
     // ferramentas com gancho próprio (ExplorerPatcher, PowerToys, AutoHotkey), que comem algumas teclas antes dele, e a
@@ -985,7 +1030,7 @@ unsafe extern "system" fn vigia_proc(h: HWND, m: u32, w_: WPARAM, l: LPARAM) -> 
     static VISTO_NA_1A: AtomicU32 = AtomicU32::new(0);
     static ULT_LOG: AtomicU32 = AtomicU32::new(0);
     static ULT_POS: AtomicU32 = AtomicU32::new(0);
-    let alt_tab = kb.VKey == VK_TAB.0 && GetAsyncKeyState(VK_MENU.0 as i32) < 0;
+    let alt_tab = vkey == VK_TAB.0 && GetAsyncKeyState(VK_MENU.0 as i32) < 0;
     let agora = GetTickCount();
     if let Some(exe) = frente_elevada() {
         FALTAS.store(0, Ordering::Relaxed);
@@ -993,7 +1038,7 @@ unsafe extern "system" fn vigia_proc(h: HWND, m: u32, w_: WPARAM, l: LPARAM) -> 
             ULT_LOG.store(agora, Ordering::Relaxed);
             log_fora(format!("teclado: {exe} (de administrador) na frente: o Windows não passa as teclas dela ao Shell; o Alt+Tab foi o do Windows"));
         }
-        return DefWindowProcW(h, m, w_, l);
+        return;
     }
     // a sequência recomeça se o gancho viu qualquer tecla desde a primeira falta (então ele está vivo)
     if FALTAS.load(Ordering::Relaxed) == 0 || VISTO_NA_1A.load(Ordering::Relaxed) != visto {
@@ -1004,7 +1049,7 @@ unsafe extern "system" fn vigia_proc(h: HWND, m: u32, w_: WPARAM, l: LPARAM) -> 
     let f = FALTAS.fetch_add(1, Ordering::Relaxed) + 1;
     // build-65: o Win físico que não passou pelo gancho vai inteiro para o Windows e abre o Iniciar junto com o
     // Launchpad/Spotlight; quem só aperta o Win nunca chegava às 8 teclas: um Win perdido já repõe (a cada 10 s no máximo)
-    let win = kb.VKey == VK_LWIN.0 || kb.VKey == VK_RWIN.0;
+    let win = vkey == VK_LWIN.0 || vkey == VK_RWIN.0;
     let morto = (f >= 8 && t.wrapping_sub(FALTA_DESDE.load(Ordering::Relaxed)) >= 2000 && agora.wrapping_sub(ULT_POS.load(Ordering::Relaxed)) > 30000)
         || (win && agora.wrapping_sub(ULT_POS.load(Ordering::Relaxed)) > 10000);
     if morto {
@@ -1014,7 +1059,154 @@ unsafe extern "system" fn vigia_proc(h: HWND, m: u32, w_: WPARAM, l: LPARAM) -> 
         GANCHO_VISTO.store(agora, Ordering::Relaxed);
         log_fora(format!("teclado: o gancho do teclado parou de receber as teclas ({f} seguidas sem ele): posto de novo"));
     }
+}
+/// a tecla crua no wParam do WM_APP_TECLA_CRUA: vk nos 16 bits de baixo, bit 16 = soltou, bit 17 = teclado de verdade
+fn empacota_tecla(vkey: u16, solta: bool, real: bool) -> usize {
+    (vkey as usize) | ((solta as usize) << 16) | ((real as usize) << 17)
+}
+fn desempacota_tecla(w: usize) -> (u16, bool, bool) {
+    ((w & 0xFFFF) as u16, w & (1 << 16) != 0, w & (1 << 17) != 0)
+}
+/// a janela ShellVigiaTeclado (thread do gancho) recebe do processo vigia as teclas vistas pelo Raw Input
+unsafe extern "system" fn vigia_proc(h: HWND, m: u32, w_: WPARAM, l: LPARAM) -> LRESULT {
+    if m == WM_APP_TECLA_CRUA {
+        let (vkey, solta, real) = desempacota_tecla(w_.0);
+        trata_tecla_crua(vkey, solta, real, l.0 as u32);
+        return LRESULT(0);
+    }
     DefWindowProcW(h, m, w_, l)
+}
+/// o evento que manda o processo vigia do teclado sair (sinalizado no restore e no fim da thread do gancho)
+static VIGIA_TECLADO_FIM: AtomicIsize = AtomicIsize::new(0);
+fn para_vigia_teclado() {
+    let ev = VIGIA_TECLADO_FIM.swap(0, Ordering::Relaxed);
+    if ev != 0 {
+        unsafe {
+            let h = HANDLE(ev as *mut _);
+            let _ = SetEvent(h);
+            let _ = CloseHandle(h);
+        }
+    }
+}
+/// GitHub #85 (PR #102, qivarnq3g): no Windows 11, um processo que registra o Raw Input do teclado e tem o
+/// WH_KEYBOARD_LL deixa de receber as teclas no gancho enquanto uma janela dele está na frente (a mesa, o Spotlight, o
+/// Launchpad, as Centrais): os atalhos iam para o Windows. O Raw Input (o vigia do gancho, acima) fica num outro
+/// WacOSShell.exe (--teclado-vigia <pid> <janela>), sem janela que possa ir à frente e sem gancho, que repassa cada
+/// tecla para a janela ShellVigiaTeclado deste processo
+unsafe fn abre_vigia_teclado(v: HWND) {
+    let pid = GetCurrentProcessId();
+    let nome = wz(&format!("ShellTecladoVigiaFim-{pid}"));
+    match CreateEventW(None, true, false, pc(&nome)) {
+        Ok(ev) => {
+            let velho = VIGIA_TECLADO_FIM.swap(ev.0 as isize, Ordering::Relaxed);
+            if velho != 0 {
+                let _ = CloseHandle(HANDLE(velho as *mut _));
+            }
+        }
+        Err(_) => log_fora("teclado: sem o evento de fim do vigia do teclado (ele sai com o Shell)".into()),
+    }
+    let Ok(exe) = std::env::current_exe() else { return };
+    use std::os::windows::process::CommandExt;
+    if let Err(e) = std::process::Command::new(&exe).arg("--teclado-vigia").arg(pid.to_string()).arg((v.0 as usize).to_string()).creation_flags(0x0800_0000).spawn() {
+        log_fora(format!("teclado: sem o vigia do gancho (--teclado-vigia não abriu: {e})"));
+    }
+}
+fn args_vigia_teclado(args: &[String]) -> Option<(u32, usize)> {
+    let i = args.iter().position(|a| a == "--teclado-vigia")?;
+    let pid: u32 = args.get(i + 1)?.parse().ok()?;
+    let janela: usize = args.get(i + 2)?.parse().ok()?;
+    (pid != 0 && janela != 0).then_some((pid, janela))
+}
+static VIGIA_TECLADO_ALVO: AtomicIsize = AtomicIsize::new(0);
+/// no processo vigia: o WM_INPUT do teclado vai, empacotado, para a janela ShellVigiaTeclado do Shell
+unsafe extern "system" fn vigia_teclado_filho_proc(h: HWND, m: u32, w_: WPARAM, l: LPARAM) -> LRESULT {
+    if m != WM_INPUT {
+        return DefWindowProcW(h, m, w_, l);
+    }
+    let mut buf = [0u8; 64];
+    let mut n = buf.len() as u32;
+    let hdr = std::mem::size_of::<RAWINPUTHEADER>() as u32;
+    if GetRawInputData(HRAWINPUT(l.0 as *mut _), RID_INPUT, Some(buf.as_mut_ptr() as *mut _), &mut n, hdr) != u32::MAX && n >= hdr {
+        let ri = &*(buf.as_ptr() as *const RAWINPUT);
+        if ri.header.dwType == RIM_TYPEKEYBOARD.0 {
+            let kb = ri.data.keyboard;
+            if kb.VKey != 0xFF && kb.VKey != 0xE8 {
+                let solta = kb.Flags as u32 & RI_KEY_BREAK != 0;
+                let alvo = HWND(VIGIA_TECLADO_ALVO.load(Ordering::Relaxed) as *mut _);
+                let t = GetMessageTime() as u32;
+                if PostMessageW(alvo, WM_APP_TECLA_CRUA, WPARAM(empacota_tecla(kb.VKey, solta, !ri.header.hDevice.0.is_null())), LPARAM(t as isize)).is_err() && !IsWindow(alvo).as_bool() {
+                    PostQuitMessage(0); // a janela do Shell sumiu
+                }
+            }
+        }
+    }
+    DefWindowProcW(h, m, w_, l) // o WM_INPUT precisa do DefWindowProc para o sistema limpar
+}
+/// WacOSShell.exe --teclado-vigia <pid> <janela>: o Raw Input do teclado fora do processo do Shell (ver abre_vigia_teclado).
+/// Sai quando o Shell avisa (evento), quando o processo dele termina (até caído) ou quando a janela dele some
+pub fn vigia_teclado(args: &[String]) -> bool {
+    if !args.iter().any(|a| a == "--teclado-vigia") {
+        return false;
+    }
+    let Some((pid, alvo_raw)) = args_vigia_teclado(args) else { return true };
+    unsafe {
+        let Ok(proc_) = OpenProcess(PROCESS_SYNCHRONIZE, false, pid) else { return true };
+        let alvo = HWND(alvo_raw as *mut _);
+        // a janela tem de ser do Shell que abriu este vigia (o número de uma janela pode ser reaproveitado)
+        let alvo_vale = || {
+            let mut dono = 0u32;
+            IsWindow(alvo).as_bool() && {
+                GetWindowThreadProcessId(alvo, Some(&mut dono));
+                dono == pid
+            }
+        };
+        if !alvo_vale() {
+            let _ = CloseHandle(proc_);
+            return true;
+        }
+        let nome = wz(&format!("ShellTecladoVigiaFim-{pid}"));
+        let ev = OpenEventW(SYNCHRONIZATION_SYNCHRONIZE, false, pc(&nome)).ok();
+        let hi = GetModuleHandleW(None).map(|m| HINSTANCE(m.0)).unwrap_or_default();
+        RegisterClassW(&WNDCLASSW { lpfnWndProc: Some(vigia_teclado_filho_proc), hInstance: hi, lpszClassName: w!("ShellVigiaTecladoFilho"), ..Default::default() });
+        if let Ok(hw) = CreateWindowExW(WINDOW_EX_STYLE(0), w!("ShellVigiaTecladoFilho"), w!(""), WINDOW_STYLE(0), 0, 0, 0, 0, HWND_MESSAGE, None, hi, None) {
+            VIGIA_TECLADO_ALVO.store(alvo.0 as isize, Ordering::Relaxed);
+            let d = RAWINPUTDEVICE { usUsagePage: 1, usUsage: 6, dwFlags: RIDEV_INPUTSINK, hwndTarget: hw };
+            if RegisterRawInputDevices(&[d], std::mem::size_of::<RAWINPUTDEVICE>() as u32).is_ok() {
+                let mut hs = vec![proc_];
+                if let Some(e) = ev {
+                    hs.push(e);
+                }
+                let n = hs.len() as u32;
+                'vigia: loop {
+                    let r = MsgWaitForMultipleObjects(Some(&hs), false, 1000, QS_ALLINPUT);
+                    if r == WAIT_TIMEOUT {
+                        if !alvo_vale() {
+                            break;
+                        }
+                        continue;
+                    }
+                    if r.0 != WAIT_OBJECT_0.0 + n {
+                        break; // o Shell saiu, avisou o fim, ou a espera falhou
+                    }
+                    let mut m = MSG::default();
+                    while PeekMessageW(&mut m, None, 0, 0, PM_REMOVE).as_bool() {
+                        if m.message == WM_QUIT {
+                            break 'vigia;
+                        }
+                        DispatchMessageW(&m);
+                    }
+                }
+                let tira = RAWINPUTDEVICE { usUsagePage: 1, usUsage: 6, dwFlags: RIDEV_REMOVE, hwndTarget: HWND::default() };
+                let _ = RegisterRawInputDevices(&[tira], std::mem::size_of::<RAWINPUTDEVICE>() as u32);
+            }
+            let _ = DestroyWindow(hw);
+        }
+        if let Some(e) = ev {
+            let _ = CloseHandle(e);
+        }
+        let _ = CloseHandle(proc_);
+    }
+    true
 }
 fn key_thread() {
     shell::thread_de_gancho();
@@ -1031,16 +1223,18 @@ fn key_thread() {
         });
         let hi = GetModuleHandleW(None).map(|m| HINSTANCE(m.0)).unwrap_or_default();
         RegisterClassW(&WNDCLASSW { lpfnWndProc: Some(vigia_proc), hInstance: hi, lpszClassName: w!("ShellVigiaTeclado"), ..Default::default() });
+        // GitHub #85: o Raw Input do teclado NÃO é registrado neste processo (com ele, o gancho não recebe as teclas com
+        // uma janela do Shell na frente); quem o lê é o processo vigia, que repassa as teclas a esta janela
         if let Ok(v) = CreateWindowExW(WINDOW_EX_STYLE(0), w!("ShellVigiaTeclado"), w!(""), WINDOW_STYLE(0), 0, 0, 0, 0, HWND_MESSAGE, None, hi, None) {
-            let d = RAWINPUTDEVICE { usUsagePage: 1, usUsage: 6, dwFlags: RIDEV_INPUTSINK, hwndTarget: v };
-            if RegisterRawInputDevices(&[d], std::mem::size_of::<RAWINPUTDEVICE>() as u32).is_err() {
-                log_fora("teclado: sem o vigia do gancho (Raw Input recusado)".into());
+            if !QUITTING.load(Ordering::Relaxed) {
+                abre_vigia_teclado(v);
             }
         }
         let mut m = MSG::default();
         while GetMessageW(&mut m, None, 0, 0).as_bool() {
             DispatchMessageW(&m);
         }
+        para_vigia_teclado();
         let h = KB_HOOK.load(Ordering::Relaxed);
         if h != 0 {
             let _ = UnhookWindowsHookEx(HHOOK(h as *mut _));
@@ -1382,6 +1576,7 @@ fn restore() {
     if QUITTING.swap(true, Ordering::Relaxed) {
         return;
     }
+    para_vigia_teclado();
     tray::stop();
     menus::stop();
     dialogs::stop();
@@ -1450,6 +1645,7 @@ pub fn quit(why: &str) {
     if why != "reiniciar" {
         sai_por_inteiro();
         gestos::sair(); // o touchpad volta a ter o gesto do Windows
+        crate::mouse_atalhos::stop();
     }
     pastas::stop();
     limites::stop();
@@ -1533,6 +1729,7 @@ unsafe extern "system" fn warm_panels(_: HWND, _: u32, id: usize, _: u32) {
     let _ = KillTimer(None, id);
     missioncontrol::warm();
     launchpad::warm();
+    spotlight::warm();
 }
 /// pré-carga: os .exe dos outros apps vão para o cache de arquivos do Windows (o primeiro clique abre rápido)
 fn preload_apps() {
@@ -1583,7 +1780,7 @@ fn is_fullscreen(mut fg: HWND) -> bool {
         // ampliada pela nossa barra só enquanto tem barra de título: o mpv ampliado pelo botão verde e depois posto em
         // tela cheia (tira a barra de título, a marca fica) deixava a barra de menus por cima do vídeo (Discord)
         let com_titulo = (GetWindowLongW(fg, GWL_STYLE) as u32 & WS_CAPTION.0) == WS_CAPTION.0;
-        if com_titulo && !GetPropW(fg, w!("MacJanelaAmpliada")).0.is_null() {
+        if com_titulo && (!GetPropW(fg, w!("MacJanelaAmpliada")).0.is_null() || !GetPropW(fg, w!("WacOSZoomComCantos")).0.is_null()) {
             return false;
         }
         let hm = MonitorFromWindow(fg, MONITOR_DEFAULTTONEAREST);
@@ -1649,6 +1846,11 @@ static FS_JANELA: AtomicIsize = AtomicIsize::new(0);
 pub fn tela_cheia() -> bool {
     FS_JANELA.load(Ordering::Relaxed) != 0
 }
+/// a janela em tela cheia no monitor `mon`, conferida de novo (a Ilha pergunta também fora dos eventos de janela)
+pub fn janela_cheia(mon: HMONITOR) -> Option<HWND> {
+    let h = HWND(FS_JANELA.load(Ordering::Relaxed) as *mut _);
+    (!h.0.is_null() && unsafe { IsWindow(h).as_bool() && MonitorFromWindow(h, MONITOR_DEFAULTTONEAREST) == mon } && is_fullscreen(h)).then_some(h)
+}
 fn check_fullscreen() {
     static VISTO: AtomicIsize = AtomicIsize::new(0);
     unsafe {
@@ -1700,6 +1902,25 @@ fn changed() {
     menubar::update();
 }
 /// Aparência "Automático": claro das 7h às 19h, escuro no resto do dia
+// papel de parede dinâmico: par claro|escuro escolhido na página Papel de Parede; segue o tema Claro/Escuro
+pub(crate) fn dynamic_wallpaper() {
+    let din = shell::setting("fundo_dinamico", "");
+    let Some((l, d)) = din.split_once('|') else { return };
+    let key = "Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize";
+    let claro = reg_dword(key, "AppsUseLightTheme").unwrap_or(1).to_string();
+    if shell::setting("fundo_dyn_tema", "") == claro {
+        return;
+    }
+    let f = if claro == "1" { l } else { d };
+    if std::path::Path::new(f).exists() {
+        let w = wz(f);
+        unsafe {
+            let _ = SystemParametersInfoW(SPI_SETDESKWALLPAPER, 0, Some(w.as_ptr() as *mut _), SPIF_UPDATEINIFILE);
+        }
+        mesa::wallpaper_now(f);
+        shell::set_setting("fundo_dyn_tema", &claro);
+    }
+}
 fn auto_appearance() {
     if shell::setting("aparencia_auto", "0") != "1" {
         return;
@@ -1822,19 +2043,41 @@ struct Ultimos {
 }
 static ULT: Global<Option<Ultimos>> = Global::new(None);
 /// o Ajustes do Sistema gravou ajustes.txt
-fn ajustes_mudaram() {
-    crate::barraicones::icons_changed(); // PR #358: estilo dos ícones da barra de menus
-    MAC_KEYS.store(!shell::so_dock() && shell::setting("atalhos_mac", "1") == "1", Ordering::Relaxed);
+#[allow(clippy::too_many_arguments)]
+fn key_thread_needed(so_dock: bool, seletor_mac: bool, full_hook: bool, volume_keys: bool, swap_left_mods: bool, mac_space_keys: bool, spot_atalho: i32, custom_shortcuts: bool, bloqueio_on: bool) -> bool {
+    (!so_dock && seletor_mac) || full_hook || volume_keys || swap_left_mods || mac_space_keys || spot_atalho != 0 || custom_shortcuts || (!so_dock && bloqueio_on)
+}
+fn refresh_keyboard_flags(so_dock: bool) {
+    FULL_HOOK.store(!so_dock && shell::setting("tecla_windows_launchpad", "1") == "1", Ordering::Relaxed);
+    ALT_TAB_SEMPRE.store(!so_dock, Ordering::Relaxed);
+    SIRI_PRONTA.store(siri::pronta(), Ordering::Relaxed);
+    MAC_KEYS.store(!so_dock && shell::setting("atalhos_mac", "1") == "1", Ordering::Relaxed);
     WIN_H_VOZ.store(shell::setting("atalho_win_h", "ocultar") == "voz", Ordering::Relaxed);
     SELETOR_MAC.store(shell::setting("seletor_mac", "1") != "0", Ordering::Relaxed);
+    SELETOR_JOGO.store(shell::setting("seletor_jogo", "1") != "0", Ordering::Relaxed);
     ALT_CRASE.store(shell::setting("alternar_janelas_app", "1") != "0", Ordering::Relaxed);
     MONITOR_PADRAO.store(shell::setting("monitor_padrao", "1") != "0", Ordering::Relaxed);
-    SIRI_PRONTA.store(siri::pronta(), Ordering::Relaxed);
     SPOT_ATALHO.store(le_atalho_spot(), Ordering::Relaxed);
+    VOLUME_KEYS.store(shell::setting("volume_mac", "1") == "1", Ordering::Relaxed);
     update_keyboard_remap();
-    ensure_key_thread((ALT_TAB_SEMPRE.load(Ordering::Relaxed) && SELETOR_MAC.load(Ordering::Relaxed)) || SWAP_LEFT_MODS.load(Ordering::Relaxed) || MAC_SPACE_KEYS.load(Ordering::Relaxed));
+    ensure_key_thread(key_thread_needed(
+        so_dock,
+        SELETOR_MAC.load(Ordering::Relaxed),
+        FULL_HOOK.load(Ordering::Relaxed),
+        VOLUME_KEYS.load(Ordering::Relaxed),
+        SWAP_LEFT_MODS.load(Ordering::Relaxed),
+        MAC_SPACE_KEYS.load(Ordering::Relaxed),
+        SPOT_ATALHO.load(Ordering::Relaxed),
+        crate::teclas::tem_atalhos(),
+        shell::setting("bloqueio", "1") != "0",
+    ));
+}
+fn ajustes_mudaram() {
     let u = ULT.get().get_or_insert_with(|| Ultimos { liquid: theme_now(), theme: theme_now(), all: "?".into(), baixo: "?".into(), ocultar: "?".into(), altura: "?".into(), logo: "?".into(), lang: idioma::current() as i32 });
     shell::load_settings();
+    crate::barraicones::icons_changed(); // PR #358: estilo dos ícones da barra de menus
+    refresh_keyboard_flags(shell::so_dock());
+    janelas::sincronizar_zen();
     backdrop::reload();
     anim::REDUCE_MOTION.store(shell::setting("reduzir_movimento", "0") == "1", Ordering::Relaxed);
     ilha::reload();
@@ -1941,6 +2184,7 @@ fn ajustes_mudaram() {
     gestos::sync();
     crate::cantos_tela::sync();
     crate::copiados::sync();
+    crate::mouse_atalhos::reload();
     if !shell::so_dock() && !jogo::ativo() {
         revelar::start();
     }
@@ -2130,6 +2374,15 @@ unsafe extern "system" fn msg_proc(h: HWND, m: u32, w_: WPARAM, l: LPARAM) -> LR
         log!("dock: pastas fixadas pelo Finder");
         return LRESULT(0);
     }
+    if m == reg_msg("ShellLaunchpadExtras") {
+        let n = w_.0;
+        if n > 0 {
+            launchpad::recarregar_extras();
+            log!("launchpad: {n} itens adicionados");
+        }
+        ilha::aviso(&comum::tr(if n > 0 { "Adicionado ao Launchpad" } else { "Já está no Launchpad" }));
+        return LRESULT(0);
+    }
     if m == reg_msg("ShellJanelasExcluidas") {
         // Ajustes mudou a lista dos programas sem a barra do Mac (janelas-excluidas.txt)
         crate::janelas::lista_mudou();
@@ -2247,26 +2500,18 @@ unsafe extern "system" fn msg_proc(h: HWND, m: u32, w_: WPARAM, l: LPARAM) -> LR
     if shk != 0 && m == shk {
         match w_.0 as u32 & 0x7FFF {
             HSHELL_WINDOWCREATED | HSHELL_WINDOWDESTROYED | HSHELL_WINDOWACTIVATED | HSHELL_REDRAW => {
+                if w_.0 as u32 & 0x7FFF == HSHELL_WINDOWACTIVATED && shell::setting(comum::ampliacao::CANTOS_AO_MAXIMIZAR, "0") == "1" {
+                    janelas::foreground(HWND(l.0 as *mut _));
+                }
                 changed();
                 if w_.0 as u32 & 0x7FFF == HSHELL_REDRAW && w_.0 & 0x8000 != 0 {
-                    // HSHELL_FLASH: app pedindo atenção
-                    let mudou = apps::refresh();
-                    let mut atualizou = false;
-                    // issue #361: o pulo segue "Pular quando chega uma notificação" (pulo_notificacao) e vale uma vez por
-                    // pedido. O app que pisca repete o HSHELL_FLASH até ir para a frente; cada um recomeçava o pulo, e
-                    // enquanto pula a faixa inteira do Dock fica com o mouse
                     if let Some(a) = apps::of_window(HWND(l.0 as *mut _)) {
-                        let agora = GetTickCount();
-                        // dock_pulo_mac: o pedido dura até o app ir para a frente; um novo HSHELL_FLASH não recomeça a contagem
+                        let agora = anim::now();
                         let pulo_mac = shell::setting("dock_pulo_mac", "0") == "1";
-                        if shell::setting("pulo_notificacao", "1") == "1" && (a.attention_at == 0 || (!pulo_mac && agora.wrapping_sub(a.attention_at) > 30000)) {
+                        if shell::setting("pulo_notificacao", "1") == "1" && (a.attention_at == 0.0 || (!pulo_mac && agora - a.attention_at > 30000.0)) {
                             a.attention_at = agora;
-                            dock::update();
-                            atualizou = true;
+                            dock::start_bounce();
                         }
-                    }
-                    if mudou && !atualizou {
-                        dock::update();
                     }
                 }
             }
@@ -2314,6 +2559,7 @@ unsafe extern "system" fn msg_proc(h: HWND, m: u32, w_: WPARAM, l: LPARAM) -> LR
                     static TICKS: AtomicU32 = AtomicU32::new(0);
                     if TICKS.fetch_add(1, Ordering::Relaxed) % 60 == 0 {
                         auto_appearance();
+                        dynamic_wallpaper();
                     }
                     changed();
                     check_fullscreen();
@@ -2352,14 +2598,19 @@ unsafe extern "system" fn msg_proc(h: HWND, m: u32, w_: WPARAM, l: LPARAM) -> LR
             // o "ampliar" do Mac (MacJanela.dll): ocupa a área de trabalho e mantém cantos e sombra
             let zoom = reg_msg("MacJanelaAmpliar");
             let ampliada = !GetPropW(fg, w!("MacJanelaAmpliada")).is_invalid();
-            if w_.0 == VK_UP.0 as usize {
-                if !ampliada {
+            let subir = w_.0 == VK_UP.0 as usize;
+            if [w!("MacJanelaLeve"), w!("WacOSZoomWindow")].into_iter().any(|p| !GetPropW(fg, p).is_invalid()) {
+                let _ = PostMessageW(fg, comum::ampliacao::mensagem_cantos(), WPARAM(usize::from(!subir)), LPARAM(0));
+                return LRESULT(0);
+            }
+            if subir {
+                if !ampliada && !IsZoomed(fg).as_bool() {
                     let _ = PostMessageW(fg, zoom, WPARAM(0), LPARAM(0));
                 }
             } else if ampliada {
                 let _ = PostMessageW(fg, zoom, WPARAM(0), LPARAM(0));
             } else {
-                let _ = ShowWindowAsync(fg, SW_MINIMIZE);
+                let _ = ShowWindowAsync(fg, if IsZoomed(fg).as_bool() { SW_RESTORE } else { SW_MINIMIZE });
             }
             return LRESULT(0);
         }
@@ -2550,7 +2801,7 @@ pub fn rodar(args: &[String]) -> i32 {
                 }
             }
         }
-        if bloqueio::watchdog(args) || mesa::watchdog(args) {
+        if bloqueio::watchdog(args) || mesa::watchdog(args) || vigia_teclado(args) {
             return 0;
         }
         let single = CreateMutexW(None, true, w!("ShellProprioUmaInstancia")).unwrap_or_default();
@@ -2602,8 +2853,23 @@ pub fn rodar(args: &[String]) -> i32 {
         apps::ours().push(g_msg);
         let _ = ChangeWindowMessageFilterEx(g_msg, RegisterWindowMessageW(w!("WacOSMenuVidro")), MSGFLT_ALLOW, None);
         atualizacao::start(g_msg);
+        // cantos do Mac pelo DWM (cantos_dwm=1): o ajudante elevado desta versão ainda não instalado pede o UAC uma vez,
+        // depois que o Shell subiu; recusado, o ajuste volta a desligado
+        if shell::setting("cantos_dwm", "0") == "1" && !comum::cantos_dwm::instalado() {
+            let _ = std::thread::Builder::new().name("cantos_dwm".into()).spawn(|| {
+                std::thread::sleep(std::time::Duration::from_secs(8));
+                if !comum::cantos_dwm::instalar_se_preciso() {
+                    log!("cantos_dwm: ajudante não instalado (UAC recusado?): ajuste desligado");
+                    shell::set_setting("cantos_dwm", "0");
+                }
+            });
+        }
         boot::progress(0.2);
         let ok = menubar::create(hi) && dock::create(hi) && launchpad::create(hi) && missioncontrol::create(hi) && central::create(hi) && spotlight::create(hi) && alertas::create(hi) && sobre::create(hi) && seletor::create(hi) && som::create(hi);
+        // o deslize entre Mesas (opcional, desligado por padrão, GitHub #76) não impede o Shell de subir
+        if !crate::espaco_slide::create(hi) {
+            log!("espaço: janela do deslize não criada; o deslize fica desligado");
+        }
         if !ok {
             log!("erro criando as janelas");
             restore();
@@ -2618,8 +2884,14 @@ pub fn rodar(args: &[String]) -> i32 {
         if !crate::clima_barra::create(hi) {
             log!("clima_barra: janela não criada");
         }
+        if !crate::wifi_barra::create(hi) {
+            log!("wifi_barra: janela não criada");
+        }
         if !crate::novidades::create(hi) {
             log!("novidades: janela não criada");
+        }
+        if !crate::iconpicker::create(hi) {
+            log!("iconpicker: janela não criada");
         }
         // "Só Dock e barra de menus": o que não é a barra nem o Dock fica de fora
         let so_dock = shell::so_dock();
@@ -2653,6 +2925,7 @@ pub fn rodar(args: &[String]) -> i32 {
         crate::neve::start(); // a thread confere o ajuste sozinha; desligado, a janela fica escondida
         brilho::start();
         gestos::sync();
+        crate::mouse_atalhos::start(hi);
         boot::progress(0.7);
         tray::start(Box::new(menubar::update));
         mesa::start(hi, g_msg);
@@ -2669,6 +2942,7 @@ pub fn rodar(args: &[String]) -> i32 {
         if !so_dock {
             sombras::start();
         }
+        crate::fixas::start();
         hide_taskbars();
         SetWinEventHook(EVENT_OBJECT_SHOW, EVENT_OBJECT_SHOW, None, Some(on_barra_windows), 0, 0, WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS);
         if barra_secundaria() {
@@ -2682,22 +2956,20 @@ pub fn rodar(args: &[String]) -> i32 {
         let _ = RegisterShellHookWindow(g_msg);
         let _ = RegisterHotKey(g_msg, 1, MOD_CONTROL | MOD_ALT | MOD_SHIFT | MOD_NOREPEAT, VK_F12.0 as u32);
         // só Dock: a tecla Windows, o Alt+Tab e a captura de tela ficam com o Windows
-        FULL_HOOK.store(!so_dock && shell::setting("tecla_windows_launchpad", "1") == "1", Ordering::Relaxed);
-        ALT_TAB_SEMPRE.store(!so_dock, Ordering::Relaxed);
-        SIRI_PRONTA.store(siri::pronta(), Ordering::Relaxed);
-        MAC_KEYS.store(!so_dock && shell::setting("atalhos_mac", "1") == "1", Ordering::Relaxed);
-        WIN_H_VOZ.store(shell::setting("atalho_win_h", "ocultar") == "voz", Ordering::Relaxed);
-    SELETOR_MAC.store(shell::setting("seletor_mac", "1") != "0", Ordering::Relaxed);
-    ALT_CRASE.store(shell::setting("alternar_janelas_app", "1") != "0", Ordering::Relaxed);
-    MONITOR_PADRAO.store(shell::setting("monitor_padrao", "1") != "0", Ordering::Relaxed);
-        SPOT_ATALHO.store(le_atalho_spot(), Ordering::Relaxed);
-        update_keyboard_remap();
-        CAPTURA_EXE.store(!so_dock && std::path::Path::new(&format!("{dir}\\{}", nomes::EXE_SCREENSHOT)).exists(), Ordering::Relaxed);
-        if !so_dock {
+        refresh_keyboard_flags(so_dock);
+        // captura_mac=0: Win+Shift+S/3/4/5 ficam com a ferramenta do Windows e a Captura residente fecha
+        let captura_mac = shell::setting("captura_mac", "1") != "0";
+        CAPTURA_EXE.store(!so_dock && captura_mac && std::path::Path::new(&format!("{dir}\\{}", nomes::EXE_SCREENSHOT)).exists(), Ordering::Relaxed);
+        if CAPTURA_EXE.load(Ordering::Relaxed) {
             ensure_screenshot();
+        } else {
+            unsafe {
+                if let Ok(w_) = FindWindowW(w!("SequoiaCapturaMsg"), None) {
+                    let _ = PostMessageW(w_, RegisterWindowMessageW(w!("SequoiaCaptura")), WPARAM(0), LPARAM(0));
+                    log!("Captura de Tela do WacOS desligada (captura_mac=0): residente fechada");
+                }
+            }
         }
-        VOLUME_KEYS.store(shell::setting("volume_mac", "1") == "1", Ordering::Relaxed);
-        ensure_key_thread((!so_dock && SELETOR_MAC.load(Ordering::Relaxed)) || FULL_HOOK.load(Ordering::Relaxed) || VOLUME_KEYS.load(Ordering::Relaxed) || SWAP_LEFT_MODS.load(Ordering::Relaxed) || MAC_SPACE_KEYS.load(Ordering::Relaxed) || (!so_dock && shell::setting("bloqueio", "1") != "0"));
         SetWinEventHook(EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND, None, Some(on_win_event), 0, 0, WINEVENT_OUTOFCONTEXT);
         jogo::gancho_posicao(on_win_event, WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS);
         crate::configuracoes::iniciar();
@@ -2729,4 +3001,40 @@ pub fn rodar(args: &[String]) -> i32 {
         let _ = TerminateProcess(GetCurrentProcess(), 0);
     }
     0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::key_thread_needed;
+
+    #[test]
+    fn key_thread_stays_needed_for_custom_shortcuts_and_spotlight_hotkey() {
+        assert!(!key_thread_needed(true, false, false, false, false, false, 0, false, false));
+        assert!(key_thread_needed(true, false, false, false, false, false, 1, false, false));
+        assert!(key_thread_needed(true, false, false, false, false, false, 0, true, false));
+        assert!(key_thread_needed(false, false, true, false, false, false, 0, false, false));
+    }
+
+    #[test]
+    fn tecla_crua_empacotada_volta_igual() {
+        for vk in [0u16, 0x20, 0x5B, 0xE8, 0xFFFF] {
+            for solta in [false, true] {
+                for real in [false, true] {
+                    assert_eq!(super::desempacota_tecla(super::empacota_tecla(vk, solta, real)), (vk, solta, real));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn args_do_vigia_do_teclado() {
+        let a = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert_eq!(super::args_vigia_teclado(&a(&["--teclado-vigia", "1234", "5678"])), Some((1234, 5678)));
+        assert_eq!(super::args_vigia_teclado(&a(&["--teclado-vigia", "0", "5678"])), None);
+        assert_eq!(super::args_vigia_teclado(&a(&["--teclado-vigia", "1234"])), None);
+        assert_eq!(super::args_vigia_teclado(&a(&["--mesa-vigia", "1234", "5678"])), None);
+        assert!(!super::vigia_teclado(&a(&["--mesa-vigia", "1234"])));
+        // argumentos ruins: o modo é reconhecido e sai na hora, sem virar um Shell
+        assert!(super::vigia_teclado(&a(&["--teclado-vigia", "x"])));
+    }
 }

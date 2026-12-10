@@ -406,6 +406,11 @@ pub struct GpuSurface {
     pub h: i32,
     /// modo foto: onde a janela estaria (px de tela)
     pub foto_pos: (f32, f32),
+    /// geração do dispositivo em que a swap chain foi criada (muda quando o dispositivo é recriado)
+    pub ger: u32,
+    /// quadros seguidos desta superfície em erro: o contador geral zera quando OUTRA superfície desenha, e uma que
+    /// ficou presa a um recurso do dispositivo morto nunca chegaria aos 30 do abort
+    pub falhas: u32,
 }
 unsafe fn bind_back(s: &mut GpuSurface, dc: &ID2D1DeviceContext) {
     let Some(sw) = &s.swap else { return };
@@ -425,6 +430,15 @@ pub fn gpu_begin(s: &mut GpuSurface, w: i32, h: i32, scale: f32) -> Option<ID2D1
         }
         diag::quadro_comeca();
         let g = gpu_init()?;
+        let ger = GPU_GER.load(Ordering::Relaxed);
+        if s.ger != ger {
+            // o dispositivo foi recriado: a swap chain, o alvo e o bitmap pertencem ao morto
+            s.swap = None;
+            s.target = None;
+            s.visual = None;
+            s.back = None;
+            s.ger = ger;
+        }
         if s.swap.is_none() {
             let fac: IDXGIFactory2 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)).ok()?;
             let d = DXGI_SWAP_CHAIN_DESC1 {
@@ -507,10 +521,46 @@ pub fn gpu_end_sujo(s: &mut GpuSurface, sujo: Option<RECT>) {
 }
 /// EndDraw + Present (sem esperar a tela: o ritmo vem do FrameClock)
 /// Dispositivo gráfico caído (D2DERR_RECREATE_TARGET 8899000C, dispositivo removido 887A0005, reiniciado 887A0007):
-/// sem tratamento, TODO EndDraw falha para sempre e a UI fica branca até reiniciar o Shell na mão. Aqui: depois de
-/// 30 quadros seguidos em erro, o Shell sai com o código de abort; o vigia da mesa vê a queda e abre ele de novo
-/// com o dispositivo novo (o mesmo caminho de um pânico). Um erro isolado só é anotado.
+/// sem tratamento, TODO EndDraw falha para sempre e a UI fica branca até reiniciar o Shell na mão. Aqui: no 3º
+/// quadro seguido em erro (e de novo no 10º) o dispositivo é recriado no processo e cada superfície refaz a sua
+/// swap chain no quadro seguinte (a geração GPU_GER avisa as que ficaram com o dispositivo morto). Se mesmo assim
+/// chegar a 30 seguidos, o Shell sai com o código de abort e o vigia da mesa abre ele de novo (o mesmo caminho de
+/// um pânico). Um erro isolado só é anotado.
 static GPU_FALHAS: AtomicU32 = AtomicU32::new(0);
+/// geração do dispositivo: gpu_recria aumenta; as superfícies com geração velha refazem a swap chain
+static GPU_GER: AtomicU32 = AtomicU32::new(0);
+/// O dispositivo novo sem passar pelo compartilhado do processo (comum::gpu: quem registrou primeiro ficou com o
+/// morto). Volta false se nem a placa da tela, nem o padrão, nem o WARP criaram: aí o abort continua valendo.
+fn gpu_recria() -> bool {
+    unsafe {
+        let mut d3d: Option<ID3D11Device> = None;
+        if let Some(ad) = adaptador_da_tela() {
+            let _ = D3D11CreateDevice(&ad, D3D_DRIVER_TYPE_UNKNOWN, HMODULE::default(), D3D11_CREATE_DEVICE_BGRA_SUPPORT, None, D3D11_SDK_VERSION, Some(&mut d3d), None, None);
+        }
+        if d3d.is_none() {
+            let _ = D3D11CreateDevice(None, D3D_DRIVER_TYPE_HARDWARE, HMODULE::default(), D3D11_CREATE_DEVICE_BGRA_SUPPORT, None, D3D11_SDK_VERSION, Some(&mut d3d), None, None);
+        }
+        if d3d.is_none() {
+            let _ = D3D11CreateDevice(None, D3D_DRIVER_TYPE_WARP, HMODULE::default(), D3D11_CREATE_DEVICE_BGRA_SUPPORT, None, D3D11_SDK_VERSION, Some(&mut d3d), None, None);
+        }
+        let Some(d3d) = d3d else { return false };
+        let Ok(dxgi) = d3d.cast::<IDXGIDevice>() else { return false };
+        if let Ok(mt) = d3d.cast::<ID3D11Multithread>() {
+            let _ = mt.SetMultithreadProtected(true);
+        }
+        let Ok(f1) = d2d().cast::<ID2D1Factory1>() else { return false };
+        let Ok(dev) = f1.CreateDevice(&dxgi) else { return false };
+        let Ok(dc) = dev.CreateDeviceContext(D2D1_DEVICE_CONTEXT_OPTIONS_NONE) else { return false };
+        dc.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
+        let Ok(dcomp) = DCompositionCreateDevice(&dxgi) else { return false };
+        log!("GPU: dispositivo recriado ({})", nome_do_adaptador(&d3d));
+        // o dispositivo do processo (menus, vidro real, captura) passa a ser o novo
+        comum::gpu::trocar(d3d.clone());
+        *GPU.get() = Some(Gpu { d3d, dxgi, dc, dcomp });
+        GPU_GER.fetch_add(1, Ordering::Relaxed);
+        true
+    }
+}
 pub fn gpu_end(s: &mut GpuSurface) {
     unsafe {
         if let Some(f) = foto() {
@@ -525,9 +575,25 @@ pub fn gpu_end(s: &mut GpuSurface) {
             if n == 1 {
                 log!("erro: EndDraw {:08X}", codigo);
             }
-            caiu = n >= 30;
+            s.falhas += 1;
+            if n == 3 || n == 10 || s.falhas == 3 || s.falhas == 10 {
+                // o quadro se perde; no próximo, cada superfície refaz a sua swap chain no dispositivo novo
+                if gpu_recria() {
+                    // os bitmaps de ícone (Dock, Alt+Tab, Launchpad, Apps, notificações) eram do dispositivo morto:
+                    // usados no contexto novo, o EndDraw falharia para sempre. Os outros caches presos ao morto fazem
+                    // a superfície continuar em erro e caem no abort dos 30 quadros dela (o vigia reabre o Shell)
+                    // fora deste quadro (reload_icons repinta o Dock, que pode ser esta mesma superfície)
+                    unsafe extern "system" fn icones_de_novo(_: HWND, _: u32, id: usize, _: u32) {
+                        let _ = KillTimer(None, id);
+                        crate::apps::reload_icons();
+                    }
+                    let _ = SetTimer(None, 0, 0, Some(icones_de_novo));
+                }
+            }
+            caiu = n >= 30 || s.falhas >= 30;
         } else {
             GPU_FALHAS.store(0, Ordering::Relaxed);
+            s.falhas = 0;
         }
         if let Some(sw) = &s.swap {
             let hr = sw.Present(0, DXGI_PRESENT(0));
@@ -543,7 +609,7 @@ pub fn gpu_end(s: &mut GpuSurface) {
         ULTIMO_DESENHO.store(GetTickCount() | 1, Ordering::Relaxed);
         diag::quadro_termina(s.hwnd);
         if caiu {
-            let n = GPU_FALHAS.load(Ordering::Relaxed);
+            let n = GPU_FALHAS.load(Ordering::Relaxed).max(s.falhas);
             log!("erro: {n} quadros seguidos sem desenhar: o dispositivo gráfico caiu; o vigia abre o Shell de novo");
             crate::shell::log_descarrega();
             std::process::abort(); // código 3: o vigia da mesa reinicia o Shell sozinho
@@ -832,13 +898,35 @@ pub fn gpu_slide(s: &GpuSurface, fx: f32, fy: f32, tx: f32, ty: f32, ms: f32) {
         let _ = g.Commit();
     }
 }
+struct Soltavel {
+    s: *mut GpuSurface,
+    escondida: u64,
+}
+static LISTA_SOLTAVEL: Global<Vec<Soltavel>> = Global::new(Vec::new());
+/// modo jogo (Fortnite, 07/12/2026: a placa de 8 GB cheia fazia o jogo travar): solta já os buffers dos painéis de tela
+/// cheia escondidos (Mission Control, Launchpad, Espaços, Dashboard), sem esperar os 2 min. Chamar na thread da interface
+pub fn gpu_soltar_escondidas_agora() {
+    let mut n = 0;
+    for x in LISTA_SOLTAVEL.get().iter_mut() {
+        let s = unsafe { &mut *x.s };
+        if s.swap.is_none() || s.hwnd.0.is_null() || unsafe { IsWindowVisible(s.hwnd) }.as_bool() {
+            continue;
+        }
+        gpu_free(s);
+        x.escondida = 0;
+        n += 1;
+    }
+    if n > 0 {
+        if let Some(g) = comp() {
+            let _ = unsafe { g.Commit() };
+        }
+    }
+    soltar_gpu();
+    log!("GPU: modo jogo: {n} painéis escondidos soltos");
+}
 /// painéis de tela cheia: solta os buffers depois de 2 min escondidos (a próxima pintura cria de novo)
 pub fn gpu_soltar_escondida(s: *mut GpuSurface) {
-    struct Soltavel {
-        s: *mut GpuSurface,
-        escondida: u64,
-    }
-    static LISTA: Global<Vec<Soltavel>> = Global::new(Vec::new());
+    use LISTA_SOLTAVEL as LISTA;
     if LISTA.get().iter().any(|x| x.s == s) {
         return;
     }
@@ -1075,7 +1163,8 @@ fn icon_style_key_calc() -> String {
     if st == "padrao" {
         st
     } else {
-        format!("{st}/{}{}", shell::setting("destaque", "azul"), if dark() { "/e" } else { "/c" })
+        // "/g": com o vidro pela GPU o corpo do ícone de vidro fica quase transparente (a lente do shader faz o vidro)
+        format!("{st}/{}{}{}", shell::setting("destaque", "azul"), if dark() { "/e" } else { "/c" }, if crate::backdrop::vidro_gpu() { "/g" } else { "" })
     }
 }
 /// padrao | escuro | transparente | tingido (só com o Liquid Glass)
@@ -1100,6 +1189,7 @@ fn glass_icon(w: u32, h: u32, px: &mut [u8], tinted: bool, tr: f32, tg: f32, tb:
     let n = w_ * h_;
     // 1) cor de fundo do ícone: a média numa faixa a ~14 % da borda do desenho
     let (mut sr, mut sg, mut sb, mut cnt) = (0f64, 0f64, 0f64, 0);
+    let mut amostras: Vec<(f32, f32, f32)> = Vec::new();
     let mut at = |x: usize, y: usize| {
         let q = &px[(y * w_ + x) * 4..(y * w_ + x) * 4 + 4];
         if q[3] < 200 {
@@ -1109,6 +1199,7 @@ fn glass_icon(w: u32, h: u32, px: &mut [u8], tinted: bool, tr: f32, tg: f32, tb:
         sb += q[0] as f64 / 255.0 / a;
         sg += q[1] as f64 / 255.0 / a;
         sr += q[2] as f64 / 255.0 / a;
+        amostras.push(((q[2] as f64 / 255.0 / a) as f32, (q[1] as f64 / 255.0 / a) as f32, (q[0] as f64 / 255.0 / a) as f32));
         cnt += 1;
     };
     let m = (w_ * 14 / 100).max(2);
@@ -1126,6 +1217,9 @@ fn glass_icon(w: u32, h: u32, px: &mut [u8], tinted: bool, tr: f32, tg: f32, tb:
     }
     let (br_, bg_, bb_) = if cnt > 0 { ((sr / cnt as f64) as f32, (sg / cnt as f64) as f32, (sb / cnt as f64) as f32) } else { (1.0, 1.0, 1.0) };
     let bg_l = 0.2126 * br_ + 0.7152 * bg_ + 0.0722 * bb_;
+    // o quanto a borda do ícone varia de cor: num fundo de várias cores (o Mapas: ruas, verde, bege) a média não é
+    // "o fundo" e quase tudo virava desenho branco
+    let espalho = if amostras.is_empty() { 0.0 } else { amostras.iter().map(|&(r, g, b)| ((r - br_).powi(2) + (g - bg_).powi(2) + (b - bb_).powi(2)).sqrt()).sum::<f32>() / amostras.len() as f32 };
     // 2) distância até a borda do formato (chamfer, duas passadas)
     let inf = 1e9f32;
     let mut dist: Vec<f32> = (0..n).map(|i| if px[i * 4 + 3] >= 128 { inf } else { 0.0 }).collect();
@@ -1181,7 +1275,16 @@ fn glass_icon(w: u32, h: u32, px: &mut [u8], tinted: bool, tr: f32, tg: f32, tb:
     }
     let s = w as f32 / 128.0;
     let (cx, cy) = (w as f32 / 2.0, h as f32 / 2.0);
-    let body_a = if tinted {
+    // vidro pela GPU: o shader desenha a lente atrás do ícone; o corpo daqui vira só um véu e o desenho fica branco
+    // translúcido, como o Clear do macOS 26 (com o corpo cheio os ícones ficavam escuros e pesados)
+    let lente = crate::backdrop::vidro_gpu() && !tinted;
+    let body_a = if lente {
+        if dark {
+            0.05
+        } else {
+            0.07
+        }
+    } else if tinted {
         if dark {
             0.30
         } else {
@@ -1211,6 +1314,31 @@ fn glass_icon(w: u32, h: u32, px: &mut [u8], tinted: bool, tr: f32, tg: f32, tb:
             fm[i] = fm[i].max(((lm[i] - 0.62) / 0.22).clamp(0.0, 1.0));
         }
     }
+    if espalho > 0.25 {
+        // fundo de muitas cores: o desenho é só o que é branco ou cinza-claro (no macOS 26 o Mapas Transparente fica
+        // com o círculo, a seta e as ruas em branco e o resto de vidro); vale se isso pinta menos que a regra da cor
+        let mut claro = vec![0f32; n];
+        let (mut so, mut sc, mut nb) = (0f32, 0f32, 0f32);
+        for i in 0..n {
+            let p = &px[i * 4..i * 4 + 4];
+            let a = p[3] as f32 / 255.0;
+            if a <= 0.004 {
+                continue;
+            }
+            let (b, g, r) = (p[0] as f32 / 255.0 / a, p[1] as f32 / 255.0 / a, p[2] as f32 / 255.0 / a);
+            let (mx, mn) = (r.max(g).max(b), r.min(g).min(b));
+            let sat = if mx > 1e-3 { (mx - mn) / mx } else { 0.0 };
+            claro[i] = ((lm[i] - 0.70) / 0.15).clamp(0.0, 1.0) * (1.0 - (sat - 0.15) / 0.25).clamp(0.0, 1.0);
+            if p[3] >= 128 {
+                so += fm[i];
+                sc += claro[i];
+                nb += 1.0;
+            }
+        }
+        if nb > 0.0 && sc < so {
+            fm = claro;
+        }
+    }
     if dark {
         // escuro: peça de vidro grafite com o desenho em cinza-claro em degradê vertical
         for i in 0..n {
@@ -1220,8 +1348,10 @@ fn glass_icon(w: u32, h: u32, px: &mut [u8], tinted: bool, tr: f32, tg: f32, tb:
                 continue;
             }
             if dist[i] == 0.0 {
-                let k = if a > 0.25 { a * 0.35 } else { 0.0 }; // serrilhado fora do formato: fio cinza fraco
-                let v = lr(k * 0.8);
+                // serrilhado fora do formato: fio cinza fraco (com a lente, o mesmo tom do fio de luz e mais fraco: o
+                // cinza ficava como rebarba em volta do ícone)
+                let k = if lente { if a > 0.4 { a * 0.16 } else { 0.0 } } else if a > 0.25 { a * 0.35 } else { 0.0 };
+                let v = lr(k * if lente { 0.9 } else { 0.8 });
                 p[0] = v;
                 p[1] = v;
                 p[2] = v;
@@ -1230,7 +1360,7 @@ fn glass_icon(w: u32, h: u32, px: &mut [u8], tinted: bool, tr: f32, tg: f32, tb:
             }
             let (x, y) = ((i % w_) as f32, (i / w_) as f32);
             let (yy, l, f, d) = (y / h as f32, lm[i], fm[i], dist[i]);
-            let (mut o_r, mut o_g, mut o_b, mut oa) = (0.06f32, 0.06f32, 0.065f32, 0.24f32);
+            let (mut o_r, mut o_g, mut o_b, mut oa) = if lente { (1.0f32, 1.0f32, 1.0f32, body_a) } else { (0.06f32, 0.06f32, 0.065f32, 0.24f32) };
             if tinted {
                 o_r = tr * 0.30;
                 o_g = tg * 0.30;
@@ -1242,7 +1372,7 @@ fn glass_icon(w: u32, h: u32, px: &mut [u8], tinted: bool, tr: f32, tg: f32, tb:
             o_g += (1.0 - o_g) * top;
             o_b += (1.0 - o_b) * top;
             let grad = 0.93 - 0.27 * yy;
-            let gv = (grad * (0.58 + 0.48 * l)).clamp(0.30, 0.97);
+            let gv = if lente { (0.80 + 0.20 * l).clamp(0.0, 1.0) * (1.0 - 0.10 * yy) } else { (grad * (0.58 + 0.48 * l)).clamp(0.30, 0.97) };
             let (mut g_r, mut g_g, mut g_b) = (gv, gv, (gv + 0.01).min(1.0));
             if tinted {
                 g_r = gv * (0.62 + 0.38 * tr);
@@ -1252,7 +1382,7 @@ fn glass_icon(w: u32, h: u32, px: &mut [u8], tinted: bool, tr: f32, tg: f32, tb:
             o_r += (g_r - o_r) * f;
             o_g += (g_g - o_g) * f;
             o_b += (g_b - o_b) * f;
-            oa += (0.96 - oa) * f;
+            oa += (if lente { 0.86 } else { 0.96 } - oa) * f;
             let (mut nx, mut ny) = (x + 0.5 - cx, y + 0.5 - cy);
             let nl = (nx * nx + ny * ny).sqrt();
             if nl > 0.0 {
@@ -1282,7 +1412,7 @@ fn glass_icon(w: u32, h: u32, px: &mut [u8], tinted: bool, tr: f32, tg: f32, tb:
             continue;
         }
         if dist[i] == 0.0 {
-            let k = if a > 0.25 { a * 0.6 } else { 0.0 };
+            let k = if lente { if a > 0.4 { a * 0.30 } else { 0.0 } } else if a > 0.25 { a * 0.6 } else { 0.0 };
             let v = lr(k);
             px[i * 4..i * 4 + 4].copy_from_slice(&[v, v, v, v]);
             continue;
@@ -1302,7 +1432,7 @@ fn glass_icon(w: u32, h: u32, px: &mut [u8], tinted: bool, tr: f32, tg: f32, tb:
         let edge = (-(d - 1.0).max(0.0) / (2.2 * s)).exp();
         let rim = ((if d <= 1.3 * s { 0.70 } else { 0.0 }) + edge * (0.30 + 0.70 * (key + fill).powf(1.5))).clamp(0.0, 1.0);
         let yy = y as f32 / h as f32;
-        let top = 0.16 * (1.0 - yy / 0.55).clamp(0.0, 1.0);
+        let top = if lente { 0.06 } else { 0.16 } * (1.0 - yy / 0.55).clamp(0.0, 1.0);
         let mut oa = body_a + top;
         let (mut o_r, mut o_g, mut o_b) = (b_r, b_g, b_b);
         o_r *= 1.0 - 0.55 * shadow;
@@ -1328,6 +1458,10 @@ fn glass_icon(w: u32, h: u32, px: &mut [u8], tinted: bool, tr: f32, tg: f32, tb:
 }
 /// Escuro: o fundo claro do ícone vira grafite; Transparente e Tingido: o ícone vira vidro (glass_icon)
 pub fn style_icon(w: u32, h: u32, px: &mut [u8], style: &str) {
+    style_icon_com(w, h, px, style, dark());
+}
+/// o mesmo, com o claro/escuro já lido (a grade de Apps chama de uma thread)
+pub fn style_icon_com(w: u32, h: u32, px: &mut [u8], style: &str, dk: bool) {
     if style == "padrao" || style.is_empty() || px.len() < (w * h * 4) as usize {
         return;
     }
@@ -1338,7 +1472,6 @@ pub fn style_icon(w: u32, h: u32, px: &mut [u8], style: &str) {
         tg = ((c >> 8) & 255) as f32 / 255.0;
         tb = (c & 255) as f32 / 255.0;
     }
-    let dk = dark();
     if style == "transparente" || style == "tingido" {
         glass_icon(w, h, px, style == "tingido", tr, tg, tb, dk);
         return;
@@ -1616,7 +1749,7 @@ fn icone_do_atalho(lnk: &str) -> (Option<(String, i32)>, Option<String>) {
     }
 }
 /// só as letras e os números, em minúsculas ("Meu-Jogo" e "Meu Jogo" viram "meujogo")
-fn so_letras(s: &str) -> String {
+pub fn so_letras(s: &str) -> String {
     s.chars().filter(|c| c.is_alphanumeric()).flat_map(char::to_lowercase).collect()
 }
 /// os atalhos do menu Iniciar (do PC e do usuário) pelo nome, lidos uma vez
@@ -1686,9 +1819,47 @@ fn maior_quadro(arq: &str, idx: i32) -> Option<u32> {
         r
     }
 }
+/// O ícone grande de um item da pasta Aplicativos que só entrega um pequeno: o do programa por trás dele (fontes_do_icone
+/// não conhece os nomes dessa pasta). Só vale se for o mesmo desenho: um atalho de ícone próprio não vira o do programa
+pub fn icone_grande(alvo: &str, pequeno: &Img) -> Option<Img> {
+    let direto = alvo.as_bytes().get(1) == Some(&b':');
+    let prog = if direto {
+        alvo.to_string()
+    } else {
+        unsafe {
+            let n = wz(&format!("shell:AppsFolder\\{alvo}"));
+            let it: IShellItem2 = SHCreateItemFromParsingName(pc(&n), None).ok()?;
+            let t = it.GetString(&comum::windows::Win32::Storage::EnhancedStorage::PKEY_Link_TargetParsingPath).ok()?;
+            let r = from_w(t.as_wide());
+            comum::windows::Win32::System::Com::CoTaskMemFree(Some(t.0 as *const c_void));
+            r
+        }
+    };
+    maior_igual(fontes_do_icone(&prog), alvo, pequeno)
+}
+/// o primeiro ícone grande de `fontes` (arquivo, posição) que é o mesmo desenho do pequeno
+pub fn maior_igual(fontes: Vec<(String, i32)>, alvo: &str, pequeno: &Img) -> Option<Img> {
+    fontes.into_iter().find_map(|(arq, idx)| {
+        let mut g = icone_do_arquivo(&arq, idx)?;
+        trim_to_square(&mut g);
+        (g.w >= 128 && parecidos(pequeno, &g)).then(|| {
+            log!("ícone: {alvo} pequeno no Windows, tirado de {arq},{idx}");
+            g
+        })
+    })
+}
+/// o mesmo desenho em tamanhos diferentes? Compara os dois em 12 × 12 sobre um cinza médio
+pub fn parecidos(a: &Img, b: &Img) -> bool {
+    let mini = |i: &Img| {
+        let m = reduz(Img { w: i.w, h: i.h, px: i.px.clone() }, 12);
+        m.px.chunks_exact(4).flat_map(|p| [0, 1, 2].map(|c| p[c] as i32 + (255 - p[3] as i32) / 2)).collect::<Vec<_>>()
+    };
+    let (x, y) = (mini(a), mini(b));
+    x.len() == y.len() && x.iter().zip(&y).map(|(p, q)| (p - q).abs()).sum::<i32>() < 24 * x.len() as i32
+}
 /// o ícone tirado direto do arquivo (.ico, .exe, .dll) em 256 px, o maior quadro dele reduzido pelo próprio Windows;
 /// só vale se o desenho encher a imagem (um ícone que só existe pequeno fica com o pedido antigo)
-fn icone_do_arquivo(arq: &str, idx: i32) -> Option<Img> {
+pub fn icone_do_arquivo(arq: &str, idx: i32) -> Option<Img> {
     // um ícone que só existe em 48 o Windows amplia até 256 sem avisar: o cabeçalho diz o tamanho de verdade
     if maior_quadro(arq, idx).is_some_and(|m| m < 128) {
         return None;
@@ -1758,7 +1929,7 @@ unsafe fn bitmap_em_img(hb: HBITMAP) -> Option<Img> {
 }
 /// reduz a imagem (BGRA pré-multiplicado) para caber em lado × lado com o cúbico de alta qualidade do WIC, numa
 /// passada só; sem o WIC, fica como veio
-fn reduz(img: Img, lado: u32) -> Img {
+pub fn reduz(img: Img, lado: u32) -> Img {
     let k = lado as f64 / img.w.max(img.h) as f64;
     let (nw, nh) = (((img.w as f64 * k).round() as u32).max(1), ((img.h as f64 * k).round() as u32).max(1));
     let r = (|| unsafe {
@@ -1823,8 +1994,11 @@ fn logo_do_manifesto(man: &str, app_id: &str, dir: &str, px: i32) -> Option<Img>
     let mut opcoes: Vec<(i32, String)> = Vec::new();
     for e in std::fs::read_dir(&pasta).ok()?.flatten() {
         let f = e.file_name().to_string_lossy().to_lowercase();
-        let Some(resto) = f.strip_prefix(&format!("{base}.targetsize-")) else { continue };
-        let Some(n) = resto.strip_suffix("_altform-unplated.png") else { continue };
+        // as duas ordens valem no pacote: targetsize-256_altform-unplated e altform-unplated_targetsize-256 (o app de
+        // gráficos da Intel só tem o de 256 na segunda, e ficava com o de 24 px)
+        let Some(resto) = f.strip_prefix(&format!("{base}.")) else { continue };
+        let a = resto.strip_prefix("targetsize-").and_then(|r| r.strip_suffix("_altform-unplated.png"));
+        let Some(n) = a.or_else(|| resto.strip_prefix("altform-unplated_targetsize-").and_then(|r| r.strip_suffix(".png"))) else { continue };
         if let Ok(n) = n.parse::<i32>() {
             opcoes.push((n, e.path().to_string_lossy().to_string()));
         }
@@ -2036,6 +2210,10 @@ pub fn png_pixels(file: &std::path::Path) -> Option<(u32, u32, Vec<u8>)> {
         cv.Initialize(&fr, &GUID_WICPixelFormat32bppPBGRA, WICBitmapDitherTypeNone, None, 0.0, WICBitmapPaletteTypeCustom).ok()?;
         let (mut w, mut h) = (0, 0);
         cv.GetSize(&mut w, &mut h).ok()?;
+        // a imagem pode vir da internet (seletor de ícones, GitHub #69): tamanho absurdo não vira alocação gigante
+        if w == 0 || h == 0 || w as u64 * h as u64 > 80_000_000 {
+            return None;
+        }
         let mut px = vec![0u8; (w * h * 4) as usize];
         cv.CopyPixels(std::ptr::null(), w * 4, &mut px).ok()?;
         Some((w, h, px))
@@ -2324,6 +2502,237 @@ pub fn downscale(img: &mut Img, max_side: u32) {
     img.h = nh;
 }
 
+/// Normaliza um ícone personalizado para o padrão visual do macOS (corpo de ~824/1024 = 80,47% do quadrado,
+/// centralizado). Ignora sombras fracas (alfa < 180) e saliências 3D (VS Code, Preview) ao detectar o corpo
+/// quadrado arredondado, preservando o tamanho de quem já está dentro da tolerância (77,5%..83,0%).
+pub fn normalize_mac_icon(img: &mut Img) {
+    const SOLID_A: u8 = 180;
+    const FALLBACK_A: u8 = 25;
+    const TARGET_BODY: f32 = 824.0 / 1024.0;
+
+    let (w, h) = (img.w, img.h);
+    if w == 0 || h == 0 || img.px.len() < w as usize * h as usize * 4 {
+        return;
+    }
+
+    let scan = |thresh: u8| -> Option<(u32, u32, u32, u32, Vec<u32>, Vec<u32>, u32, u32)> {
+        let mut x0 = w;
+        let mut y0 = h;
+        let mut x1 = 0u32;
+        let mut y1 = 0u32;
+        let mut found = false;
+        let mut row_cnt = vec![0u32; h as usize];
+        let mut col_cnt = vec![0u32; w as usize];
+        for y in 0..h {
+            let row_off = (y * w) as usize;
+            for x in 0..w {
+                if img.px[(row_off + x as usize) * 4 + 3] >= thresh {
+                    found = true;
+                    x0 = x0.min(x);
+                    x1 = x1.max(x);
+                    y0 = y0.min(y);
+                    y1 = y1.max(y);
+                    row_cnt[y as usize] += 1;
+                    col_cnt[x as usize] += 1;
+                }
+            }
+        }
+        if !found {
+            return None;
+        }
+        let max_row = *row_cnt.iter().max().unwrap_or(&0);
+        let max_col = *col_cnt.iter().max().unwrap_or(&0);
+        Some((x0, y0, x1, y1, row_cnt, col_cnt, max_row, max_col))
+    };
+
+    let (thresh, all_x0, all_y0, all_x1, all_y1, row_cnt, col_cnt, max_row, max_col) =
+        if let Some(s) = scan(SOLID_A) {
+            (SOLID_A, s.0, s.1, s.2, s.3, s.4, s.5, s.6, s.7)
+        } else if let Some(s) = scan(FALLBACK_A) {
+            (FALLBACK_A, s.0, s.1, s.2, s.3, s.4, s.5, s.6, s.7)
+        } else {
+            return;
+        };
+
+    let mut core_x0 = w;
+    let mut core_x1 = 0u32;
+    for (x, &c) in col_cnt.iter().enumerate() {
+        if c * 2 >= max_col {
+            let xu = x as u32;
+            core_x0 = core_x0.min(xu);
+            core_x1 = core_x1.max(xu);
+        }
+    }
+    let mut core_y0 = h;
+    let mut core_y1 = 0u32;
+    for (y, &c) in row_cnt.iter().enumerate() {
+        if c * 2 >= max_row {
+            let yu = y as u32;
+            core_y0 = core_y0.min(yu);
+            core_y1 = core_y1.max(yu);
+        }
+    }
+
+    let all_max = (all_x1 - all_x0 + 1).max(all_y1 - all_y0 + 1) as f32;
+    let (bx0, by0, bx1, by1) = if core_x0 <= core_x1 && core_y0 <= core_y1 {
+        let core_w = (core_x1 - core_x0 + 1) as f32;
+        let core_h = (core_y1 - core_y0 + 1) as f32;
+        let aspect_ok = core_h > 0.0 && (0.88..=1.14).contains(&(core_w / core_h));
+        let eps = (all_max * 0.025).max(2.0);
+        let flush_edges = [
+            (core_x0 - all_x0) as f32 <= eps,
+            (all_x1 - core_x1) as f32 <= eps,
+            (core_y0 - all_y0) as f32 <= eps,
+            (all_y1 - core_y1) as f32 <= eps,
+        ]
+        .into_iter()
+        .filter(|&b| b)
+        .count();
+        let sample_ok = |fx: f32, fy: f32| -> bool {
+            let sx = (core_x0 as f32 + fx * (core_w - 1.0)).round().clamp(0.0, (w - 1) as f32) as u32;
+            let sy = (core_y0 as f32 + fy * (core_h - 1.0)).round().clamp(0.0, (h - 1) as f32) as u32;
+            img.px[((sy * w + sx) * 4 + 3) as usize] >= thresh
+        };
+        let midpoints_ok = [(0.5, 0.06), (0.5, 0.94), (0.06, 0.5), (0.94, 0.5), (0.5, 0.5)]
+            .iter()
+            .all(|&(fx, fy)| sample_ok(fx, fy));
+        if aspect_ok && flush_edges >= 2 && midpoints_ok {
+            (core_x0 as f32, core_y0 as f32, (core_x1 + 1) as f32, (core_y1 + 1) as f32)
+        } else {
+            (all_x0 as f32, all_y0 as f32, (all_x1 + 1) as f32, (all_y1 + 1) as f32)
+        }
+    } else {
+        (all_x0 as f32, all_y0 as f32, (all_x1 + 1) as f32, (all_y1 + 1) as f32)
+    };
+
+    let body_w = bx1 - bx0;
+    let body_h = by1 - by0;
+    let body_side = body_w.max(body_h);
+    if body_side <= 0.0 {
+        return;
+    }
+    let body_cx = bx0 + body_w * 0.5;
+    let body_cy = by0 + body_h * 0.5;
+
+    if w == h {
+        let wf = w as f32;
+        let fill = body_side / wf;
+        if (0.775..=0.830).contains(&fill)
+            && (body_cx - wf * 0.5).abs() <= 0.03 * wf
+            && (body_cy - wf * 0.5).abs() <= 0.03 * wf
+        {
+            return;
+        }
+    }
+
+    let out_side = w.max(h);
+    let out_f = out_side as f32;
+    let mut scale = (TARGET_BODY * out_f) / body_side;
+    let dx_max = (body_cx - all_x0 as f32).max((all_x1 + 1) as f32 - body_cx);
+    let dy_max = (body_cy - all_y0 as f32).max((all_y1 + 1) as f32 - body_cy);
+    let max_half = dx_max.max(dy_max);
+    if max_half > 0.0 {
+        scale = scale.min((out_f * 0.5) / max_half);
+    }
+    if scale <= 0.0 {
+        return;
+    }
+
+    let mut out = vec![0u8; (out_side * out_side * 4) as usize];
+    let inv_scale = 1.0f64 / scale as f64;
+    let half_out = out_f as f64 * 0.5;
+    let cx = body_cx as f64;
+    let cy = body_cy as f64;
+
+    if scale < 1.0 {
+        let (wf, hf) = (w as f64, h as f64);
+        for y in 0..out_side {
+            let sy0 = cy + (y as f64 - half_out) * inv_scale;
+            let sy1 = cy + ((y + 1) as f64 - half_out) * inv_scale;
+            if sy1 <= 0.0 || sy0 >= hf {
+                continue;
+            }
+            let total_sy = sy1 - sy0;
+            let iy0 = sy0.floor().max(0.0) as u32;
+            let iy1 = sy1.ceil().min(hf) as u32;
+            for x in 0..out_side {
+                let sx0 = cx + (x as f64 - half_out) * inv_scale;
+                let sx1 = cx + ((x + 1) as f64 - half_out) * inv_scale;
+                if sx1 <= 0.0 || sx0 >= wf {
+                    continue;
+                }
+                let box_area = (sx1 - sx0) * total_sy;
+                if box_area <= 0.0 {
+                    continue;
+                }
+                let ix0 = sx0.floor().max(0.0) as u32;
+                let ix1 = sx1.ceil().min(wf) as u32;
+                let mut acc = [0.0f64; 4];
+                for yy in iy0..iy1 {
+                    let wy = ((yy + 1) as f64).min(sy1) - (yy as f64).max(sy0);
+                    if wy <= 0.0 {
+                        continue;
+                    }
+                    let row_off = (yy * w) as usize;
+                    for xx in ix0..ix1 {
+                        let wx = ((xx + 1) as f64).min(sx1) - (xx as f64).max(sx0);
+                        if wx <= 0.0 {
+                            continue;
+                        }
+                        let wg = wx * wy;
+                        let p = (row_off + xx as usize) * 4;
+                        for c in 0..4 {
+                            acc[c] += img.px[p + c] as f64 * wg;
+                        }
+                    }
+                }
+                let o = ((y * out_side + x) * 4) as usize;
+                for c in 0..4 {
+                    out[o + c] = (acc[c] / box_area).round().clamp(0.0, 255.0) as u8;
+                }
+            }
+        }
+    } else {
+        let sample_px = |ix: i32, iy: i32, c: usize| -> f64 {
+            if ix < 0 || iy < 0 || ix >= w as i32 || iy >= h as i32 {
+                0.0
+            } else {
+                img.px[((iy as u32 * w + ix as u32) * 4) as usize + c] as f64
+            }
+        };
+        for y in 0..out_side {
+            let sy = cy + (y as f64 + 0.5 - half_out) * inv_scale - 0.5;
+            if sy < -1.0 || sy > h as f64 {
+                continue;
+            }
+            let iy = sy.floor() as i32;
+            let fy = sy - iy as f64;
+            for x in 0..out_side {
+                let sx = cx + (x as f64 + 0.5 - half_out) * inv_scale - 0.5;
+                if sx < -1.0 || sx > w as f64 {
+                    continue;
+                }
+                let ix = sx.floor() as i32;
+                let fx = sx - ix as f64;
+                let o = ((y * out_side + x) * 4) as usize;
+                for c in 0..4 {
+                    let v00 = sample_px(ix, iy, c);
+                    let v01 = sample_px(ix + 1, iy, c);
+                    let v10 = sample_px(ix, iy + 1, c);
+                    let v11 = sample_px(ix + 1, iy + 1, c);
+                    let v = (v00 * (1.0 - fx) + v01 * fx) * (1.0 - fy)
+                        + (v10 * (1.0 - fx) + v11 * fx) * fy;
+                    out[o + c] = v.round().clamp(0.0, 255.0) as u8;
+                }
+            }
+        }
+    }
+
+    img.px = out;
+    img.w = out_side;
+    img.h = out_side;
+}
+
 /// chave dos caches de bitmaps: o dispositivo da GPU quando o alvo é um contexto dele (a superfície do vidro devolve um
 /// contexto novo a cada BeginDraw, e o cache por contexto era jogado fora a cada quadro: ícones piscando), senão o alvo
 pub fn chave_alvo(rt: &ID2D1RenderTarget) -> usize {
@@ -2332,4 +2741,187 @@ pub fn chave_alvo(rt: &ID2D1RenderTarget) -> usize {
         .and_then(|dc| unsafe { dc.GetDevice() }.ok())
         .map(|d| d.as_raw() as usize)
         .unwrap_or(rt.as_raw() as usize)
+}
+
+#[cfg(test)]
+mod normalize_tests {
+    use super::*;
+
+    fn make_squircle(w: u32, h: u32, x0: u32, y0: u32, x1: u32, y1: u32, r_frac: f32) -> Img {
+        let mut px = vec![0u8; (w * h * 4) as usize];
+        let bw = (x1 - x0) as f32;
+        let bh = (y1 - y0) as f32;
+        let r = bw.min(bh) * r_frac;
+        let cx = x0 as f32 + bw * 0.5;
+        let cy = y0 as f32 + bh * 0.5;
+        for y in 0..h {
+            for x in 0..w {
+                let qx = ((x as f32 + 0.5 - cx).abs() - (bw * 0.5 - r)).max(0.0);
+                let qy = ((y as f32 + 0.5 - cy).abs() - (bh * 0.5 - r)).max(0.0);
+                if (qx * qx + qy * qy).sqrt() <= r {
+                    let o = ((y * w + x) * 4) as usize;
+                    px[o] = 200;
+                    px[o + 1] = 120;
+                    px[o + 2] = 60;
+                    px[o + 3] = 255;
+                }
+            }
+        }
+        Img { w, h, px }
+    }
+
+    fn make_circle(size: u32, cx: f32, cy: f32, radius: f32) -> Img {
+        let mut px = vec![0u8; (size * size * 4) as usize];
+        for y in 0..size {
+            for x in 0..size {
+                let dx = x as f32 + 0.5 - cx;
+                let dy = y as f32 + 0.5 - cy;
+                if dx * dx + dy * dy <= radius * radius {
+                    let o = ((y * size + x) * 4) as usize;
+                    px[o] = 40;
+                    px[o + 1] = 180;
+                    px[o + 2] = 220;
+                    px[o + 3] = 255;
+                }
+            }
+        }
+        Img { w: size, h: size, px }
+    }
+
+    fn solid_bbox(img: &Img) -> (u32, u32, u32, u32) {
+        let (mut x0, mut y0, mut x1, mut y1) = (img.w, img.h, 0u32, 0u32);
+        for y in 0..img.h {
+            for x in 0..img.w {
+                if img.px[((y * img.w + x) * 4 + 3) as usize] >= 180 {
+                    x0 = x0.min(x);
+                    x1 = x1.max(x);
+                    y0 = y0.min(y);
+                    y1 = y1.max(y);
+                }
+            }
+        }
+        (x0, y0, x1, y1)
+    }
+
+    fn fill_ratio(img: &Img) -> (f32, f32, f32) {
+        let (x0, y0, x1, y1) = solid_bbox(img);
+        let bw = (x1 - x0 + 1) as f32;
+        let bh = (y1 - y0 + 1) as f32;
+        let cx = x0 as f32 + bw * 0.5;
+        let cy = y0 as f32 + bh * 0.5;
+        (bw.max(bh) / img.w as f32, cx / img.w as f32, cy / img.h as f32)
+    }
+
+    #[test]
+    fn hig_squircle_is_untouched() {
+        let orig = make_squircle(512, 512, 52, 52, 460, 460, 0.225);
+        let mut img = Img { w: orig.w, h: orig.h, px: orig.px.clone() };
+        normalize_mac_icon(&mut img);
+        assert_eq!(img.w, orig.w);
+        assert_eq!(img.h, orig.h);
+        assert_eq!(img.px, orig.px);
+    }
+
+    #[test]
+    fn hig_squircle_with_protrusion_is_untouched() {
+        let mut orig = make_squircle(512, 512, 52, 52, 460, 460, 0.225);
+        for y in 4..492 {
+            for x in 240..272 {
+                let o = ((y * 512 + x) * 4) as usize;
+                orig.px[o] = 255;
+                orig.px[o + 1] = 255;
+                orig.px[o + 2] = 255;
+                orig.px[o + 3] = 255;
+            }
+        }
+        let mut img = Img { w: orig.w, h: orig.h, px: orig.px.clone() };
+        normalize_mac_icon(&mut img);
+        assert_eq!(img.px, orig.px);
+    }
+
+    #[test]
+    fn full_bleed_squircle_scales_to_hig() {
+        let mut img = make_squircle(256, 256, 0, 0, 256, 256, 0.225);
+        normalize_mac_icon(&mut img);
+        let (fill, cx, cy) = fill_ratio(&img);
+        assert!((0.79..=0.82).contains(&fill), "fill={fill}");
+        assert!((0.48..=0.52).contains(&cx), "cx={cx}");
+        assert!((0.48..=0.52).contains(&cy), "cy={cy}");
+    }
+
+    #[test]
+    fn mt_squircle_scales_to_hig() {
+        let mut img = make_squircle(128, 128, 8, 8, 120, 120, 0.225);
+        normalize_mac_icon(&mut img);
+        let (fill, cx, cy) = fill_ratio(&img);
+        assert!((0.79..=0.82).contains(&fill), "fill={fill}");
+        assert!((0.48..=0.52).contains(&cx), "cx={cx}");
+        assert!((0.48..=0.52).contains(&cy), "cy={cy}");
+    }
+
+    #[test]
+    fn full_bleed_circle_scales_diameter_to_hig() {
+        let mut img = make_circle(256, 128.0, 128.0, 127.0);
+        normalize_mac_icon(&mut img);
+        let (fill, cx, cy) = fill_ratio(&img);
+        assert!((0.79..=0.82).contains(&fill), "circle fill={fill}");
+        assert!((0.48..=0.52).contains(&cx), "cx={cx}");
+        assert!((0.48..=0.52).contains(&cy), "cy={cy}");
+    }
+
+    #[test]
+    fn hig_circle_is_untouched() {
+        let orig = make_circle(256, 128.0, 128.0, 103.0);
+        let mut img = Img { w: orig.w, h: orig.h, px: orig.px.clone() };
+        normalize_mac_icon(&mut img);
+        assert_eq!(img.px, orig.px);
+    }
+
+    #[test]
+    fn undersized_offcenter_scales_up_and_centers() {
+        let mut img = make_squircle(256, 256, 10, 20, 150, 160, 0.225);
+        normalize_mac_icon(&mut img);
+        let (fill, cx, cy) = fill_ratio(&img);
+        assert!((0.79..=0.82).contains(&fill), "fill={fill}");
+        assert!((0.48..=0.52).contains(&cx), "cx={cx}");
+        assert!((0.48..=0.52).contains(&cy), "cy={cy}");
+    }
+
+    #[test]
+    fn nonsquare_rect_squares_and_normalizes() {
+        let mut img = make_squircle(200, 100, 0, 0, 200, 100, 0.15);
+        normalize_mac_icon(&mut img);
+        assert_eq!(img.w, 200);
+        assert_eq!(img.h, 200);
+        let (fill, cx, cy) = fill_ratio(&img);
+        assert!((0.79..=0.82).contains(&fill), "fill={fill}");
+        assert!((0.48..=0.52).contains(&cx), "cx={cx}");
+        assert!((0.48..=0.52).contains(&cy), "cy={cy}");
+    }
+
+    #[test]
+    fn idempotent_after_first_pass() {
+        let mut img = make_squircle(256, 256, 0, 0, 256, 256, 0.225);
+        normalize_mac_icon(&mut img);
+        let once = img.px.clone();
+        normalize_mac_icon(&mut img);
+        assert_eq!(img.px, once);
+    }
+
+    #[test]
+    fn protrusion_safety_clamp_prevents_clipping() {
+        let mut img = make_squircle(256, 256, 38, 38, 218, 218, 0.225);
+        for y in 0..256 {
+            for x in 120..136 {
+                let o = ((y * 256 + x) * 4) as usize;
+                img.px[o] = 255;
+                img.px[o + 1] = 255;
+                img.px[o + 2] = 255;
+                img.px[o + 3] = 255;
+            }
+        }
+        normalize_mac_icon(&mut img);
+        let (_, y0, _, y1) = solid_bbox(&img);
+        assert!(y0 <= 4 && y1 >= 251, "y0={y0}, y1={y1}");
+    }
 }
