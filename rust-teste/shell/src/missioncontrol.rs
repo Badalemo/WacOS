@@ -479,8 +479,7 @@ fn bar_height_px(b: f32) -> f32 {
         64.0 * sc()
     }
 }
-/// arrumação como a do Mac: as janelas em linhas, na ordem em que estão na tela (de cima para baixo, da esquerda para
-/// a direita). Testa de 1 a n linhas e fica com a que deixa as janelas maiores.
+/// Área disponível para as janelas, descontando a barra de Mesas e o Dock.
 fn layout(b: f32) {
     let st = s();
     let n = st.wins.len();
@@ -503,68 +502,84 @@ fn layout(b: f32) {
         area.top = top.max(80.0 * k_);
         area.bottom = hh() - if dock_here && dpos == 0 { 104.0 * k_ } else { 24.0 * k_ };
     }
-    let (aw, ah, gap) = (area.right - area.left, area.bottom - area.top, 34.0 * k_);
-    let fr: Vec<RECT> = st.wins.iter().map(|w| w.frame).collect();
-    let cy = |i: usize| (fr[i].top + fr[i].bottom) as f32 / 2.0;
-    let cx = |i: usize| (fr[i].left + fr[i].right) as f32 / 2.0;
-    let wd = |i: usize| (fr[i].right - fr[i].left) as f32;
-    let ht = |i: usize| (fr[i].bottom - fr[i].top) as f32;
-    let mut order: Vec<usize> = (0..n).collect();
-    order.sort_by(|&x, &y| cy(x).partial_cmp(&cy(y)).unwrap_or(std::cmp::Ordering::Equal));
-    let (mut best_rows, mut best_score) = (1usize, -1f32);
-    for rows in 1..=n {
-        let cols = n.div_ceil(rows);
-        let (cw, ch) = ((aw - gap * (cols as f32 - 1.0)) / cols as f32, (ah - gap * (rows as f32 - 1.0)) / rows as f32);
-        if cw <= 0.0 || ch <= 0.0 {
-            continue;
+    let frames: Vec<_> = st.wins.iter().map(|w| w.frame).collect();
+    for (window, target) in st.wins.iter_mut().zip(overview_targets(&frames, area, 34.0 * k_)) {
+        window.to = target;
+    }
+}
+
+/// Arruma linhas compactas, com a mesma escala para todas as janelas.
+fn overview_targets(frames: &[RECT], area: RectF, preferred_gap: f32) -> Vec<RectF> {
+    struct Row<'a> {
+        windows: &'a [usize],
+        width: f32,
+        height: f32,
+    }
+
+    let n = frames.len();
+    if n == 0 {
+        return Vec::new();
+    }
+    let width = (area.right - area.left).max(1.0);
+    let height = (area.bottom - area.top).max(1.0);
+    let frame_width = |i: usize| (frames[i].right - frames[i].left).max(1) as f32;
+    let frame_height = |i: usize| (frames[i].bottom - frames[i].top).max(1) as f32;
+    let mut order: Vec<_> = (0..n).collect();
+    order.sort_by_key(|&i| i64::from(frames[i].top) + i64::from(frames[i].bottom));
+
+    let mut best_rows = Vec::new();
+    let mut best_scale = 0.0;
+    let mut best_gap = 0.0;
+    for row_count in 1..=n {
+        let columns = n.div_ceil(row_count);
+        let gap = preferred_gap
+            .min(width * 0.45 / columns.saturating_sub(1).max(1) as f32)
+            .min(height * 0.45 / row_count.saturating_sub(1).max(1) as f32);
+        let mut remaining = order.as_slice();
+        let rows: Vec<_> = (0..row_count)
+            .map(|row| {
+                let count = n / row_count + usize::from(row < n % row_count);
+                let (windows, rest) = remaining.split_at(count);
+                remaining = rest;
+                Row {
+                    windows,
+                    width: windows.iter().map(|&i| frame_width(i)).sum(),
+                    height: windows.iter().map(|&i| frame_height(i)).fold(0.0, f32::max),
+                }
+            })
+            .collect();
+        let total_height: f32 = rows.iter().map(|row| row.height).sum();
+        let mut scale = 0.86_f32.min((height - gap * (row_count - 1) as f32) / total_height);
+        for row in &rows {
+            scale = scale.min((width - gap * (row.windows.len() - 1) as f32) / row.width);
         }
-        let score: f32 = (0..n).map(|i| {
-            let k = (cw / wd(i)).min(ch / ht(i)).min(0.86);
-            wd(i) * ht(i) * k * k
-        }).sum();
-        if score > best_score * 1.02 {
-            best_score = score;
+        if scale > best_scale * 1.02 {
             best_rows = rows;
+            best_scale = scale;
+            best_gap = gap;
         }
     }
-    let rows = best_rows;
-    let cols = n.div_ceil(rows);
-    let (cw, ch) = ((aw - gap * (cols as f32 - 1.0)) / cols as f32, (ah - gap * (rows as f32 - 1.0)) / rows as f32);
-    for r in 0..rows {
-        let (a, bb) = (r * cols, (r * cols + cols).min(n));
-        if a >= n {
-            break;
+
+    let stack_height = best_rows.iter().map(|row| row.height * best_scale).sum::<f32>()
+        + best_gap * (best_rows.len() - 1) as f32;
+    let mut y = area.top + (height - stack_height) / 2.0;
+    let mut targets = vec![RectF::default(); n];
+    for row in best_rows {
+        let row_width = row.width * best_scale + best_gap * (row.windows.len() - 1) as f32;
+        let row_height = row.height * best_scale;
+        let mut x = area.left + (width - row_width) / 2.0;
+        let mut windows = row.windows.to_vec();
+        windows.sort_by_key(|&i| i64::from(frames[i].left) + i64::from(frames[i].right));
+        for i in windows {
+            let window_width = frame_width(i) * best_scale;
+            let window_height = frame_height(i) * best_scale;
+            let top = y + (row_height - window_height) / 2.0;
+            targets[i] = rf(x, top, x + window_width, top + window_height);
+            x += window_width + best_gap;
         }
-        let mut row: Vec<usize> = order[a..bb].to_vec();
-        row.sort_by(|&x, &y| cx(x).partial_cmp(&cx(y)).unwrap_or(std::cmp::Ordering::Equal));
-        // largura real da linha (janelas encolhidas) para centralizar a linha incompleta
-        let ks: Vec<f32> = row.iter().map(|&i| (cw / wd(i)).min(ch / ht(i)).min(0.86)).collect();
-        let total: f32 = row.iter().zip(&ks).map(|(&i, k)| wd(i) * k).sum::<f32>() + gap * (row.len() as f32 - 1.0);
-        let mut x = area.left + (aw - total) / 2.0;
-        let yc = area.top + r as f32 * (ch + gap) + ch / 2.0;
-        for (j, &i) in row.iter().enumerate() {
-            let (w2, h2) = (wd(i) * ks[j], ht(i) * ks[j]);
-            st.wins[i].to = rf(x, yc - h2 / 2.0, x + w2, yc + h2 / 2.0);
-            x += w2 + gap;
-        }
+        y += row_height + best_gap;
     }
-    // trava: tudo dentro da área (nada cortado na borda nem por baixo do Dock)
-    let mut bb = st.wins[0].to;
-    for w in &st.wins {
-        bb.left = bb.left.min(w.to.left);
-        bb.top = bb.top.min(w.to.top);
-        bb.right = bb.right.max(w.to.right);
-        bb.bottom = bb.bottom.max(w.to.bottom);
-    }
-    let k = 1f32.min(aw / (bb.right - bb.left).max(1.0)).min(ah / (bb.bottom - bb.top).max(1.0));
-    if k < 0.999 || bb.left < area.left - 0.5 || bb.top < area.top - 0.5 || bb.right > area.right + 0.5 || bb.bottom > area.bottom + 0.5 {
-        log!("mission control: arrumação passou da área ({:.0},{:.0},{:.0},{:.0} em {:.0},{:.0},{:.0},{:.0}); encolhendo", bb.left, bb.top, bb.right, bb.bottom, area.left, area.top, area.right, area.bottom);
-        let (bcx, bcy, acx, acy) = ((bb.left + bb.right) / 2.0, (bb.top + bb.bottom) / 2.0, (area.left + area.right) / 2.0, (area.top + area.bottom) / 2.0);
-        let f = |v: f32, c0: f32, c1: f32| c1 + (v - c0) * k;
-        for w in st.wins.iter_mut() {
-            w.to = rf(f(w.to.left, bcx, acx), f(w.to.top, bcy, acy), f(w.to.right, bcx, acx), f(w.to.bottom, bcy, acy));
-        }
-    }
+    targets
 }
 /// nova posição a partir de onde estão agora (barra cresceu/encolheu)
 fn retarget(b: f32) {
@@ -2261,6 +2276,42 @@ pub fn foto_repinta() {
 #[cfg(test)]
 mod missioncontrol_tests {
     use super::*;
+
+    #[test]
+    fn overview_centers_six_wide_windows_with_a_single_row_gap() {
+        let frame = RECT { left: 0, top: 0, right: 1600, bottom: 900 };
+        let area = rf(20.0, 80.0, 1580.0, 976.0);
+        let windows = overview_targets(&[frame; 6], area, 34.0);
+        assert!((windows[3].top - windows[0].bottom - 34.0).abs() < 0.01);
+        let top_margin = windows[0].top - area.top;
+        let bottom_margin = area.bottom - windows[3].bottom;
+        assert!((top_margin - bottom_margin).abs() < 0.01);
+    }
+
+    #[test]
+    fn overview_keeps_window_proportions_inside_a_narrow_display() {
+        let frames = [
+            RECT { left: -940, top: 10, right: -540, bottom: 910 },
+            RECT { left: -525, top: 140, right: -45, bottom: 410 },
+            RECT { left: -365, top: 510, right: -45, bottom: 690 },
+            RECT { left: -650, top: 600, right: -370, bottom: 900 },
+        ];
+        let area = rf(20.0, 80.0, 400.0, 860.0);
+        let targets = overview_targets(&frames, area, 34.0);
+        let scale = (targets[0].right - targets[0].left) / 400.0;
+        for (i, (frame, target)) in frames.iter().zip(&targets).enumerate() {
+            assert!(target.left >= area.left - 0.01 && target.top >= area.top - 0.01);
+            assert!(target.right <= area.right + 0.01 && target.bottom <= area.bottom + 0.01);
+            let width = (frame.right - frame.left) as f32 * scale;
+            let height = (frame.bottom - frame.top) as f32 * scale;
+            assert!((target.right - target.left - width).abs() < 0.01);
+            assert!((target.bottom - target.top - height).abs() < 0.01);
+            for other in &targets[..i] {
+                assert!(target.right < other.left || target.left > other.right ||
+                    target.bottom < other.top || target.top > other.bottom);
+            }
+        }
+    }
 
     #[test]
     fn desk_thumb_rect_fits_landscape_portrait_and_many_spaces() {
