@@ -30,6 +30,7 @@ mod aviso_jogo; // o aviso "Modo Jogo ligado" no alto da tela
 mod dialogs;
 mod dock;
 mod encaixe;
+mod fixas; // a barra de menus, o Dock e a mesa voltam na hora se alguém minimizar tudo
 mod espacos;
 mod foto;
 mod fotojanela;

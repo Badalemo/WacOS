@@ -146,6 +146,9 @@ pub fn transparencia_efeitos() -> Page {
     // vidro real: a tela por baixo, com refração de verdade na borda (como o Tahoe); desligado, o vidro fosco
     let mut real = toggle("Vidro real (refração)", is1("vidro_real", "1"), flag_set_rb("vidro_real"), "O fundo aparece através do vidro e dobra nas bordas, com o brilho da luz na borda, como no Tahoe. Desligado, o vidro fica fosco.");
     real.enabled = liquid && !reduce && !leve_on;
+    // o vidro real desenhado por um shader do Direct3D 11 (backdrop_gpu.rs no Shell); falhou, volta sozinho ao de sempre
+    let mut gpu = toggle("Vidro pela GPU (DirectX)", is1("vidro_gpu", "0"), flag_set_rb("vidro_gpu"), "Desenha o vidro real com um shader do Direct3D: a lente é calculada em cada ponto da borda, as cores se separam na beirada e o brilho ganha reflexo. Se a placa de vídeo recusar, volta sozinho ao vidro de sempre.");
+    gpu.enabled = liquid && !reduce && !leve_on && setting("vidro_real", "1") == "1";
     let mut refr = slider("Refração nas bordas", 0.0, 1.0, || num("liquid_refracao", "0.6"), set_num2("liquid_refracao"), "Nenhum", "Forte");
     refr.enabled = liquid && !reduce;
     refr.has_def = true;
@@ -211,12 +214,12 @@ pub fn transparencia_efeitos() -> Page {
         }
     }
     if liquid && !reduce && leve_on {
-        p.groups.push(g(vec![mat, lg, real, note("O Modo leve está ligado e deixa o vidro fosco. Para usar o vidro real, mude o Modo leve para Desligado, em Desempenho, mais abaixo."), refr, fio, redo], "Vidro", sub));
+        p.groups.push(g(vec![mat, lg, real, gpu, note("O Modo leve está ligado e deixa o vidro fosco. Para usar o vidro real, mude o Modo leve para Desligado, em Desempenho, mais abaixo."), refr, fio, redo], "Vidro", sub));
     } else if reduce {
         // issue #140: as opções de vidro ficam cinza; aqui diz por quê
-        p.groups.push(g(vec![mat, lg, note("\"Reduzir transparência\" está ligado, mais abaixo: ele deixa o vidro quase opaco e trava o Liquid Glass e o vidro real. Desligue para mudar estas opções."), real, refr, fio, redo], "Vidro", sub));
+        p.groups.push(g(vec![mat, lg, note("\"Reduzir transparência\" está ligado, mais abaixo: ele deixa o vidro quase opaco e trava o Liquid Glass e o vidro real. Desligue para mudar estas opções."), real, gpu, refr, fio, redo], "Vidro", sub));
     } else {
-        p.groups.push(g(vec![mat, lg, real, refr, fio, redo], "Vidro", sub));
+        p.groups.push(g(vec![mat, lg, real, gpu, refr, fio, redo], "Vidro", sub));
     }
     let red = toggle("Reduzir transparência", is1("reduzir_transparencia", "0"), flag_set_rb("reduzir_transparencia"), "Deixa o vidro quase opaco (e desliga o Liquid Glass).");
     let mut tint = slider("Transparência do vidro", 0.0, 1.0, || num("vidro_tinta", "0.5"), set_num2("vidro_tinta"), "Transparente", "Opaco");
@@ -570,7 +573,7 @@ fn barra_menus() -> Page {
     p.groups.push(g(barra, "Barra de Menus", ""));
     p.groups.push(g0(vec![clock, formato, segundos, temp]));
     p.groups.push(g(vec![tray, tray_style, tray_gray, bar_color, kb_label, bar_glass], "", "Ícones que os aplicativos põem na área de notificação do Windows."));
-    p.groups.push(g(vec![uso("CPU", "barra_cpu", 0xE950), uso("GPU", "barra_gpu", 0xE7F4), uso("Memória", "barra_memoria", 0xE964), uso("Disco", "barra_disco", 0xEDA2)], "Uso do Sistema", "Mostra o uso em porcentagem na barra de menus, atualizado a cada segundo. O disco é o espaço ocupado no disco do Windows. Clique para abrir o Monitor de Atividade."));
+    p.groups.push(g(vec![uso("CPU", "barra_cpu", 0xE950), uso("GPU", "barra_gpu", 0xE7F4), uso("Memória", "barra_memoria", 0xE964), uso("Disco", "barra_disco", 0xEDA2), uso("Rede", "barra_rede", 0xE968)], "Uso do Sistema", "Mostra o uso em porcentagem na barra de menus, atualizado a cada segundo. O disco é o espaço ocupado no disco do Windows. A rede mostra a velocidade de entrada (↓) e de saída (↑). Clique para abrir o Monitor de Atividade."));
     // o tempo na barra de menus (pedido do Discord; desligado por padrão), com os dados do widget Tempo
     p.groups.push(g(vec![with_icon(toggle("Tempo", is1("barra_clima", "0"), flag_set("barra_clima"), ""), 0xE753, C_BLUE), with_icon(toggle("Ícones coloridos no painel", not0("clima_painel_cor", "1"), flag_set("clima_painel_cor"), ""), 0xE790, C_GRAY)], "Tempo na Barra de Menus", "Mostra o tempo e a temperatura de agora na barra de menus, no local do app Tempo. Clique para abrir o Tempo."));
     // uso do Claude Code e do Codex, lido dos logs deles no PC; desligado por padrão. As outras opções só valem com ele
