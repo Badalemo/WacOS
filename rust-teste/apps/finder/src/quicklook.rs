@@ -908,7 +908,14 @@ pub fn ql_click(p: Ponto) -> bool {
         s().ql = false;
         crate::vistas::open(i);
     } else if i >= 0 && inr(&ql_share_rect(), p) {
-        crate::acoes::run_verb("windows.modernshare");
+        let r = ql_share_rect();
+        let pt = app2d::to_screen(s().hwnd, (r.left * s().scale) as i32, ((r.bottom + 4.0) * s().scale) as i32);
+        let path = s().items[i as usize].path.clone();
+        if path.is_empty() {
+            crate::acoes::run_verb("windows.modernshare");
+        } else {
+            crate::acoes::share_selection(pt, &[path]);
+        }
     }
     true
 }

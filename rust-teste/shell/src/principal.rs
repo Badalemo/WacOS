@@ -5,6 +5,7 @@
 //! O modo nativo (o Shell dentro do explorer.exe) não foi portado.
 #![allow(dead_code)]
 
+use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicIsize, AtomicU32, Ordering};
 use std::sync::Mutex;
 
@@ -50,6 +51,8 @@ const WM_APP_CAPTURA: u32 = WM_APP + 41;
 const WM_APP_VOLUME: u32 = WM_APP + 42;
 const WM_APP_MACKEY: u32 = WM_APP + 43;
 const WM_APP_EXPOSE: u32 = WM_APP + 44;
+const WM_APP_AIRDROP: u32 = WM_APP + 82;
+static AIRDROP_PEDIDOS: Mutex<VecDeque<String>> = Mutex::new(VecDeque::new());
 const WM_APP_SIRI: u32 = WM_APP + 45;
 const WM_APP_CICLA: u32 = WM_APP + 47; // GitLab #12: Alt+` (wParam 1 = para trás)
 /// do processo vigia do teclado (--teclado-vigia) para a janela ShellVigiaTeclado: uma tecla vista pelo Raw Input
@@ -1647,6 +1650,7 @@ pub fn quit(why: &str) {
         gestos::sair(); // o touchpad volta a ter o gesto do Windows
         crate::mouse_atalhos::stop();
     }
+    crate::airdrop::shutdown();
     pastas::stop();
     limites::stop();
     bloqueio::fallback(); // saiu com a tela travada: o Windows bloqueia
@@ -2042,6 +2046,19 @@ struct Ultimos {
     lang: i32,
 }
 static ULT: Global<Option<Ultimos>> = Global::new(None);
+fn sync_airdrop_hotkey(h: HWND) {
+    if h.0.is_null() {
+        return;
+    }
+    unsafe {
+        if !shell::so_dock() && shell::setting("airdrop_atalho", "0") == "1" {
+            let _ = RegisterHotKey(h, 2, MOD_WIN | MOD_SHIFT | MOD_NOREPEAT, 0x44);
+        } else {
+            let _ = UnregisterHotKey(h, 2);
+        }
+    }
+}
+
 /// o Ajustes do Sistema gravou ajustes.txt
 #[allow(clippy::too_many_arguments)]
 fn key_thread_needed(so_dock: bool, seletor_mac: bool, full_hook: bool, volume_keys: bool, swap_left_mods: bool, mac_space_keys: bool, spot_atalho: i32, custom_shortcuts: bool, bloqueio_on: bool) -> bool {
@@ -2185,6 +2202,8 @@ fn ajustes_mudaram() {
     crate::cantos_tela::sync();
     crate::copiados::sync();
     crate::mouse_atalhos::reload();
+    crate::airdrop::on_settings_changed();
+    sync_airdrop_hotkey(msg());
     if !shell::so_dock() && !jogo::ativo() {
         revelar::start();
     }
@@ -2203,6 +2222,7 @@ unsafe extern "system" fn msg_proc(h: HWND, m: u32, w_: WPARAM, l: LPARAM) -> LR
         // espaço dela; elas sobem para debaixo da barra (Huli_Reece). A área volta e as janelas são conferidas
         apply_work_area();
         crate::limites::reconferir_todas();
+        crate::airdrop::on_power_resume();
     }
     if m == WM_SETTINGCHANGE && w_.0 == SPI_SETWORKAREA.0 as usize && !QUITTING.load(Ordering::Relaxed) {
         // outro programa devolveu a área de trabalho para a tela inteira: reaplica a nossa NA HORA (issue #1), no
@@ -2420,6 +2440,16 @@ unsafe extern "system" fn msg_proc(h: HWND, m: u32, w_: WPARAM, l: LPARAM) -> LR
                 post(WM_APP + 77, 0, Box::into_raw(Box::new(p)) as isize);
                 return LRESULT(1);
             }
+            0x5052_4441 => {
+                // 'ADRP': AirDrop pedido pelo Ajustes ou Finder (vazio = abrir, "__RELOAD__" = reler ajustes, linhas = arquivos)
+                let Some(p) = copydata_text(cd, 65536) else { return LRESULT(0) };
+                let mut pedidos = AIRDROP_PEDIDOS.lock().unwrap();
+                if pedidos.len() >= 16 || PostMessageW(h, WM_APP_AIRDROP, WPARAM(0), LPARAM(0)).is_err() {
+                    return LRESULT(0);
+                }
+                pedidos.push_back(p);
+                return LRESULT(1);
+            }
             0x4952_4953 | 0x5452_4953 | 0x4152_4953 | 0x4C49_5242 => {
                 // 'SIRI'/'SIRT' pergunta, 'SIRA' abre o campo, 'BRIL' mostra o brilho n na Ilha
                 let Some(t) = copydata_text(cd, 16384) else { return LRESULT(0) };
@@ -2492,6 +2522,13 @@ unsafe extern "system" fn msg_proc(h: HWND, m: u32, w_: WPARAM, l: LPARAM) -> LR
         }
         return LRESULT(0);
     }
+    if m == WM_APP_AIRDROP {
+        let pedido = AIRDROP_PEDIDOS.lock().unwrap().pop_front();
+        if let Some(p) = pedido {
+            crate::airdrop::handle_copydata(&p);
+        }
+        return LRESULT(0);
+    }
     if m == reload {
         ajustes_mudaram();
         return LRESULT(0);
@@ -2551,6 +2588,7 @@ unsafe extern "system" fn msg_proc(h: HWND, m: u32, w_: WPARAM, l: LPARAM) -> LR
                         let antes = SEM_T.swap(st_, Ordering::Relaxed);
                         if antes >= 0 && antes != st_ {
                             crate::backdrop::reload();
+                            crate::airdrop_ui::notify_update();
                         }
                     }
                     if STOP_OTHER_MAPS.load(Ordering::Relaxed) && (SWAP_LEFT_MODS.load(Ordering::Relaxed) || MAC_SPACE_KEYS.load(Ordering::Relaxed)) {
@@ -2576,6 +2614,10 @@ unsafe extern "system" fn msg_proc(h: HWND, m: u32, w_: WPARAM, l: LPARAM) -> LR
             return LRESULT(0);
         }
         WM_HOTKEY => {
+            if w_.0 == 2 {
+                crate::airdrop::show(Vec::new());
+                return LRESULT(0);
+            }
             quit("atalho Ctrl+Alt+Shift+F12");
             return LRESULT(0);
         }
@@ -2898,6 +2940,7 @@ pub fn rodar(args: &[String]) -> i32 {
         if so_dock {
             log!("modo: só Dock e barra de menus");
         }
+        crate::airdrop::create(hi);
         instalados::start();
         indice::start();
         if !so_dock {
@@ -2955,6 +2998,7 @@ pub fn rodar(args: &[String]) -> i32 {
         WM_SHELLHOOK.store(RegisterWindowMessageW(w!("SHELLHOOK")), Ordering::Relaxed);
         let _ = RegisterShellHookWindow(g_msg);
         let _ = RegisterHotKey(g_msg, 1, MOD_CONTROL | MOD_ALT | MOD_SHIFT | MOD_NOREPEAT, VK_F12.0 as u32);
+        sync_airdrop_hotkey(g_msg);
         // só Dock: a tecla Windows, o Alt+Tab e a captura de tela ficam com o Windows
         refresh_keyboard_flags(so_dock);
         // captura_mac=0: Win+Shift+S/3/4/5 ficam com a ferramenta do Windows e a Captura residente fecha
