@@ -30,6 +30,7 @@ mod aviso_jogo; // o aviso "Modo Jogo ligado" no alto da tela
 mod dialogs;
 mod dock;
 mod encaixe;
+mod espaco_slide;
 mod fixas; // a barra de menus, o Dock e a mesa voltam na hora se alguém minimizar tudo
 mod espacos;
 mod foto;
@@ -39,6 +40,7 @@ mod gestos; // três dedos no touchpad (pedido do Discord), gesto_tres_dedos
 mod icns; // .icns do macOS como ícone próprio do Dock
 mod iconpicker;
 mod ilha;
+mod ilha_claude; // o uso e a atividade do Claude Code na Ilha (ajuste ilha_claude)
 mod espectro; // o espectro da música para o visualizador da Ilha
 mod spotify; // o volume do próprio Spotify pelo painel da Ilha (UI Automation)
 mod assistente;
@@ -56,9 +58,11 @@ mod mesas;
 mod memoria;
 mod migrar;
 mod missioncontrol;
+mod mouse_atalhos;
 mod notarapida;
 mod notificacoes;
 mod palco;
+mod palco_gpu;
 mod pastas;
 mod pilhas;
 mod ponteiro;
