@@ -260,6 +260,7 @@ pub struct IndicePainel {
     titulo: TextoBusca,
     contexto: Option<TextoBusca>,
     campos: Vec<(TextoBusca, i32, Option<Alvo>)>,
+    rotulos: Vec<(Alvo, TextoBusca)>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -274,6 +275,7 @@ impl IndicePainel {
             titulo: TextoBusca::new(titulo),
             contexto: None,
             campos: Vec::new(),
+            rotulos: Vec::new(),
         }
     }
 
@@ -285,6 +287,12 @@ impl IndicePainel {
     pub fn adicionar(&mut self, campo: String, prioridade: i32, alvo: Option<Alvo>) {
         if !campo.is_empty() {
             self.campos.push((TextoBusca::new(campo), prioridade, alvo));
+        }
+    }
+
+    pub fn rotular(&mut self, alvo: Alvo, rotulo: String) {
+        if !rotulo.is_empty() {
+            self.rotulos.push((alvo, TextoBusca::new(rotulo)));
         }
     }
 
@@ -349,11 +357,39 @@ impl IndicePainel {
         }
         melhor.map(|(pontos, campo)| {
             let alvo = campo.as_ref().and_then(|(_, _, alvo)| *alvo);
-            let trecho = campo.and_then(|(campo, termos, _)| campo.marcar(q, &termos, true));
+            let rotulo = self
+                .rotulos
+                .iter()
+                .find(|(id, _)| Some(*id) == alvo)
+                .map(|(_, r)| r);
+            let (rotulo, termos_titulo) = match rotulo {
+                Some(rotulo) => (rotulo, casar(rotulo)),
+                None => (&self.titulo, titulo),
+            };
+            let trecho = campo.and_then(|(campo, mut termos, _)| {
+                // Mostra abaixo do caminho só o que explica um match fora do título.
+                for (campo, titulo) in termos.iter_mut().zip(&termos_titulo) {
+                    if campo
+                        .as_ref()
+                        .zip(titulo.as_ref())
+                        .is_some_and(|(c, t)| t.pontos >= c.pontos)
+                    {
+                        *campo = None;
+                    }
+                }
+                campo.marcar(q, &termos, true)
+            });
+            let titulo = rotulo
+                .marcar(q, &termos_titulo, false)
+                .unwrap_or_else(|| TextoMarcado {
+                    texto: rotulo.original.clone(),
+                    realces: Vec::new(),
+                    trecho: false,
+                });
             (
                 pontos,
                 Resultado {
-                    titulo: self.titulo.marcar(q, &titulo, false),
+                    titulo,
                     trecho,
                     alvo,
                 },
@@ -379,8 +415,14 @@ pub struct TextoMarcado {
     trecho: bool,
 }
 
+impl TextoMarcado {
+    pub fn texto(&self) -> &str {
+        &self.texto
+    }
+}
+
 pub struct Resultado {
-    pub titulo: Option<TextoMarcado>,
+    pub titulo: TextoMarcado,
     pub trecho: Option<TextoMarcado>,
     pub alvo: Option<Alvo>,
 }
@@ -400,6 +442,10 @@ fn contraste(accent: Cor) -> Cor {
 }
 
 pub fn desenhar(c: &Ctx, texto: &TextoMarcado, r: RectF, fonte: &IDWriteTextFormat, cor: Cor) {
+    if texto.realces.is_empty() {
+        crate::text_raw(c, &texto.texto, r, fonte, cor);
+        return;
+    }
     unsafe {
         let s = w(&texto.texto);
         let Ok(layout) = dw().CreateTextLayout(&s, fonte, r.right - r.left, r.bottom - r.top)
@@ -515,6 +561,7 @@ mod tests {
             grupo: 1,
             linha: Some(8),
         };
+        dock.rotular(alvo, "Minimize windows using".into());
         dock.adicionar(
             "Minimize windows using · Genie Effect".into(),
             30,
@@ -523,10 +570,11 @@ mod tests {
         let q = Consulta::new("  Genie--Dock minimize ");
         let result = dock.buscar(&q, false).unwrap().1;
         assert_eq!(result.alvo, Some(alvo));
-        assert_eq!(result.titulo.unwrap().realces, [10..14]);
+        assert_eq!(result.titulo.texto(), "Minimize windows using");
+        assert_eq!(result.titulo.realces, [0..8]);
         let snippet = result.trecho.unwrap();
-        assert_eq!(snippet.texto, "Minimize … Genie");
-        assert_eq!(snippet.realces, [0..8, 11..16]);
+        assert_eq!(snippet.texto, "…Genie Effect");
+        assert_eq!(snippet.realces, [1..6]);
         assert!(dock
             .buscar(&Consulta::new("dock genie clock"), false)
             .is_none());
@@ -540,16 +588,23 @@ mod tests {
         };
         let mut pagina = IndicePainel::new("Update History".into())
             .com_contexto("General Windows Update".into());
+        pagina.rotular(alvo, "Uninstall updates".into());
         pagina.adicionar("Uninstall updates".into(), 38, Some(alvo));
-        assert_eq!(
-            pagina
-                .buscar(&Consulta::new("windows uninstall updates"), false)
-                .unwrap()
-                .1
-                .alvo,
-            Some(alvo)
-        );
+        let resultado = pagina
+            .buscar(&Consulta::new("windows uninstall updates"), false)
+            .unwrap()
+            .1;
+        assert_eq!(resultado.alvo, Some(alvo));
+        assert_eq!(resultado.titulo.texto(), "Uninstall updates");
+        assert_eq!(resultado.titulo.realces, [0..9, 10..17]);
+        assert!(resultado.trecho.is_none());
         assert!(pagina.buscar(&Consulta::new("windows"), false).is_none());
+        let pagina = pagina
+            .buscar(&Consulta::new("update history"), false)
+            .unwrap()
+            .1;
+        assert_eq!(pagina.titulo.texto(), "Update History");
+        assert!(pagina.alvo.is_none());
     }
 
     #[test]
