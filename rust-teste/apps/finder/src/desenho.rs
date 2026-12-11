@@ -1188,6 +1188,14 @@ pub fn dim_color(mut c: D2D1_COLOR_F, hidden: bool, factor: f32) -> D2D1_COLOR_F
     }
     c
 }
+fn thumbnail_in_view(rect: RectF) -> bool {
+    if s().thumb_frame.is_none() {
+        return true;
+    }
+    let content = content_rect();
+    rect.right > content.left && rect.left < content.right && rect.bottom > content.top && rect.top < content.bottom
+}
+
 unsafe fn draw_entry_icon_raw(rt: &ID2D1RenderTarget, e: &Entry, ir: RectF, b: &ID2D1SolidColorBrush) {
     let tahoe = s().tahoe;
     if !tahoe && crate::leopard_theme() {
@@ -1243,9 +1251,13 @@ unsafe fn draw_entry_icon_raw(rt: &ID2D1RenderTarget, e: &Entry, ir: RectF, b: &
         } else {
             draw_document(rt, ir, &e.name, b);
         }
-    } else if !s().requested.contains(&key) {
-        s().requested.insert(key.clone());
-        crate::request_thumb(&e.path, &key, (thumb_bucket() as f32 * s().scale).round() as i32);
+    } else {
+        if thumbnail_in_view(ir) {
+            crate::request_thumb(&e.path, &key, (thumb_bucket() as f32 * s().scale).round() as i32, false);
+        }
+        if s().thumbnail_cache {
+            draw_document(rt, ir, &e.name, b);
+        }
     }
 }
 pub unsafe fn draw_entry_icon(rt: &ID2D1RenderTarget, e: &Entry, ir: RectF, b: &ID2D1SolidColorBrush) {
@@ -1295,9 +1307,8 @@ pub unsafe fn draw_big_icon_raw(rt: &ID2D1RenderTarget, e: &Entry, bx: RectF, b:
     }
     draw_entry_icon_raw(rt, e, bx, b); // enquanto não chega (ou se não houver miniatura)
     let doc = s().kinds.contains_key(&e.key()) || s().kinds.contains_key(&big);
-    if !doc && !s().requested.contains(&big) {
-        s().requested.insert(big.clone());
-        crate::request_thumb(&e.path, &big, (512.0 * s().scale).round() as i32);
+    if !doc && (s().ql || thumbnail_in_view(bx)) {
+        crate::request_thumb(&e.path, &big, (512.0 * s().scale).round() as i32, true);
     }
 }
 pub unsafe fn draw_big_icon(rt: &ID2D1RenderTarget, e: &Entry, bx: RectF, b: &ID2D1SolidColorBrush) {
