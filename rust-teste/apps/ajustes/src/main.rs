@@ -10,6 +10,7 @@
 
 mod acessibilidade;
 mod accessibility_keyboard;
+mod busca;
 mod excluidas;
 mod modelo;
 mod paginas;
@@ -65,6 +66,7 @@ use comum::windows::Win32::UI::Shell::*;
 use comum::windows::Win32::UI::WindowsAndMessaging::*;
 use comum::*;
 
+use busca::{Resultado, TextoBusca};
 use modelo::*;
 use paginas::*;
 use paginas3::{open_update_page, sidebar_index_for, sidebar_items, symbol_for};
@@ -315,7 +317,8 @@ struct App {
     drag: (i32, i32, RectF),
     slider_preview: Option<f32>,
     toggle_anim: HashMap<String, (std::time::Instant, bool)>,
-    side_visible: Vec<usize>,
+    side_visible: Rc<[(usize, Option<Resultado>)]>,
+    search_query: String,
     barra_ate: u32,
     barra_hover: bool,
     barra_pega: f32,
@@ -1127,11 +1130,12 @@ fn select_side(i: usize) {
     if i >= sidebar_items().len() {
         return;
     }
-    if a().leo_all {
+    if a().leo_all || (leo() && searching()) {
         // Leopard: abriu um painel
         a().leo_all = false;
         a().search.set_text("", false);
         a().search_focus = false;
+        update_side_visible();
         invalidate();
     }
     if a().hist_at >= 0 {
@@ -1164,33 +1168,22 @@ fn go(delta: i32) {
     a().scroll_s.snap(0.0);
     invalidate();
 }
-// Issue #292: a busca só olhava o nome do painel e umas palavras-chave; "gênio" não achava a opção do efeito. Agora
-// cada painel é montado uma vez (na primeira busca) e entram no texto procurado os títulos dos grupos, os rótulos, as
-// descrições e as opções de cada linha, no português do código e na língua do WacOS.
-static SIDE_TEXTO: Global<Vec<Option<String>>> = Global::new(Vec::new());
-fn texto_do_painel(i: usize) -> String {
-    let items = sidebar_items();
-    let cache = SIDE_TEXTO.get();
-    if cache.len() != items.len() {
-        *cache = vec![None; items.len()];
-    }
-    if let Some(t) = &cache[i] {
-        return t.clone();
-    }
-    let mut t = String::new();
+// Guarda os textos por campo para mostrar de onde veio o resultado (issue #292).
+static SIDE_TEXTO: Global<(usize, Vec<Option<Vec<TextoBusca>>>)> = Global::new((0, Vec::new()));
+fn textos_do_painel(it: &SideItem) -> Vec<TextoBusca> {
+    let mut textos = Vec::new();
+    let mut originais = Vec::new();
     let mut add = |s: &str| {
         if s.is_empty() {
             return;
         }
-        t.push(' ');
-        t.push_str(s);
-        let tr_ = tr(s);
-        if tr_ != s {
-            t.push(' ');
-            t.push_str(&tr_);
+        let traducao = tr(s);
+        if traducao != s {
+            originais.push(TextoBusca::new(s.replace(['\r', '\n'], " ")));
         }
+        textos.push(TextoBusca::new(traducao.replace(['\r', '\n'], " ")));
     };
-    let pg = (items[i].build)();
+    let pg = (it.build)();
     for g in &pg.groups {
         add(&g.title);
         add(&g.subtitle);
@@ -1203,24 +1196,52 @@ fn texto_do_painel(i: usize) -> String {
             }
         }
     }
-    let t = t.to_lowercase();
-    SIDE_TEXTO.get()[i] = Some(t.clone());
-    t
+    textos.extend(originais);
+    textos.push(TextoBusca::new(it.name.clone()));
+    textos.push(TextoBusca::new(it.keywords.clone()));
+    textos
+}
+fn searching() -> bool {
+    !a().search_query.is_empty()
 }
 fn update_side_visible() {
-    let q = a().search.string().to_lowercase();
-    let n = sidebar_items().len();
-    a().side_visible = (0..n)
-        .filter(|&i| sidebar_items()[i].id != "conta") // é o cabeçalho da conta, no topo
-        .filter(|&i| {
+    let q = busca::minusculas(a().search.string().trim());
+    if q != a().search_query {
+        a().side_s.snap(0.0);
+        if leo() {
+            a().scroll_s.snap(0.0);
+        }
+    }
+    let idioma = idioma::current();
+    let items = sidebar_items();
+    let (idioma_cache, cache) = SIDE_TEXTO.get();
+    if *idioma_cache != idioma || cache.len() != items.len() {
+        *idioma_cache = idioma;
+        cache.clear();
+        cache.resize_with(items.len(), || None);
+    } else if q == a().search_query && !a().side_visible.is_empty() {
+        return;
+    }
+    let mut vis: Vec<_> = items.iter().enumerate()
+        .filter(|(_, it)| it.id != "conta") // é o cabeçalho da conta, no topo
+        .filter_map(|(i, it)| {
             if q.is_empty() {
-                return true;
+                return Some((i, None));
             }
-            let it = &sidebar_items()[i];
-            let base = format!("{} {} {}", it.name, tr(&it.name), it.keywords).to_lowercase();
-            base.contains(&q) || texto_do_painel(i).contains(&q)
+            let titulo = TextoBusca::new(tr(&it.name));
+            if let Some(marcado) = titulo.marcar(&q, false) {
+                return Some((i, Some(Resultado::Titulo(marcado))));
+            }
+            cache[i].get_or_insert_with(|| textos_do_painel(it)).iter()
+                .find_map(|campo| campo.marcar(&q, true))
+                .map(|trecho| (i, Some(Resultado::Trecho(trecho))))
         })
         .collect();
+    if !q.is_empty() {
+        vis.sort_by_key(|(_, resultado)| !matches!(resultado, Some(Resultado::Titulo(_))));
+    }
+    a().search_query = q;
+    a().side_visible = vis.into();
 }
 
 // ================= Layout do conteúdo
@@ -1863,8 +1884,10 @@ fn draw_sidebar(c0: &Ctx, pal: &Pal, hh: f32) {
     let side_scroll = side_rolo_px();
     let mut y = m.account_y - side_scroll;
     let items = sidebar_items();
+    let searching = searching();
+    let vis = Rc::clone(&a().side_visible);
     // conta (no topo, como "Iniciar sessão com sua Conta Apple")
-    if a().search.is_empty() {
+    if !searching {
         let inf = sistema::about();
         let ar = rf(10.0, y, m.side_w - 10.0, y + ACCOUNT_H);
         let mc = pt(30.0, y + ACCOUNT_H / 2.0);
@@ -1888,18 +1911,22 @@ fn draw_sidebar(c0: &Ctx, pal: &Pal, hh: f32) {
         y += ACCOUNT_H + 10.0;
     } else {
         y = m.search_y + SEARCH_H + 14.0 - side_scroll;
+        if vis.is_empty() {
+            text(c, "Nenhum resultado.", rf(18.0, y, m.side_w - 10.0, y + m.side_row), &c.body, pal.text2);
+        }
     }
     let cur = if a().hist_at >= 0 { a().hist[a().hist_at as usize].side } else { -1 };
     let mut last_group = -100;
     let side_f = a().f.side.clone();
-    let searching = !a().search.is_empty();
-    for &i in &a().side_visible.clone() {
+    for (i, resultado) in vis.iter() {
+        let i = *i;
         let it = &items[i];
         if !searching && last_group != -100 && it.group != last_group {
             y += SIDE_GAP;
         }
         last_group = it.group;
-        let r = if tahoe && !golden() { rf(13.0, y, m.side_w - 8.0, y + m.side_row) } else { rf(10.0, y, m.side_w - 10.0, y + m.side_row) };
+        let altura = m.side_row + if matches!(resultado, Some(Resultado::Trecho(_))) { 14.0 } else { 0.0 };
+        let r = if tahoe && !golden() { rf(13.0, y, m.side_w - 8.0, y + altura) } else { rf(10.0, y, m.side_w - 10.0, y + altura) };
         let sel = i as i32 == cur;
         let sel_r = if golden() {
             8.0
@@ -1909,7 +1936,9 @@ fn draw_sidebar(c0: &Ctx, pal: &Pal, hh: f32) {
             6.0
         };
         unsafe {
-            if sel && leo() {
+            if sel && searching {
+                fill_rr(c, r, sel_r, col(pal.text.r, pal.text.g, pal.text.b, 0.12));
+            } else if sel && leo() {
                 let full = rf(0.0, r.top, m.side_w, r.bottom);
                 let act = a().win_active;
                 leo_fill(c, full, 0.0, &[(0.0, if act { col(0.43, 0.6, 0.85, 1.0) } else { col(0.68, 0.68, 0.7, 1.0) }), (1.0, if act { col(0.24, 0.44, 0.76, 1.0) } else { col(0.53, 0.53, 0.55, 1.0) })]);
@@ -1933,9 +1962,20 @@ fn draw_sidebar(c0: &Ctx, pal: &Pal, hh: f32) {
             tile(c, icon, it.glyph, it.color, &sym);
         }
         a().tile_bare = false;
-        text(c, &it.name, rf(icon.right + inset, r.top, r.right - inset, r.bottom), &side_f, if sel { pal.side_sel_text } else { pal.text });
+        let nome = rf(icon.right + inset, r.top, r.right - inset, r.bottom);
+        let cor = if sel && !searching { pal.side_sel_text } else { pal.text };
+        match resultado {
+            Some(Resultado::Titulo(titulo)) => busca::desenhar(c, titulo, nome, &side_f, cor),
+            Some(Resultado::Trecho(trecho)) => {
+                let meio = nome.bottom - 19.0;
+                text(c, &it.name, rf(nome.left, nome.top + 2.0, nome.right, meio), &side_f, cor);
+                let fonte = a().f.small.clone();
+                busca::desenhar(c, trecho, rf(nome.left, meio, nome.right, nome.bottom - 2.0), &fonte, pal.text2);
+            }
+            None => text(c, &it.name, nome, &side_f, cor),
+        }
         a().hits.push(hit(H::Side, r, i as i32, -1));
-        y += m.side_row;
+        y += altura;
     }
     a().side_h = y + side_scroll + 12.0 - m.account_y;
     unsafe {
@@ -2179,14 +2219,18 @@ fn leo_row(c: &Ctx, r: &Row, rr_: RectF, x0: f32, col_x: f32, gi: usize, ri: usi
 }
 fn leo_show_all(c: &Ctx, sw: f32, top: f32) {
     let items = sidebar_items();
-    let q = !a().search.is_empty();
+    let q = searching();
     let mut y = top - rolo_px();
     let lf_b = a().f.lf_b.clone();
     let lf_sc = a().f.lf_sc.clone();
+    let vis = Rc::clone(&a().side_visible);
+    if q && vis.is_empty() {
+        text(c, "Nenhum resultado.", rf(12.0, top + 12.0, sw - 12.0, top + 36.0), &lf_sc, c.text2);
+    }
     for (band, (name, ids)) in LEO_CATS.iter().filter_map(|(n, ids)| {
         let idx: Vec<usize> = ids.iter().filter_map(|id| {
             let i = sidebar_index_for(id);
-            if i < 0 || (q && !a().side_visible.contains(&(i as usize))) {
+            if i < 0 || (q && !vis.iter().any(|(idx, _)| *idx == i as usize)) {
                 None
             } else {
                 Some(i as usize)
@@ -2198,11 +2242,11 @@ fn leo_show_all(c: &Ctx, sw: f32, top: f32) {
             Some((*n, idx))
         }
     }).enumerate() {
-        const PITCH: f32 = 84.0;
-        const ROWH: f32 = 82.0;
-        let per_row = (((sw - 24.0) / PITCH) as usize).max(1);
+        let pitch = if q { 124.0 } else { 84.0 };
+        let row_h = if q { 96.0 } else { 82.0 };
+        let per_row = (((sw - 24.0) / pitch) as usize).max(1);
         let rows = ids.len().div_ceil(per_row);
-        let h = 24.0 + rows as f32 * ROWH + 6.0;
+        let h = 24.0 + rows as f32 * row_h + 6.0;
         unsafe {
             // faixas alternadas (cinza claro / cinza do 10.5) com a linha fina entre elas
             c.br.SetColor(&if band % 2 == 0 { col(0.93, 0.93, 0.93, 1.0) } else { col(0.87, 0.87, 0.87, 1.0) });
@@ -2212,15 +2256,25 @@ fn leo_show_all(c: &Ctx, sw: f32, top: f32) {
         }
         leo_text(c, &tr(name), rf(12.0, y + 4.0, sw, y + 22.0), &lf_b, col(0.0, 0.0, 0.0, 0.75), true);
         for (k, &i) in ids.iter().enumerate() {
-            let x = 14.0 + (k % per_row) as f32 * PITCH;
-            let iy = y + 24.0 + (k / per_row) as f32 * ROWH;
+            let x = 14.0 + (k % per_row) as f32 * pitch;
+            let iy = y + 24.0 + (k / per_row) as f32 * row_h;
             if let Some(b) = bitmap_from_file(&leo_icon_path(&items[i].id), 64) {
                 unsafe {
-                    c.rt.DrawBitmap(&b, Some(&rf(x + PITCH / 2.0 - 20.0, iy, x + PITCH / 2.0 + 20.0, iy + 40.0)), 1.0, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, None);
+                    c.rt.DrawBitmap(&b, Some(&rf(x + pitch / 2.0 - 20.0, iy, x + pitch / 2.0 + 20.0, iy + 40.0)), 1.0, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, None);
                 }
             }
-            text(c, &tr(&items[i].name), rf(x + 2.0, iy + 42.0, x + PITCH - 2.0, iy + ROWH), &lf_sc, col(0.0, 0.0, 0.0, 0.85));
-            a().hits.push(hit(H::Side, rf(x, iy, x + PITCH, iy + ROWH), i as i32, -1));
+            let label = rf(x + 2.0, iy + 42.0, x + pitch - 2.0, iy + row_h);
+            let resultado = vis.iter().find(|(idx, _)| *idx == i).and_then(|(_, r)| r.as_ref());
+            match resultado {
+                Some(Resultado::Titulo(titulo)) => busca::desenhar(c, titulo, label, &lf_sc, c.text),
+                Some(Resultado::Trecho(trecho)) => {
+                    let meio = label.bottom - 26.0;
+                    text(c, &items[i].name, rf(label.left, label.top, label.right, meio), &lf_sc, c.text);
+                    busca::desenhar(c, trecho, rf(label.left, meio, label.right, label.bottom), &lf_sc, c.text2);
+                }
+                None => text(c, &items[i].name, label, &lf_sc, c.text),
+            }
+            a().hits.push(hit(H::Side, rf(x, iy, x + pitch, iy + row_h), i as i32, -1));
         }
         y += h;
     }
@@ -2282,7 +2336,7 @@ fn render_leopard(rt: &ID2D1RenderTarget) {
     let c = make_ctx(rt, &br, &pal);
     let tool_h = a().m.tool_h;
     a().hits.clear();
-    let all = a().leo_all || !a().search.is_empty();
+    let all = a().leo_all || searching();
     unsafe {
         rt.Clear(Some(&rgb(232, 232, 232, 1.0)));
         rt.PushAxisAlignedClip(&rf(0.0, tool_h, sw, sh), D2D1_ANTIALIAS_MODE_ALIASED);
@@ -2954,14 +3008,14 @@ fn side_rola_para(y: f32, suave: bool) {
     invalidate();
 }
 fn ensure_side_visible(side_idx: usize) {
-    if leo() || !a().search.is_empty() {
+    if leo() || searching() {
         return;
     }
     let items = sidebar_items();
     let m = a().m;
     let mut y = m.account_y + ACCOUNT_H + 10.0;
     let mut last_group = -100;
-    for &i in &a().side_visible {
+    for &(i, _) in a().side_visible.iter() {
         let it = &items[i];
         if last_group != -100 && it.group != last_group {
             y += SIDE_GAP;
@@ -3540,7 +3594,7 @@ extern "system" fn wnd_proc(h: HWND, m: u32, w_: WPARAM, l: LPARAM) -> LRESULT {
                         return LRESULT(0);
                     }
                     if v == VK_RETURN {
-                        if let Some(&i) = a().side_visible.first() {
+                        if let Some(&(i, _)) = a().side_visible.first() {
                             select_side(i);
                         }
                         return LRESULT(0);
@@ -3569,12 +3623,12 @@ extern "system" fn wnd_proc(h: HWND, m: u32, w_: WPARAM, l: LPARAM) -> LRESULT {
                     // anda pela barra lateral
                     let cur = if a().hist_at >= 0 { a().hist[a().hist_at as usize].side } else { -1 };
                     let vis = a().side_visible.clone();
-                    let pos = match vis.iter().position(|&x| x as i32 == cur) {
+                    let pos = match vis.iter().position(|&(i, _)| i as i32 == cur) {
                         None => 0,
                         Some(p) => p as i32 + if v == VK_DOWN { 1 } else { -1 },
                     };
                     if pos >= 0 && (pos as usize) < vis.len() {
-                        let target_side = vis[pos as usize];
+                        let target_side = vis[pos as usize].0;
                         select_side(target_side);
                         ensure_side_visible(target_side);
                     }
@@ -3631,6 +3685,9 @@ extern "system" fn wnd_proc(h: HWND, m: u32, w_: WPARAM, l: LPARAM) -> LRESULT {
             WM_APP_REBUILD => {
                 load_settings();
                 reload_theme(); // Tema trocado aqui mesmo
+                if searching() {
+                    update_side_visible();
+                }
                 if a().drag.0 < 0 && !ctxmenu::is_open() {
                     show_page();
                 }
@@ -3876,7 +3933,8 @@ fn main() {
         drag: (-1, -1, rf(0.0, 0.0, 0.0, 0.0)),
         slider_preview: None,
         toggle_anim: HashMap::new(),
-        side_visible: Vec::new(),
+        side_visible: Rc::from([]),
+        search_query: String::new(),
         barra_ate: 0,
         barra_hover: false,
         barra_pega: -1.0,
