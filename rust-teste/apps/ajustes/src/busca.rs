@@ -258,6 +258,7 @@ fn uma_edicao(termo: &str, palavra: &str) -> bool {
 
 pub struct IndicePainel {
     titulo: TextoBusca,
+    contexto: Option<TextoBusca>,
     campos: Vec<(TextoBusca, i32, Option<Alvo>)>,
 }
 
@@ -271,8 +272,14 @@ impl IndicePainel {
     pub fn new(titulo: String) -> Self {
         Self {
             titulo: TextoBusca::new(titulo),
+            contexto: None,
             campos: Vec::new(),
         }
+    }
+
+    pub fn com_contexto(mut self, contexto: String) -> Self {
+        self.contexto = Some(TextoBusca::new(contexto));
+        self
     }
 
     pub fn adicionar(&mut self, campo: String, prioridade: i32, alvo: Option<Alvo>) {
@@ -293,16 +300,27 @@ impl IndicePainel {
                 .collect::<Vec<_>>()
         };
         let titulo = casar(&self.titulo);
+        let contexto = self.contexto.as_ref().map(casar);
+        let qualificado = titulo
+            .iter()
+            .enumerate()
+            .map(|(i, t)| {
+                t.clone()
+                    .or_else(|| contexto.as_ref().and_then(|c| c[i].clone()))
+            })
+            .collect::<Vec<_>>();
         let frase_no_titulo = self.titulo.normal == q.frase;
         let mut melhor = None;
         if let Some(pontos) = pontuar(&titulo) {
             melhor = Some((pontos + if frase_no_titulo { 120 } else { 55 }, None));
+        } else if titulo.iter().any(Option::is_some) {
+            melhor = pontuar(&qualificado).map(|pontos| (pontos + 40, None));
         }
 
         for (campo, prioridade, alvo) in &self.campos {
             let termos = casar(campo);
             // Um nome de painel pode qualificar a busca, como em "dock genie".
-            let juntos = titulo
+            let juntos = qualificado
                 .iter()
                 .zip(&termos)
                 .map(|(t, c)| match (t, c) {
@@ -512,6 +530,26 @@ mod tests {
         assert!(dock
             .buscar(&Consulta::new("dock genie clock"), false)
             .is_none());
+    }
+
+    #[test]
+    fn contexto_qualifica_um_controle_sem_duplicar_a_busca_pelo_painel() {
+        let alvo = Alvo {
+            grupo: 0,
+            linha: Some(1),
+        };
+        let mut pagina = IndicePainel::new("Update History".into())
+            .com_contexto("General Windows Update".into());
+        pagina.adicionar("Uninstall updates".into(), 38, Some(alvo));
+        assert_eq!(
+            pagina
+                .buscar(&Consulta::new("windows uninstall updates"), false)
+                .unwrap()
+                .1
+                .alvo,
+            Some(alvo)
+        );
+        assert!(pagina.buscar(&Consulta::new("windows"), false).is_none());
     }
 
     #[test]

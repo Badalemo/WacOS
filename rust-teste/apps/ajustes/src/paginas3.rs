@@ -397,7 +397,7 @@ pub fn mesa_dock() -> Page {
     }, |i| set_setting("dock_previa_atraso", ["80", "250", "600"][i.min(2) as usize]));
     // issue #452: as janelas voltam para dentro ao soltar por cima da barra de menus ou do Dock (como no Mac)
     let limites = flag1("Manter as janelas entre a barra de menus e o Dock", "limitar_janelas", "1");
-    let pers = link("Personalizar o Dock…", || push_page("Personalizar o Dock", personalizar_dock), 0, 0);
+    let pers = link_subpagina("Personalizar o Dock…", "Personalizar o Dock", personalizar_dock, 0, 0);
     let mut linhas = vec![dock];
     if dock_on {
         linhas.extend([size, mag, mag_size, pos, mon_row, barra_win, hide, barra, min_efeito, titulo_duplo, min_icon, anim, velocidade, ind, previa, previa_tam, previa_atraso, limites, dl, mesa_btn, pers]);
@@ -405,7 +405,7 @@ pub fn mesa_dock() -> Page {
     p.groups.push(g(linhas, "Dock", ""));
     // como no macOS 15/26 (Mesa e Dock > Área de Trabalho e Organizador Visual)
     let icons = toggle("Mostrar ícones na mesa", || setting("mesa_icones", "1") != "0", |v| set_setting("mesa_icones", if v { "1" } else { "0" }), "");
-    let pers_mesa = link("Personalizar a Mesa…", || push_page("Personalizar a Mesa", personalizar_mesa), 0, 0);
+    let pers_mesa = link_subpagina("Personalizar a Mesa…", "Personalizar a Mesa", personalizar_mesa, 0, 0);
     p.groups.push(g(vec![icons, pers_mesa, popup("Clicar no papel de parede para mostrar a mesa", &["Sempre", "Só no Organizador Visual", "Nunca"], || match setting("clique_mostra_mesa", "palco").as_str() {
         "1" => 0,
         "0" => 2,
@@ -462,7 +462,7 @@ pub fn mesa_dock() -> Page {
     // Organizador Visual (Stage Manager)
     p.groups.push(g(vec![
         flag1("Organizador Visual", "organizador", "0"),
-        link(&tr_pick("Personalizar Organizador Visual…", "Customize Stage Manager…"), || push_page(&tr_pick("Organizador Visual", "Stage Manager"), personalizar_palco), 0, 0),
+        link_subpagina(&tr_pick("Personalizar Organizador Visual…", "Customize Stage Manager…"), &tr_pick("Organizador Visual", "Stage Manager"), personalizar_palco, 0, 0),
     ], "Organizador Visual", "Os outros apps ficam numa faixa lateral; clique ou arraste uma miniatura para trazer ou agrupar apps."));
     // Cantos Ativos (como no Mac): uma ação por canto da tela; o Shell lê canto_se/sd/ie/id
     const VALS: [&str; 11] = ["nada", "mission", "janelas", "mesa", "launchpad", "notificacoes", "central", "spotlight", "bloquear", "tela", "nota"];
