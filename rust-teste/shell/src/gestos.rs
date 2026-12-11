@@ -46,6 +46,7 @@ static INPUT_TID: AtomicU32 = AtomicU32::new(0);
 static INPUT_STARTING: AtomicBool = AtomicBool::new(false);
 static LAST_ON: AtomicBool = AtomicBool::new(false);
 static CFG_3_HORIZ: AtomicBool = AtomicBool::new(false);
+static CFG_EXPOSE_CYCLE: AtomicBool = AtomicBool::new(false);
 static CFG_SCRUB: AtomicBool = AtomicBool::new(false);
 static CFG_TARGET_FINGERS: AtomicUsize = AtomicUsize::new(3);
 static CFG_REDUCE_MOTION: AtomicBool = AtomicBool::new(false);
@@ -730,13 +731,15 @@ pub fn sync() {
     let target = dedos_alvo();
     let reduce_motion = anim::reduce_motion();
     let quer_slide = shell::setting("espaco_slide", "0") == "1";
+    let (need_3_ptp_suppress, need_4_ptp_suppress, want_input) =
+        sync_config(quer_3_horiz, quer_scrub, quer_slide, reduce_motion, target);
+    let expose_cycle = need_3_ptp_suppress && shell::setting("gestos_expose_apps", "0") == "1";
     CFG_3_HORIZ.store(quer_3_horiz, Ordering::Release);
+    CFG_EXPOSE_CYCLE.store(expose_cycle, Ordering::Release);
     CFG_SCRUB.store(quer_scrub, Ordering::Release);
     CFG_TARGET_FINGERS.store(target, Ordering::Release);
     CFG_REDUCE_MOTION.store(reduce_motion, Ordering::Release);
     CFG_SLIDE.store(quer_slide, Ordering::Release);
-    let (need_3_ptp_suppress, need_4_ptp_suppress, want_input) =
-        sync_config(quer_3_horiz, quer_scrub, quer_slide, reduce_motion, target);
     let quer = want_input && tem_touchpad();
     if quer {
         if need_3_ptp_suppress {
@@ -986,6 +989,7 @@ unsafe fn relatorio(st: &mut InputState, dev_key: isize, rep: &[u8]) {
     let (sx, sy) = st.contatos.values().fold((0.0, 0.0), |a, p| (a.0 + p.0, a.1 + p.1));
     let c = if n > 0 { (sx / n as f32, sy / n as f32) } else { (0.0, 0.0) };
     let mc_open = missioncontrol::is_open();
+    let expose_cycle = CFG_EXPOSE_CYCLE.load(Ordering::Acquire) && missioncontrol::is_app_expose_open();
 
     // Priority 1: Active 4-finger Spaces 1:1 horizontal slide
     if st.horiz_4.scrubbing {
@@ -1108,7 +1112,22 @@ unsafe fn relatorio(st: &mut InputState, dev_key: isize, rep: &[u8]) {
         }
     }
 
-    let horiz_dom = if !slide_on {
+    if expose_cycle && quer_scrub {
+        let action = st.swipe.feed(n, c, false, now_ms);
+        if n == 3 && (st.swipe.horiz_fired || st.swipe.horiz_dominant(c)) && !st.wnd.0.is_null() {
+            let _ = SetTimer(st.wnd, T_SCRUB_END, 220, None);
+        }
+        if let SwipeAction::Horiz(dir) = action {
+            st.tracker.reset();
+            st.down_swipe.reset();
+            queue_expose_cycle(dir);
+            return;
+        }
+    }
+
+    let horiz_dom = if expose_cycle {
+        n == 3 && st.swipe.horiz_dominant(c)
+    } else if !slide_on {
         quer_3_horiz && n == 3 && !st.tracker.scrubbing && !mc_open && st.swipe.horiz_dominant(c)
     } else {
         !mc_open && ((n == 3 && quer_3_horiz && (st.horiz_3.is_horiz_leaning(c.0, c.1) || st.swipe.horiz_dominant(c))) || (n == 4 && st.horiz_4.is_horiz_leaning(c.0, c.1)))
@@ -1166,17 +1185,27 @@ unsafe fn relatorio(st: &mut InputState, dev_key: isize, rep: &[u8]) {
     } else if n == 0 && !st.wnd.0.is_null() {
         let _ = KillTimer(st.wnd, T_SCRUB_END);
     }
-    if slide_on {
+    if slide_on && !expose_cycle {
         if let SwipeAction::Vert(cima) = st.swipe.feed(n, c, true, now_ms) {
             shell::na_interface(Box::new(move || vertical(cima)));
         }
     } else {
         match st.swipe.feed(n, c, true, now_ms) {
+            SwipeAction::Horiz(dir) if expose_cycle => queue_expose_cycle(dir),
             SwipeAction::Horiz(dir) if !mc_open => shell::na_interface(Box::new(move || troca(dir))),
             SwipeAction::Vert(cima) => shell::na_interface(Box::new(move || vertical(cima))),
             _ => {}
         }
     }
+}
+
+fn queue_expose_cycle(dir: i32) {
+    let mon = ui::cursor_monitor_rect();
+    shell::na_interface(Box::new(move || {
+        if CFG_EXPOSE_CYCLE.load(Ordering::Acquire) {
+            missioncontrol::cycle_app(dir, mon);
+        }
+    }));
 }
 
 /// os apps com janela na ordem de uso (a mesma regra do seletor: os visíveis por Z-order, depois os minimizados)
