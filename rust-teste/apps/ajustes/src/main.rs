@@ -1292,7 +1292,7 @@ fn textos_do_painel(it: &SideItem, pg: &Page, rota: &[String]) -> IndicePainel {
 
 fn indexar_subpaginas(it: &SideItem, pg: &Page, rota: &mut Vec<String>, paginas: &mut Vec<PaginaIndexada>) {
     let caminho = std::iter::once(tr(&it.name)).chain(rota.iter().map(|s| tr(s)))
-        .collect::<Vec<_>>().join(" › ");
+        .collect::<Vec<_>>().join(busca::SEPARADOR_CAMINHO);
     paginas.push(PaginaIndexada {
         rota: Rc::from(rota.as_slice()),
         caminho: caminho.into(),
@@ -2083,7 +2083,9 @@ fn desenhar_resultado(c: &Ctx, resultado: &ResultadoPagina, area: RectF, alturas
     let fim_titulo = area.top + alturas.titulo;
     busca::desenhar(c, &resultado.texto.titulo, rf(x0, area.top, x1, fim_titulo), fontes.0, cores.0);
     let fim_caminho = fim_titulo + alturas.caminho;
-    text_raw(c, &resultado.caminho, rf(x0, fim_titulo, x1, fim_caminho), fontes.1, cores.1);
+    let pais = Cor { a: (cores.1.a + 0.08).min(1.0), ..cores.1 };
+    let destino = Cor { a: cores.0.a * 0.9, ..cores.0 };
+    busca::desenhar_caminho(c, &resultado.caminho, rf(x0, fim_titulo, x1, fim_caminho), fontes.1, pais, destino);
     if let Some(trecho) = &resultado.texto.trecho {
         busca::desenhar(c, trecho, rf(x0, fim_caminho, x1, fim_caminho + alturas.trecho), fontes.1, cores.1);
     }
@@ -2152,13 +2154,13 @@ fn draw_sidebar(c0: &Ctx, pal: &Pal, hh: f32) {
         }
         last_group = it.group;
         let (left, right) = if tahoe && !golden() { (13.0, m.side_w - 8.0) } else { (10.0, m.side_w - 10.0) };
-        let icon_size = 20.0;
+        let icon_size = if searching { 18.0 } else { 20.0 };
         let inset = 8.0;
-        let text_left = left + icon_size + 2.0 * inset;
+        let text_left = left + icon_size + inset + if searching { 7.0 } else { inset };
         let text_right = right - inset;
         let fontes = (&busca_f, &c.note);
         let resultado = resultado.as_ref().map(|r| (r, medir_resultado(r, fontes, text_right - text_left)));
-        let altura = resultado.as_ref().map_or(m.side_row, |(_, medidas)| medidas.total() + 8.0);
+        let altura = resultado.as_ref().map_or(m.side_row, |(_, medidas)| medidas.total() + 14.0);
         let r = rf(left, y, right, y + altura);
         let sel = resultado_selecionado(i, resultado.as_ref().map(|(r, _)| *r));
         let sel_r = if golden() {
@@ -2170,7 +2172,8 @@ fn draw_sidebar(c0: &Ctx, pal: &Pal, hh: f32) {
         };
         unsafe {
             if sel && searching {
-                fill_rr(c, r, sel_r, col(pal.text.r, pal.text.g, pal.text.b, 0.12));
+                fill_rr(c, r, sel_r, col(pal.text.r, pal.text.g, pal.text.b, 0.075));
+                stroke_rr(c, inflate(r, -0.5), sel_r - 0.5, col(pal.text.r, pal.text.g, pal.text.b, 0.12), 1.0);
             } else if sel && leo() {
                 let full = rf(0.0, r.top, m.side_w, r.bottom);
                 let act = a().win_active;
@@ -2184,11 +2187,11 @@ fn draw_sidebar(c0: &Ctx, pal: &Pal, hh: f32) {
         let sym = symbol_for(&it.name);
         a().tile_bare = true;
         // centrado na linha (28 no Sequoia, 32 no Tahoe: o ícone ficava 2 px acima do nome, issue #259)
-        let altura_icone = resultado.as_ref().map_or(m.side_row, |(_, medidas)| medidas.titulo + 8.0);
+        let altura_icone = resultado.as_ref().map_or(m.side_row, |(_, medidas)| medidas.titulo + 14.0);
         let ty = r.top + (altura_icone - icon_size) / 2.0;
         let icon_left = r.left + inset;
         let icon = rf(icon_left, ty, icon_left + icon_size, ty + icon_size);
-        if tahoe && setting("estilo_icones", "padrao") == "transparente" {
+        if searching || (tahoe && setting("estilo_icones", "padrao") == "transparente") {
             tile_clear(c, icon, it.glyph, &sym);
         } else {
             tile(c, icon, it.glyph, it.color, &sym);
@@ -2196,12 +2199,12 @@ fn draw_sidebar(c0: &Ctx, pal: &Pal, hh: f32) {
         a().tile_bare = false;
         let cor = if sel && !searching { pal.side_sel_text } else { pal.text };
         if let Some((resultado, medidas)) = resultado {
-            desenhar_resultado(c, resultado, rf(text_left, r.top + 4.0, text_right, r.bottom), &medidas, fontes, (cor, pal.text2));
+            desenhar_resultado(c, resultado, rf(text_left, r.top + 7.0, text_right, r.bottom), &medidas, fontes, (cor, pal.text2));
         } else {
             text(c, &it.name, rf(text_left, r.top, text_right, r.bottom), &side_f, cor);
         }
         a().hits.push(hit(H::Side, r, i as i32, pos as i32));
-        y += altura;
+        y += altura + if searching { 2.0 } else { 0.0 };
     }
     a().side_h = y + side_scroll + 12.0 - m.account_y;
     unsafe {
