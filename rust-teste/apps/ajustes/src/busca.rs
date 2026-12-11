@@ -258,7 +258,13 @@ fn uma_edicao(termo: &str, palavra: &str) -> bool {
 
 pub struct IndicePainel {
     titulo: TextoBusca,
-    campos: Vec<(TextoBusca, i32)>,
+    campos: Vec<(TextoBusca, i32, Option<Alvo>)>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Alvo {
+    pub grupo: usize,
+    pub linha: Option<usize>,
 }
 
 impl IndicePainel {
@@ -269,9 +275,9 @@ impl IndicePainel {
         }
     }
 
-    pub fn adicionar(&mut self, campo: String, prioridade: i32) {
+    pub fn adicionar(&mut self, campo: String, prioridade: i32, alvo: Option<Alvo>) {
         if !campo.is_empty() {
-            self.campos.push((TextoBusca::new(campo), prioridade));
+            self.campos.push((TextoBusca::new(campo), prioridade, alvo));
         }
     }
 
@@ -293,7 +299,7 @@ impl IndicePainel {
             melhor = Some((pontos + if frase_no_titulo { 120 } else { 55 }, None));
         }
 
-        for (campo, prioridade) in &self.campos {
+        for (campo, prioridade, alvo) in &self.campos {
             let termos = casar(campo);
             // Um nome de painel pode qualificar a busca, como em "dock genie".
             let juntos = titulo
@@ -320,16 +326,18 @@ impl IndicePainel {
             };
             let pontos = pontos + prioridade + frase;
             if melhor.as_ref().is_none_or(|(atual, _)| pontos > *atual) {
-                melhor = Some((pontos, Some((campo, termos))));
+                melhor = Some((pontos, Some((campo, termos, *alvo))));
             }
         }
         melhor.map(|(pontos, campo)| {
-            let trecho = campo.and_then(|(campo, termos)| campo.marcar(q, &termos, true));
+            let alvo = campo.as_ref().and_then(|(_, _, alvo)| *alvo);
+            let trecho = campo.and_then(|(campo, termos, _)| campo.marcar(q, &termos, true));
             (
                 pontos,
                 Resultado {
                     titulo: self.titulo.marcar(q, &titulo, false),
                     trecho,
+                    alvo,
                 },
             )
         })
@@ -356,6 +364,7 @@ pub struct TextoMarcado {
 pub struct Resultado {
     pub titulo: Option<TextoMarcado>,
     pub trecho: Option<TextoMarcado>,
+    pub alvo: Option<Alvo>,
 }
 
 fn contraste(accent: Cor) -> Cor {
@@ -484,9 +493,18 @@ mod tests {
     #[test]
     fn combina_termos_do_painel_e_da_opcao_em_qualquer_ordem() {
         let mut dock = IndicePainel::new("Desktop & Dock".into());
-        dock.adicionar("Minimize windows using · Genie Effect".into(), 30);
+        let alvo = Alvo {
+            grupo: 1,
+            linha: Some(8),
+        };
+        dock.adicionar(
+            "Minimize windows using · Genie Effect".into(),
+            30,
+            Some(alvo),
+        );
         let q = Consulta::new("  Genie--Dock minimize ");
         let result = dock.buscar(&q, false).unwrap().1;
+        assert_eq!(result.alvo, Some(alvo));
         assert_eq!(result.titulo.unwrap().realces, [10..14]);
         let snippet = result.trecho.unwrap();
         assert_eq!(snippet.texto, "Minimize … Genie");
@@ -499,9 +517,9 @@ mod tests {
     #[test]
     fn prefere_rotulo_exato_a_substring_em_descricao() {
         let mut teclado = IndicePainel::new("Keyboard".into());
-        teclado.adicionar("Keyboard shortcuts".into(), 38);
+        teclado.adicionar("Keyboard shortcuts".into(), 38, None);
         let mut geral = IndicePainel::new("General".into());
-        geral.adicionar("A note about supershortcuts".into(), 12);
+        geral.adicionar("A note about supershortcuts".into(), 12, None);
         let q = Consulta::new("shortcuts");
         assert!(teclado.buscar(&q, false).unwrap().0 > geral.buscar(&q, false).unwrap().0);
     }
@@ -509,7 +527,7 @@ mod tests {
     #[test]
     fn sugere_uma_correcao_de_palavra_longa_e_marca_o_texto_encontrado() {
         let mut dock = IndicePainel::new("Desktop & Dock".into());
-        dock.adicionar("Genie Effect".into(), 34);
+        dock.adicionar("Genie Effect".into(), 34, None);
         let q = Consulta::new("geine dock");
         assert!(dock.buscar(&q, false).is_none());
         assert_eq!(
