@@ -1217,6 +1217,7 @@ struct PaginaIndexada {
     rota: Rc<[String]>,
     caminho: Rc<str>,
     indice: IndicePainel,
+    atalhos: Vec<(Alvo, Rc<[String]>)>,
 }
 
 struct ResultadoPagina {
@@ -1293,12 +1294,22 @@ fn textos_do_painel(it: &SideItem, pg: &Page, rota: &[String]) -> IndicePainel {
 fn indexar_subpaginas(it: &SideItem, pg: &Page, rota: &mut Vec<String>, paginas: &mut Vec<PaginaIndexada>) {
     let caminho = std::iter::once(tr(&it.name)).chain(rota.iter().map(|s| tr(s)))
         .collect::<Vec<_>>().join(busca::SEPARADOR_CAMINHO);
+    let subpaginas = pg.groups.iter().enumerate().flat_map(|(grupo, g)| {
+        g.rows.iter().enumerate().filter_map(move |(linha, r)| {
+            r.subpagina.as_ref().map(|sub| (Alvo { grupo, linha: Some(linha) }, sub))
+        })
+    });
+    let atalhos = subpaginas.clone().map(|(alvo, sub)| {
+        let rota = rota.iter().cloned().chain(std::iter::once(sub.titulo.clone())).collect();
+        (alvo, rota)
+    }).collect();
     paginas.push(PaginaIndexada {
         rota: Rc::from(rota.as_slice()),
         caminho: caminho.into(),
         indice: textos_do_painel(it, pg, rota),
+        atalhos,
     });
-    for sub in pg.groups.iter().flat_map(|g| &g.rows).filter_map(|r| r.subpagina.as_ref()) {
+    for (_, sub) in subpaginas {
         if rota.contains(&sub.titulo) {
             continue;
         }
@@ -1345,7 +1356,8 @@ fn update_side_visible() {
                 let consulta = &consulta;
                 cache[i].iter().flatten().filter_map(move |p| {
                     let (pontos, texto) = p.indice.buscar(consulta, corrigir)?;
-                    Some((i, pontos, ResultadoPagina { rota: p.rota.clone(), caminho: p.caminho.clone(), texto }))
+                    let atalho = p.atalhos.iter().find(|(alvo, _)| Some(*alvo) == texto.alvo).map(|(_, rota)| rota.clone());
+                    Some((i, pontos, ResultadoPagina { rota: p.rota.clone(), caminho: p.caminho.clone(), texto }, atalho))
                 })
             }).collect::<Vec<_>>()
         };
@@ -1353,8 +1365,12 @@ fn update_side_visible() {
         if vis.is_empty() && consulta.aceita_correcao() {
             vis = buscar(true);
         }
-        vis.sort_by_key(|(_, pontos, _)| std::cmp::Reverse(*pontos));
-        vis.into_iter().map(|(i, _, resultado)| (i, Some(resultado))).collect()
+        // Se a subpágina já aparece como resultado, omite a linha que só leva a ela.
+        let paginas_diretas: HashSet<_> = vis.iter().filter(|(_, _, r, _)| r.texto.alvo.is_none())
+            .map(|(i, _, r, _)| (*i, r.rota.clone())).collect();
+        vis.retain(|(i, _, _, atalho)| atalho.as_ref().is_none_or(|rota| !paginas_diretas.contains(&(*i, rota.clone()))));
+        vis.sort_by_key(|(_, pontos, _, _)| std::cmp::Reverse(*pontos));
+        vis.into_iter().map(|(i, _, resultado, _)| (i, Some(resultado))).collect()
     };
     a().search_query = consulta.frase;
 }
