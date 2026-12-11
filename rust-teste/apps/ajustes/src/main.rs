@@ -597,7 +597,7 @@ pub fn text_raw(c: &Ctx, s: &str, r: RectF, tf: &IDWriteTextFormat, cor: Cor) {
     }
 }
 static TEXT_W_CACHE: Global<Option<HashMap<(usize, usize, String), f32>>> = Global::new(None);
-static TEXT_H_CACHE: Global<Option<HashMap<(usize, usize, u32, String), f32>>> = Global::new(None);
+static TEXT_H_CACHE: Global<Option<HashMap<(usize, usize, u32, bool, String), f32>>> = Global::new(None);
 pub fn text_width(s: &str, tf: &IDWriteTextFormat) -> f32 {
     text_width_literal(&tr(s), tf)
 }
@@ -623,17 +623,24 @@ fn text_width_literal(s: &str, tf: &IDWriteTextFormat) -> f32 {
     v
 }
 fn text_height(s: &str, tf: &IDWriteTextFormat, width: f32) -> f32 {
+    text_height_impl(s, tf, width, false)
+}
+fn text_height_literal(s: &str, tf: &IDWriteTextFormat, width: f32) -> f32 {
+    text_height_impl(s, tf, width, true)
+}
+fn text_height_impl(s: &str, tf: &IDWriteTextFormat, width: f32, literal: bool) -> f32 {
     if s.is_empty() {
         return 0.0;
     }
     let w_clamped = width.max(10.0);
-    let key = (tf.as_raw() as usize, idioma::current() as usize, w_clamped.to_bits(), s.to_string());
+    let key = (tf.as_raw() as usize, idioma::current() as usize, w_clamped.to_bits(), literal, s.to_string());
     let cache = TEXT_H_CACHE.get().get_or_insert_with(HashMap::new);
     if let Some(&v) = cache.get(&key) {
         return v;
     }
     let v = unsafe {
-        let Ok(l) = dw().CreateTextLayout(&w(&tr(s)), tf, w_clamped, 4000.0) else { return 0.0 };
+        let texto = if literal { w(s) } else { w(&tr(s)) };
+        let Ok(l) = dw().CreateTextLayout(&texto, tf, w_clamped, 4000.0) else { return 0.0 };
         let _ = l.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_NEAR);
         let mut m = DWRITE_TEXT_METRICS::default();
         let _ = l.GetMetrics(&mut m);
@@ -1210,11 +1217,13 @@ fn go(delta: i32) {
 // Guarda os textos por campo para mostrar de onde veio o resultado (issue #292).
 struct PaginaIndexada {
     rota: Rc<[String]>,
+    caminho: Rc<str>,
     indice: IndicePainel,
 }
 
 struct ResultadoPagina {
     rota: Rc<[String]>,
+    caminho: Rc<str>,
     texto: Resultado,
 }
 
@@ -1280,7 +1289,13 @@ fn textos_do_painel(it: &SideItem, pg: &Page, rota: &[String]) -> IndicePainel {
 }
 
 fn indexar_subpaginas(it: &SideItem, pg: &Page, rota: &mut Vec<String>, paginas: &mut Vec<PaginaIndexada>) {
-    paginas.push(PaginaIndexada { rota: Rc::from(rota.as_slice()), indice: textos_do_painel(it, pg, rota) });
+    let caminho = std::iter::once(tr(&it.name)).chain(rota.iter().map(|s| tr(s)))
+        .collect::<Vec<_>>().join(" › ");
+    paginas.push(PaginaIndexada {
+        rota: Rc::from(rota.as_slice()),
+        caminho: caminho.into(),
+        indice: textos_do_painel(it, pg, rota),
+    });
     for sub in pg.groups.iter().flat_map(|g| &g.rows).filter_map(|r| r.subpagina.as_ref()) {
         if rota.contains(&sub.titulo) {
             continue;
@@ -1328,7 +1343,7 @@ fn update_side_visible() {
                 let consulta = &consulta;
                 cache[i].iter().flatten().filter_map(move |p| {
                     let (pontos, texto) = p.indice.buscar(consulta, corrigir)?;
-                    Some((i, pontos, ResultadoPagina { rota: p.rota.clone(), texto }))
+                    Some((i, pontos, ResultadoPagina { rota: p.rota.clone(), caminho: p.caminho.clone(), texto }))
                 })
             }).collect::<Vec<_>>()
         };
@@ -2041,6 +2056,10 @@ fn sidebar_clip(m: M, hh: f32) -> RectF {
     rf(0.0, top, m.side_w, bottom.max(top))
 }
 
+fn altura_caminho_busca(resultado: Option<&ResultadoPagina>, fonte: &IDWriteTextFormat, largura: f32) -> f32 {
+    resultado.map_or(0.0, |r| text_height_literal(&r.caminho, fonte, largura).ceil() + 5.0)
+}
+
 fn draw_sidebar(c0: &Ctx, pal: &Pal, hh: f32) {
     let m = a().m;
     let panel = if golden() { rf(0.0, 0.0, m.side_w - 0.5, hh) } else { panel_rect(hh) };
@@ -2103,8 +2122,14 @@ fn draw_sidebar(c0: &Ctx, pal: &Pal, hh: f32) {
         }
         last_group = it.group;
         let trecho = resultado.as_ref().and_then(|r| r.texto.trecho.as_ref());
-        let altura = m.side_row + if trecho.is_some() { 14.0 } else { 0.0 };
-        let r = if tahoe && !golden() { rf(13.0, y, m.side_w - 8.0, y + altura) } else { rf(10.0, y, m.side_w - 10.0, y + altura) };
+        let altura_base = m.side_row + if trecho.is_some() { 14.0 } else { 0.0 };
+        let (left, right) = if tahoe && !golden() { (13.0, m.side_w - 8.0) } else { (10.0, m.side_w - 10.0) };
+        let icon_size = 20.0;
+        let inset = 8.0;
+        let text_left = left + icon_size + 2.0 * inset;
+        let text_right = right - inset;
+        let altura = altura_base + altura_caminho_busca(resultado.as_ref(), &c.note, text_right - text_left);
+        let r = rf(left, y, right, y + altura);
         let sel = resultado_selecionado(i, resultado.as_ref());
         let sel_r = if golden() {
             8.0
@@ -2129,9 +2154,7 @@ fn draw_sidebar(c0: &Ctx, pal: &Pal, hh: f32) {
         let sym = symbol_for(&it.name);
         a().tile_bare = true;
         // centrado na linha (28 no Sequoia, 32 no Tahoe: o ícone ficava 2 px acima do nome, issue #259)
-        let icon_size = 20.0;
-        let inset = 8.0;
-        let ty = (r.top + r.bottom - icon_size) / 2.0;
+        let ty = r.top + (altura_base - icon_size) / 2.0;
         let icon_left = r.left + inset;
         let icon = rf(icon_left, ty, icon_left + icon_size, ty + icon_size);
         if tahoe && setting("estilo_icones", "padrao") == "transparente" {
@@ -2140,7 +2163,7 @@ fn draw_sidebar(c0: &Ctx, pal: &Pal, hh: f32) {
             tile(c, icon, it.glyph, it.color, &sym);
         }
         a().tile_bare = false;
-        let mut nome = rf(icon.right + inset, r.top, r.right - inset, r.bottom);
+        let mut nome = rf(text_left, r.top, text_right, r.top + altura_base);
         let cor = if sel && !searching { pal.side_sel_text } else { pal.text };
         if let Some(trecho) = trecho {
             let meio = nome.bottom - 19.0;
@@ -2153,6 +2176,9 @@ fn draw_sidebar(c0: &Ctx, pal: &Pal, hh: f32) {
         } else {
             let titulo = resultado.as_ref().and_then(|r| r.rota.last()).unwrap_or(&it.name);
             text(c, titulo, nome, &side_f, cor);
+        }
+        if let Some(resultado) = resultado {
+            text_raw(c, &resultado.caminho, rf(text_left, r.top + altura_base, text_right, r.bottom - 3.0), &c.note, pal.text2);
         }
         a().hits.push(hit(H::Side, r, i as i32, pos as i32));
         y += altura;
@@ -2419,8 +2445,11 @@ fn leo_show_all(c: &Ctx, sw: f32, top: f32) {
         }).collect()
     };
     for (band, (name, ids)) in bands.into_iter().filter(|(_, ids)| !ids.is_empty()).enumerate() {
-        let pitch = if q { 124.0 } else { 84.0 };
-        let row_h = if q { 96.0 } else { 82.0 };
+        let pitch = if q { 152.0 } else { 84.0 };
+        let base_h = if q { 96.0 } else { 82.0 };
+        let caminho_h = ids.iter().map(|&pos| altura_caminho_busca(vis[pos].1.as_ref(), &lf_sc, pitch - 4.0))
+            .fold(0.0f32, f32::max);
+        let row_h = base_h + caminho_h;
         let band_top = if q { 14.0 } else { 24.0 };
         let per_row = (((sw - 24.0) / pitch) as usize).max(1);
         let rows = ids.len().div_ceil(per_row);
@@ -2446,7 +2475,7 @@ fn leo_show_all(c: &Ctx, sw: f32, top: f32) {
                     c.rt.DrawBitmap(&b, Some(&rf(x + pitch / 2.0 - 20.0, iy, x + pitch / 2.0 + 20.0, iy + 40.0)), 1.0, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, None);
                 }
             }
-            let mut label = rf(x + 2.0, iy + 42.0, x + pitch - 2.0, iy + row_h);
+            let mut label = rf(x + 2.0, iy + 42.0, x + pitch - 2.0, iy + base_h);
             if let Some(trecho) = resultado.and_then(|r| r.texto.trecho.as_ref()) {
                 let meio = label.bottom - 26.0;
                 busca::desenhar(c, trecho, rf(label.left, meio, label.right, label.bottom), &lf_sc, c.text2);
@@ -2457,6 +2486,10 @@ fn leo_show_all(c: &Ctx, sw: f32, top: f32) {
             } else {
                 let titulo = resultado.and_then(|r| r.rota.last()).unwrap_or(&items[i].name);
                 text(c, titulo, label, &lf_sc, c.text);
+            }
+            if let Some(resultado) = resultado {
+                let altura = altura_caminho_busca(Some(resultado), &lf_sc, pitch - 4.0);
+                text_raw(c, &resultado.caminho, rf(label.left, iy + base_h, label.right, iy + base_h + altura - 3.0), &lf_sc, c.text2);
             }
             a().hits.push(hit(H::Side, rf(x, iy, x + pitch, iy + row_h), i as i32, pos as i32));
         }
