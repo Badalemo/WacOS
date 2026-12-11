@@ -66,7 +66,7 @@ use comum::windows::Win32::UI::Shell::*;
 use comum::windows::Win32::UI::WindowsAndMessaging::*;
 use comum::*;
 
-use busca::{Resultado, TextoBusca};
+use busca::{Consulta, IndicePainel, Resultado};
 use modelo::*;
 use paginas::*;
 use paginas3::{open_update_page, sidebar_index_for, sidebar_items, symbol_for};
@@ -1163,44 +1163,45 @@ fn go(delta: i32) {
     invalidate();
 }
 // Guarda os textos por campo para mostrar de onde veio o resultado (issue #292).
-static SIDE_TEXTO: Global<(usize, Vec<Option<Vec<TextoBusca>>>)> = Global::new((0, Vec::new()));
-fn textos_do_painel(it: &SideItem) -> Vec<TextoBusca> {
-    let mut textos = Vec::new();
-    let mut originais = Vec::new();
-    let mut add = |s: &str| {
-        if s.is_empty() {
-            return;
-        }
+static SIDE_TEXTO: Global<(usize, Vec<Option<IndicePainel>>)> = Global::new((0, Vec::new()));
+fn textos_do_painel(it: &SideItem) -> IndicePainel {
+    let titulo = tr(&it.name);
+    let mut indice = IndicePainel::new(titulo);
+    let add = |indice: &mut IndicePainel, s: &str, prioridade| {
         let traducao = tr(s);
         if traducao != s {
-            originais.push(TextoBusca::new(s.replace(['\r', '\n'], " ")));
+            indice.adicionar(s.replace(['\r', '\n'], " "), prioridade - 12);
         }
-        textos.push(TextoBusca::new(traducao.replace(['\r', '\n'], " ")));
+        indice.adicionar(traducao.replace(['\r', '\n'], " "), prioridade);
     };
     let pg = (it.build)();
     for g in &pg.groups {
-        add(&g.title);
-        add(&g.subtitle);
+        add(&mut indice, &g.title, 34);
+        add(&mut indice, &g.subtitle, 12);
         for r in &g.rows {
-            add(&r.label);
-            add(&r.detail);
-            add(&r.button);
+            add(&mut indice, &r.label, 38);
+            add(&mut indice, &r.detail, 12);
+            add(&mut indice, &r.button, 38);
             for o in &r.options {
-                add(o);
+                add(&mut indice, o, 34);
+                let rotulo = tr(&r.label);
+                let opcao = tr(o);
+                if !rotulo.is_empty() {
+                    indice.adicionar(format!("{rotulo} · {opcao}"), 30);
+                }
             }
         }
     }
-    textos.extend(originais);
-    textos.push(TextoBusca::new(it.name.clone()));
-    textos.push(TextoBusca::new(it.keywords.clone()));
-    textos
+    indice.adicionar(it.name.clone(), 18);
+    indice.adicionar(it.keywords.clone(), -16);
+    indice
 }
 fn searching() -> bool {
     !a().search_query.is_empty()
 }
 fn update_side_visible() {
-    let q = busca::minusculas(a().search.string().trim());
-    if q != a().search_query {
+    let consulta = Consulta::new(&a().search.string());
+    if consulta.frase != a().search_query {
         a().side_s.snap(0.0);
         if leo() {
             a().scroll_s.snap(0.0);
@@ -1213,30 +1214,31 @@ fn update_side_visible() {
         *idioma_cache = idioma;
         cache.clear();
         cache.resize_with(items.len(), || None);
-    } else if q == a().search_query && !a().side_visible.is_empty() {
+    } else if consulta.frase == a().search_query {
         return;
     }
-    let mut vis: Vec<_> = items.iter().enumerate()
-        .filter(|(_, it)| it.id != "conta") // é o cabeçalho da conta, no topo
-        .filter_map(|(i, it)| {
-            if q.is_empty() {
-                return Some((i, None));
-            }
-            let titulo = TextoBusca::new(tr(&it.name));
-            if let Some(marcado) = titulo.marcar(&q, false) {
-                return Some((i, Some(Resultado::Titulo(marcado))));
-            }
-            cache[i].get_or_insert_with(|| textos_do_painel(it)).iter()
-                .find_map(|campo| campo.marcar(&q, true))
-                .map(|trecho| (i, Some(Resultado::Trecho(trecho))))
-        })
-        .collect();
-    if !q.is_empty() {
-        vis.sort_by_key(|(_, resultado)| !matches!(resultado, Some(Resultado::Titulo(_))));
-    }
-    a().search_query = q;
-    a().side_visible = vis.into();
+    let paineis = || items.iter().enumerate().filter(|(_, it)| it.id != "conta");
+    a().side_visible = if consulta.frase.is_empty() {
+        paineis().map(|(i, _)| (i, None)).collect()
+    } else {
+        for (i, it) in paineis() {
+            cache[i].get_or_insert_with(|| textos_do_painel(it));
+        }
+        let buscar = |corrigir| {
+            paineis().filter_map(|(i, _)| {
+                cache[i].as_ref()?.buscar(&consulta, corrigir).map(|(pontos, resultado)| (i, pontos, resultado))
+            }).collect::<Vec<_>>()
+        };
+        let mut vis = buscar(false);
+        if vis.is_empty() && consulta.aceita_correcao() {
+            vis = buscar(true);
+        }
+        vis.sort_by_key(|(_, pontos, _)| std::cmp::Reverse(*pontos));
+        vis.into_iter().map(|(i, _, resultado)| (i, Some(resultado))).collect()
+    };
+    a().search_query = consulta.frase;
 }
+
 
 // ================= Layout do conteúdo
 fn row_height(r: &Row, w_: f32) -> f32 {
@@ -1919,7 +1921,8 @@ fn draw_sidebar(c0: &Ctx, pal: &Pal, hh: f32) {
             y += SIDE_GAP;
         }
         last_group = it.group;
-        let altura = m.side_row + if matches!(resultado, Some(Resultado::Trecho(_))) { 14.0 } else { 0.0 };
+        let trecho = resultado.as_ref().and_then(|r| r.trecho.as_ref());
+        let altura = m.side_row + if trecho.is_some() { 14.0 } else { 0.0 };
         let r = if tahoe && !golden() { rf(13.0, y, m.side_w - 8.0, y + altura) } else { rf(10.0, y, m.side_w - 10.0, y + altura) };
         let sel = i as i32 == cur;
         let sel_r = if golden() {
@@ -1956,17 +1959,18 @@ fn draw_sidebar(c0: &Ctx, pal: &Pal, hh: f32) {
             tile(c, icon, it.glyph, it.color, &sym);
         }
         a().tile_bare = false;
-        let nome = rf(icon.right + inset, r.top, r.right - inset, r.bottom);
+        let mut nome = rf(icon.right + inset, r.top, r.right - inset, r.bottom);
         let cor = if sel && !searching { pal.side_sel_text } else { pal.text };
-        match resultado {
-            Some(Resultado::Titulo(titulo)) => busca::desenhar(c, titulo, nome, &side_f, cor),
-            Some(Resultado::Trecho(trecho)) => {
-                let meio = nome.bottom - 19.0;
-                text(c, &it.name, rf(nome.left, nome.top + 2.0, nome.right, meio), &side_f, cor);
-                let fonte = a().f.small.clone();
-                busca::desenhar(c, trecho, rf(nome.left, meio, nome.right, nome.bottom - 2.0), &fonte, pal.text2);
-            }
-            None => text(c, &it.name, nome, &side_f, cor),
+        if let Some(trecho) = trecho {
+            let meio = nome.bottom - 19.0;
+            busca::desenhar(c, trecho, rf(nome.left, meio, nome.right, nome.bottom - 2.0), &c.note, pal.text2);
+            nome.top += 2.0;
+            nome.bottom = meio;
+        }
+        if let Some(titulo) = resultado.as_ref().and_then(|r| r.titulo.as_ref()) {
+            busca::desenhar(c, titulo, nome, &side_f, cor);
+        } else {
+            text(c, &it.name, nome, &side_f, cor);
         }
         a().hits.push(hit(H::Side, r, i as i32, -1));
         y += altura;
@@ -2221,26 +2225,21 @@ fn leo_show_all(c: &Ctx, sw: f32, top: f32) {
     if q && vis.is_empty() {
         text(c, "Nenhum resultado.", rf(12.0, top + 12.0, sw - 12.0, top + 36.0), &lf_sc, c.text2);
     }
-    for (band, (name, ids)) in LEO_CATS.iter().filter_map(|(n, ids)| {
-        let idx: Vec<usize> = ids.iter().filter_map(|id| {
-            let i = sidebar_index_for(id);
-            if i < 0 || (q && !vis.iter().any(|(idx, _)| *idx == i as usize)) {
-                None
-            } else {
-                Some(i as usize)
-            }
-        }).collect();
-        if idx.is_empty() {
-            None
-        } else {
-            Some((*n, idx))
-        }
-    }).enumerate() {
+    let bands: Vec<(&str, Vec<usize>)> = if q {
+        vec![("", vis.iter().map(|(idx, _)| *idx).collect())]
+    } else {
+        LEO_CATS.iter().map(|(name, ids)| {
+            let ids = ids.iter().filter_map(|id| usize::try_from(sidebar_index_for(id)).ok()).collect();
+            (*name, ids)
+        }).collect()
+    };
+    for (band, (name, ids)) in bands.into_iter().filter(|(_, ids)| !ids.is_empty()).enumerate() {
         let pitch = if q { 124.0 } else { 84.0 };
         let row_h = if q { 96.0 } else { 82.0 };
+        let band_top = if q { 14.0 } else { 24.0 };
         let per_row = (((sw - 24.0) / pitch) as usize).max(1);
         let rows = ids.len().div_ceil(per_row);
-        let h = 24.0 + rows as f32 * row_h + 6.0;
+        let h = band_top + rows as f32 * row_h + 6.0;
         unsafe {
             // faixas alternadas (cinza claro / cinza do 10.5) com a linha fina entre elas
             c.br.SetColor(&if band % 2 == 0 { col(0.93, 0.93, 0.93, 1.0) } else { col(0.87, 0.87, 0.87, 1.0) });
@@ -2248,25 +2247,28 @@ fn leo_show_all(c: &Ctx, sw: f32, top: f32) {
             c.br.SetColor(&col(0.0, 0.0, 0.0, 0.12));
             c.rt.FillRectangle(&rf(0.0, y + h - 1.0, sw, y + h), &c.br);
         }
-        leo_text(c, &tr(name), rf(12.0, y + 4.0, sw, y + 22.0), &lf_b, col(0.0, 0.0, 0.0, 0.75), true);
+        if !name.is_empty() {
+            leo_text(c, &tr(name), rf(12.0, y + 4.0, sw, y + 22.0), &lf_b, col(0.0, 0.0, 0.0, 0.75), true);
+        }
         for (k, &i) in ids.iter().enumerate() {
             let x = 14.0 + (k % per_row) as f32 * pitch;
-            let iy = y + 24.0 + (k / per_row) as f32 * row_h;
+            let iy = y + band_top + (k / per_row) as f32 * row_h;
             if let Some(b) = bitmap_from_file(&leo_icon_path(&items[i].id), 64) {
                 unsafe {
                     c.rt.DrawBitmap(&b, Some(&rf(x + pitch / 2.0 - 20.0, iy, x + pitch / 2.0 + 20.0, iy + 40.0)), 1.0, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, None);
                 }
             }
-            let label = rf(x + 2.0, iy + 42.0, x + pitch - 2.0, iy + row_h);
+            let mut label = rf(x + 2.0, iy + 42.0, x + pitch - 2.0, iy + row_h);
             let resultado = vis.iter().find(|(idx, _)| *idx == i).and_then(|(_, r)| r.as_ref());
-            match resultado {
-                Some(Resultado::Titulo(titulo)) => busca::desenhar(c, titulo, label, &lf_sc, c.text),
-                Some(Resultado::Trecho(trecho)) => {
-                    let meio = label.bottom - 26.0;
-                    text(c, &items[i].name, rf(label.left, label.top, label.right, meio), &lf_sc, c.text);
-                    busca::desenhar(c, trecho, rf(label.left, meio, label.right, label.bottom), &lf_sc, c.text2);
-                }
-                None => text(c, &items[i].name, label, &lf_sc, c.text),
+            if let Some(trecho) = resultado.and_then(|r| r.trecho.as_ref()) {
+                let meio = label.bottom - 26.0;
+                busca::desenhar(c, trecho, rf(label.left, meio, label.right, label.bottom), &lf_sc, c.text2);
+                label.bottom = meio;
+            }
+            if let Some(titulo) = resultado.and_then(|r| r.titulo.as_ref()) {
+                busca::desenhar(c, titulo, label, &lf_sc, c.text);
+            } else {
+                text(c, &items[i].name, label, &lf_sc, c.text);
             }
             a().hits.push(hit(H::Side, rf(x, iy, x + pitch, iy + row_h), i as i32, -1));
         }

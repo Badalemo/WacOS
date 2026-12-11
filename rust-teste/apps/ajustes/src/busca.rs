@@ -7,64 +7,215 @@ use comum::{col, pt, rf, w, Cor, RectF};
 
 use crate::modelo::Ctx;
 
-pub fn minusculas(texto: &str) -> String {
-    texto.chars().flat_map(char::to_lowercase).collect()
+use comum::windows::Win32::Globalization::{NormalizationD, NormalizeString};
+
+fn normalizar(texto: &str) -> (String, Vec<Range<usize>>) {
+    let mut normal = String::new();
+    let mut origem: Vec<Range<usize>> = Vec::new();
+    for (i, ch) in texto.char_indices() {
+        let fim = i + ch.len_utf8();
+        if matches!(ch, '\u{0300}'..='\u{036f}') {
+            if let Some(ultimo) = origem.last_mut() {
+                let inicio = ultimo.start;
+                for r in origem.iter_mut().rev().take_while(|r| r.start == inicio) {
+                    r.end = fim;
+                }
+            }
+            continue;
+        }
+        if !ch.is_alphanumeric() {
+            if !normal.is_empty() && !normal.ends_with(' ') {
+                normal.push(' ');
+                origem.push(i..fim);
+            }
+            continue;
+        }
+
+        let mut base = ch;
+        // As versões localizadas com alfabeto latino aceitam buscas sem acentos.
+        if matches!(ch, '\u{00c0}'..='\u{024f}' | '\u{1e00}'..='\u{1eff}') {
+            let mut input = [0; 2];
+            let mut output = [0; 8];
+            let n = unsafe {
+                NormalizeString(
+                    NormalizationD,
+                    ch.encode_utf16(&mut input),
+                    Some(&mut output),
+                )
+            };
+            if n > 1
+                && output[..n as usize]
+                    .iter()
+                    .skip(1)
+                    .all(|c| (0x0300..=0x036f).contains(c))
+            {
+                base = char::from_u32(output[0].into()).unwrap_or(ch);
+            }
+        }
+        for ch in base.to_lowercase() {
+            normal.push(if ch == 'ς' { 'σ' } else { ch });
+            origem.resize(origem.len() + ch.len_utf8(), i..fim);
+        }
+    }
+    if normal.ends_with(' ') {
+        normal.pop();
+        origem.pop();
+    }
+    (normal, origem)
+}
+
+pub struct Consulta {
+    pub frase: String,
+    termos: Vec<String>,
+}
+
+impl Consulta {
+    pub fn new(texto: &str) -> Self {
+        let (frase, _) = normalizar(texto);
+        let mut termos = Vec::new();
+        for palavra in frase.split_whitespace() {
+            if !termos.iter().any(|t| t == palavra) {
+                termos.push(palavra.to_owned());
+            }
+        }
+        Self { frase, termos }
+    }
+
+    pub fn aceita_correcao(&self) -> bool {
+        self.termos.iter().any(|t| t.chars().count() >= 5)
+    }
+}
+
+#[derive(Clone)]
+struct Termo {
+    pontos: i32,
+    faixa: Range<usize>,
 }
 
 pub struct TextoBusca {
     original: String,
-    minusculo: String,
+    normal: String,
+    origem: Vec<Range<usize>>,
 }
 
 impl TextoBusca {
     pub fn new(original: String) -> Self {
-        let minusculo = minusculas(&original);
+        let (normal, origem) = normalizar(&original);
         Self {
             original,
-            minusculo,
+            normal,
+            origem,
         }
     }
 
-    pub fn marcar(&self, consulta: &str, trecho: bool) -> Option<TextoMarcado> {
-        if consulta.is_empty() {
-            return None;
-        }
-        let primeiro = self.minusculo.find(consulta)?;
-        // Mapeia os bytes em minúsculas para o texto original. Um caractere pode
-        // virar vários em minúsculas, e o DirectWrite usa posições em UTF-16.
-        let mut byte = 0;
-        let mut limites = Vec::new();
-        for (pos, ch) in self.original.char_indices() {
-            limites.push((byte, pos));
-            byte += ch.to_lowercase().map(char::len_utf8).sum::<usize>();
-        }
-        limites.push((byte, self.original.len()));
-        let inicio = if trecho {
-            let indice = limites.partition_point(|&(at, _)| at <= primeiro) - 1;
-            let pos = limites[indice].1;
-            let antes = &self.original[..pos];
-            let inicio_palavra = antes.trim_end_matches(|ch: char| !ch.is_whitespace()).len();
-            if antes[inicio_palavra..].chars().count() <= 8 {
-                inicio_palavra
+    fn casar(&self, termo: &str, corrigir: bool) -> Option<Termo> {
+        let mut melhor = None;
+        let palavras = self.normal.split(' ').scan(0, |fim, palavra| {
+            let inicio = *fim;
+            *fim += palavra.len() + 1;
+            Some((inicio, palavra))
+        });
+        for (inicio, palavra) in palavras {
+            let (pontos, faixa) = if palavra == termo {
+                return Some(Termo {
+                    pontos: 3,
+                    faixa: inicio..inicio + palavra.len(),
+                });
+            } else if let Some(pos) = palavra.find(termo) {
+                (
+                    if pos == 0 { 2 } else { 1 },
+                    inicio + pos..inicio + pos + termo.len(),
+                )
+            } else if corrigir && uma_edicao(termo, palavra) {
+                (0, inicio..inicio + palavra.len())
             } else {
-                pos
+                continue;
+            };
+            if melhor.as_ref().is_none_or(|m: &Termo| m.pontos < pontos) {
+                melhor = Some(Termo { pontos, faixa });
             }
-        } else {
+        }
+        melhor
+    }
+
+    fn original(&self, r: Range<usize>) -> Range<usize> {
+        self.origem[r.start].start..self.origem[r.end - 1].end
+    }
+
+    fn marcar(
+        &self,
+        consulta: &Consulta,
+        termos: &[Option<Termo>],
+        trecho: bool,
+    ) -> Option<TextoMarcado> {
+        let mut principais = Vec::new();
+        let mut faixas = Vec::new();
+        for (q, t) in consulta.termos.iter().zip(termos) {
+            let Some(t) = t else { continue };
+            principais.push(self.original(t.faixa.clone()));
+            if t.pontos == 0 {
+                faixas.push(self.original(t.faixa.clone()));
+            } else {
+                faixas.extend(
+                    self.normal
+                        .match_indices(q)
+                        .map(|(i, _)| self.original(i..i + q.len())),
+                );
+            }
+        }
+        faixas.sort_unstable_by_key(|r| r.start);
+        let primeiro = faixas.first()?.start;
+        let mut unidas: Vec<Range<usize>> = Vec::new();
+        for r in faixas {
+            if let Some(ultima) = unidas.last_mut().filter(|u| u.end > r.start) {
+                ultima.end = ultima.end.max(r.end);
+            } else {
+                unidas.push(r);
+            }
+        }
+
+        // Quando as palavras estão longe, mostra cada ocorrência relevante no espaço de uma linha.
+        principais.sort_unstable_by_key(|r| r.start);
+        if trecho
+            && principais.len() > 1
+            && self.original[principais[0].start..principais.last().unwrap().end]
+                .chars()
+                .count()
+                > 28
+        {
+            let mut texto = String::new();
+            let mut realces = Vec::new();
+            let mut fim = 0;
+            for r in principais {
+                if r.start < fim {
+                    continue;
+                }
+                if !texto.is_empty() {
+                    texto.push_str(" … ");
+                }
+                let inicio = texto.encode_utf16().count() as u32;
+                fim = r.end;
+                texto.push_str(&self.original[r]);
+                realces.push(inicio..texto.encode_utf16().count() as u32);
+            }
+            return Some(TextoMarcado {
+                texto,
+                realces,
+                trecho,
+            });
+        }
+
+        let antes = &self.original[..primeiro];
+        let inicio_palavra = antes.trim_end_matches(char::is_alphanumeric).len();
+        let inicio = if !trecho {
             0
+        } else if antes[inicio_palavra..].chars().count() <= 8 {
+            inicio_palavra
+        } else {
+            primeiro
         };
         let prefixo = if inicio > 0 { "…" } else { "" };
-        let mut intervalos: Vec<Range<usize>> = Vec::new();
-        for (pos, _) in self.minusculo.match_indices(consulta) {
-            let de = limites.partition_point(|&(at, _)| at <= pos) - 1;
-            let ate = limites.partition_point(|&(at, _)| at < pos + consulta.len());
-            let intervalo = limites[de].1..limites[ate].1;
-            if let Some(ultimo) = intervalos.last_mut().filter(|r| r.end > intervalo.start) {
-                ultimo.end = intervalo.end;
-            } else {
-                intervalos.push(intervalo);
-            }
-        }
-        let realces = intervalos
+        let realces = unidas
             .into_iter()
             .map(|r| {
                 let start = prefixo.encode_utf16().count()
@@ -81,15 +232,130 @@ impl TextoBusca {
     }
 }
 
+// Uma inserção, remoção, substituição ou troca de duas letras adjacentes.
+fn uma_edicao(termo: &str, palavra: &str) -> bool {
+    if termo.len() < 5 || termo.len().abs_diff(palavra.len()) > 4 {
+        return false;
+    }
+    let q: Vec<_> = termo.chars().collect();
+    let w: Vec<_> = palavra.chars().collect();
+    if q.len() < 5 || q.len().abs_diff(w.len()) > 1 {
+        return false;
+    }
+    let comum = q.iter().zip(&w).take_while(|(a, b)| a == b).count();
+    let a = &q[comum..];
+    let b = &w[comum..];
+    match a.len().cmp(&b.len()) {
+        std::cmp::Ordering::Less => a == &b[1..],
+        std::cmp::Ordering::Greater => &a[1..] == b,
+        std::cmp::Ordering::Equal => {
+            !a.is_empty()
+                && (a[1..] == b[1..]
+                    || (a.len() >= 2 && a[0] == b[1] && a[1] == b[0] && a[2..] == b[2..]))
+        }
+    }
+}
+
+pub struct IndicePainel {
+    titulo: TextoBusca,
+    campos: Vec<(TextoBusca, i32)>,
+}
+
+impl IndicePainel {
+    pub fn new(titulo: String) -> Self {
+        Self {
+            titulo: TextoBusca::new(titulo),
+            campos: Vec::new(),
+        }
+    }
+
+    pub fn adicionar(&mut self, campo: String, prioridade: i32) {
+        if !campo.is_empty() {
+            self.campos.push((TextoBusca::new(campo), prioridade));
+        }
+    }
+
+    pub fn buscar(&self, q: &Consulta, corrigir: bool) -> Option<(i32, Resultado)> {
+        if q.termos.is_empty() {
+            return None;
+        }
+
+        let casar = |texto: &TextoBusca| {
+            q.termos
+                .iter()
+                .map(|t| texto.casar(t, corrigir))
+                .collect::<Vec<_>>()
+        };
+        let titulo = casar(&self.titulo);
+        let frase_no_titulo = self.titulo.normal == q.frase;
+        let mut melhor = None;
+        if let Some(pontos) = pontuar(&titulo) {
+            melhor = Some((pontos + if frase_no_titulo { 120 } else { 55 }, None));
+        }
+
+        for (campo, prioridade) in &self.campos {
+            let termos = casar(campo);
+            // Um nome de painel pode qualificar a busca, como em "dock genie".
+            let juntos = titulo
+                .iter()
+                .zip(&termos)
+                .map(|(t, c)| match (t, c) {
+                    (Some(t), Some(c)) if t.pontos > c.pontos => Some(t.clone()),
+                    (_, Some(c)) => Some(c.clone()),
+                    (t, None) => t.clone(),
+                })
+                .collect::<Vec<_>>();
+            let Some(pontos) = pontuar(&juntos) else {
+                continue;
+            };
+            if termos.iter().all(Option::is_none) {
+                continue;
+            }
+            let frase = if campo.normal == q.frase {
+                38
+            } else if q.termos.len() > 1 && campo.normal.contains(&q.frase) {
+                18
+            } else {
+                0
+            };
+            let pontos = pontos + prioridade + frase;
+            if melhor.as_ref().is_none_or(|(atual, _)| pontos > *atual) {
+                melhor = Some((pontos, Some((campo, termos))));
+            }
+        }
+        melhor.map(|(pontos, campo)| {
+            let trecho = campo.and_then(|(campo, termos)| campo.marcar(q, &termos, true));
+            (
+                pontos,
+                Resultado {
+                    titulo: self.titulo.marcar(q, &titulo, false),
+                    trecho,
+                },
+            )
+        })
+    }
+}
+
+fn pontuar(termos: &[Option<Termo>]) -> Option<i32> {
+    let mut pontos = 0;
+    let mut corrigidos = 0;
+    for termo in termos {
+        let qualidade = termo.as_ref()?.pontos;
+        pontos += qualidade * 12;
+        corrigidos += i32::from(qualidade == 0);
+    }
+    (corrigidos <= 1).then_some(pontos)
+}
+
 pub struct TextoMarcado {
     texto: String,
     realces: Vec<Range<u32>>,
     trecho: bool,
 }
 
-pub enum Resultado {
-    Titulo(TextoMarcado),
-    Trecho(TextoMarcado),
+pub struct Resultado {
+    pub titulo: Option<TextoMarcado>,
+    pub trecho: Option<TextoMarcado>,
 }
 
 fn contraste(accent: Cor) -> Cor {
@@ -183,31 +449,77 @@ pub fn desenhar(c: &Ctx, texto: &TextoMarcado, r: RectF, fonte: &IDWriteTextForm
 mod tests {
     use super::*;
 
+    fn trecho(texto: &str, q: &str, recorte: bool) -> Option<TextoMarcado> {
+        let texto = TextoBusca::new(texto.into());
+        let q = Consulta::new(q);
+        let termos = q
+            .termos
+            .iter()
+            .map(|t| texto.casar(t, false))
+            .collect::<Vec<_>>();
+        texto.marcar(&q, &termos, recorte)
+    }
+
     #[test]
     fn marca_todas_as_ocorrencias_em_utf16() {
-        let titulo = TextoBusca::new("🔊 Áudio e ÁUDIO".into());
-        let marcado = titulo.marcar(&minusculas("áudio"), false).unwrap();
-        assert_eq!(marcado.texto, "🔊 Áudio e ÁUDIO");
-        assert_eq!(marcado.realces, [3..8, 11..16]);
-        assert!(titulo.marcar("vídeo", false).is_none());
-        assert!(titulo.marcar("", false).is_none());
+        let marcado = trecho("🔊 Áudio e A\u{301}UDIO", "audio", false).unwrap();
+        assert_eq!(marcado.texto, "🔊 Áudio e A\u{301}UDIO");
+        assert_eq!(marcado.realces, [3..8, 11..17]);
+        assert!(trecho("Áudio", "vídeo", false).is_none());
+        assert!(trecho("Áudio", "", false).is_none());
     }
 
     #[test]
     fn trecho_comeca_na_palavra_encontrada() {
-        let descricao = TextoBusca::new("Efeito de minimização: Gênio ou Escala".into());
-        let marcado = descricao.marcar("gênio", true).unwrap();
+        let descricao = "Efeito de minimização: Gênio ou Escala";
+        let marcado = trecho(descricao, "genio", true).unwrap();
         assert_eq!(marcado.texto, "…Gênio ou Escala");
         assert_eq!(marcado.realces, [1..6]);
-        let marcado = descricao.marcar("mização", true).unwrap();
+        let marcado = trecho(descricao, "mização", true).unwrap();
         assert_eq!(marcado.texto, "…minimização: Gênio ou Escala");
         assert_eq!(marcado.realces, [5..12]);
+        assert_eq!(trecho("İ e İ", "i", false).unwrap().realces, [0..1, 4..5]);
     }
 
     #[test]
-    fn preserva_posicoes_quando_minusculas_expandem() {
-        let titulo = TextoBusca::new("İ e İ".into());
-        let marcado = titulo.marcar("i", false).unwrap();
-        assert_eq!(marcado.realces, [0..1, 4..5]);
+    fn combina_termos_do_painel_e_da_opcao_em_qualquer_ordem() {
+        let mut dock = IndicePainel::new("Desktop & Dock".into());
+        dock.adicionar("Minimize windows using · Genie Effect".into(), 30);
+        let q = Consulta::new("  Genie--Dock minimize ");
+        let result = dock.buscar(&q, false).unwrap().1;
+        assert_eq!(result.titulo.unwrap().realces, [10..14]);
+        let snippet = result.trecho.unwrap();
+        assert_eq!(snippet.texto, "Minimize … Genie");
+        assert_eq!(snippet.realces, [0..8, 11..16]);
+        assert!(dock
+            .buscar(&Consulta::new("dock genie clock"), false)
+            .is_none());
+    }
+
+    #[test]
+    fn prefere_rotulo_exato_a_substring_em_descricao() {
+        let mut teclado = IndicePainel::new("Keyboard".into());
+        teclado.adicionar("Keyboard shortcuts".into(), 38);
+        let mut geral = IndicePainel::new("General".into());
+        geral.adicionar("A note about supershortcuts".into(), 12);
+        let q = Consulta::new("shortcuts");
+        assert!(teclado.buscar(&q, false).unwrap().0 > geral.buscar(&q, false).unwrap().0);
+    }
+
+    #[test]
+    fn sugere_uma_correcao_de_palavra_longa_e_marca_o_texto_encontrado() {
+        let mut dock = IndicePainel::new("Desktop & Dock".into());
+        dock.adicionar("Genie Effect".into(), 34);
+        let q = Consulta::new("geine dock");
+        assert!(dock.buscar(&q, false).is_none());
+        assert_eq!(
+            dock.buscar(&q, true).unwrap().1.trecho.unwrap().realces,
+            [0..5]
+        );
+        assert!(dock.buscar(&Consulta::new("genle efect"), true).is_none());
+        assert!(!Consulta::new("dck").aceita_correcao());
+        assert!(uma_edicao("effct", "effect"));
+        assert!(uma_edicao("effectt", "effect"));
+        assert!(!uma_edicao("eggecs", "effect"));
     }
 }
