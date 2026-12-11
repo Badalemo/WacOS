@@ -1817,6 +1817,7 @@
 { L"Espaço", L"Space" },
 { L"Letra da Unidade", L"Drive Letter" },
 { L"Enter Abre o Item (F2 Renomeia)", L"Return Opens Items (F2 Renames)" },
+{ L"Cache de miniaturas", L"Thumbnail Cache" },
 { L"Trocar Alt e Ctrl esquerdos", L"Swap Left Alt and Left Ctrl" },
 { L"Atalhos de Espaço do Mac", L"Mac-style Space shortcuts" },
 { L"Alt esquerdo + Espaço abre o Spotlight. Ctrl esquerdo + Espaço alterna o idioma de entrada.", L"Left Alt + Space opens Spotlight. Left Ctrl + Space switches the input language." },

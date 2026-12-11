@@ -387,6 +387,7 @@ pub fn finder_settings() {
     items.push(Item::new(tr("Mostrar Arquivos Ocultos"), 50).checked(s().show_hidden).shortcut("Ctrl+Shift+."));
     items.push(Item::new(tr("Mostrar Barra de Caminho"), 51).checked(s().path_bar).shortcut("Ctrl+Alt+P"));
     items.push(Item::new(tr("Enter Abre o Item (F2 Renomeia)"), 52).checked(s().enter_abre));
+    items.push(Item::new(tr("Cache de miniaturas"), 53).checked(s().thumbnail_cache));
     let mut wr = RECT::default();
     unsafe {
         let _ = GetWindowRect(s().hwnd, &mut wr);
@@ -431,6 +432,10 @@ pub fn finder_settings() {
         crate::opcoes::save_options();
     } else if id == 52 {
         s().enter_abre = !s().enter_abre;
+        crate::opcoes::save_options();
+    } else if id == 53 {
+        s().thumbnail_cache = !s().thumbnail_cache;
+        crate::reset_thumbnails();
         crate::opcoes::save_options();
     }
     crate::invalidate();

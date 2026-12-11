@@ -217,11 +217,19 @@ pub fn set_title() {
 }
 /// imagem pronta para a chave: Some(Some(bmp)); ainda não chegou: None
 pub fn image_for(key: &str) -> Option<Option<ID2D1Bitmap>> {
-    s().images.get(key).map(|b| Some(b.clone()))
+    s().images.get(key).map(Some)
 }
 /// modo foto: as miniaturas são feitas na hora e entram no próximo desenho
 static FOTO_THUMBS: Global<Vec<thumbs::Resultado>> = Global::new(Vec::new());
-pub fn request_thumb(path: &str, key: &str, px: i32) {
+pub fn request_thumb(path: &str, key: &str, px: i32, priority: bool) {
+    let st = s();
+    if let Some(requests) = &mut st.thumb_frame {
+        requests.push(thumbs::Request { gen: st.gen, path: path.into(), key: key.into(), px, priority, cached: true });
+        return;
+    }
+    if !st.requested.insert(key.into()) {
+        return;
+    }
     if modo_foto() {
         if let Some(r) = thumbs::render(s().gen, path, key, px) {
             FOTO_THUMBS.get().push(r);
@@ -234,14 +242,34 @@ fn take_thumb(rt: &ID2D1RenderTarget, r: thumbs::Resultado) {
     if r.gen != s().gen {
         return;
     }
-    if r.kind != thumbs::Kind::Image {
-        s().kinds.insert(r.key, r.kind); // sem miniatura: desenhamos folha ou pasta
-    } else if let Some(b) = unsafe { bitmap_bgra(rt, r.w, r.h, &r.bgra) } {
+    let bytes = r.bgra.len();
+    let bounded = s().thumbnail_cache && !modo_foto();
+    if r.kind != thumbs::Kind::Image || (bounded && !thumbs::GpuCache::fits(bytes)) {
+        s().kinds.insert(r.key, if r.kind == thumbs::Kind::Image { thumbs::Kind::Document } else { r.kind });
+        return;
+    }
+    if let Some(b) = unsafe { bitmap_bgra(rt, r.w, r.h, &r.bgra) } {
         if !modo_foto() && !s().images.contains_key(&r.key) {
             s().img_born.insert(r.key.clone(), now_ms()); // primeira vez: entra com fade
         }
-        s().images.insert(r.key, b);
+        if bounded {
+            s().images.remove(&r.key);
+            for key in s().images.evict_to_fit(bytes) {
+                s().img_born.remove(&key);
+                s().requested.remove(&key);
+            }
+        }
+        s().images.insert(r.key, b, bytes);
+    } else if bounded {
+        s().kinds.insert(r.key, thumbs::Kind::Document);
     }
+}
+
+pub fn reset_thumbnails() {
+    s().gen = s().gen.wrapping_add(1);
+    thumbs::set_generation(s().gen);
+    s().thumb_frame = None;
+    pasta::release_images();
 }
 /// recorte arredondado (camada); false se não deu
 pub unsafe fn push_round_clip(rt: &ID2D1RenderTarget, r: RectF, rad: f32) -> bool {
@@ -730,14 +758,23 @@ pub fn render_now() {
     }
 }
 fn paint() {
+    if s().thumbnail_cache {
+        s().thumb_frame = Some(Vec::new());
+    }
+    paint_window();
+    if let Some(requests) = s().thumb_frame.take() {
+        thumbs::set_viewport(requests);
+    }
+}
+
+fn paint_window() {
     if let Some(g) = GFX.get().as_ref() {
         let Some(dc) = g.begin(s().scale * 96.0) else { return };
         unsafe {
             render_gfx(&dc);
         }
         if g.end().is_err() {
-            s().images.clear();
-            s().requested.clear();
+            reset_thumbnails();
             s().pack_bmps.clear();
         }
         return;
@@ -749,8 +786,7 @@ fn paint() {
         if rt.EndDraw(None, None).is_err() {
             // dispositivo perdido: tudo que é do alvo de desenho é refeito
             s().rt = None;
-            s().images.clear();
-            s().requested.clear();
+            reset_thumbnails();
             s().pack_bmps.clear();
         }
     }
@@ -1339,8 +1375,7 @@ unsafe extern "system" fn wnd_proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRE
         WM_DPICHANGED => {
             s().scale = hiword(w.0) as f32 / 96.0;
             s().rt = None;
-            s().images.clear();
-            s().requested.clear();
+            reset_thumbnails();
             s().pack_bmps.clear();
             let r = &*(l.0 as *const RECT);
             let _ = SetWindowPos(h, None, r.left, r.top, r.right - r.left, r.bottom - r.top, SWP_NOZORDER | SWP_NOACTIVATE);
@@ -1540,9 +1575,11 @@ unsafe extern "system" fn wnd_proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRE
         }
         WM_APP_THUMB => {
             let r = Box::from_raw(l.0 as *mut thumbs::Resultado);
-            if let Some(rt) = target_rt() {
-                take_thumb(&rt, *r);
-                invalidate();
+            if w.0 == 0 || thumbs::finish(r.gen, &r.key) {
+                if let Some(rt) = target_rt() {
+                    take_thumb(&rt, *r);
+                    invalidate();
+                }
             }
             return LRESULT(0);
         }

@@ -36,7 +36,7 @@ pub struct Entry {
 impl Entry {
     /// muda se o arquivo mudar
     pub fn key(&self) -> String {
-        format!("{}|{}", self.path, self.mtime)
+        format!("{}|{}|{}", self.path, self.mtime, self.size)
     }
 }
 #[derive(Clone, Default)]

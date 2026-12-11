@@ -1,16 +1,21 @@
 //! thumbs.cpp: miniaturas e ícones em threads de fundo. Os pedidos mais recentes saem primeiro (o que acabou de
 //! aparecer na tela tem prioridade).
-use std::collections::VecDeque;
+mod cache;
+mod gpu;
+
+use std::collections::HashSet;
 use std::sync::atomic::{AtomicIsize, AtomicU32, Ordering};
 use std::sync::{Condvar, Mutex};
 
 use comum::windows::core::*;
 use comum::windows::Win32::Foundation::*;
 use comum::windows::Win32::Graphics::Gdi::*;
+use comum::windows::Win32::Graphics::Imaging::*;
 use comum::windows::Win32::System::Com::*;
 use comum::windows::Win32::UI::Shell::*;
 use comum::windows::Win32::UI::WindowsAndMessaging::PostMessageW;
 use comum::{pc, wz};
+pub use gpu::GpuCache;
 
 #[derive(Clone, Copy, PartialEq)]
 pub enum Kind {
@@ -29,13 +34,39 @@ pub struct Resultado {
     pub bgra: Vec<u8>,
     pub kind: Kind,
 }
-struct Req {
-    gen: u32,
-    path: String,
-    key: String,
-    px: i32,
+pub struct Request {
+    pub gen: u32,
+    pub path: String,
+    pub key: String,
+    pub px: i32,
+    pub priority: bool,
+    pub cached: bool,
 }
-static Q: Mutex<VecDeque<Req>> = Mutex::new(VecDeque::new());
+
+#[derive(Default)]
+struct Queue {
+    pending: Vec<Request>,
+    wanted: HashSet<String>,
+    running: HashSet<String>,
+}
+
+impl Queue {
+    fn set_viewport(&mut self, gen: u32, mut requests: Vec<Request>) {
+        self.pending.retain(|request| !request.cached);
+        let first = self.pending.len();
+        self.wanted.clear();
+        requests.sort_by_key(|request| !request.priority);
+        for request in requests {
+            if request.gen == gen && self.wanted.insert(request.key.clone()) && !self.running.contains(&request.key) {
+                self.pending.push(request);
+            }
+        }
+        // Os trabalhadores retiram do fim. Pré-visualizações grandes e os primeiros ícones saem primeiro.
+        self.pending[first..].reverse();
+    }
+}
+
+static Q: std::sync::LazyLock<Mutex<Queue>> = std::sync::LazyLock::new(|| Mutex::new(Queue::default()));
 static CV: Condvar = Condvar::new();
 static GEN: AtomicU32 = AtomicU32::new(0);
 static NOTIFY: AtomicIsize = AtomicIsize::new(0);
@@ -47,6 +78,10 @@ pub fn ext(path: &str) -> String {
         Some(i) => name[i + 1..].to_lowercase(),
         None => String::new(),
     }
+}
+
+fn is_application(extension: &str) -> bool {
+    ["exe", "msi", "lnk", "url", "appref-ms", "scr", "com"].contains(&extension)
 }
 /// o destino de um atalho .lnk (vazio se não der)
 pub fn link_target(lnk: &str) -> String {
@@ -75,7 +110,7 @@ pub fn render(gen: u32, path: &str, key: &str, px: i32) -> Option<Resultado> {
     if e == "lnk" && link_to_folder(path) {
         return Some(Resultado { gen, key: key.into(), w: 0, h: 0, bgra: Vec::new(), kind: Kind::Folder });
     }
-    let app = ["exe", "msi", "lnk", "url", "appref-ms", "scr", "com"].contains(&e.as_str());
+    let app = is_application(&e);
     unsafe {
         let p = wz(path);
         let f: IShellItemImageFactory = SHCreateItemFromParsingName(pc(&p), None).ok()?;
@@ -100,6 +135,71 @@ pub fn render(gen: u32, path: &str, key: &str, px: i32) -> Option<Resultado> {
         Some(Resultado { gen, key: key.into(), w: w_, h: h_, bgra: px_, kind: Kind::Image })
     }
 }
+
+fn embedded_jpeg(r: &Request) -> Option<Resultado> {
+    unsafe {
+        let factory: IWICImagingFactory = CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER).ok()?;
+        let path = wz(&r.path);
+        let decoder = factory.CreateDecoderFromFilename(pc(&path), None, GENERIC_READ, WICDecodeMetadataCacheOnDemand).ok()?;
+        let frame = decoder.GetFrame(0).ok()?;
+        let reader = frame.GetMetadataQueryReader().ok()?;
+        let mut orientation = PROPVARIANT::default();
+        let tag = wz("/app1/ifd/{ushort=274}");
+        // Deixa a orientação EXIF não trivial com o provedor do Shell.
+        if reader.GetMetadataByName(pc(&tag), &mut orientation).is_ok() && u16::try_from(&orientation).ok() != Some(1) {
+            return None;
+        }
+        let thumbnail = frame.GetThumbnail().ok()?;
+        let (mut w, mut h) = (0, 0);
+        thumbnail.GetSize(&mut w, &mut h).ok()?;
+        let longest = w.max(h);
+        let px = r.px as u32;
+        if w == 0 || h == 0 || longest < px {
+            return None;
+        }
+        let (mut original_w, mut original_h) = (0, 0);
+        frame.GetSize(&mut original_w, &mut original_h).ok()?;
+        let aspect = (f64::from(w) * f64::from(original_h)) / (f64::from(h) * f64::from(original_w));
+        if !(0.95..=1.05).contains(&aspect) {
+            return None;
+        }
+        let scaled_w = ((u64::from(w) * u64::from(px)) / u64::from(longest)).max(1) as u32;
+        let scaled_h = ((u64::from(h) * u64::from(px)) / u64::from(longest)).max(1) as u32;
+        let scaler = factory.CreateBitmapScaler().ok()?;
+        scaler.Initialize(&thumbnail, scaled_w, scaled_h, WICBitmapInterpolationModeFant).ok()?;
+        let converter = factory.CreateFormatConverter().ok()?;
+        converter.Initialize(&scaler, &GUID_WICPixelFormat32bppPBGRA, WICBitmapDitherTypeNone, None, 0.0, WICBitmapPaletteTypeCustom).ok()?;
+        let mut bgra = vec![0; (scaled_w * scaled_h * 4) as usize];
+        converter.CopyPixels(std::ptr::null(), scaled_w * 4, &mut bgra).ok()?;
+        Some(Resultado { gen: r.gen, key: r.key.clone(), w: scaled_w, h: scaled_h, bgra, kind: Kind::Image })
+    }
+}
+
+fn render_cached(r: &Request) -> Option<Resultado> {
+    let extension = ext(&r.path);
+    let Some(key) = (!is_application(&extension)).then(|| cache::Key::new(&r.path, r.px)).flatten() else {
+        return render(r.gen, &r.path, &r.key, r.px);
+    };
+    let root = cache::root();
+    if let Some(image) = root.as_deref().and_then(|root| key.read(root, r.gen, &r.key)) {
+        return Some(image);
+    }
+    let image = match extension.as_str() {
+        "jpg" | "jpeg" | "jpe" => embedded_jpeg(r),
+        _ => None,
+    }
+    .or_else(|| render(r.gen, &r.path, &r.key, r.px))?;
+    if let Some(root) = root.filter(|_| still_wanted(r)) {
+        let _ = key.write(&root, &image);
+    }
+    Some(image)
+}
+
+fn still_wanted(r: &Request) -> bool {
+    let queue = Q.lock().unwrap();
+    r.gen == GEN.load(Ordering::Relaxed) && queue.wanted.contains(&r.key)
+}
+
 fn work() {
     unsafe {
         let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
@@ -107,25 +207,46 @@ fn work() {
     loop {
         let r = {
             let mut q = Q.lock().unwrap();
-            while q.is_empty() {
+            while q.pending.is_empty() {
                 q = CV.wait(q).unwrap();
             }
-            q.pop_back().unwrap()
+            let r = q.pending.pop().unwrap();
+            if r.cached {
+                q.running.insert(r.key.clone());
+            }
+            r
         };
         if r.gen != GEN.load(Ordering::Relaxed) {
             continue;
         }
-        if let Some(res) = render(r.gen, &r.path, &r.key, r.px) {
+        let result = if r.cached {
+            let result = render_cached(&r);
+            let mut q = Q.lock().unwrap();
+            if r.gen != GEN.load(Ordering::Relaxed) {
+                continue;
+            }
+            if !q.wanted.contains(&r.key) {
+                q.running.remove(&r.key);
+                continue;
+            }
+            Some(result.unwrap_or_else(|| Resultado { gen: r.gen, key: r.key.clone(), w: 0, h: 0, bgra: Vec::new(), kind: Kind::Document }))
+        } else {
+            render(r.gen, &r.path, &r.key, r.px)
+        };
+        if let Some(res) = result {
             let raw = Box::into_raw(Box::new(res));
             unsafe {
-                if PostMessageW(HWND(NOTIFY.load(Ordering::Relaxed) as *mut _), MSG.load(Ordering::Relaxed), WPARAM(0), LPARAM(raw as isize)).is_err() {
+                if PostMessageW(HWND(NOTIFY.load(Ordering::Relaxed) as *mut _), MSG.load(Ordering::Relaxed), WPARAM(r.cached as usize), LPARAM(raw as isize)).is_err() {
                     drop(Box::from_raw(raw));
+                    if r.cached {
+                        finish(r.gen, &r.key);
+                    }
                 }
             }
         }
     }
 }
-/// resultados chegam como PostMessage(notify, msg, 0, Box<Resultado>)
+/// Os resultados usam wParam para identificar pedidos da área visível e lParam para Box<Resultado>.
 pub fn start(notify: HWND, msg: u32) {
     NOTIFY.store(notify.0 as isize, Ordering::Relaxed);
     MSG.store(msg, Ordering::Relaxed);
@@ -139,9 +260,53 @@ pub fn start(notify: HWND, msg: u32) {
 pub fn set_generation(gen: u32) {
     let mut q = Q.lock().unwrap();
     GEN.store(gen, Ordering::Relaxed);
-    q.clear();
+    q.pending.clear();
+    q.wanted.clear();
+    q.running.clear();
 }
 pub fn request(gen: u32, path: &str, key: &str, px: i32) {
-    Q.lock().unwrap().push_back(Req { gen, path: path.into(), key: key.into(), px });
+    Q.lock().unwrap().pending.push(Request { gen, path: path.into(), key: key.into(), px, priority: false, cached: false });
     CV.notify_one();
+}
+
+pub fn set_viewport(requests: Vec<Request>) {
+    let mut q = Q.lock().unwrap();
+    q.set_viewport(GEN.load(Ordering::Relaxed), requests);
+    CV.notify_all();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Queue, Request};
+
+    fn request(gen: u32, key: &str, priority: bool) -> Request {
+        Request { gen, path: key.into(), key: key.into(), px: 128, priority, cached: true }
+    }
+
+    #[test]
+    fn viewport_drops_stale_requests_and_prioritizes_previews() {
+        let mut queue = Queue::default();
+        queue.set_viewport(2, vec![request(2, "scrolled away", false), request(2, "running", false)]);
+        queue.running.insert("running".into());
+        queue.set_viewport(2, vec![
+            request(2, "first", false),
+            request(1, "previous folder", true),
+            request(2, "running", false),
+            request(2, "first", false),
+            request(2, "preview", true),
+            request(2, "second", false),
+        ]);
+        assert_eq!(queue.pending.iter().rev().map(|r| r.key.as_str()).collect::<Vec<_>>(), ["preview", "first", "second"]);
+        assert!(queue.wanted.contains("running"));
+        assert!(!queue.wanted.contains("scrolled away"));
+        assert!(!queue.wanted.contains("previous folder"));
+    }
+}
+
+pub fn finish(gen: u32, key: &str) -> bool {
+    let mut q = Q.lock().unwrap();
+    if gen != GEN.load(Ordering::Relaxed) {
+        return false;
+    }
+    !q.running.remove(key) || q.wanted.contains(key)
 }

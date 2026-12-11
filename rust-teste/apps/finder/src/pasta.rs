@@ -321,6 +321,24 @@ pub fn release_images() {
     s().requested.clear();
     s().kinds.clear();
 }
+
+fn discard_image(key: &str) {
+    s().images.remove(key);
+    s().img_born.remove(key);
+    s().requested.remove(key);
+    s().kinds.remove(key);
+}
+
+fn retain_folder_images() {
+    let keys: HashSet<String> = s().all.iter().map(|e| e.key()).collect();
+    let current = |key: &str| keys.contains(key.strip_suffix("|G").unwrap_or(key));
+    let gone: Vec<String> = s().images.keys().filter(|k| !current(k)).cloned().collect();
+    for key in gone {
+        discard_image(&key);
+    }
+    s().requested.retain(|k| current(k));
+    s().kinds.retain(|k, _| current(k));
+}
 pub fn apply_filter() {
     let sel: HashSet<String> = s().items.iter().filter(|e| e.sel).map(|e| e.path.clone()).collect();
     let q = s().search.string().to_lowercase();
@@ -580,12 +598,7 @@ pub fn reload() {
     }
     let sel: HashSet<String> = s().items.iter().filter(|e| e.sel).map(|e| e.path.clone()).collect();
     read_folder();
-    let keys: HashSet<String> = s().all.iter().map(|e| e.key()).collect();
-    let gone: Vec<String> = s().images.keys().filter(|k| !keys.contains(*k)).cloned().collect();
-    for k in gone {
-        s().images.remove(&k); // descarta miniaturas de arquivos que mudaram
-        s().requested.remove(&k);
-    }
+    retain_folder_images();
     s().items.clear();
     apply_filter();
     for e in s().items.iter_mut() {
@@ -874,12 +887,6 @@ pub fn on_list_result(res: crate::listing::ListResult) {
                             }
                         }
                     }
-                    let keys: HashSet<String> = entries.iter().map(|e| e.key()).collect();
-                    let gone: Vec<String> = s().images.keys().filter(|k| !keys.contains(*k)).cloned().collect();
-                    for k in gone {
-                        s().images.remove(&k);
-                        s().requested.remove(&k);
-                    }
                 }
                 s().all = entries;
             } else {
@@ -887,6 +894,9 @@ pub fn on_list_result(res: crate::listing::ListResult) {
             }
             if done {
                 s().loading = false;
+                if is_reload {
+                    retain_folder_images();
+                }
                 s().nav_ms = elapsed_ms;
                 s().pending_prev_tags.clear();
                 pedir_etiquetas(&s().all);
@@ -996,9 +1006,9 @@ pub fn on_watch_msg(msg: crate::watch::WatchMsg) {
                 s().all.retain(|e| {
                     if same_path(&e.name, &name) {
                         prev_tags |= e.tags;
-                        let k = e.key();
-                        s().images.remove(&k);
-                        s().requested.remove(&k);
+                        let key = e.key();
+                        discard_image(&key);
+                        discard_image(&format!("{key}|G"));
                         false
                     } else {
                         true
