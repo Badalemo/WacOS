@@ -1629,6 +1629,15 @@ pub fn trackpad() -> Page {
         tres,
         slide,
         toggle(
+            &tr_pick("Alternar apps no Exposé", "Swipe between apps in App Exposé"),
+            || setting("gestos_expose_apps", "0") == "1",
+            |on| set_setting("gestos_expose_apps", if on { "1" } else { "0" }),
+            &tr_pick(
+                "No Exposé, deslize três dedos para os lados para alternar entre apps no monitor sob o cursor. Requer gestos de três dedos do WacOS.",
+                "In App Exposé, swipe left or right with three fingers to cycle through apps on the display under the pointer. Requires WacOS three-finger gestures.",
+            ),
+        ),
+        toggle(
             &tr_pick("Gestos 1:1 no trackpad para o Mission Control", "1:1 touchpad gestures for Mission Control"),
             || setting("gestos_trackpad", "0") == "1",
             |on| set_setting("gestos_trackpad", if on { "1" } else { "0" }),

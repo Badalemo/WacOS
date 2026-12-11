@@ -28,7 +28,7 @@ use comum::windows::Win32::UI::Shell::{IVirtualDesktopManager, VirtualDesktopMan
 use comum::windows::Win32::UI::WindowsAndMessaging::*;
 use comum::*;
 
-use crate::{anim, apps, dock, fotojanela, liquid, log, mesa, mesas, shell, ui};
+use crate::{anim, apps, dock, fotojanela, gestos, liquid, log, mesa, mesas, shell, ui};
 
 const WM_MC_FRAME: u32 = WM_APP + 60;
 const ANIM_MS: f32 = 300.0;
@@ -328,7 +328,7 @@ pub(crate) fn win_thumb_opacity(minimized: bool, picked: bool, closing: bool, p:
         (255.0 * (1.0 - u)).round() as u8
     }
 }
-fn wanted(h: HWND, vdm: Option<&IVirtualDesktopManager>) -> bool {
+fn wanted(h: HWND, mon: &RECT, app: Option<&str>, vdm: Option<&IVirtualDesktopManager>) -> bool {
     unsafe {
         // janelas minimizadas da Mesa atual também entram no Mission Control e no Exposé do app
         if !IsWindowVisible(h).as_bool() || apps::is_shell_window(h) {
@@ -345,7 +345,7 @@ fn wanted(h: HWND, vdm: Option<&IVirtualDesktopManager>) -> bool {
         }
         let mut cloaked = 0u32;
         let _ = DwmGetWindowAttribute(h, DWMWA_CLOAKED, &mut cloaked as *mut _ as *mut _, 4);
-        if cloaked != 0 && (!app_expose() || cloaked & !DWM_CLOAKED_SHELL != 0) {
+        if cloaked != 0 && (app.is_none() || cloaked & !DWM_CLOAKED_SHELL != 0) {
             return false;
         }
         if GetWindowTextLengthW(h) == 0 && !lone {
@@ -361,8 +361,8 @@ fn wanted(h: HWND, vdm: Option<&IVirtualDesktopManager>) -> bool {
         if ex & WS_EX_TOPMOST.0 != 0 && GetWindowDisplayAffinity(h, &mut afinidade).is_ok() && afinidade != 0 {
             return false;
         }
-        if app_expose() {
-            if apps::expose_id(h) != s().app_id {
+        if let Some(id) = app {
+            if apps::expose_id(h) != id {
                 return false;
             }
         } else if let Some(v) = vdm {
@@ -378,7 +378,7 @@ fn wanted(h: HWND, vdm: Option<&IVirtualDesktopManager>) -> bool {
             if r.right - r.left < 60 || r.bottom - r.top < 40 {
                 return false;
             }
-            return MonitorFromRect(&r, MONITOR_DEFAULTTONEAREST) == MonitorFromRect(&s().mon, MONITOR_DEFAULTTONEAREST);
+            return MonitorFromRect(&r, MONITOR_DEFAULTTONEAREST) == MonitorFromRect(mon, MONITOR_DEFAULTTONEAREST);
         }
         let r = efb(h).unwrap_or_else(|| {
             let mut r = RECT::default();
@@ -389,8 +389,26 @@ fn wanted(h: HWND, vdm: Option<&IVirtualDesktopManager>) -> bool {
             return false;
         }
         let mut x = RECT::default();
-        IntersectRect(&mut x, &r, &s().mon).as_bool()
+        IntersectRect(&mut x, &r, mon).as_bool()
     }
+}
+fn overview_windows(mon: &RECT, app: Option<&str>) -> Vec<HWND> {
+    let vdm: Option<IVirtualDesktopManager> = if app.is_some() || mesa::standalone() {
+        None
+    } else {
+        unsafe { CoCreateInstance(&VirtualDesktopManager, None, CLSCTX_ALL).ok() }
+    };
+    let mut windows = Vec::new();
+    unsafe {
+        let mut h = GetTopWindow(None).unwrap_or_default();
+        while !h.0.is_null() {
+            if wanted(h, mon, app, vdm.as_ref()) {
+                windows.push(h);
+            }
+            h = GetWindow(h, GW_HWNDNEXT).unwrap_or_default();
+        }
+    }
+    windows
 }
 fn unregister(w: &mut Win) {
     unsafe {
@@ -406,20 +424,16 @@ fn unregister(w: &mut Win) {
 }
 fn collect() {
     let st = s();
+    let app = (!st.app_id.is_empty()).then_some(st.app_id.as_str());
+    collect_windows(&overview_windows(&st.mon, app));
+}
+fn collect_windows(hs: &[HWND]) {
+    let st = s();
     for w in st.wins.iter_mut() {
         unregister(w);
     }
     st.wins.clear();
-    let vdm: Option<IVirtualDesktopManager> = if mesa::standalone() { None } else { unsafe { CoCreateInstance(&VirtualDesktopManager, None, CLSCTX_ALL).ok() } }; // sem o Explorador não há mesas virtuais
-    let mut hs = Vec::new();
     unsafe {
-        let mut h = GetTopWindow(None).unwrap_or_default();
-        while !h.0.is_null() {
-            if wanted(h, vdm.as_ref()) {
-                hs.push(h);
-            }
-            h = GetWindow(h, GW_HWNDNEXT).unwrap_or_default();
-        }
         // registra de baixo para cima: a miniatura registrada por último fica por cima
         for &h in hs.iter().rev() {
             let mut w = Win { h, ..Default::default() };
@@ -1287,7 +1301,7 @@ fn close(pick: HWND) {
         return;
     }
     st.closing = true;
-    MC_OPEN.store(false, std::sync::atomic::Ordering::Release);
+    MC_MODE.store(MC_CLOSED, std::sync::atomic::Ordering::Release);
     st.pick = pick;
     st.hover = -1;
     for i in 0..st.wins.len() {
@@ -1363,7 +1377,7 @@ fn finish() {
     st.drop_desk = -1;
     st.open = false;
     st.closing = false;
-    MC_OPEN.store(false, std::sync::atomic::Ordering::Release);
+    MC_MODE.store(MC_CLOSED, std::sync::atomic::Ordering::Release);
     st.scrub_active = false;
     st.scrub_settle_target = None;
     st.scrub_raw = 0.0;
@@ -2028,7 +2042,66 @@ pub fn create(hi: HINSTANCE) -> bool {
     true
 }
 pub fn is_open() -> bool {
-    MC_OPEN.load(std::sync::atomic::Ordering::Acquire)
+    MC_MODE.load(std::sync::atomic::Ordering::Acquire) != MC_CLOSED
+}
+pub fn is_app_expose_open() -> bool {
+    MC_MODE.load(std::sync::atomic::Ordering::Acquire) == MC_APP_EXPOSE
+}
+fn set_open_mode() {
+    let mode = if app_expose() { MC_APP_EXPOSE } else { MC_OVERVIEW };
+    MC_MODE.store(mode, std::sync::atomic::Ordering::Release);
+}
+pub fn cycle_app(dir: i32, mon: RECT) {
+    let st = s();
+    if !is_app_expose_open() || st.scrub_active || st.scrub_settle_target == Some(0.0)
+        || L_DOWN.load(std::sync::atomic::Ordering::Relaxed) || !st.x_pending.0.is_null()
+    {
+        return;
+    }
+    let mut candidates = Vec::<(String, String)>::new();
+    for h in overview_windows(&mon, None) {
+        if let Some(app) = apps::of_window(h) {
+            let id = apps::expose_id_of(&app.id, &app.exe);
+            if !id.is_empty() && !candidates.iter().any(|(other, _)| other == &id) {
+                candidates.push((id, app.name.clone()));
+            }
+        }
+    }
+    let moved = mon != st.mon;
+    let current = if moved { None } else { candidates.iter().position(|(id, _)| *id == st.app_id) };
+    let next = match current {
+        Some(i) => gestos::wrap_step(i, dir, candidates.len()),
+        None => Some(0),
+    };
+    let Some((id, name)) = next.and_then(|i| candidates.into_iter().nth(i)) else {
+        return;
+    };
+    let hs = overview_windows(&mon, Some(&id));
+    if hs.is_empty() {
+        return;
+    }
+    st.hover = -1;
+    place_x();
+    if moved {
+        unsafe {
+            if SetWindowPos(st.wnd, HWND_TOPMOST, mon.left, mon.top, mon.right - mon.left, mon.bottom - mon.top, SWP_NOACTIVATE).is_err() {
+                return;
+            }
+            st.mon = mon;
+            crate::menubar::set_overview(MonitorFromRect(&mon, MONITOR_DEFAULTTONEAREST));
+        }
+    }
+    st.app_id = id;
+    st.app_name = name;
+    collect_windows(&hs);
+    layout(0.0);
+    for w in &mut st.wins {
+        w.from = w.to;
+    }
+    paint();
+    if moved {
+        dock::raise();
+    }
 }
 pub fn toggle_front_app() {
     if let Some((id, name, mon)) = pick_expose_app(ui::cursor_monitor_rect()) {
@@ -2088,7 +2161,7 @@ pub fn scrub_begin(app_expose: bool) {
     st.closing = false;
     crate::ilha::set_overview(true);
     crate::menubar::set_overview(unsafe { MonitorFromRect(&st.mon, MONITOR_DEFAULTTONEAREST) });
-    MC_OPEN.store(true, std::sync::atomic::Ordering::Release);
+    set_open_mode();
     st.hover = -1;
     L_DOWN.store(false, std::sync::atomic::Ordering::Relaxed);
     st.pick = HWND::default();
@@ -2150,7 +2223,10 @@ fn toggle_app_on_monitor(app_id: &str, app_name: &str, mon: RECT) {
 }
 /// o botão esquerdo desceu nesta janela (um "subir" vindo de fora não é clique, issue #99)
 static L_DOWN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-static MC_OPEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+const MC_CLOSED: u8 = 0;
+const MC_OVERVIEW: u8 = 1;
+const MC_APP_EXPOSE: u8 = 2;
+static MC_MODE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(MC_CLOSED);
 pub fn toggle() {
     toggle_on_monitor(ui::cursor_monitor_rect());
 }
@@ -2196,7 +2272,7 @@ fn toggle_on_monitor(mon: RECT) {
     st.closing = false;
     crate::ilha::set_overview(true);
     crate::menubar::set_overview(unsafe { MonitorFromRect(&st.mon, MONITOR_DEFAULTTONEAREST) });
-    MC_OPEN.store(true, std::sync::atomic::Ordering::Release);
+    set_open_mode();
     st.hover = -1;
     L_DOWN.store(false, std::sync::atomic::Ordering::Relaxed);
     st.pick = HWND::default();
@@ -2254,7 +2330,7 @@ pub fn foto(tela_w: f32, tela_h: f32, aberta: bool) {
     }
     st.open = true;
     st.closing = false;
-    MC_OPEN.store(true, std::sync::atomic::Ordering::Release);
+    MC_MODE.store(MC_OVERVIEW, std::sync::atomic::Ordering::Release);
     st.open_at = anim::now() - 2000.0;
     st.anim_at = st.open_at;
     st.dur_ms = 450.0;
