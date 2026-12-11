@@ -129,6 +129,9 @@ fn retoma() {
 pub fn historico() -> Page {
     let mut p = Page::default();
     let e = est();
+    if !e.lendo && !crate::modo_foto() && !crate::indexando_busca() {
+        le();
+    }
     let mut gr = g0(vec![]);
     for (data, res, titulo) in e.historico.iter() {
         let estado = match res {
