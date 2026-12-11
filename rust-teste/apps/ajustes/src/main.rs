@@ -66,7 +66,7 @@ use comum::windows::Win32::UI::Shell::*;
 use comum::windows::Win32::UI::WindowsAndMessaging::*;
 use comum::*;
 
-use busca::{Consulta, IndicePainel, Resultado};
+use busca::{Alvo, Consulta, IndicePainel, Resultado};
 use modelo::*;
 use paginas::*;
 use paginas3::{open_update_page, sidebar_index_for, sidebar_items, symbol_for};
@@ -290,6 +290,12 @@ struct M {
     search_y: f32,
     account_y: f32,
 }
+struct FocoBusca {
+    alvo: Alvo,
+    revelar: bool,
+    area: Option<RectF>,
+}
+
 struct App {
     hwnd: HWND,
     rt: Option<ID2D1RenderTarget>,
@@ -319,6 +325,7 @@ struct App {
     toggle_anim: HashMap<String, (std::time::Instant, bool)>,
     side_visible: Rc<[(usize, Option<Resultado>)]>,
     search_query: String,
+    foco_busca: Option<FocoBusca>,
     barra_ate: u32,
     barra_hover: bool,
     barra_pega: f32,
@@ -532,6 +539,7 @@ pub fn push(title: &str, b: Builder) {
     if a().hist_at < 0 {
         return;
     }
+    a().foco_busca = None;
     let mut e = a().hist[a().hist_at as usize].clone();
     e.stack.push((title.into(), b.clone()));
     let at = a().hist_at as usize;
@@ -1124,13 +1132,36 @@ fn show_page() {
     };
     let mut p = b();
     p.title = t;
+    if let Some(alvo) = a().foco_busca.as_ref().map(|f| f.alvo) {
+        if !mesmo_alvo_busca(alvo, &a().page, &p) {
+            a().foco_busca = None;
+        }
+    }
     a().page = Rc::new(p);
 }
+
+fn mesmo_alvo_busca(alvo: Alvo, anterior: &Page, novo: &Page) -> bool {
+    let Some((antes, depois)) = anterior.groups.get(alvo.grupo).zip(novo.groups.get(alvo.grupo)) else {
+        return false;
+    };
+    if antes.title != depois.title {
+        return false;
+    }
+    let Some(i) = alvo.linha else { return antes.subtitle == depois.subtitle; };
+    antes.rows.get(i).zip(depois.rows.get(i)).is_some_and(|(a, b)| {
+        a.kind == b.kind && a.label == b.label && a.button == b.button
+            && (!a.label.is_empty() || a.detail == b.detail)
+    })
+}
+
 fn select_side(i: usize) {
     if i >= sidebar_items().len() {
         return;
     }
-    if a().leo_all || (leo() && searching()) {
+    if a().foco_busca.take().is_some() {
+        invalidate();
+    }
+    if leo() && (a().leo_all || searching()) {
         // Leopard: abriu um painel
         a().leo_all = false;
         a().search.set_text("", false);
@@ -1163,6 +1194,7 @@ fn go(delta: i32) {
     if to < 0 || to as usize >= a().hist.len() {
         return;
     }
+    a().foco_busca = None;
     a().hist_at = to;
     show_page();
     a().scroll_s.snap(0.0);
@@ -1170,36 +1202,37 @@ fn go(delta: i32) {
 }
 // Guarda os textos por campo para mostrar de onde veio o resultado (issue #292).
 static SIDE_TEXTO: Global<(usize, Vec<Option<IndicePainel>>)> = Global::new((0, Vec::new()));
-fn textos_do_painel(it: &SideItem) -> IndicePainel {
+fn textos_do_painel(it: &SideItem, pg: &Page) -> IndicePainel {
     let titulo = tr(&it.name);
     let mut indice = IndicePainel::new(titulo);
-    let add = |indice: &mut IndicePainel, s: &str, prioridade| {
+    let add = |indice: &mut IndicePainel, s: &str, prioridade, alvo| {
         let traducao = tr(s);
         if traducao != s {
-            indice.adicionar(s.replace(['\r', '\n'], " "), prioridade - 12);
+            indice.adicionar(s.replace(['\r', '\n'], " "), prioridade - 12, alvo);
         }
-        indice.adicionar(traducao.replace(['\r', '\n'], " "), prioridade);
+        indice.adicionar(traducao.replace(['\r', '\n'], " "), prioridade, alvo);
     };
-    let pg = (it.build)();
-    for g in &pg.groups {
-        add(&mut indice, &g.title, 34);
-        add(&mut indice, &g.subtitle, 12);
-        for r in &g.rows {
-            add(&mut indice, &r.label, 38);
-            add(&mut indice, &r.detail, 12);
-            add(&mut indice, &r.button, 38);
+    for (grupo, g) in pg.groups.iter().enumerate() {
+        let cabecalho = Some(Alvo { grupo, linha: None });
+        add(&mut indice, &g.title, 34, cabecalho);
+        add(&mut indice, &g.subtitle, 12, cabecalho);
+        for (linha, r) in g.rows.iter().enumerate() {
+            let alvo = Some(Alvo { grupo, linha: Some(linha) });
+            add(&mut indice, &r.label, 38, alvo);
+            add(&mut indice, &r.detail, 12, alvo);
+            add(&mut indice, &r.button, 38, alvo);
             for o in &r.options {
-                add(&mut indice, o, 34);
+                add(&mut indice, o, 34, alvo);
                 let rotulo = tr(&r.label);
                 let opcao = tr(o);
                 if !rotulo.is_empty() {
-                    indice.adicionar(format!("{rotulo} · {opcao}"), 30);
+                    indice.adicionar(format!("{rotulo} · {opcao}"), 30, alvo);
                 }
             }
         }
     }
-    indice.adicionar(it.name.clone(), 18);
-    indice.adicionar(it.keywords.clone(), -16);
+    indice.adicionar(it.name.clone(), 18, None);
+    indice.adicionar(it.keywords.clone(), -16, None);
     indice
 }
 fn searching() -> bool {
@@ -1208,6 +1241,7 @@ fn searching() -> bool {
 fn update_side_visible() {
     let consulta = Consulta::new(&a().search.string());
     if consulta.frase != a().search_query {
+        a().foco_busca = None;
         a().side_s.snap(0.0);
         if leo() {
             a().scroll_s.snap(0.0);
@@ -1228,7 +1262,7 @@ fn update_side_visible() {
         paineis().map(|(i, _)| (i, None)).collect()
     } else {
         for (i, it) in paineis() {
-            cache[i].get_or_insert_with(|| textos_do_painel(it));
+            cache[i].get_or_insert_with(|| textos_do_painel(it, &(it.build)()));
         }
         let buscar = |corrigir| {
             paineis().filter_map(|(i, _)| {
@@ -1245,6 +1279,53 @@ fn update_side_visible() {
     a().search_query = consulta.frase;
 }
 
+fn abrir_resultado_busca(i: usize) {
+    let resultado = a().side_visible.iter().find(|(id, _)| *id == i)
+        .and_then(|(_, resultado)| resultado.as_ref());
+    let consulta = resultado.and_then(|r| r.alvo).map(|_| Consulta::new(&a().search_query));
+    select_side(i);
+    let Some(consulta) = consulta else { return; };
+    a().search_focus = false;
+    // O painel pode ter mudado desde que entrou no índice. Localiza a linha
+    // na página aberta, usando a consulta original (inclusive no Leopard).
+    let indice = textos_do_painel(&sidebar_items()[i], &a().page);
+    let encontrado = indice.buscar(&consulta, false)
+        .or_else(|| consulta.aceita_correcao().then(|| indice.buscar(&consulta, true)).flatten());
+    a().foco_busca = encontrado.and_then(|(_, r)| r.alvo)
+        .map(|alvo| FocoBusca { alvo, revelar: true, area: None });
+    invalidate();
+}
+
+fn desenhar_foco_busca(c: &Ctx, alvo: Alvo, area: RectF) {
+    let Some(foco) = a().foco_busca.as_mut().filter(|f| f.alvo == alvo) else {
+        return;
+    };
+    if foco.revelar {
+        foco.area = Some(area);
+    }
+    if area.bottom - area.top > 4.0 {
+        let r = inflate(area, -2.0);
+        let acc = c.accent;
+        unsafe {
+            fill_rr(c, r, 6.0, col(acc.r, acc.g, acc.b, 0.13));
+            stroke_rr(c, r, 6.0, acc, 1.5);
+        }
+    }
+}
+
+fn rolo_alvo_busca(atual: f32, area: RectF, topo: f32, fundo: f32, maximo: f32) -> f32 {
+    let topo = topo + 12.0;
+    let fundo = fundo - 12.0;
+    if area.top >= topo && area.bottom <= fundo {
+        return atual;
+    }
+    let delta = if area.bottom - area.top > fundo - topo {
+        area.top - topo
+    } else {
+        (area.top + area.bottom - topo - fundo) * 0.5
+    };
+    (atual + delta).clamp(0.0, maximo)
+}
 
 // ================= Layout do conteúdo
 fn row_height(r: &Row, w_: f32) -> f32 {
@@ -2290,7 +2371,7 @@ fn leo_page(c: &Ctx, sw: f32, sh: f32, top: f32) {
     let page = Rc::clone(&a().page);
     let (lf_b, lf_s) = (a().f.lf_b.clone(), a().f.lf_s.clone());
     for (gi, g) in page.groups.iter().enumerate() {
-        if g.rows.is_empty() && g.title.is_empty() {
+        if g.rows.is_empty() && g.title.is_empty() && g.subtitle.is_empty() {
             continue;
         }
         if gi > 0 {
@@ -2304,18 +2385,24 @@ fn leo_page(c: &Ctx, sw: f32, sh: f32, top: f32) {
             }
             y += 12.0;
         }
+        let th = if g.subtitle.is_empty() { 0.0 } else { text_height(&g.subtitle, &lf_s, wd) };
+        let cabecalho = if g.title.is_empty() { 0.0 } else { 22.0 };
+        let altura = cabecalho + if th > 0.0 { th + 4.0 } else { 0.0 };
+        if altura > 0.0 {
+            desenhar_foco_busca(c, Alvo { grupo: gi, linha: None }, rf(x0, y - 2.0, x1, y + altura));
+        }
         if !g.title.is_empty() {
             leo_text(c, &tr(&g.title), rf(x0, y, x1, y + 18.0), &lf_b, col(0.0, 0.0, 0.0, 0.8), true);
             y += 22.0;
         }
         if !g.subtitle.is_empty() {
-            let th = text_height(&g.subtitle, &lf_s, wd);
             text(c, &g.subtitle, rf(x0, y, x1, y + th + 2.0), &lf_s, col(0.0, 0.0, 0.0, 0.55));
             y += th + 8.0;
         }
         for (ri, r) in g.rows.iter().enumerate() {
             let rh = r.height_for_width.as_ref().map_or_else(|| leo_row_h(r, x1 - col_x), |height| height(x1 - x0));
             let rr_ = rf(x0, y, x1, y + rh);
+            desenhar_foco_busca(c, Alvo { grupo: gi, linha: Some(ri) }, rr_);
             if rr_.bottom > top - 60.0 && rr_.top < sh + 60.0 {
                 leo_row(c, r, rr_, x0, col_x, gi, ri);
             }
@@ -2469,6 +2556,16 @@ fn prende_rolo() {
 }
 fn render(rt: &ID2D1RenderTarget) {
     render_pagina(rt);
+    if let Some(foco) = a().foco_busca.as_mut().filter(|f| f.revelar) {
+        foco.revelar = false;
+        if let Some(area) = foco.area.take() {
+            let destino = rolo_alvo_busca(rolo_px(), area, a().m.tool_h, client_dip().1, max_scroll());
+            if (destino - rolo_px()).abs() > 0.5 {
+                a().scroll_s.snap(destino);
+                invalidate();
+            }
+        }
+    }
     prende_rolo();
 }
 fn render_pagina(rt: &ID2D1RenderTarget) {
@@ -2585,6 +2682,8 @@ fn render_pagina(rt: &ID2D1RenderTarget) {
         let (bold_f, small_f) = (a().f.bold.clone(), a().f.small.clone());
         for (gi, g) in page.groups.iter().enumerate() {
             if golden() && !g.title.is_empty() && g.subtitle.is_empty() {
+                let hy = if gi > 0 { y + 30.5 } else { y };
+                desenhar_foco_busca(&cc, Alvo { grupo: gi, linha: None }, rf(x0, hy - 2.0, x1, hy + 21.0));
                 // macOS 27: 57,5 entre as caixas, com o título em negrito centrado a 39,5 da caixa de cima
                 if gi > 0 {
                     text(&cc, &g.title, rf(x0 + 10.0, y + 30.5, x1 - 10.0, y + 48.5), &bold_f, pal.text);
@@ -2602,6 +2701,7 @@ fn render_pagina(rt: &ID2D1RenderTarget) {
                     if gi > 0 {
                         y += 10.0;
                     }
+                    desenhar_foco_busca(&cc, Alvo { grupo: gi, linha: None }, rf(x0, y - 2.0, x1, y + hh - 2.0));
                     let mut hy = y;
                     if !g.title.is_empty() {
                         text(&cc, &g.title, rf(x0 + 10.0, hy, x1 - 10.0, hy + 18.0), &bold_f, pal.text);
@@ -2632,6 +2732,7 @@ fn render_pagina(rt: &ID2D1RenderTarget) {
             for (ri, r) in g.rows.iter().enumerate() {
                 let rh = row_height(r, wd);
                 let rr_ = rf(x0, ry, x1, ry + rh);
+                desenhar_foco_busca(&cc, Alvo { grupo: gi, linha: Some(ri) }, rr_);
                 if rr_.bottom > clip_top - 50.0 && rr_.top < sh + 50.0 {
                     if ri > 0 && g.boxed && !r.no_line {
                         cc.br.SetColor(&pal.line);
@@ -2900,6 +3001,7 @@ fn click(p: Ponto) {
     if h.kind == H::ShowAll {
         // Leopard: "Mostrar Todos" (a grade de painéis)
         a().leo_all = true;
+        a().foco_busca = None;
         a().search.set_text("", false);
         update_side_visible();
         a().scroll_s.snap(0.0);
@@ -2908,6 +3010,7 @@ fn click(p: Ponto) {
     }
     if h.kind == H::Back && leo() && !a().leo_all && a().hist_at <= 0 {
         a().leo_all = true;
+        a().foco_busca = None;
         a().scroll_s.snap(0.0);
         invalidate();
         return;
@@ -2936,7 +3039,7 @@ fn click(p: Ponto) {
                 SetTimer(hw, T_CARET, 530, None);
             }
         }
-        H::Side => select_side(h.a as usize),
+        H::Side => abrir_resultado_busca(h.a as usize),
         H::Account => select_side_id("conta"),
         H::Toggle => {
             let Some(r) = row_of(&h) else { return };
@@ -3597,7 +3700,7 @@ extern "system" fn wnd_proc(h: HWND, m: u32, w_: WPARAM, l: LPARAM) -> LRESULT {
                     }
                     if v == VK_RETURN {
                         if let Some(&(i, _)) = a().side_visible.first() {
-                            select_side(i);
+                            abrir_resultado_busca(i);
                         }
                         return LRESULT(0);
                     }
@@ -3631,7 +3734,7 @@ extern "system" fn wnd_proc(h: HWND, m: u32, w_: WPARAM, l: LPARAM) -> LRESULT {
                     };
                     if pos >= 0 && (pos as usize) < vis.len() {
                         let target_side = vis[pos as usize].0;
-                        select_side(target_side);
+                        abrir_resultado_busca(target_side);
                         ensure_side_visible(target_side);
                     }
                 }
@@ -3937,6 +4040,7 @@ fn main() {
         toggle_anim: HashMap::new(),
         side_visible: Rc::from([]),
         search_query: String::new(),
+        foco_busca: None,
         barra_ate: 0,
         barra_hover: false,
         barra_pega: -1.0,
@@ -4044,6 +4148,15 @@ fn main() {
 
 #[cfg(test)]
 mod scroll_tests {
+    #[test]
+    fn revela_resultado_sem_mover_uma_linha_ja_visivel() {
+        let rect = |top, bottom| super::rf(0.0, top, 100.0, bottom);
+        let destino = |atual, area| super::rolo_alvo_busca(atual, area, 50.0, 400.0, 600.0);
+        assert_eq!(destino(125.0, rect(100.0, 150.0)), 125.0);
+        assert_eq!(destino(0.0, rect(520.0, 560.0)), 315.0);
+        assert_eq!(destino(100.0, rect(900.0, 940.0)), 600.0);
+        assert_eq!(destino(0.0, rect(300.0, 730.0)), 238.0);
+    }
     use super::ScrollSpring;
 
     #[test]
