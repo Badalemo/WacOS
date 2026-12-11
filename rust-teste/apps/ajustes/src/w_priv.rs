@@ -183,7 +183,7 @@ pub fn pagina() -> Page {
     for (i, (_, nome, ic, cor, _)) in RECURSOS.iter().enumerate() {
         let f = FNS[i];
         let nome2 = *nome;
-        perm.rows.push(link_v(nome, move || crate::paginas::push_page(nome2, f), *ic, *cor, move || estado(i)));
+        perm.rows.push(link_subpagina_v(nome, nome2, f, *ic, *cor, move || estado(i)));
     }
     p.groups.push(perm);
     const ADV: &str = "Software\\Microsoft\\Windows\\CurrentVersion\\AdvertisingInfo";

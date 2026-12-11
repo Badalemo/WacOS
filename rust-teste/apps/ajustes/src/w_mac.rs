@@ -269,7 +269,7 @@ fn pick_airdrop_folder() -> Option<String> {
 pub fn airdrop() -> Page {
     let mut p = Page::default();
     let has_rt = !crate::modo_foto() && comum::nekodrop::find_runtime_dir().is_some();
-    let nd = if crate::modo_foto() {
+    let nd = if crate::modo_foto() || crate::indexando_busca() {
         comum::nekodrop::Status::default()
     } else {
         comum::nekodrop::query_status()
@@ -625,9 +625,9 @@ pub fn janelas_windows_mac() -> Group {
 // ================= Geral: as linhas novas
 pub fn linhas_geral() -> Vec<Row> {
     vec![
-        link("AirDrop e Continuidade", || push_page("AirDrop e Continuidade", airdrop), 0xE72D, C_BLUE),
-        link("Preenchimento Automático e Senhas", || push_page("Preenchimento Automático e Senhas", senhas), 0xE8D7, C_GRAY),
-        link("Compartilhamento", || push_page("Compartilhamento", compartilhamento), 0xE72D, C_GRAY),
+        link_subpagina("AirDrop e Continuidade", "AirDrop e Continuidade", airdrop, 0xE72D, C_BLUE),
+        link_subpagina("Preenchimento Automático e Senhas", "Preenchimento Automático e Senhas", senhas, 0xE8D7, C_GRAY),
+        link_subpagina("Compartilhamento", "Compartilhamento", compartilhamento, 0xE72D, C_GRAY),
         link("Time Machine", || {
             let exe = format!("{}\\{}", bin_dir(), comum::nomes::EXE_TIMEMACHINE);
             shell_open(&exe, None);

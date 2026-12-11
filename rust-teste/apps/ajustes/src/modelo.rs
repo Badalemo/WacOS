@@ -59,6 +59,13 @@ pub type FDot = Rc<dyn Fn(i32) -> Cor>;
 pub type Builder = Rc<dyn Fn() -> Page>;
 
 #[derive(Clone)]
+pub struct Subpagina {
+    pub titulo: String,
+    pub montar: fn() -> Page,
+    pub abrir: Option<fn()>,
+}
+
+#[derive(Clone)]
 pub struct Row {
     pub kind: Kind,
     pub label: String,
@@ -88,6 +95,7 @@ pub struct Row {
     pub has_def: bool,
     pub def: f32,
     pub click: Option<F0>,
+    pub subpagina: Option<Subpagina>,
     pub button: String,
     /// Custom: altura (pt); nas outras, > 0 fixa a altura
     pub height: f32,
@@ -129,6 +137,7 @@ impl Default for Row {
             has_def: false,
             def: 0.0,
             click: None,
+            subpagina: None,
             button: String::new(),
             height: 0.0,
             height_for_width: None,

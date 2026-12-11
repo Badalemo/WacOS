@@ -323,7 +323,7 @@ struct App {
     drag: (i32, i32, RectF),
     slider_preview: Option<f32>,
     toggle_anim: HashMap<String, (std::time::Instant, bool)>,
-    side_visible: Rc<[(usize, Option<Resultado>)]>,
+    side_visible: Rc<[(usize, Option<ResultadoPagina>)]>,
     search_query: String,
     foco_busca: Option<FocoBusca>,
     barra_ate: u32,
@@ -378,6 +378,9 @@ fn flush_slide() {
 }
 /// grava e avisa o Shell para recarregar. No modo foto, só na memória (a foto nunca muda os ajustes do usuário).
 pub fn set_setting(k: &str, v: &str) {
+    if k != "ajustes_pagina" && !indexando_busca() && setting(k, "") != v {
+        SIDE_TEXTO.get().1.clear();
+    }
     if modo_foto() {
         SETTINGS.get().insert(k.into(), v.into());
         if k == "tema" || k == "destaque" {
@@ -535,17 +538,21 @@ pub fn open_uri(u: &str) {
     }
     shell_open(u, None);
 }
+fn registra_subpagina(title: &str, b: Builder) {
+    let at = a().hist_at as usize;
+    let mut e = a().hist[at].clone();
+    e.stack.push((title.into(), b));
+    a().hist.truncate(at + 1);
+    a().hist.push(e);
+    a().hist_at += 1;
+}
+
 pub fn push(title: &str, b: Builder) {
     if a().hist_at < 0 {
         return;
     }
     a().foco_busca = None;
-    let mut e = a().hist[a().hist_at as usize].clone();
-    e.stack.push((title.into(), b.clone()));
-    let at = a().hist_at as usize;
-    a().hist.truncate(at + 1);
-    a().hist.push(e);
-    a().hist_at += 1;
+    registra_subpagina(title, b.clone());
     let mut p = b();
     p.title = title.into();
     a().page = Rc::new(p);
@@ -1201,10 +1208,44 @@ fn go(delta: i32) {
     invalidate();
 }
 // Guarda os textos por campo para mostrar de onde veio o resultado (issue #292).
-static SIDE_TEXTO: Global<(usize, Vec<Option<IndicePainel>>)> = Global::new((0, Vec::new()));
-fn textos_do_painel(it: &SideItem, pg: &Page) -> IndicePainel {
-    let titulo = tr(&it.name);
-    let mut indice = IndicePainel::new(titulo);
+struct PaginaIndexada {
+    rota: Rc<[String]>,
+    indice: IndicePainel,
+}
+
+struct ResultadoPagina {
+    rota: Rc<[String]>,
+    texto: Resultado,
+}
+
+static SIDE_TEXTO: Global<(usize, Vec<Option<Vec<PaginaIndexada>>>)> = Global::new((0, Vec::new()));
+
+thread_local! {
+    static INDEXANDO_BUSCA: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+pub fn indexando_busca() -> bool {
+    INDEXANDO_BUSCA.get()
+}
+
+fn montar_indice<T>(f: impl FnOnce() -> T) -> T {
+    let anterior = INDEXANDO_BUSCA.replace(true);
+    let resultado = f();
+    INDEXANDO_BUSCA.set(anterior);
+    resultado
+}
+
+fn contexto_busca(it: &SideItem, rota: &[String]) -> String {
+    std::iter::once(tr(&it.name)).chain(rota.iter().take(rota.len().saturating_sub(1)).map(|s| tr(s)))
+        .collect::<Vec<_>>().join(" ")
+}
+
+fn textos_do_painel(it: &SideItem, pg: &Page, rota: &[String]) -> IndicePainel {
+    let titulo = rota.last().unwrap_or(&it.name);
+    let mut indice = IndicePainel::new(tr(titulo));
+    if !rota.is_empty() {
+        indice = indice.com_contexto(contexto_busca(it, rota));
+    }
     let add = |indice: &mut IndicePainel, s: &str, prioridade, alvo| {
         let traducao = tr(s);
         if traducao != s {
@@ -1231,9 +1272,23 @@ fn textos_do_painel(it: &SideItem, pg: &Page) -> IndicePainel {
             }
         }
     }
-    indice.adicionar(it.name.clone(), 18, None);
-    indice.adicionar(it.keywords.clone(), -16, None);
+    indice.adicionar(titulo.clone(), 18, None);
+    if rota.is_empty() {
+        indice.adicionar(it.keywords.clone(), -16, None);
+    }
     indice
+}
+
+fn indexar_subpaginas(it: &SideItem, pg: &Page, rota: &mut Vec<String>, paginas: &mut Vec<PaginaIndexada>) {
+    paginas.push(PaginaIndexada { rota: Rc::from(rota.as_slice()), indice: textos_do_painel(it, pg, rota) });
+    for sub in pg.groups.iter().flat_map(|g| &g.rows).filter_map(|r| r.subpagina.as_ref()) {
+        if rota.contains(&sub.titulo) {
+            continue;
+        }
+        rota.push(sub.titulo.clone());
+        indexar_subpaginas(it, &(sub.montar)(), rota, paginas);
+        rota.pop();
+    }
 }
 fn searching() -> bool {
     !a().search_query.is_empty()
@@ -1262,11 +1317,19 @@ fn update_side_visible() {
         paineis().map(|(i, _)| (i, None)).collect()
     } else {
         for (i, it) in paineis() {
-            cache[i].get_or_insert_with(|| textos_do_painel(it, &(it.build)()));
+            cache[i].get_or_insert_with(|| {
+                let mut paginas = Vec::new();
+                montar_indice(|| indexar_subpaginas(it, &(it.build)(), &mut Vec::new(), &mut paginas));
+                paginas
+            });
         }
         let buscar = |corrigir| {
-            paineis().filter_map(|(i, _)| {
-                cache[i].as_ref()?.buscar(&consulta, corrigir).map(|(pontos, resultado)| (i, pontos, resultado))
+            paineis().flat_map(|(i, _)| {
+                let consulta = &consulta;
+                cache[i].iter().flatten().filter_map(move |p| {
+                    let (pontos, texto) = p.indice.buscar(consulta, corrigir)?;
+                    Some((i, pontos, ResultadoPagina { rota: p.rota.clone(), texto }))
+                })
             }).collect::<Vec<_>>()
         };
         let mut vis = buscar(false);
@@ -1279,16 +1342,48 @@ fn update_side_visible() {
     a().search_query = consulta.frase;
 }
 
-fn abrir_resultado_busca(i: usize) {
-    let resultado = a().side_visible.iter().find(|(id, _)| *id == i)
-        .and_then(|(_, resultado)| resultado.as_ref());
-    let consulta = resultado.and_then(|r| r.alvo).map(|_| Consulta::new(&a().search_query));
-    select_side(i);
-    let Some(consulta) = consulta else { return; };
+fn resultado_selecionado(i: usize, resultado: Option<&ResultadoPagina>) -> bool {
+    let Some(e) = usize::try_from(a().hist_at).ok().and_then(|n| a().hist.get(n)) else { return false; };
+    e.side == i as i32 && resultado.is_none_or(|r| {
+        e.stack.len() == r.rota.len() && e.stack.iter().zip(r.rota.iter()).all(|((titulo, _), passo)| titulo == passo)
+    })
+}
+
+fn abrir_resultado_busca(pos: usize) {
+    let vis = Rc::clone(&a().side_visible);
+    let Some((i, resultado)) = vis.get(pos) else { return; };
+    let i = *i;
+    let Some(resultado) = resultado else { select_side(i); return; };
+    let consulta = Consulta::new(&a().search_query);
+    if leo() || !resultado_selecionado(i, Some(resultado)) {
+        select_side(i);
+        let mut pagina = Rc::clone(&a().page);
+        let mut caminho = Vec::new();
+        for (n, passo) in resultado.rota.iter().enumerate() {
+            let sub = pagina.groups.iter().flat_map(|g| &g.rows)
+                .filter_map(|r| r.subpagina.as_ref()).find(|sub| sub.titulo == *passo).cloned();
+            let Some(sub) = sub else { return; };
+            if n + 1 < resultado.rota.len() {
+                pagina = Rc::new(montar_indice(sub.montar));
+            }
+            caminho.push(sub);
+        }
+        if let Some((destino, ancestrais)) = caminho.split_last() {
+            // Registra os pais para Voltar sem ler dados de cada tela intermediária.
+            for sub in ancestrais {
+                registra_subpagina(&sub.titulo, builder(sub.montar));
+            }
+            if let Some(abrir) = destino.abrir {
+                abrir();
+            } else {
+                push_page(&destino.titulo, destino.montar);
+            }
+        }
+    }
     a().search_focus = false;
     // O painel pode ter mudado desde que entrou no índice. Localiza a linha
     // na página aberta, usando a consulta original (inclusive no Leopard).
-    let indice = textos_do_painel(&sidebar_items()[i], &a().page);
+    let indice = textos_do_painel(&sidebar_items()[i], &a().page, &resultado.rota);
     let encontrado = indice.buscar(&consulta, false)
         .or_else(|| consulta.aceita_correcao().then(|| indice.buscar(&consulta, true)).flatten());
     a().foco_busca = encontrado.and_then(|(_, r)| r.alvo)
@@ -1998,20 +2093,19 @@ fn draw_sidebar(c0: &Ctx, pal: &Pal, hh: f32) {
             text(c, "Nenhum resultado.", rf(18.0, y, m.side_w - 10.0, y + m.side_row), &c.body, pal.text2);
         }
     }
-    let cur = if a().hist_at >= 0 { a().hist[a().hist_at as usize].side } else { -1 };
     let mut last_group = -100;
     let side_f = a().f.side.clone();
-    for (i, resultado) in vis.iter() {
+    for (pos, (i, resultado)) in vis.iter().enumerate() {
         let i = *i;
         let it = &items[i];
         if !searching && last_group != -100 && it.group != last_group {
             y += SIDE_GAP;
         }
         last_group = it.group;
-        let trecho = resultado.as_ref().and_then(|r| r.trecho.as_ref());
+        let trecho = resultado.as_ref().and_then(|r| r.texto.trecho.as_ref());
         let altura = m.side_row + if trecho.is_some() { 14.0 } else { 0.0 };
         let r = if tahoe && !golden() { rf(13.0, y, m.side_w - 8.0, y + altura) } else { rf(10.0, y, m.side_w - 10.0, y + altura) };
-        let sel = i as i32 == cur;
+        let sel = resultado_selecionado(i, resultado.as_ref());
         let sel_r = if golden() {
             8.0
         } else if tahoe {
@@ -2054,12 +2148,13 @@ fn draw_sidebar(c0: &Ctx, pal: &Pal, hh: f32) {
             nome.top += 2.0;
             nome.bottom = meio;
         }
-        if let Some(titulo) = resultado.as_ref().and_then(|r| r.titulo.as_ref()) {
+        if let Some(titulo) = resultado.as_ref().and_then(|r| r.texto.titulo.as_ref()) {
             busca::desenhar(c, titulo, nome, &side_f, cor);
         } else {
-            text(c, &it.name, nome, &side_f, cor);
+            let titulo = resultado.as_ref().and_then(|r| r.rota.last()).unwrap_or(&it.name);
+            text(c, titulo, nome, &side_f, cor);
         }
-        a().hits.push(hit(H::Side, r, i as i32, -1));
+        a().hits.push(hit(H::Side, r, i as i32, pos as i32));
         y += altura;
     }
     a().side_h = y + side_scroll + 12.0 - m.account_y;
@@ -2313,10 +2408,13 @@ fn leo_show_all(c: &Ctx, sw: f32, top: f32) {
         text(c, "Nenhum resultado.", rf(12.0, top + 12.0, sw - 12.0, top + 36.0), &lf_sc, c.text2);
     }
     let bands: Vec<(&str, Vec<usize>)> = if q {
-        vec![("", vis.iter().map(|(idx, _)| *idx).collect())]
+        vec![("", (0..vis.len()).collect())]
     } else {
         LEO_CATS.iter().map(|(name, ids)| {
-            let ids = ids.iter().filter_map(|id| usize::try_from(sidebar_index_for(id)).ok()).collect();
+            let ids = ids.iter().filter_map(|id| {
+                let i = usize::try_from(sidebar_index_for(id)).ok()?;
+                vis.iter().position(|(painel, _)| *painel == i)
+            }).collect();
             (*name, ids)
         }).collect()
     };
@@ -2337,7 +2435,10 @@ fn leo_show_all(c: &Ctx, sw: f32, top: f32) {
         if !name.is_empty() {
             leo_text(c, &tr(name), rf(12.0, y + 4.0, sw, y + 22.0), &lf_b, col(0.0, 0.0, 0.0, 0.75), true);
         }
-        for (k, &i) in ids.iter().enumerate() {
+        for (k, &pos) in ids.iter().enumerate() {
+            let (i, resultado) = &vis[pos];
+            let i = *i;
+            let resultado = resultado.as_ref();
             let x = 14.0 + (k % per_row) as f32 * pitch;
             let iy = y + band_top + (k / per_row) as f32 * row_h;
             if let Some(b) = bitmap_from_file(&leo_icon_path(&items[i].id), 64) {
@@ -2346,18 +2447,18 @@ fn leo_show_all(c: &Ctx, sw: f32, top: f32) {
                 }
             }
             let mut label = rf(x + 2.0, iy + 42.0, x + pitch - 2.0, iy + row_h);
-            let resultado = vis.iter().find(|(idx, _)| *idx == i).and_then(|(_, r)| r.as_ref());
-            if let Some(trecho) = resultado.and_then(|r| r.trecho.as_ref()) {
+            if let Some(trecho) = resultado.and_then(|r| r.texto.trecho.as_ref()) {
                 let meio = label.bottom - 26.0;
                 busca::desenhar(c, trecho, rf(label.left, meio, label.right, label.bottom), &lf_sc, c.text2);
                 label.bottom = meio;
             }
-            if let Some(titulo) = resultado.and_then(|r| r.titulo.as_ref()) {
+            if let Some(titulo) = resultado.and_then(|r| r.texto.titulo.as_ref()) {
                 busca::desenhar(c, titulo, label, &lf_sc, c.text);
             } else {
-                text(c, &items[i].name, label, &lf_sc, c.text);
+                let titulo = resultado.and_then(|r| r.rota.last()).unwrap_or(&items[i].name);
+                text(c, titulo, label, &lf_sc, c.text);
             }
-            a().hits.push(hit(H::Side, rf(x, iy, x + pitch, iy + row_h), i as i32, -1));
+            a().hits.push(hit(H::Side, rf(x, iy, x + pitch, iy + row_h), i as i32, pos as i32));
         }
         y += h;
     }
@@ -3039,7 +3140,7 @@ fn click(p: Ponto) {
                 SetTimer(hw, T_CARET, 530, None);
             }
         }
-        H::Side => abrir_resultado_busca(h.a as usize),
+        H::Side => abrir_resultado_busca(h.b as usize),
         H::Account => select_side_id("conta"),
         H::Toggle => {
             let Some(r) = row_of(&h) else { return };
@@ -3699,8 +3800,8 @@ extern "system" fn wnd_proc(h: HWND, m: u32, w_: WPARAM, l: LPARAM) -> LRESULT {
                         return LRESULT(0);
                     }
                     if v == VK_RETURN {
-                        if let Some(&(i, _)) = a().side_visible.first() {
-                            abrir_resultado_busca(i);
+                        if !a().side_visible.is_empty() {
+                            abrir_resultado_busca(0);
                         }
                         return LRESULT(0);
                     }
@@ -3726,15 +3827,14 @@ extern "system" fn wnd_proc(h: HWND, m: u32, w_: WPARAM, l: LPARAM) -> LRESULT {
                 }
                 if v == VK_UP || v == VK_DOWN {
                     // anda pela barra lateral
-                    let cur = if a().hist_at >= 0 { a().hist[a().hist_at as usize].side } else { -1 };
                     let vis = a().side_visible.clone();
-                    let pos = match vis.iter().position(|&(i, _)| i as i32 == cur) {
+                    let pos = match vis.iter().position(|(i, r)| resultado_selecionado(*i, r.as_ref())) {
                         None => 0,
                         Some(p) => p as i32 + if v == VK_DOWN { 1 } else { -1 },
                     };
                     if pos >= 0 && (pos as usize) < vis.len() {
                         let target_side = vis[pos as usize].0;
-                        abrir_resultado_busca(target_side);
+                        abrir_resultado_busca(pos as usize);
                         ensure_side_visible(target_side);
                     }
                 }
