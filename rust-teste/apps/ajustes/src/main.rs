@@ -84,6 +84,7 @@ const T_REFRESH: usize = 1;
 const T_CARET: usize = 3;
 const T_FRENTE: usize = 4;
 const T_BARRA: usize = 5;
+const T_BUSCA: usize = 6;
 const T_SLIDE: usize = 0x534C;
 
 /// Mola criticamente amortecida para rolagem suave (conteúdo e barra lateral), independente da taxa de atualização
@@ -325,7 +326,9 @@ struct App {
     drag: (i32, i32, RectF),
     slider_preview: Option<f32>,
     toggle_anim: HashMap<String, (std::time::Instant, bool)>,
-    side_visible: Rc<[(usize, Option<ResultadoPagina>)]>,
+    side_visible: ResultadosBusca,
+    side_desenhada: ResultadosBusca,
+    timer_busca: bool,
     search_query: String,
     foco_busca: Option<FocoBusca>,
     barra_ate: u32,
@@ -381,7 +384,7 @@ fn flush_slide() {
 /// grava e avisa o Shell para recarregar. No modo foto, só na memória (a foto nunca muda os ajustes do usuário).
 pub fn set_setting(k: &str, v: &str) {
     if k != "ajustes_pagina" && !indexando_busca() && setting(k, "") != v {
-        SIDE_TEXTO.get().1.clear();
+        *SIDE_TEXTO.get() = None;
     }
     if modo_foto() {
         SETTINGS.get().insert(k.into(), v.into());
@@ -1226,7 +1229,21 @@ struct ResultadoPagina {
     texto: Resultado,
 }
 
-static SIDE_TEXTO: Global<(usize, Vec<Option<Vec<PaginaIndexada>>>)> = Global::new((0, Vec::new()));
+type ResultadosBusca = Rc<[(usize, Option<ResultadoPagina>)]>;
+
+struct PaginaPendente {
+    painel: usize,
+    rota: Vec<String>,
+    montar: Builder,
+}
+
+struct IndiceBusca {
+    idioma: usize,
+    paineis: Vec<Vec<PaginaIndexada>>,
+    pendentes: Vec<PaginaPendente>,
+}
+
+static SIDE_TEXTO: Global<Option<IndiceBusca>> = Global::new(None);
 
 thread_local! {
     static INDEXANDO_BUSCA: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
@@ -1291,33 +1308,90 @@ fn textos_do_painel(it: &SideItem, pg: &Page, rota: &[String]) -> IndicePainel {
     indice
 }
 
-fn indexar_subpaginas(it: &SideItem, pg: &Page, rota: &mut Vec<String>, paginas: &mut Vec<PaginaIndexada>) {
+fn indexar_pagina(it: &SideItem, pg: &Page, rota: &[String]) -> PaginaIndexada {
     let caminho = std::iter::once(tr(&it.name)).chain(rota.iter().map(|s| tr(s)))
         .collect::<Vec<_>>().join(busca::SEPARADOR_CAMINHO);
-    let subpaginas = pg.groups.iter().enumerate().flat_map(|(grupo, g)| {
+    let atalhos = pg.groups.iter().enumerate().flat_map(|(grupo, g)| {
         g.rows.iter().enumerate().filter_map(move |(linha, r)| {
             r.subpagina.as_ref().map(|sub| (Alvo { grupo, linha: Some(linha) }, sub))
         })
-    });
-    let atalhos = subpaginas.clone().map(|(alvo, sub)| {
+    }).map(|(alvo, sub)| {
         let rota = rota.iter().cloned().chain(std::iter::once(sub.titulo.clone())).collect();
         (alvo, rota)
     }).collect();
-    paginas.push(PaginaIndexada {
-        rota: Rc::from(rota.as_slice()),
+    PaginaIndexada {
+        rota: Rc::from(rota),
         caminho: caminho.into(),
         indice: textos_do_painel(it, pg, rota),
         atalhos,
-    });
-    for (_, sub) in subpaginas {
-        if rota.contains(&sub.titulo) {
-            continue;
-        }
-        rota.push(sub.titulo.clone());
-        indexar_subpaginas(it, &(sub.montar)(), rota, paginas);
-        rota.pop();
     }
 }
+
+impl IndiceBusca {
+    fn novo(idioma: usize, items: &[SideItem]) -> Self {
+        let mut paineis = Vec::with_capacity(items.len());
+        let mut pendentes = Vec::new();
+        for (painel, it) in items.iter().enumerate() {
+            if it.id == "conta" {
+                paineis.push(Vec::new());
+                continue;
+            }
+            // Nomes e palavras-chave disponíveis antes de montar qualquer painel.
+            paineis.push(vec![indexar_pagina(it, &Page::default(), &[])]);
+            pendentes.push(PaginaPendente { painel, rota: Vec::new(), montar: Rc::clone(&it.build) });
+        }
+        pendentes.reverse();
+        Self { idioma, paineis, pendentes }
+    }
+
+    fn indexar_proxima(&mut self, items: &[SideItem]) -> bool {
+        let Some(PaginaPendente { painel, rota, montar }) = self.pendentes.pop() else {
+            return false;
+        };
+        let pg = montar_indice(|| montar());
+        let indexada = indexar_pagina(&items[painel], &pg, &rota);
+        for sub in pg.groups.iter().rev().flat_map(|g| g.rows.iter().rev()).filter_map(|r| r.subpagina.as_ref()) {
+            if !rota.contains(&sub.titulo) {
+                let mut rota = rota.clone();
+                rota.push(sub.titulo.clone());
+                self.pendentes.push(PaginaPendente { painel, rota, montar: builder(sub.montar) });
+            }
+        }
+        if rota.is_empty() {
+            self.paineis[painel][0] = indexada;
+        } else {
+            self.paineis[painel].push(indexada);
+        }
+        true
+    }
+
+    fn buscar(&self, consulta: &Consulta) -> ResultadosBusca {
+        let buscar = |corrigir| {
+            self.paineis.iter().enumerate().flat_map(|(i, paginas)| {
+                paginas.iter().filter_map(move |p| {
+                    let (pontos, texto) = p.indice.buscar(consulta, corrigir)?;
+                    let atalho = p.atalhos.iter().find(|(alvo, _)| Some(*alvo) == texto.alvo).map(|(_, rota)| rota.clone());
+                    Some((i, pontos, ResultadoPagina { rota: p.rota.clone(), caminho: p.caminho.clone(), texto }, atalho))
+                })
+            }).collect::<Vec<_>>()
+        };
+        let mut vis = buscar(false);
+        if vis.is_empty() && self.pendentes.is_empty() && consulta.aceita_correcao() {
+            vis = buscar(true);
+        }
+        // Se a subpágina já aparece como resultado, omite a linha que só leva a ela.
+        let paginas_diretas: HashSet<_> = vis.iter().filter(|(_, _, r, _)| r.texto.alvo.is_none())
+            .map(|(i, _, r, _)| (*i, r.rota.clone())).collect();
+        vis.retain(|(i, _, _, atalho)| atalho.as_ref().is_none_or(|rota| !paginas_diretas.contains(&(*i, rota.clone()))));
+        vis.sort_by_key(|(_, pontos, _, _)| std::cmp::Reverse(*pontos));
+        vis.into_iter().map(|(i, _, resultado, _)| (i, Some(resultado))).collect()
+    }
+}
+
+fn indice_desatualizado(indice: &Option<IndiceBusca>, items: &[SideItem]) -> bool {
+    indice.as_ref().is_none_or(|i| i.idioma != idioma::current() || i.paineis.len() != items.len())
+}
+
 fn searching() -> bool {
     !a().search_query.is_empty()
 }
@@ -1330,49 +1404,66 @@ fn update_side_visible() {
             a().scroll_s.snap(0.0);
         }
     }
-    let idioma = idioma::current();
     let items = sidebar_items();
-    let (idioma_cache, cache) = SIDE_TEXTO.get();
-    if *idioma_cache != idioma || cache.len() != items.len() {
-        *idioma_cache = idioma;
-        cache.clear();
-        cache.resize_with(items.len(), || None);
-    } else if consulta.frase == a().search_query {
+    let cache = SIDE_TEXTO.get();
+    let desatualizado = indice_desatualizado(cache, items);
+    if consulta.frase == a().search_query && !desatualizado {
         return;
     }
-    let paineis = || items.iter().enumerate().filter(|(_, it)| it.id != "conta");
     a().side_visible = if consulta.frase.is_empty() {
-        paineis().map(|(i, _)| (i, None)).collect()
+        items.iter().enumerate().filter(|(_, it)| it.id != "conta").map(|(i, _)| (i, None)).collect()
     } else {
-        for (i, it) in paineis() {
-            cache[i].get_or_insert_with(|| {
-                let mut paginas = Vec::new();
-                montar_indice(|| indexar_subpaginas(it, &(it.build)(), &mut Vec::new(), &mut paginas));
-                paginas
-            });
+        if desatualizado {
+            *cache = Some(IndiceBusca::novo(idioma::current(), items));
         }
-        let buscar = |corrigir| {
-            paineis().flat_map(|(i, _)| {
-                let consulta = &consulta;
-                cache[i].iter().flatten().filter_map(move |p| {
-                    let (pontos, texto) = p.indice.buscar(consulta, corrigir)?;
-                    let atalho = p.atalhos.iter().find(|(alvo, _)| Some(*alvo) == texto.alvo).map(|(_, rota)| rota.clone());
-                    Some((i, pontos, ResultadoPagina { rota: p.rota.clone(), caminho: p.caminho.clone(), texto }, atalho))
-                })
-            }).collect::<Vec<_>>()
-        };
-        let mut vis = buscar(false);
-        if vis.is_empty() && consulta.aceita_correcao() {
-            vis = buscar(true);
-        }
-        // Se a subpágina já aparece como resultado, omite a linha que só leva a ela.
-        let paginas_diretas: HashSet<_> = vis.iter().filter(|(_, _, r, _)| r.texto.alvo.is_none())
-            .map(|(i, _, r, _)| (*i, r.rota.clone())).collect();
-        vis.retain(|(i, _, _, atalho)| atalho.as_ref().is_none_or(|rota| !paginas_diretas.contains(&(*i, rota.clone()))));
-        vis.sort_by_key(|(_, pontos, _, _)| std::cmp::Reverse(*pontos));
-        vis.into_iter().map(|(i, _, resultado, _)| (i, Some(resultado))).collect()
+        cache.as_ref().unwrap().buscar(&consulta)
     };
     a().search_query = consulta.frase;
+    if searching() {
+        agendar_indice_busca();
+    }
+}
+
+fn agendar_indice_busca() {
+    if a().timer_busca || a().hwnd.0.is_null() {
+        return;
+    }
+    let cache = SIDE_TEXTO.get();
+    if indice_desatualizado(cache, sidebar_items()) || cache.as_ref().is_some_and(|i| !i.pendentes.is_empty()) {
+        a().timer_busca = unsafe { SetTimer(a().hwnd, T_BUSCA, 10, None) } != 0;
+    }
+}
+
+fn avancar_indice_busca() -> bool {
+    if !searching() && !a().search_focus {
+        return false;
+    }
+    let items = sidebar_items();
+    let cache = SIDE_TEXTO.get();
+    if indice_desatualizado(cache, items) {
+        *cache = Some(IndiceBusca::novo(idioma::current(), items));
+    }
+    let indice = cache.as_mut().unwrap();
+    let inicio = std::time::Instant::now();
+    // WM_TIMER deixa entrada e pintura passarem entre lotes.
+    while indice.indexar_proxima(items) {
+        if inicio.elapsed() >= std::time::Duration::from_millis(5) {
+            break;
+        }
+    }
+    if searching() {
+        a().side_visible = indice.buscar(&Consulta::new(&a().search_query));
+        invalidate();
+    }
+    !indice.pendentes.is_empty()
+}
+
+fn estado_busca_vazia() -> String {
+    if a().timer_busca {
+        tr_pick("Buscando…", "Searching…")
+    } else {
+        tr_pick("Nenhum resultado.", "No results.")
+    }
 }
 
 fn resultado_selecionado(i: usize, resultado: Option<&ResultadoPagina>) -> bool {
@@ -1382,8 +1473,7 @@ fn resultado_selecionado(i: usize, resultado: Option<&ResultadoPagina>) -> bool 
     })
 }
 
-fn abrir_resultado_busca(pos: usize) {
-    let vis = Rc::clone(&a().side_visible);
+fn abrir_resultado_busca(vis: ResultadosBusca, pos: usize) {
     let Some((i, resultado)) = vis.get(pos) else { return; };
     let i = *i;
     let Some(resultado) = resultado else { select_side(i); return; };
@@ -2130,6 +2220,7 @@ fn draw_sidebar(c0: &Ctx, pal: &Pal, hh: f32) {
     let items = sidebar_items();
     let searching = searching();
     let vis = Rc::clone(&a().side_visible);
+    a().side_desenhada = Rc::clone(&vis);
     // conta (no topo, como "Iniciar sessão com sua Conta Apple")
     if !searching {
         let inf = sistema::about();
@@ -2156,7 +2247,7 @@ fn draw_sidebar(c0: &Ctx, pal: &Pal, hh: f32) {
     } else {
         y = m.search_y + SEARCH_H + 14.0 - side_scroll;
         if vis.is_empty() {
-            text(c, "Nenhum resultado.", rf(18.0, y, m.side_w - 10.0, y + m.side_row), &c.body, pal.text2);
+            text(c, &estado_busca_vazia(), rf(18.0, y, m.side_w - 10.0, y + m.side_row), &c.body, pal.text2);
         }
     }
     let mut last_group = -100;
@@ -2471,8 +2562,9 @@ fn leo_show_all(c: &Ctx, sw: f32, top: f32) {
     let busca_f = a().f.lf_busca_titulo.clone();
     let fontes = (&busca_f, &lf_sc);
     let vis = Rc::clone(&a().side_visible);
+    a().side_desenhada = Rc::clone(&vis);
     if q && vis.is_empty() {
-        text(c, "Nenhum resultado.", rf(12.0, top + 12.0, sw - 12.0, top + 36.0), &lf_sc, c.text2);
+        text(c, &estado_busca_vazia(), rf(12.0, top + 12.0, sw - 12.0, top + 36.0), &lf_sc, c.text2);
     }
     let bands: Vec<(&str, Vec<usize>)> = if q {
         vec![("", (0..vis.len()).collect())]
@@ -3201,6 +3293,7 @@ fn click(p: Ponto) {
         H::Fwd => go(1),
         H::Search => {
             a().search_focus = true;
+            agendar_indice_busca();
             a().caret_at = unsafe { GetTickCount() };
             let tf = if leo() { a().f.lf.clone() } else { a().f.body.clone() };
             a().search.click(dw(), &tf, p, false);
@@ -3208,7 +3301,7 @@ fn click(p: Ponto) {
                 SetTimer(hw, T_CARET, 530, None);
             }
         }
-        H::Side => abrir_resultado_busca(h.b as usize),
+        H::Side => abrir_resultado_busca(Rc::clone(&a().side_desenhada), h.b as usize),
         H::Account => select_side_id("conta"),
         H::Toggle => {
             let Some(r) = row_of(&h) else { return };
@@ -3778,6 +3871,12 @@ extern "system" fn wnd_proc(h: HWND, m: u32, w_: WPARAM, l: LPARAM) -> LRESULT {
             WM_TIMER => {
                 match w_.0 {
                     T_SLIDE => flush_slide(),
+                    T_BUSCA => {
+                        if !avancar_indice_busca() {
+                            let _ = KillTimer(h, T_BUSCA);
+                            a().timer_busca = false;
+                        }
+                    }
                     T_BARRA => {
                         let _ = KillTimer(h, T_BARRA);
                         invalidate(); // o indicador de rolagem some
@@ -3841,6 +3940,7 @@ extern "system" fn wnd_proc(h: HWND, m: u32, w_: WPARAM, l: LPARAM) -> LRESULT {
                 }
                 if ctrl && k == 0x46 {
                     a().search_focus = true;
+                    agendar_indice_busca();
                     let n = a().search.text.len() as i32;
                     a().search.select(0, n);
                     SetTimer(h, T_CARET, 530, None);
@@ -3869,7 +3969,7 @@ extern "system" fn wnd_proc(h: HWND, m: u32, w_: WPARAM, l: LPARAM) -> LRESULT {
                     }
                     if v == VK_RETURN {
                         if !a().side_visible.is_empty() {
-                            abrir_resultado_busca(0);
+                            abrir_resultado_busca(Rc::clone(&a().side_visible), 0);
                         }
                         return LRESULT(0);
                     }
@@ -3902,7 +4002,7 @@ extern "system" fn wnd_proc(h: HWND, m: u32, w_: WPARAM, l: LPARAM) -> LRESULT {
                     };
                     if pos >= 0 && (pos as usize) < vis.len() {
                         let target_side = vis[pos as usize].0;
-                        abrir_resultado_busca(pos as usize);
+                        abrir_resultado_busca(vis, pos as usize);
                         ensure_side_visible(target_side);
                     }
                 }
@@ -4207,6 +4307,8 @@ fn main() {
         slider_preview: None,
         toggle_anim: HashMap::new(),
         side_visible: Rc::from([]),
+        side_desenhada: Rc::from([]),
+        timer_busca: false,
         search_query: String::new(),
         foco_busca: None,
         barra_ate: 0,
