@@ -103,7 +103,11 @@ fn save() {
         }
         out.push(l);
     }
-    let failed = !write_lines(&a.file, &out);
+    let written = write_store(&a.file, &out, &["P"]);
+    let failed = written == StoreWrite::Failed;
+    if written == StoreWrite::Merged {
+        post(wnd(), WM_STORE_RELOAD, 0, 0);
+    }
     SAVE_FAILED.with(|flag| flag.set(failed));
     if failed {
         message_box(&tr("Não foi possível salvar o documento."), &tr("Contatos"), MB_OK | MB_ICONERROR);
@@ -137,6 +141,7 @@ fn load(initial: bool) -> bool {
     if !lines.iter().all(|line| valid_record(line)) {
         return false;
     }
+    store_loaded(&a.file, &lines);
     a.c.clear();
     for l in lines {
         let f = split(&l);
@@ -660,6 +665,14 @@ extern "system" fn proc_(h: HWND, m: u32, w_: WPARAM, l: LPARAM) -> LRESULT {
                 if !fh.0.is_null() && GetFocus() != fh {
                     field_close();
                 }
+                return LRESULT(0);
+            }
+            WM_STORE_RELOAD => {
+                // Another program added records that the last save kept: show them.
+                if app2d::s().field.h.0.is_null() && !SAVE_FAILED.with(|flag| flag.get()) {
+                    load(false);
+                }
+                invalidate();
                 return LRESULT(0);
             }
             x if x == WM_APP + 11 => {

@@ -43,7 +43,18 @@ fn avisar(msg: &str) {
 /// A trava abandonada também é adquirida: como a gravação troca um arquivo completo de uma vez,
 /// ler de novo depois de obter a trava recupera o estado anterior ou o estado novo, sem aceitar um parcial.
 fn travar_ajustes() -> io::Result<TravaAjustes> {
-    let nome: Vec<u16> = "Local\\WacOS_Ajustes_Lock\0".encode_utf16().collect();
+    travar("Local\\WacOS_Ajustes_Lock", TEMPO_TRAVA_MS)
+}
+
+/// Runs `f` under the named cross-process mutex `nome`, waiting at most `espera_ms`.
+/// A timeout returns `TimedOut` and never runs `f` unlocked.
+pub fn com_trava_nomeada<T, F: FnOnce() -> T>(nome: &str, espera_ms: u32, f: F) -> io::Result<T> {
+    let _trava = travar(nome, espera_ms)?;
+    Ok(f())
+}
+
+fn travar(nome: &str, espera_ms: u32) -> io::Result<TravaAjustes> {
+    let nome: Vec<u16> = nome.encode_utf16().chain(std::iter::once(0)).collect();
     let h = match unsafe { CreateMutexW(None, false, PCWSTR(nome.as_ptr())) } {
         Ok(h) => h,
         Err(e) => {
@@ -51,7 +62,7 @@ fn travar_ajustes() -> io::Result<TravaAjustes> {
             return Err(io::Error::other(e.to_string()));
         }
     };
-    let espera = unsafe { WaitForSingleObject(h, TEMPO_TRAVA_MS) }.0;
+    let espera = unsafe { WaitForSingleObject(h, espera_ms) }.0;
     match espera {
         0 | 0x80 => Ok(TravaAjustes(h)), // WAIT_OBJECT_0 ou WAIT_ABANDONED; em ambos somos donos.
         _ => {
@@ -59,7 +70,7 @@ fn travar_ajustes() -> io::Result<TravaAjustes> {
             unsafe {
                 let _ = CloseHandle(h);
             }
-            avisar(&format!("sem a trava em {TEMPO_TRAVA_MS} ms ({erro})"));
+            avisar(&format!("sem a trava em {espera_ms} ms ({erro})"));
             let kind = if espera == 0x102 { io::ErrorKind::TimedOut } else { io::ErrorKind::Other };
             Err(io::Error::new(kind, erro))
         }
@@ -168,6 +179,12 @@ pub fn gravar(caminho: &Path, m: &BTreeMap<String, String>) -> io::Result<()> {
 
 /// Lê, altera e grava sob uma única trava entre processos.
 pub fn atualizar<F: FnOnce(&mut BTreeMap<String, String>)>(caminho: &Path, f: F) -> io::Result<()> {
+    atualizar_lendo(caminho, f).map(|_| ())
+}
+
+/// Como `atualizar`, e devolve o mapa gravado: quem guarda uma cópia na memória fica com o
+/// arquivo atual sem lê-lo de novo.
+pub fn atualizar_lendo<F: FnOnce(&mut BTreeMap<String, String>)>(caminho: &Path, f: F) -> io::Result<BTreeMap<String, String>> {
     let _trava = travar_ajustes()?;
     let mut m = match ler(caminho) {
         Ok(m) => m,
@@ -176,7 +193,8 @@ pub fn atualizar<F: FnOnce(&mut BTreeMap<String, String>)>(caminho: &Path, f: F)
     };
     f(&mut m);
     // O mutex do Windows é recursivo: gravar mantém o mesmo contrato para quem o chama diretamente.
-    gravar(caminho, &m)
+    gravar(caminho, &m)?;
+    Ok(m)
 }
 
 /// Como `atualizar`, mas usa `fallback` se a leitura do disco falhar (ex.: arquivo em uso momentâneo).

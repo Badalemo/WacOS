@@ -19,6 +19,15 @@ Status: CLAUDE_DIRECT
 
 Address S09 clipboard safety, S11 settings write failures and D03 shutdown in shell/src/copiados.rs, shell/src/shell.rs, shell/src/airdrop.rs and direct dependencies. Add regression coverage and run locked Shell and shared tests, workspace check and diff check. Preserve the packaged release and host installation.
 
+### December 13, round nine (A02 store merge, S11 settings reads)
+
+This round closes A02 and narrows S11. The count is now 53 of 70 fixed in code (75.7%), 17 partial, two stock-only exclusions.
+
+* A02 fixed in code. Contacts, Calendar and Reminders save through `app2d::write_store`. It takes a per-store named mutex (`Local\WacOS_Store_<file>`, 500 ms, no unlocked fallback), re-reads the file, and keeps records another program added since this one last loaded or saved (record key = type and id). Records this program deleted stay deleted. An added Calendar event (`E`) or contact (`P`) whose id collides with one of ours gets the next free id. Lists, calendars and reminders are referenced by id, so a colliding addition of those loses to ours. The replace stays atomic, so a failed write (disk full, access denied, lock timeout) leaves the previous file and shows the existing save error. When a save kept outside records, the app reloads to show them. The shell assistant's `cria_evento` now reads, appends and writes `calendario.txt` under the same lock. Calendar also reloads on its 30 s timer when the file changed and no field is open, as Reminders already did. Tests `merge_keeps_external_additions_and_honors_local_deletes` and `write_store_preserves_concurrent_addition_and_failed_write_keeps_file`. A real disk-full volume was not tested; the failure path is the same `write_all` error the test drives with a missing folder.
+* S11 narrowed. The icon picker no longer calls `espera_ajustes()` (up to 3 s) on the UI thread or reads `ajustes.txt`. It reads the shell's in-memory settings, which already hold queued shell writes and changes the Settings app sends. `espera_ajustes()` is now only called at exit. In the Settings app, `set_setting` no longer reads the file before and after writing. `ajustes::atualizar_lendo` returns the map it wrote under the lock, so each change does one read, one synced write and the shell notification. S11 stays partial: that read and synced write still run on the Settings UI thread for each click, bounded by the 250 ms lock wait and the five rename retries.
+
+Checks ran from `rust-teste` with `CARGO_TARGET_DIR=C:/Projects/wacos-build-target` and `CARGO_BUILD_JOBS=4`: the 20-package `cargo test --locked` suite exited 0 with 313 passed, 0 failed and 4 ignored; `cargo check --locked --workspace --exclude wacos-ferramentas` had 0 errors; `git diff --check` was clean. Not built, deployed or checked live this round.
+
 ### December 13, round eight (deploy, live checks, S09, S19, Force Quit)
 
 This round deploys the branch over the Combined Mods Build 69 binaries on the development machine, runs the shell live checks, and closes S09 and S19. The count is now 52 of 70 fixed in code (74.3%), 18 partial, two stock-only exclusions. Commits `024be76`, `291ee64` and `4cb56ee`.
@@ -293,11 +302,11 @@ IDs refer to [the audit](C:/Projects/docs/WACOS-B69-AUDIT.md). These are source 
 | R18–19 | Reset Dock idle timing, reduced hover work and replaced blocking Stage restoration with timed retries and recovery state | Test interrupted shutdown and repeated enable/disable with real windows. |
 | S01–05 | Drained cancelled watches, validated index records, scheduled maintenance, coalesced queries, limited ranking and checked process identity | Exercise large indexes, drive removal and process churn. |
 | S06–10 | Synchronized hook state, guarded gesture suppression and restoration, handled wheel delivery failure, prepared clipboard data before clearing, built the restore image in place and checked date syntax | Device and large clipboard behavior need live checks. If Windows rejects every format after clearing, the clipboard stays empty. |
-| S11–16 | Preserved pending settings, reduced redraw and cache churn, cached message IDs, moved bounds work off caller, removed menu sleeps and skipped some hidden title work | File I/O, window scans and 32-bit helper calls can still block. |
+| S11–16 | Preserved pending settings, removed the icon picker's settings wait and the Settings app's extra reads, reduced redraw and cache churn, cached message IDs, moved bounds work off caller, removed menu sleeps and skipped some hidden title work | File I/O, window scans and 32-bit helper calls can still block. |
 | S17–20 | Handled dialog failure and quit, checked setup deadlines, skipped hidden Settings work, repainted visible Settings only on change and separated Island timers and messages | A hung modal peer can still delay the caller. Visible Settings still rebuilds eligible pages every 2.5 s. Timed-out children may continue. |
 | D01–06 | Consumed supervisor flags, bounded pipe waits, narrowed locking, serialized history saves, propagated cancellation during compression and used elapsed radar time | Test actual transfers, unavailable peers and shutdown under load. |
 | F01–07 | Guarded navigation fallback, handled worker failures, batched listing updates, repaired watcher retries and debounce, isolated shared watcher tests, rejected stale tags and bounded preview and thumbnail work | Stress large folders and network paths. F08–09 concern stock only. |
-| A01–03 | Protected unsaved edits and reduced Notes activation work | Whole-store writes can still be expensive. |
+| A01–03 | Protected unsaved edits, merged concurrent store writers under a lock and reduced Notes activation work | Whole-store writes can still be expensive. |
 | A04–08 | Bounded Photos, Terminal and GIF work, added package worker deadlines and removed Safari background copies | Saturated Terminal input can be rejected with feedback. Check long sessions and large media. |
 | A09–11 | Cached account lookups, reduced hidden polling, Monitor and Force Quit listing on worker threads, cached Force Quit names, moved history and capture waits off the UI | Activity Monitor and Force Quit still build rows and paint on the UI thread. |
 
@@ -305,14 +314,14 @@ IDs refer to [the audit](C:/Projects/docs/WACOS-B69-AUDIT.md). These are source 
 
 This is a conservative code review classification. Count each ID once. A code fix addresses the primary reported defect. Partial includes mitigations, unresolved parts of a finding or insufficient evidence to call the issue fixed. Neither classification certifies live performance.
 
-| Group | Fixed in code (52) | Partial (18) | Stock only (2) |
+| Group | Fixed in code (53) | Partial (17) | Stock only (2) |
 |---|---|---|---|
 | Rendering | R03–08, R11–12, R16, R18–19, R21 | R01–02, R09–10, R13–15, R17, R20, R22 | |
 | Alternate GPU | G03–04 | G01–02 | |
 | Shell | S01–10, S13, S15, S17–20 | S11–12, S14, S16 | |
 | Sharing | D01–06 | | |
 | Finder | F01–02, F04–07 | F03 | F08–09 |
-| Apps | A01, A03–11 | A02 | |
+| Apps | A01–11 | | |
 
 ### Verification
 

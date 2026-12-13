@@ -137,7 +137,12 @@ fn save() {
     for e in a.ev.iter().filter(|e| e.id >= 0) {
         out.push(format!("E\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}", e.id, e.start, e.end, if e.all_day { 1 } else { 0 }, esc(&e.title), e.color, esc(&e.notes), e.cal));
     }
-    let failed = !write_lines(&a.file, &out);
+    // E rows are leaves (nothing refers to an event id); C ids are referenced by events.
+    let written = write_store(&a.file, &out, &["E"]);
+    let failed = written == StoreWrite::Failed;
+    if written == StoreWrite::Merged {
+        post(wnd(), WM_STORE_RELOAD, 0, 0);
+    }
     SAVE_FAILED.with(|flag| flag.set(failed));
     if failed {
         message_box(&tr("Não foi possível salvar o documento."), &tr("Calendário"), MB_OK | MB_ICONERROR);
@@ -171,6 +176,7 @@ fn load(initial: bool) -> bool {
     if !lines.iter().all(|line| valid_record(line)) {
         return false;
     }
+    store_loaded(&a.file, &lines);
     a.ev.clear();
     a.cals.clear();
     for line in lines {
@@ -1377,7 +1383,23 @@ extern "system" fn proc_(h: HWND, m: u32, w_: WPARAM, l: LPARAM) -> LRESULT {
                 on_dpi(w_, l);
                 return LRESULT(0);
             }
-            WM_SETTINGCHANGE | WM_TIMER => {
+            WM_TIMER => {
+                // The shell assistant can add events while this window is open.
+                if app2d::s().field.h.0.is_null() && !SAVE_FAILED.with(|flag| flag.get()) && store_changed(&a().file) {
+                    load(false);
+                }
+                invalidate();
+                return LRESULT(0);
+            }
+            WM_SETTINGCHANGE => {
+                invalidate();
+                return LRESULT(0);
+            }
+            WM_STORE_RELOAD => {
+                // Another program added records that the last save kept: show them.
+                if app2d::s().field.h.0.is_null() && !SAVE_FAILED.with(|flag| flag.get()) {
+                    load(false);
+                }
                 invalidate();
                 return LRESULT(0);
             }

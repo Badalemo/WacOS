@@ -124,7 +124,12 @@ fn save() {
     for r in &a.rems {
         out.push(format!("R\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}", r.id, r.list, if r.done { 1 } else { 0 }, r.due, esc(&r.title), esc(&r.notes), if r.flag { 1 } else { 0 }, r.repeat, r.parent));
     }
-    let failed = !write_lines(&a.file, &out);
+    // Lists and reminders are both referenced by id (list, parent), so none are renumbered.
+    let written = write_store(&a.file, &out, &[]);
+    let failed = written == StoreWrite::Failed;
+    if written == StoreWrite::Merged {
+        post(wnd(), WM_STORE_RELOAD, 0, 0);
+    }
     if !failed {
         a.last_write = std::fs::metadata(&a.file).and_then(|m| m.modified()).ok();
     }
@@ -161,6 +166,7 @@ fn load(initial: bool) -> bool {
     if !lines.iter().all(|line| valid_record(line)) {
         return false;
     }
+    store_loaded(&a.file, &lines);
     a.lists.clear();
     a.rems.clear();
     for line in lines {
@@ -1083,6 +1089,14 @@ extern "system" fn proc_(h: HWND, m: u32, w_: WPARAM, l: LPARAM) -> LRESULT {
                 if !fh.0.is_null() && GetFocus() != fh {
                     field_close();
                 }
+                return LRESULT(0);
+            }
+            WM_STORE_RELOAD => {
+                // Another program added records that the last save kept: show them.
+                if app2d::s().field.h.0.is_null() && !SAVE_FAILED.with(|flag| flag.get()) {
+                    load(false);
+                }
+                invalidate();
                 return LRESULT(0);
             }
             x if x == WM_APP + 10 => {

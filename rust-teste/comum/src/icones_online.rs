@@ -107,7 +107,11 @@ pub fn enabled() -> bool {
 }
 
 pub fn catalog_url() -> String {
-    let raw = ajustes::setting(KEY_CATALOG_URL, "");
+    catalog_url_from(&ajustes::setting(KEY_CATALOG_URL, ""))
+}
+
+/// The catalog URL for a stored `KEY_CATALOG_URL` value (empty means the default).
+pub fn catalog_url_from(raw: &str) -> String {
     let t = raw.trim();
     if t.is_empty() {
         DEFAULT_CATALOG_URL.to_string()

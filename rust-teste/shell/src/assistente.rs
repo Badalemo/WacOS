@@ -661,12 +661,20 @@ fn cria_evento(arg: &str) -> String {
     }
     let ini = dias_de(num(0, 4), num(5, 7), num(8, 10)) * 1440 + hh * 60 + mm - fuso_min();
     let f = arquivo_shell("calendario.txt");
-    let Ok(mut linhas) = comum::app2d::read_store(&f, true) else { return String::new() };
+    // Under the store lock so an open Calendar cannot save over this event in between.
+    let criado = comum::app2d::with_store_lock(&f, || acrescenta_evento(&f, ini, dia, &titulo));
+    let Ok(Some(id)) = criado else { return String::new() };
+    log!("assistente: evento criado no Calendário (id {id})");
+    let data: String = format!("{}/{}", b[8..10].iter().collect::<String>(), b[5..7].iter().collect::<String>());
+    format!("{} {}", tr("Evento"), if dia { data } else { format!("{data} {}", b[11..16].iter().collect::<String>()) })
+}
+fn acrescenta_evento(f: &std::path::Path, ini: i64, dia: bool, titulo: &str) -> Option<i32> {
+    let mut linhas = comum::app2d::read_store(f, true).ok()?;
     let mut id = 1;
     for l in &linhas {
         let c: Vec<&str> = l.split('\t').collect();
         if c.len() >= 2 && (c[0] == "E" || c[0] == "C") {
-            let Some(next) = c[1].parse::<i32>().ok().and_then(|n| n.checked_add(1)) else { return String::new() };
+            let next = c[1].parse::<i32>().ok().and_then(|n| n.checked_add(1))?;
             id = id.max(next);
         }
     }
@@ -674,12 +682,7 @@ fn cria_evento(arg: &str) -> String {
         linhas.push("# Calendário do WacOS (E = evento: id, início, fim em minutos desde 1970, dia inteiro, título, cor, notas)".into());
     }
     linhas.push(format!("E\t{id}\t{ini}\t{}\t{}\t{titulo}\t0\t\t1", ini + if dia { 1440 } else { 60 }, if dia { 1 } else { 0 }));
-    if id == i32::MAX || !comum::app2d::write_lines(&f, &linhas) {
-        return String::new();
-    }
-    log!("assistente: evento criado no Calendário (id {id})");
-    let data: String = format!("{}/{}", b[8..10].iter().collect::<String>(), b[5..7].iter().collect::<String>());
-    format!("{} {}", tr("Evento"), if dia { data } else { format!("{data} {}", b[11..16].iter().collect::<String>()) })
+    (id != i32::MAX && comum::app2d::write_lines(f, &linhas)).then_some(id)
 }
 /// o estado do PC (memória, bateria, disco, tempo ligado), quando a pergunta é sobre ele
 pub fn estado_do_pc() -> String {

@@ -430,14 +430,14 @@ pub fn set_setting(k: &str, v: &str) {
             let _ = KillTimer(a().hwnd, T_SLIDE);
         }
     }
-    load_settings(); // o Shell também grava aqui: parte do arquivo atual
     SETTINGS.get().insert(k.into(), v.into());
     let caminho = std::path::Path::new(SETTINGS_PATH.get().as_str());
-    match ajustes::atualizar(caminho, |m| {
+    // One read under the lock: the written map also carries what the Shell saved meanwhile (S11).
+    match ajustes::atualizar_lendo(caminho, |m| {
         m.insert(k.into(), v.into());
     }) {
-        Ok(()) => {
-            load_settings();
+        Ok(m) => {
+            *SETTINGS.get() = m;
         }
         Err(e) => {
             // sem caixa de mensagem (a gravação vem de um clique, na thread da interface): só o registro
