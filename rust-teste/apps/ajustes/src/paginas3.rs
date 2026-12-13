@@ -19,6 +19,7 @@ use comum::windows::Win32::UI::Shell::Common::COMDLG_FILTERSPEC;
 use comum::windows::Win32::UI::Shell::*;
 use comum::windows::Win32::UI::WindowsAndMessaging::*;
 use comum::*;
+use comum::atalhos_proprios as ap;
 
 use crate::modelo::*;
 use crate::paginas::*;
@@ -1498,6 +1499,8 @@ pub fn teclado() -> Page {
         rows.push(note("Clique num atalho e aperte as teclas novas (Esc cancela). O atalho escolhido vale antes dos atalhos fixos do WacOS e dos apps."));
         p.groups.push(g(rows, "Atalhos de Teclado", ""));
     }
+    // atalhos próprios (opcional): abrir, comando, trazer app, encaixar janela, modo escuro e mídia
+    p.groups.push(g(linhas_proprias(), &tr_pick("Atalhos Próprios", "Custom Shortcuts"), ""));
     // PR #339: mapeamento do teclado ao estilo Mac
     p.groups.push(g(vec![
         flag1("Trocar Alt e Ctrl esquerdos", "trocar_alt_ctrl_esquerdos", "0"),
@@ -1599,6 +1602,28 @@ unsafe extern "system" fn grava_hook(code: i32, w_: WPARAM, l: LPARAM) -> LRESUL
 }
 /// issue #568: grava o próximo atalho apertado para a ação (Esc cancela; 15 s sem nada, desiste)
 fn grava_atalho(id: &str) {
+    if let Some(s) = grava_teclas() {
+        tira_repetido(&s, None);
+        set_setting(&format!("atalho_{id}"), &s);
+    }
+    rebuild();
+}
+/// o mesmo atalho noutra ação (fixa ou própria) sai de lá; `fica` é o atalho próprio que está sendo gravado
+fn tira_repetido(s: &str, fica: Option<usize>) {
+    for (outro, _, _) in ATALHOS.iter() {
+        if setting(&format!("atalho_{outro}"), "") == s {
+            set_setting(&format!("atalho_{outro}"), "");
+        }
+    }
+    let l = proprios();
+    let n = l.len();
+    let l: Vec<ap::Atalho> = l.into_iter().enumerate().filter(|(i, a)| Some(*i) == fica || a.teclas != s).map(|(_, a)| a).collect();
+    if l.len() != n {
+        set_setting(ap::CHAVE, &ap::gravar(&l));
+    }
+}
+/// a próxima combinação apertada ("ctrl+win+75"); None se cancelou (Esc) ou passou 15 s
+fn grava_teclas() -> Option<String> {
     use std::sync::atomic::Ordering;
     unsafe {
         *GRAVADO.lock().unwrap_or_else(|e| e.into_inner()) = None;
@@ -1607,7 +1632,7 @@ fn grava_atalho(id: &str) {
         let hi = comum::windows::Win32::System::LibraryLoader::GetModuleHandleW(None).map(|m| HINSTANCE(m.0)).unwrap_or_default();
         let Ok(hk) = SetWindowsHookExW(WH_KEYBOARD_LL, Some(grava_hook), hi, 0) else {
             GRAVANDO.store(false, Ordering::Relaxed);
-            return;
+            return None;
         };
         // o aviso: uma janelinha centrada sobre os Ajustes
         let mut wr = RECT::default();
@@ -1630,17 +1655,127 @@ fn grava_atalho(id: &str) {
             let _ = DestroyWindow(aviso);
         }
     }
-    let novo = GRAVADO.lock().unwrap_or_else(|e| e.into_inner()).take();
-    if let Some(s) = novo {
-        // o mesmo atalho em outra ação sai de lá
-        for (outro, _, _) in ATALHOS.iter() {
-            if *outro != id && setting(&format!("atalho_{outro}"), "") == s {
-                set_setting(&format!("atalho_{outro}"), "");
+    GRAVADO.lock().unwrap_or_else(|e| e.into_inner()).take()
+}
+// ================= Atalhos próprios (comum::atalhos_proprios): opcionais, a lista começa vazia
+fn proprios() -> Vec<ap::Atalho> {
+    ap::ler(&setting(ap::CHAVE, ""))
+}
+fn grava_proprios(l: &[ap::Atalho]) {
+    set_setting(ap::CHAVE, &ap::gravar(l));
+    rebuild();
+}
+/// pede o alvo (caminho, endereço ou comando) e chama `ok` com ele
+fn pede_alvo(tipo: ap::Tipo, atual: &str, ok: Rc<dyn Fn(String)>) {
+    let msg = match tipo {
+        ap::Tipo::Comando => tr_pick("O comando roda escondido no Prompt de Comando (cmd /c), na pasta do usuário.", "The command runs hidden in Command Prompt (cmd /c), in your user folder."),
+        ap::Tipo::Alternar => tr_pick("O caminho do .exe do app. Se ele já estiver aberto, a janela vem para a frente; senão, ele abre.", "The app's .exe path. If it is already open, its window comes to the front; otherwise it launches."),
+        _ => tr_pick("O caminho de um app, arquivo ou pasta, ou um endereço (https://...).", "The path of an app, file or folder, or a web address (https://...)."),
+    };
+    crate::ask_text(&tipo.nome(), &msg, &tr_pick("OK", "OK"), false, Rc::new(move |t: String| {
+        let t = t.trim().to_string();
+        if !t.is_empty() {
+            ok(t);
+        }
+    }), atual);
+}
+/// novo atalho próprio: grava as teclas e, se o tipo precisar, pede o alvo
+fn novo_proprio(tipo: ap::Tipo) {
+    if proprios().len() >= ap::MAX {
+        return;
+    }
+    let Some(k) = grava_teclas() else {
+        rebuild();
+        return;
+    };
+    let salva = move |alvo: String| {
+        tira_repetido(&k, None);
+        let mut l = proprios();
+        l.push(ap::Atalho { teclas: k.clone(), tipo, alvo });
+        grava_proprios(&l);
+    };
+    if tipo.usa_alvo() {
+        pede_alvo(tipo, "", Rc::new(salva));
+    } else {
+        salva(String::new());
+    }
+}
+fn linhas_proprias() -> Vec<Row> {
+    let nomes: Vec<String> = ap::TIPOS.iter().map(|t| t.nome()).collect();
+    let mut opts = nomes.clone();
+    opts.push(tr_pick("Trocar teclas\u{2026}", "Change keys\u{2026}"));
+    opts.push(tr_pick("Remover atalho", "Remove shortcut"));
+    let mut rows: Vec<Row> = proprios()
+        .into_iter()
+        .map(|at| {
+            let (kg, ks) = (at.teclas.clone(), at.teclas.clone());
+            let mut r = popup_v(
+                &atalho_nome(&at.teclas),
+                opts.clone(),
+                move || proprios().iter().find(|a| a.teclas == kg).and_then(|a| ap::TIPOS.iter().position(|t| *t == a.tipo)).map(|i| i as i32).unwrap_or(0),
+                move |i| {
+                    let l = proprios();
+                    let Some(pos) = l.iter().position(|a| a.teclas == ks) else { return };
+                    let i = i.max(0) as usize;
+                    match ap::TIPOS.get(i).copied() {
+                        Some(t) if t.usa_alvo() => {
+                            let atual = if l[pos].tipo.usa_alvo() { l[pos].alvo.clone() } else { String::new() };
+                            let k = ks.clone();
+                            pede_alvo(t, &atual, Rc::new(move |alvo: String| {
+                                let mut l = proprios();
+                                if let Some(a) = l.iter_mut().find(|a| a.teclas == k) {
+                                    a.tipo = t;
+                                    a.alvo = alvo;
+                                }
+                                grava_proprios(&l);
+                            }));
+                        }
+                        Some(t) => {
+                            let mut l = l;
+                            l[pos].tipo = t;
+                            l[pos].alvo.clear();
+                            grava_proprios(&l);
+                        }
+                        None if i == ap::TIPOS.len() => {
+                            if let Some(novo) = grava_teclas() {
+                                tira_repetido(&novo, Some(pos));
+                                let mut l = proprios();
+                                if let Some(a) = l.iter_mut().find(|a| a.teclas == ks) {
+                                    a.teclas = novo;
+                                }
+                                grava_proprios(&l);
+                            } else {
+                                rebuild();
+                            }
+                        }
+                        None => {
+                            let mut l = l;
+                            l.remove(pos);
+                            grava_proprios(&l);
+                        }
+                    }
+                },
+            );
+            if at.tipo.usa_alvo() {
+                r.detail = at.alvo.clone();
+            }
+            r
+        })
+        .collect();
+    let mut novos = vec![tr_pick("Escolher a ação\u{2026}", "Choose an action\u{2026}")];
+    novos.extend(nomes);
+    rows.push(popup_v(&tr_pick("Novo atalho", "New shortcut"), novos, || 0, |i| {
+        if i > 0 {
+            if let Some(t) = ap::TIPOS.get(i as usize - 1).copied() {
+                novo_proprio(t);
             }
         }
-        set_setting(&format!("atalho_{id}"), &s);
-    }
-    rebuild();
+    }));
+    rows.push(note(&tr_pick(
+        "Escolha a ação e aperte as teclas (Esc cancela). As ações de janela valem para a janela da frente. Um atalho fixo do WacOS com as mesmas teclas sai de lá.",
+        "Choose an action, then press the keys (Esc cancels). Window actions apply to the front window. A built-in WacOS shortcut with the same keys is cleared.",
+    )));
+    rows
 }
 pub fn trackpad() -> Page {
     let mut p = Page::settings_only();
