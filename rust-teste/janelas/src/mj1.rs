@@ -1890,16 +1890,17 @@ static G_PROPRIA: AtomicBool = AtomicBool::new(false);
 static G_TAHOE: AtomicBool = AtomicBool::new(false);
 /// semaforos_direita=1 (lights_right)
 static G_DIREITA: AtomicBool = AtomicBool::new(false);
-static G_INTEGRADA: AtomicBool = AtomicBool::new(false);
 static LENDO_TEMA: AtomicBool = AtomicBool::new(false);
 static TEMA_AT: AtomicU32 = AtomicU32::new(0);
 /// o Chrome de teste conta como ligado: as provas continuam
 pub fn barra_propria() -> bool {
-    !barra_integrada() && (G_PROPRIA.load(Ordering::SeqCst) || prova_abas())
+    tema_tahoe();
+    G_PROPRIA.load(Ordering::SeqCst) || prova_abas()
 }
+/// semáforos integrados à esquerda nas barras padrão: sempre, salvo com semaforos_direita=1
 pub fn barra_integrada() -> bool {
     tema_tahoe();
-    G_INTEGRADA.load(Ordering::SeqCst)
+    !G_DIREITA.load(Ordering::SeqCst)
 }
 pub fn tema_golden() -> bool {
     tema_tahoe() && G_GOLDEN.load(Ordering::SeqCst)
@@ -1917,8 +1918,6 @@ fn ler_tema() {
     G_GOLDEN.store(s.contains("golden_gate=1"), Ordering::SeqCst);
     G_PROPRIA.store(s.contains("barra_mac_propria=1"), Ordering::SeqCst);
     G_DIREITA.store(s.contains("semaforos_direita=1"), Ordering::SeqCst);
-    let integrada = String::from_utf8_lossy(&buf).trim_start_matches('\u{feff}').lines().any(|linha| linha.trim() == "barra_integrada=1");
-    G_INTEGRADA.store(integrada, Ordering::SeqCst);
     // o tema dos botões (semaforo.h com SEMAFORO_SEM_ESPERA): lido aqui, fora da thread da janela
     semaforo::definir_externo(semaforo::ler_do_arquivo());
 }
