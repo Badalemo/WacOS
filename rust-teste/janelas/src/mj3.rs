@@ -13,6 +13,9 @@ pub unsafe extern "system" fn overlay_proc(h: HWND, m: u32, w_: WPARAM, l: LPARA
                 let Some(i) = inf else { return DefWindowProcW(h, m, w_, l) };
                 let r = bar_rect(i);
                 let p = POINT { x: pt_l.x - r.left, y: pt_l.y - r.top };
+                if i.integrada {
+                    return if hit_light(i, p) >= 0 { LRESULT(HTCLIENT as isize) } else { LRESULT(HTTRANSPARENT as isize) };
+                }
                 let sc = scale(i.owner);
                 if i.custom {
                     // só as duas faixas pintadas; o resto deixa o clique passar para a barra do app (abas, arrastar)
@@ -209,8 +212,11 @@ pub unsafe extern "system" fn overlay_proc(h: HWND, m: u32, w_: WPARAM, l: LPARA
                     }
                     // os símbolos (× − +) só em cima dos botões do Mac, como no Mac
                     let sc_ = scale(i.owner);
-                    let luzes = alvo == 0
-                        && (!i.custom || if i.direita { (bar_rect(i).right - bar_rect(i).left - p.x) as f32 / sc_ < patch_l(i) } else { (p.x as f32 / sc_) < patch_l(i) });
+                    let luzes = if i.integrada {
+                        hit_light(i, p) >= 0
+                    } else {
+                        alvo == 0 && (!i.custom || if i.direita { (bar_rect(i).right - bar_rect(i).left - p.x) as f32 / sc_ < patch_l(i) } else { (p.x as f32 / sc_) < patch_l(i) })
+                    };
                     if luzes != i.hover_lights {
                         i.hover_lights = luzes;
                         paint(i);
