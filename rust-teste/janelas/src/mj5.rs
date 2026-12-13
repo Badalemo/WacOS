@@ -1151,9 +1151,12 @@ pub unsafe extern "system" fn leve_proc(h: HWND, m: u32, w_: WPARAM, l: LPARAM, 
             let _ = RemovePropW(h, PROP_CANTO);
         }
         if m == WM_TIMER && w_.0 == 0x4D43 {
+            if !visible(h) || iconic(h) {
+                return LRESULT(0);
+            }
             // tema claro/escuro mudou: a cor do contorno. A cor do app: só nas duas primeiras voltas com a janela à mostra
             let vezes = GetPropW(h, w!("MacJanelaFundoN")).0 as isize;
-            if vezes < 2 && visible(h) && !iconic(h) {
+            if vezes < 2 {
                 let _ = SetPropW(h, w!("MacJanelaFundoN"), HANDLE((vezes + 1) as *mut _));
                 let f = amostra_fundo(h);
                 if f != 0 {

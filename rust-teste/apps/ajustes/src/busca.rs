@@ -3,7 +3,7 @@ use std::ops::Range;
 use comum::app2d::dw;
 use comum::windows::Win32::Graphics::Direct2D::*;
 use comum::windows::Win32::Graphics::DirectWrite::*;
-use comum::{col, pt, rf, w, Cor, RectF};
+use comum::{pt, rf, w, Cor, RectF};
 
 use crate::modelo::Ctx;
 
@@ -326,7 +326,15 @@ impl IndicePainel {
         }
 
         for (campo, prioridade, alvo) in &self.campos {
+            // O caso comum é uma só palavra. Evita alocações e a varredura
+            // palavra por palavra dos campos que não contêm o termo.
+            if !corrigir && q.termos.len() == 1 && !campo.normal.contains(&q.termos[0]) {
+                continue;
+            }
             let termos = casar(campo);
+            if termos.iter().all(Option::is_none) {
+                continue;
+            }
             // Um nome de painel pode qualificar a busca, como em "dock genie".
             let juntos = qualificado
                 .iter()
@@ -340,9 +348,6 @@ impl IndicePainel {
             let Some(pontos) = pontuar(&juntos) else {
                 continue;
             };
-            if termos.iter().all(Option::is_none) {
-                continue;
-            }
             let frase = if campo.normal == q.frase {
                 38
             } else if q.termos.len() > 1 && campo.normal.contains(&q.frase) {
@@ -427,18 +432,57 @@ pub struct Resultado {
     pub alvo: Option<Alvo>,
 }
 
-fn contraste(accent: Cor) -> Cor {
-    let linear = |v: f32| {
-        if v <= 0.04045 {
-            v / 12.92
-        } else {
-            ((v + 0.055) / 1.055).powf(2.4)
-        }
+pub const SEPARADOR_CAMINHO: &str = "\u{00a0}› ";
+
+pub fn desenhar_caminho(
+    c: &Ctx,
+    caminho: &str,
+    r: RectF,
+    fonte: &IDWriteTextFormat,
+    pais: Cor,
+    destino: Cor,
+) {
+    let Some((ancestrais, ultima)) = caminho.rsplit_once(SEPARADOR_CAMINHO) else {
+        crate::text_raw(c, caminho, r, fonte, pais);
+        return;
     };
-    let lum = 0.2126 * linear(accent.r) + 0.7152 * linear(accent.g) + 0.0722 * linear(accent.b);
-    // Ponto em que preto e branco têm o mesmo contraste com o fundo.
-    let v = if lum >= 0.179 { 0.0 } else { 1.0 };
-    col(v, v, v, 1.0)
+    unsafe {
+        let s = w(caminho);
+        let Ok(layout) = dw().CreateTextLayout(&s, fonte, r.right - r.left, r.bottom - r.top)
+        else {
+            crate::text_raw(c, caminho, r, fonte, pais);
+            return;
+        };
+        if let Ok(pincel) = c.rt.CreateSolidColorBrush(&destino, None) {
+            let inicio =
+                ancestrais.encode_utf16().count() + SEPARADOR_CAMINHO.encode_utf16().count();
+            let faixa = DWRITE_TEXT_RANGE {
+                startPosition: inicio as u32,
+                length: ultima.encode_utf16().count() as u32,
+            };
+            let _ = layout.SetDrawingEffect(&pincel, faixa);
+        }
+        let separador = Cor {
+            a: pais.a * 0.67,
+            ..pais
+        };
+        if let Ok(pincel) = c.rt.CreateSolidColorBrush(&separador, None) {
+            for (i, _) in caminho.match_indices(SEPARADOR_CAMINHO) {
+                let faixa = DWRITE_TEXT_RANGE {
+                    startPosition: caminho[..i].encode_utf16().count() as u32 + 1,
+                    length: 1,
+                };
+                let _ = layout.SetDrawingEffect(&pincel, faixa);
+            }
+        }
+        c.br.SetColor(&pais);
+        c.rt.DrawTextLayout(
+            pt(r.left, r.top),
+            &layout,
+            &c.br,
+            D2D1_DRAW_TEXT_OPTIONS_CLIP | D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT,
+        );
+    }
 }
 
 pub fn desenhar(c: &Ctx, texto: &TextoMarcado, r: RectF, fonte: &IDWriteTextFormat, cor: Cor) {
@@ -464,55 +508,32 @@ pub fn desenhar(c: &Ctx, texto: &TextoMarcado, r: RectF, fonte: &IDWriteTextForm
             }
         }
         let opts = D2D1_DRAW_TEXT_OPTIONS_CLIP | D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT;
-        if let Ok(letras) = c.rt.CreateSolidColorBrush(&contraste(c.accent), None) {
-            c.rt.PushAxisAlignedClip(&r, D2D1_ANTIALIAS_MODE_ALIASED);
-            c.br.SetColor(&c.accent);
-            for faixa in &texto.realces {
-                let faixa = DWRITE_TEXT_RANGE {
-                    startPosition: faixa.start,
-                    length: faixa.end - faixa.start,
-                };
-                let mut n = 0;
-                let _ = layout.HitTestTextRange(
-                    faixa.startPosition,
-                    faixa.length,
-                    r.left,
-                    r.top,
-                    None,
-                    &mut n,
-                );
-                let mut areas = vec![DWRITE_HIT_TEST_METRICS::default(); n as usize];
-                if layout
-                    .HitTestTextRange(
-                        faixa.startPosition,
-                        faixa.length,
-                        r.left,
-                        r.top,
-                        Some(&mut areas),
-                        &mut n,
-                    )
-                    .is_ok()
-                    && layout.SetDrawingEffect(&letras, faixa).is_ok()
+        c.rt.PushAxisAlignedClip(&r, D2D1_ANTIALIAS_MODE_ALIASED);
+        c.br.SetColor(&c.accent);
+        for faixa in &texto.realces {
+            let pos = faixa.start;
+            let len = faixa.end - pos;
+            let mut n = 0;
+            let _ = layout.HitTestTextRange(pos, len, r.left, r.top, None, &mut n);
+            let mut areas = vec![DWRITE_HIT_TEST_METRICS::default(); n as usize];
+            if layout
+                .HitTestTextRange(pos, len, r.left, r.top, Some(&mut areas), &mut n)
+                .is_ok()
+            {
+                for area in areas
+                    .iter()
+                    .take(n as usize)
+                    .filter(|a| !a.isTrimmed.as_bool())
                 {
-                    for area in areas
-                        .iter()
-                        .take(n as usize)
-                        .filter(|a| !a.isTrimmed.as_bool())
-                    {
-                        c.rt.FillRectangle(
-                            &rf(
-                                area.left,
-                                area.top,
-                                area.left + area.width,
-                                area.top + area.height,
-                            ),
-                            &c.br,
-                        );
-                    }
+                    let base = area.top + area.height - 0.5;
+                    c.rt.FillRectangle(
+                        &rf(area.left, base - 1.25, area.left + area.width, base),
+                        &c.br,
+                    );
                 }
             }
-            c.rt.PopAxisAlignedClip();
         }
+        c.rt.PopAxisAlignedClip();
         c.br.SetColor(&cor);
         c.rt.DrawTextLayout(pt(r.left, r.top), &layout, &c.br, opts);
     }

@@ -1942,8 +1942,19 @@ fn auto_appearance() {
         let _ = SendMessageTimeoutW(HWND_BROADCAST, WM_SETTINGCHANGE, WPARAM(0), LPARAM(w!("ImmersiveColorSet").0 as isize), SMTO_ABORTIFHUNG, 200, None);
     });
 }
-fn reg_msg(n: &str) -> u32 {
-    unsafe { RegisterWindowMessageW(pc(&wz(n))) }
+// Each call site uses a literal name. Retry if registration fails.
+macro_rules! reg_msg {
+    ($name:literal) => {{
+        static ID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        let id = ID.load(Ordering::Relaxed);
+        if id != 0 {
+            id
+        } else {
+            let registered = unsafe { RegisterWindowMessageW(w!($name)) };
+            ID.store(registered, Ordering::Relaxed);
+            registered
+        }
+    }};
 }
 /// Alt+` no teclado japonês/coreano/chinês liga e desliga o IME: lá fica com o Windows
 fn ime_usa_alt_crase() -> bool {
@@ -2089,9 +2100,98 @@ fn refresh_keyboard_flags(so_dock: bool) {
         shell::setting("bloqueio", "1") != "0",
     ));
 }
+const WM_SETTINGS_READ: u32 = WM_APP + 102;
+
+#[derive(Default)]
+struct ReloadQueue<T> {
+    reading: Option<std::sync::mpsc::Receiver<T>>,
+    again: bool,
+    full: bool,
+}
+
+impl<T: Send + 'static> ReloadQueue<T> {
+    fn request(&mut self, full: bool, read: impl FnOnce() -> T + Send + 'static, wake: fn()) {
+        self.full |= full;
+        if self.reading.is_some() {
+            self.again = true;
+            return;
+        }
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.reading = Some(rx);
+        let _ = std::thread::Builder::new().name("settings-read".into()).spawn(move || {
+            if tx.send(read()).is_ok() { wake(); }
+        });
+    }
+    fn take(&mut self) -> Option<(Option<T>, bool, bool)> {
+        use std::sync::mpsc::TryRecvError;
+        let result = match self.reading.as_ref()?.try_recv() {
+            Err(TryRecvError::Empty) => return None,
+            result => result.ok(),
+        };
+        self.reading = None;
+        Some((result, std::mem::take(&mut self.full), std::mem::take(&mut self.again)))
+    }
+}
+
+static RELOADS: Mutex<ReloadQueue<Option<shell::SettingsRead>>> =
+    Mutex::new(ReloadQueue { reading: None, again: false, full: false });
+
+pub(crate) fn request_reload(full: bool) {
+    RELOADS.lock().unwrap().request(full, shell::read_settings, || post(WM_SETTINGS_READ, 0, 0));
+}
+
+fn finish_reload() {
+    let ready = RELOADS.lock().unwrap().take();
+    let Some((result, full, again)) = ready else { return };
+    if again {
+        request_reload(full);
+        return;
+    }
+    if let Some(read) = result.flatten() {
+        if !shell::apply_settings(read) {
+            request_reload(full);
+            return;
+        }
+    } else {
+        // Settings may have already delivered a local key through WM_COPYDATA.
+        // Notify listeners using memory even when the file cannot be read.
+        log!("ajustes: leitura falhou, mantidos os ajustes atuais");
+    }
+    if full {
+        ajustes_mudaram();
+    } else {
+        backdrop::reload();
+        anim::REDUCE_MOTION.store(shell::setting("reduzir_movimento", "0") == "1", Ordering::Relaxed);
+        crate::airdrop::on_settings_changed();
+    }
+}
+
+#[test]
+fn slow_settings_read_coalesces_and_preserves_full_reload() {
+    use std::sync::mpsc::channel;
+    use std::time::Duration;
+    let mut queue = ReloadQueue::default();
+    let (release, wait) = channel();
+    queue.request(false, move || wait.recv_timeout(Duration::from_secs(3)).unwrap(), || {});
+    for i in 0..100 {
+        queue.request(i == 1, || 99, || {});
+    }
+    assert!(queue.take().is_none());
+    release.send(1).unwrap();
+    let deadline = std::time::Instant::now() + Duration::from_secs(3);
+    loop {
+        if let Some(result) = queue.take() {
+            assert_eq!(result, (Some(1), true, true));
+            break;
+        }
+        assert!(std::time::Instant::now() < deadline);
+        std::thread::yield_now();
+    }
+    assert!(queue.take().is_none());
+}
+
 fn ajustes_mudaram() {
     let u = ULT.get().get_or_insert_with(|| Ultimos { liquid: theme_now(), theme: theme_now(), all: "?".into(), baixo: "?".into(), ocultar: "?".into(), altura: "?".into(), logo: "?".into(), lang: idioma::current() as i32 });
-    shell::load_settings();
     crate::barraicones::icons_changed(); // PR #358: estilo dos ícones da barra de menus
     refresh_keyboard_flags(shell::so_dock());
     janelas::sincronizar_zen();
@@ -2183,7 +2283,7 @@ fn ajustes_mudaram() {
             TRUE
         }
         unsafe {
-            let _ = EnumWindows(Some(cb), LPARAM(reg_msg("ShellAjustesMudaram") as isize));
+            let _ = EnumWindows(Some(cb), LPARAM(reg_msg!("ShellAjustesMudaram") as isize));
         }
         log!("tema: {} (janelas avisadas)", u.theme);
         ponteiro::tema_leopard(u.theme == 3);
@@ -2209,6 +2309,8 @@ fn ajustes_mudaram() {
     }
 }
 unsafe extern "system" fn msg_proc(h: HWND, m: u32, w_: WPARAM, l: LPARAM) -> LRESULT {
+    const REDRAW_REFRESH: usize = 0x5752;
+    static REDRAW_PENDING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
     if m == shell::WM_NA_INTERFACE {
         shell::roda_na_interface(l);
         return LRESULT(0);
@@ -2243,8 +2345,8 @@ unsafe extern "system" fn msg_proc(h: HWND, m: u32, w_: WPARAM, l: LPARAM) -> LR
             ocultar_automatico_off();
         }
     }
-    let reload = reg_msg("ShellAjustesMudaram");
-    if m == reg_msg("ShellReiniciar") {
+    let reload = reg_msg!("ShellAjustesMudaram");
+    if m == reg_msg!("ShellReiniciar") {
         if REINICIO_PENDENTE.compare_exchange(false, true, Ordering::AcqRel, Ordering::Relaxed).is_err() {
             return LRESULT(0);
         }
@@ -2260,7 +2362,7 @@ unsafe extern "system" fn msg_proc(h: HWND, m: u32, w_: WPARAM, l: LPARAM) -> LR
         match std::process::Command::new(&exe).arg("--depois-de").arg(GetCurrentProcessId().to_string()).current_dir(shell::dir()).spawn() {
             Ok(mut child) => {
                 let janela = h.0 as isize;
-                let pronto = reg_msg("ShellReiniciarConfirmado");
+                let pronto = reg_msg!("ShellReiniciarConfirmado");
                 std::thread::spawn(move || {
                     let inicio = std::time::Instant::now();
                     loop {
@@ -2294,7 +2396,7 @@ unsafe extern "system" fn msg_proc(h: HWND, m: u32, w_: WPARAM, l: LPARAM) -> LR
         }
         return LRESULT(0);
     }
-    if m == reg_msg("ShellReiniciarConfirmado") {
+    if m == reg_msg!("ShellReiniciarConfirmado") {
         if !REINICIO_PENDENTE.load(Ordering::Acquire) {
             return LRESULT(0);
         }
@@ -2304,23 +2406,23 @@ unsafe extern "system" fn msg_proc(h: HWND, m: u32, w_: WPARAM, l: LPARAM) -> LR
         quit("reiniciar");
         return LRESULT(0);
     }
-    if m == reg_msg("WacOSConfiguracoesDoWindows") {
+    if m == reg_msg!("WacOSConfiguracoesDoWindows") {
         crate::configuracoes::permitir(); // o Ajustes vai abrir o Configurações do Windows de propósito
         return LRESULT(0);
     }
-    if m == reg_msg("ShellAbrirCentral") {
+    if m == reg_msg!("ShellAbrirCentral") {
         central::toggle();
         return LRESULT(0);
     }
-    if m == reg_msg("ShellAbrirNotificacoes") {
+    if m == reg_msg!("ShellAbrirNotificacoes") {
         notificacoes::toggle();
         return LRESULT(0);
     }
-    if m == reg_msg("ShellAbrirSpotlight") {
+    if m == reg_msg!("ShellAbrirSpotlight") {
         post(WM_APP_SPOTLIGHT, 0, 0);
         return LRESULT(0);
     }
-    if m == reg_msg("ShellAbrirPainel") {
+    if m == reg_msg!("ShellAbrirPainel") {
         // pedido de fora: entra na fila de entrada da janela da frente enquanto abre (senão não vem para a frente)
         let fg = GetForegroundWindow();
         let ft = if fg.0.is_null() { 0 } else { GetWindowThreadProcessId(fg, None) };
@@ -2352,49 +2454,49 @@ unsafe extern "system" fn msg_proc(h: HWND, m: u32, w_: WPARAM, l: LPARAM) -> LR
     if atualizacao::handle(m) {
         return LRESULT(0);
     }
-    if m == reg_msg("ShellReiniciarVidro") {
+    if m == reg_msg!("ShellReiniciarVidro") {
         backdrop::restart();
         return LRESULT(1);
     }
-    if m == reg_msg("ShellCapturaVisivel") {
+    if m == reg_msg!("ShellCapturaVisivel") {
         backdrop::capture_visible(w_.0 != 0);
         return LRESULT(1);
     }
-    if m == reg_msg("ShellCapturaFeita") {
+    if m == reg_msg!("ShellCapturaFeita") {
         ilha::captura(w_.0 != 0);
         return LRESULT(0);
     }
-    if m == reg_msg("ShellJanelaAbrir") {
+    if m == reg_msg!("ShellJanelaAbrir") {
         // WacOSWindow.dll: janela nova, escondida e pintada
         abrir::open(HWND(w_.0 as *mut _), HWND(l.0 as *mut _));
         return LRESULT(0);
     }
-    if m == reg_msg("ShellAmpliarFoto") {
+    if m == reg_msg!("ShellAmpliarFoto") {
         // WacOSWindow.dll: a janela já mudou de tamanho
         crate::ampliar::second_photo(HWND(w_.0 as *mut _));
         return LRESULT(0);
     }
-    if m == reg_msg("ShellAmpliarPronto") {
+    if m == reg_msg!("ShellAmpliarPronto") {
         // a janela já reapareceu
         crate::ampliar::shown(HWND(w_.0 as *mut _));
         return LRESULT(0);
     }
-    if m == reg_msg("ShellMenuVerde") {
+    if m == reg_msg!("ShellMenuVerde") {
         // ponteiro parado no botão verde (DLL ou app nosso)
         crate::verde::show(HWND(w_.0 as *mut _), POINT { x: (l.0 & 0xFFFF) as i16 as i32, y: ((l.0 >> 16) & 0xFFFF) as i16 as i32 });
         return LRESULT(0);
     }
-    if m == reg_msg("ShellJanelaFechar") {
+    if m == reg_msg!("ShellJanelaFechar") {
         // WacOSWindow.dll: a janela vai sumir agora
         return LRESULT(crate::ampliar::fechar(HWND(w_.0 as *mut _), l.0) as isize);
     }
-    if m == reg_msg("ShellDockPastas") {
+    if m == reg_msg!("ShellDockPastas") {
         // o Finder fixou pastas no Dock (issue #469): relê o dock-pastas.txt
         dock::reload_settings();
         log!("dock: pastas fixadas pelo Finder");
         return LRESULT(0);
     }
-    if m == reg_msg("ShellLaunchpadExtras") {
+    if m == reg_msg!("ShellLaunchpadExtras") {
         let n = w_.0;
         if n > 0 {
             launchpad::recarregar_extras();
@@ -2403,12 +2505,12 @@ unsafe extern "system" fn msg_proc(h: HWND, m: u32, w_: WPARAM, l: LPARAM) -> LR
         ilha::aviso(&comum::tr(if n > 0 { "Adicionado ao Launchpad" } else { "Já está no Launchpad" }));
         return LRESULT(0);
     }
-    if m == reg_msg("ShellJanelasExcluidas") {
+    if m == reg_msg!("ShellJanelasExcluidas") {
         // Ajustes mudou a lista dos programas sem a barra do Mac (janelas-excluidas.txt)
         crate::janelas::lista_mudou();
         return LRESULT(0);
     }
-    if m == reg_msg("ShellIconeMudou") {
+    if m == reg_msg!("ShellIconeMudou") {
         apps::reload_icons();
         crate::barraicones::icons_changed();
         log!("ícone próprio: Dock, Alt+Tab, Launchpad e barra de menus recarregados");
@@ -2529,8 +2631,12 @@ unsafe extern "system" fn msg_proc(h: HWND, m: u32, w_: WPARAM, l: LPARAM) -> LR
         }
         return LRESULT(0);
     }
+    if m == WM_SETTINGS_READ {
+        finish_reload();
+        return LRESULT(0);
+    }
     if m == reload {
-        ajustes_mudaram();
+        request_reload(true);
         return LRESULT(0);
     }
     let shk = WM_SHELLHOOK.load(Ordering::Relaxed);
@@ -2540,7 +2646,16 @@ unsafe extern "system" fn msg_proc(h: HWND, m: u32, w_: WPARAM, l: LPARAM) -> LR
                 if w_.0 as u32 & 0x7FFF == HSHELL_WINDOWACTIVATED && shell::setting(comum::ampliacao::CANTOS_AO_MAXIMIZAR, "0") == "1" {
                     janelas::foreground(HWND(l.0 as *mut _));
                 }
-                changed();
+                // Coalesce ordinary title/icon updates. Activation, creation,
+                // destruction and flashing notifications remain immediate.
+                if w_.0 as u32 == HSHELL_REDRAW {
+                    if !REDRAW_PENDING.swap(true, Ordering::Relaxed) && SetTimer(h, REDRAW_REFRESH, 16, None) == 0 {
+                        REDRAW_PENDING.store(false, Ordering::Relaxed);
+                        changed();
+                    }
+                } else {
+                    changed();
+                }
                 if w_.0 as u32 & 0x7FFF == HSHELL_REDRAW && w_.0 & 0x8000 != 0 {
                     if let Some(a) = apps::of_window(HWND(l.0 as *mut _)) {
                         let agora = anim::now();
@@ -2576,11 +2691,18 @@ unsafe extern "system" fn msg_proc(h: HWND, m: u32, w_: WPARAM, l: LPARAM) -> LR
     match m {
         WM_TIMER => {
             match w_.0 {
+                REDRAW_REFRESH => {
+                    let _ = KillTimer(h, REDRAW_REFRESH);
+                    if REDRAW_PENDING.swap(false, Ordering::Relaxed) {
+                        changed();
+                    }
+                }
                 7 => {
                     let _ = KillTimer(msg(), 7);
                     changed();
                 }
                 1 => {
+                    finish_reload(); // recover if posting the worker notification failed
                     {
                         // issue #335: a Economia de energia liga e desliga sem aviso nos ajustes: o vidro é refeito
                         static SEM_T: AtomicI32 = AtomicI32::new(-1);
@@ -2608,7 +2730,10 @@ unsafe extern "system" fn msg_proc(h: HWND, m: u32, w_: WPARAM, l: LPARAM) -> LR
                     }
                     ensure_screenshot();
                 }
-                2 => tray::keepalive(),
+                2 => {
+                    janelas::helper_tick();
+                    tray::keepalive();
+                }
                 _ => {}
             }
             return LRESULT(0);
@@ -2638,7 +2763,7 @@ unsafe extern "system" fn msg_proc(h: HWND, m: u32, w_: WPARAM, l: LPARAM) -> LR
                 return LRESULT(0);
             }
             // o "ampliar" do Mac (MacJanela.dll): ocupa a área de trabalho e mantém cantos e sombra
-            let zoom = reg_msg("MacJanelaAmpliar");
+            let zoom = reg_msg!("MacJanelaAmpliar");
             let ampliada = !GetPropW(fg, w!("MacJanelaAmpliada")).is_invalid();
             let subir = w_.0 == VK_UP.0 as usize;
             if [w!("MacJanelaLeve"), w!("WacOSZoomWindow")].into_iter().any(|p| !GetPropW(fg, p).is_invalid()) {

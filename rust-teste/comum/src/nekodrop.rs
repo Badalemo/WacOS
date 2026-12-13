@@ -22,7 +22,7 @@ use windows::Win32::Security::{
     PSECURITY_DESCRIPTOR, PSID,
 };
 use windows::Win32::Storage::FileSystem::{
-    CreateFileW, FlushFileBuffers, ReadFile, WriteFile, FILE_ATTRIBUTE_NORMAL,
+    CreateFileW, ReadFile, WriteFile, FILE_ATTRIBUTE_NORMAL,
     FILE_FLAGS_AND_ATTRIBUTES, FILE_FLAG_OVERLAPPED, FILE_GENERIC_READ, FILE_GENERIC_WRITE,
     FILE_SHARE_NONE, OPEN_EXISTING,
 };
@@ -254,10 +254,10 @@ fn is_trusted_pipe(handle: HANDLE) -> bool {
     trusted
 }
 
-fn open_pipe_with(flags: FILE_FLAGS_AND_ATTRIBUTES) -> Option<PipeHandle> {
+fn open_pipe_with(flags: FILE_FLAGS_AND_ATTRIBUTES, timeout_ms: u32) -> Option<PipeHandle> {
     let pw = wz(PIPE_PATH);
     unsafe {
-        if !WaitNamedPipeW(pc(&pw), 150).as_bool() {
+        if !WaitNamedPipeW(pc(&pw), timeout_ms).as_bool() {
             return None;
         }
         let h = CreateFileW(
@@ -278,22 +278,34 @@ fn open_pipe_with(flags: FILE_FLAGS_AND_ATTRIBUTES) -> Option<PipeHandle> {
     }
 }
 
-fn open_pipe() -> Option<PipeHandle> {
-    open_pipe_with(FILE_ATTRIBUTE_NORMAL)
-}
-
 fn open_pipe_overlapped() -> Option<PipeHandle> {
-    open_pipe_with(FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OVERLAPPED)
+    open_pipe_with(FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OVERLAPPED, 150)
 }
 
 fn read_line_capped(handle: HANDLE, max_bytes: usize) -> Option<String> {
     let mut out = Vec::with_capacity(1024);
     let mut chunk = [0u8; 512];
+    let event = EventHandle(unsafe { CreateEventW(None, true, false, None) }.ok()?);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(500);
     while out.len() < max_bytes {
+        let remaining = deadline.checked_duration_since(std::time::Instant::now())?;
         let mut n = 0u32;
-        let ok = unsafe { ReadFile(handle, Some(&mut chunk), Some(&mut n), None) }.is_ok();
-        if !ok || n == 0 {
-            break;
+        let mut ov = OVERLAPPED { hEvent: event.0, ..Default::default() };
+        unsafe {
+            if let Err(e) = ReadFile(handle, Some(&mut chunk), None, Some(&mut ov)) {
+                if e.code() != ERROR_IO_PENDING.into() {
+                    return None;
+                }
+                if WaitForSingleObject(event.0, remaining.as_millis() as u32) != WAIT_OBJECT_0 {
+                    let _ = CancelIoEx(handle, Some(&ov));
+                    let _ = GetOverlappedResult(handle, &ov, &mut n, true);
+                    return None;
+                }
+            }
+            GetOverlappedResult(handle, &ov, &mut n, false).ok()?;
+        }
+        if n == 0 {
+            return None;
         }
         let slice = &chunk[..n as usize];
         if let Some(pos) = slice.iter().position(|&b| b == b'\n') {
@@ -310,19 +322,42 @@ fn read_line_capped(handle: HANDLE, max_bytes: usize) -> Option<String> {
 }
 
 fn write_pipe_cmd(cmd: &str) -> bool {
-    let Some(pipe) = open_pipe() else {
+    write_cmd_until(cmd, std::time::Instant::now() + std::time::Duration::from_millis(500))
+}
+
+fn write_cmd_until(cmd: &str, deadline: std::time::Instant) -> bool {
+    // Zero asks Windows to use the pipe's default wait, so skip sub-ms budgets.
+    let left = deadline.saturating_duration_since(std::time::Instant::now()).as_millis().min(150) as u32;
+    if left == 0 {
         return false;
-    };
-    let bytes = cmd.as_bytes();
-    let mut written = 0u32;
-    let ok = unsafe { WriteFile(pipe.0, Some(bytes), Some(&mut written), None) }.is_ok()
-        && written as usize == bytes.len();
-    if ok {
-        unsafe {
-            let _ = FlushFileBuffers(pipe.0);
-        }
     }
-    ok
+    let Some(pipe) = open_pipe_with(FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OVERLAPPED, left) else { return false };
+    write_until(pipe.0, cmd.as_bytes(), deadline)
+}
+
+fn write_until(handle: HANDLE, bytes: &[u8], deadline: std::time::Instant) -> bool {
+    unsafe {
+        let Ok(event) = CreateEventW(None, true, false, None) else { return false };
+        let event = EventHandle(event);
+        let mut ov = OVERLAPPED { hEvent: event.0, ..Default::default() };
+        let mut written = 0;
+        if std::time::Instant::now() >= deadline {
+            return false;
+        }
+        if let Err(e) = WriteFile(handle, Some(bytes), None, Some(&mut ov)) {
+            if e.code() != ERROR_IO_PENDING.into() {
+                return false;
+            }
+            let left = deadline.saturating_duration_since(std::time::Instant::now());
+            if WaitForSingleObject(event.0, left.as_millis() as u32) != WAIT_OBJECT_0 {
+                // Keep both the buffer and OVERLAPPED alive through cancellation.
+                let _ = CancelIoEx(handle, Some(&ov));
+                let _ = GetOverlappedResult(handle, &ov, &mut written, true);
+                return false;
+            }
+        }
+        GetOverlappedResult(handle, &ov, &mut written, false).is_ok() && written as usize == bytes.len()
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -580,7 +615,7 @@ pub fn query_status() -> Status {
         ..Default::default()
     };
     read_settings_file(&mut st);
-    if let Some(pipe) = open_pipe() {
+    if let Some(pipe) = open_pipe_overlapped() {
         if let Some(line) = read_line_capped(pipe.0, 65536) {
             parse_snapshot_json(&line, &mut st);
         }
@@ -916,30 +951,9 @@ impl ServicePipe {
         let stop_ev = Arc::new(EventHandle(stop_raw));
 
         let hello = b"{\"do\":\"client-open\"}\n";
-        let mut written = 0u32;
-        let mut wov = OVERLAPPED {
-            hEvent: io_ev.0,
-            ..Default::default()
-        };
-        let wr = unsafe { WriteFile(pipe.0, Some(hello), Some(&mut written), Some(&mut wov)) };
-        let write_ok = match wr {
-            Ok(()) => unsafe { GetOverlappedResult(pipe.0, &wov, &mut written, false).is_ok() },
-            Err(e) if e.code() == ERROR_IO_PENDING.into() => unsafe {
-                if WaitForSingleObject(io_ev.0, 500) == WAIT_OBJECT_0 {
-                    GetOverlappedResult(pipe.0, &wov, &mut written, false).is_ok()
-                } else {
-                    let _ = CancelIoEx(pipe.0, Some(&wov));
-                    let _ = GetOverlappedResult(pipe.0, &wov, &mut written, true);
-                    false
-                }
-            },
-            Err(_) => false,
-        };
-        if !write_ok || written as usize != hello.len() {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(500);
+        if !write_until(pipe.0, hello, deadline) {
             return None;
-        }
-        unsafe {
-            let _ = FlushFileBuffers(pipe.0);
         }
 
         let stop = Arc::new(AtomicBool::new(false));
@@ -1021,18 +1035,39 @@ impl ServicePipe {
     }
 }
 
-impl Drop for ServicePipe {
-    fn drop(&mut self) {
-        self.stop.store(true, Ordering::Relaxed);
+// A finished Rust entry point can still be running thread-local destructors.
+// Do not turn a bounded shutdown into a blocking join.
+fn wait_until_done(worker: std::thread::JoinHandle<()>, deadline: std::time::Instant) {
+    while !worker.is_finished() {
+        let left = deadline.saturating_duration_since(std::time::Instant::now());
+        if left.is_zero() { break; }
+        std::thread::sleep(left.min(std::time::Duration::from_millis(1)));
+    }
+}
+
+impl ServicePipe {
+    pub fn stop_until(&mut self, deadline: std::time::Instant) {
+        let Some(t) = self.thread.take() else { return };
+        self.stop.store(true, Ordering::Release);
         unsafe {
             let _ = SetEvent(self.stop_ev.0);
         }
-        if self.quit_on_drop {
-            let _ = write_pipe_cmd("{\"do\":\"client-quit\"}\n");
+        // The quit worker owns the pipe and buffer until overlapped cancellation
+        // drains, even if the driver completes cancellation after our deadline.
+        if self.quit_on_drop && std::time::Instant::now() < deadline {
+            if let Ok(quit) = std::thread::Builder::new().name("service-quit".into()).spawn(move || {
+                let _ = write_cmd_until("{\"do\":\"client-quit\"}\n", deadline);
+            }) {
+                wait_until_done(quit, deadline);
+            }
         }
-        if let Some(t) = self.thread.take() {
-            let _ = t.join();
-        }
+        wait_until_done(t, deadline);
+    }
+}
+
+impl Drop for ServicePipe {
+    fn drop(&mut self) {
+        self.stop_until(std::time::Instant::now() + std::time::Duration::from_millis(500));
     }
 }
 
@@ -1687,24 +1722,35 @@ impl EngineProcess {
     }
 
     fn stop_with_timeout(&mut self, max_wait_ms: u32) {
-        let _ = self.send_line("{\"do\":\"quit\"}");
-        *self.stdin.lock().unwrap() = None;
-        if let Some(mut ch) = self.child.lock().unwrap().take() {
-            let steps = max_wait_ms / 50;
-            for _ in 0..steps {
-                if let Ok(Some(_)) = ch.try_wait() {
-                    break;
+        self.stop_until(std::time::Instant::now() + std::time::Duration::from_millis(max_wait_ms as u64));
+    }
+
+    pub fn stop_until(&mut self, deadline: std::time::Instant) {
+        let Some(mut ch) = self.child.get_mut().unwrap_or_else(|err| err.into_inner()).take() else { return };
+        // The engine can stop draining stdin. Never wait on its pipe on the caller.
+        if std::time::Instant::now() < deadline {
+            if let Ok(mut input) = self.stdin.try_lock() {
+                if let Some(mut pipe) = input.take() {
+                    let _ = std::thread::Builder::new().spawn(move || {
+                        if std::time::Instant::now() < deadline {
+                            let _ = pipe.write_all(b"{\"do\":\"quit\"}\n");
+                        }
+                    });
                 }
-                std::thread::sleep(std::time::Duration::from_millis(50));
             }
-            let _ = ch.kill();
-            let _ = ch.wait();
         }
-        if let Some(r) = self.reader.take() {
-            let _ = r.join();
+        while !matches!(ch.try_wait(), Ok(Some(_))) {
+            let Some(left) = deadline.checked_duration_since(std::time::Instant::now()) else {
+                let _ = ch.kill();
+                break;
+            };
+            std::thread::sleep(left.min(std::time::Duration::from_millis(10)));
         }
-        if let Some(r) = self.stderr_reader.take() {
-            let _ = r.join();
+        // Closing the job also releases descendants that hold inherited pipe
+        // handles. Reader callbacks can need locks held by this caller.
+        self._job.take();
+        for thread in [self.reader.take(), self.stderr_reader.take()].into_iter().flatten() {
+            wait_until_done(thread, deadline);
         }
     }
 }
@@ -1953,6 +1999,63 @@ pub fn parse_engine_event(line: &str) -> Option<EngineEvent> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn service_shutdown_signals_reader_and_shares_expired_deadline() {
+        let (resume, stalled) = std::sync::mpsc::channel::<()>();
+        let (finished, done) = std::sync::mpsc::channel();
+        let mut service = ServicePipe {
+            stop: Arc::new(AtomicBool::new(false)),
+            stop_ev: Arc::new(EventHandle(unsafe { CreateEventW(None, true, false, None).unwrap() })),
+            thread: Some(std::thread::spawn(move || {
+                let _ = stalled.recv_timeout(std::time::Duration::from_secs(5));
+                let _ = finished.send(());
+            })),
+            quit_on_drop: false,
+        };
+        let deadline = std::time::Instant::now();
+        service.stop_until(deadline);
+        assert!(service.stop.load(Ordering::Acquire));
+        assert_eq!(unsafe { WaitForSingleObject(service.stop_ev.0, 0) }, WAIT_OBJECT_0);
+        assert!(done.try_recv().is_err());
+        drop(service);
+        resume.send(()).unwrap();
+        done.recv_timeout(std::time::Duration::from_secs(2)).unwrap();
+    }
+
+    #[test]
+    fn stalled_pipe_writer_obeys_deadline() {
+        use windows::Win32::Storage::FileSystem::PIPE_ACCESS_DUPLEX;
+        use windows::Win32::System::Pipes::{CreateNamedPipeW, PIPE_TYPE_BYTE};
+        let path = wz(&format!(r"\\.\pipe\wacos-write-test-{}", std::process::id()));
+        unsafe {
+            let server = PipeHandle(CreateNamedPipeW(pc(&path), PIPE_ACCESS_DUPLEX, PIPE_TYPE_BYTE, 1, 4096, 4096, 0, None));
+            assert!(!server.0.is_invalid());
+            let client = PipeHandle(CreateFileW(pc(&path), FILE_GENERIC_WRITE.0, FILE_SHARE_NONE, None,
+                OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OVERLAPPED, None).unwrap());
+            let start = std::time::Instant::now();
+            assert!(write_until(client.0, b"ready", start + std::time::Duration::from_secs(1)));
+            assert!(!write_until(client.0, &vec![0; 1024 * 1024], start + std::time::Duration::from_millis(100)));
+            assert!(start.elapsed() < std::time::Duration::from_secs(3));
+        }
+    }
+
+    #[test]
+    fn status_pipe_times_out_when_server_never_replies() {
+        use windows::Win32::Storage::FileSystem::PIPE_ACCESS_DUPLEX;
+        use windows::Win32::System::Pipes::{CreateNamedPipeW, PIPE_TYPE_BYTE};
+        let path = wz(&format!(r"\\.\pipe\wacos-status-test-{}", std::process::id()));
+        unsafe {
+            let server = PipeHandle(CreateNamedPipeW(pc(&path), PIPE_ACCESS_DUPLEX, PIPE_TYPE_BYTE, 1, 4096, 4096, 0, None));
+            assert!(!server.0.is_invalid());
+            let client = PipeHandle(CreateFileW(pc(&path), FILE_GENERIC_READ.0 | FILE_GENERIC_WRITE.0, FILE_SHARE_NONE, None,
+                OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OVERLAPPED, None).unwrap());
+            let start = std::time::Instant::now();
+            assert!(read_line_capped(client.0, 65536).is_none());
+            assert!(start.elapsed() < std::time::Duration::from_secs(3));
+        }
+    }
+
 
     #[test]
     fn parse_real_snapshot_with_nested_networks() {

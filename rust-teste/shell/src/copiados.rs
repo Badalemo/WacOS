@@ -32,7 +32,9 @@ const MAX_ITENS: usize = 100;
 /// texto maior que isto é cortado (um livro inteiro copiado não precisa voltar inteiro pelo histórico)
 const MAX_TEXTO: usize = 200_000;
 /// imagem maior que isto (bytes do DIB) fica de fora
-const MAX_DIB: usize = 96 * 1024 * 1024;
+const MAX_DIB: usize = 40 * 1024 * 1024;
+// Older history accepted 96 MiB of 24-bit data. Preserve those entries.
+const MAX_RESTORE: usize = 128 * 1024 * 1024;
 const MINI: u32 = 96;
 
 // medidas do painel, em pt (o Spotlight do Sequoia: raio 22, campo grande no alto)
@@ -47,7 +49,9 @@ const PAD: f32 = 8.0;
 
 const WM_CP_ABRIR: u32 = WM_APP + 90;
 const WM_CP_MUDOU: u32 = WM_APP + 91;
-const T_LER: usize = 1;
+const WM_CP_RESTORED: u32 = WM_APP + 92;
+static RESTORE: AtomicU32 = AtomicU32::new(0);
+static HISTORY_EPOCH: AtomicU32 = AtomicU32::new(0);
 const T_ESCONDER: usize = 2;
 const T_FOCO: usize = 3;
 
@@ -72,8 +76,7 @@ static PREVIA: Mutex<Option<(u64, Arc<ui::Img>)>> = Mutex::new(None);
 static LIGADO: AtomicBool = AtomicBool::new(false);
 static CARREGADO: AtomicBool = AtomicBool::new(false);
 static WND: AtomicIsize = AtomicIsize::new(0);
-static GRAVACAO: AtomicU32 = AtomicU32::new(0);
-static GRAVANDO: Mutex<()> = Mutex::new(());
+
 
 struct S {
     wnd: HWND,
@@ -90,7 +93,6 @@ struct S {
     topo: usize,
     antes: HWND,
     k: f32,
-    tentativas: u32,
     bmps: HashMap<u64, ID2D1Bitmap>,
     bmp_previa: Option<(u64, ID2D1Bitmap)>,
     limpar_r: RectF,
@@ -114,7 +116,6 @@ fn s() -> &'static mut S {
         topo: 0,
         antes: HWND::default(),
         k: 1.0,
-        tentativas: 0,
         bmps: HashMap::new(),
         bmp_previa: None,
         limpar_r: rf(0.0, 0.0, 0.0, 0.0),
@@ -176,7 +177,10 @@ fn serializa(v: &[Item]) -> String {
 fn le_indice(t: &str) -> Vec<Item> {
     let mut v = Vec::new();
     for reg in t.split('\u{1E}').filter(|r| !r.is_empty()) {
-        let c: Vec<&str> = reg.split('\u{1F}').collect();
+        if v.len() == MAX_ITENS {
+            break;
+        }
+        let c: Vec<&str> = reg.splitn(7, '\u{1F}').collect();
         if c.len() < 5 {
             continue;
         }
@@ -188,7 +192,6 @@ fn le_indice(t: &str) -> Vec<Item> {
         };
         v.push(Item { id, quando, app: c[2].to_string(), tipo });
     }
-    v.truncate(MAX_ITENS);
     v
 }
 /// grava numa thread; várias mudanças seguidas viram uma gravação só (a mais nova)
@@ -196,13 +199,28 @@ fn salva() {
     if shell::foto() {
         return;
     }
-    let texto = serializa(&ITENS.lock().unwrap());
-    let minha = GRAVACAO.fetch_add(1, Ordering::Relaxed) + 1;
-    std::thread::spawn(move || unsafe {
-        let _g = GRAVANDO.lock().unwrap();
-        if minha != GRAVACAO.load(Ordering::Relaxed) {
-            return;
-        }
+    // Only queue a wakeup. The single writer snapshots the newest list, so
+    // concurrent saves cannot publish an earlier snapshot after a clear.
+    static SAVE: std::sync::OnceLock<std::sync::mpsc::SyncSender<()>> = std::sync::OnceLock::new();
+    let sender = SAVE.get_or_init(|| {
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        std::thread::spawn(move || {
+            while rx.recv().is_ok() {
+                save_index();
+            }
+        });
+        tx
+    });
+    let _ = sender.try_send(());
+}
+
+fn save_index() {
+    let (items, epoch) = {
+        let items = ITENS.lock().unwrap();
+        (items.clone(), HISTORY_EPOCH.load(Ordering::Acquire))
+    };
+    let texto = serializa(&items);
+    unsafe {
         let path = pasta().join("indice.bin");
         if texto.is_empty() {
             let _ = std::fs::remove_file(&path);
@@ -217,22 +235,22 @@ fn salva() {
         let bytes = std::slice::from_raw_parts(out.pbData, out.cbData as usize).to_vec();
         let _ = LocalFree(HLOCAL(out.pbData as *mut _));
         let tmp = path.with_extension("tmp");
-        if std::fs::write(&tmp, &bytes).is_ok() && std::fs::rename(&tmp, &path).is_err() {
+        if std::fs::write(&tmp, &bytes).is_ok()
+            && (epoch != HISTORY_EPOCH.load(Ordering::Acquire) || std::fs::rename(&tmp, &path).is_err())
+        {
             let _ = std::fs::remove_file(&tmp);
         }
-    });
+    }
 }
 /// lê o índice e as miniaturas (numa thread, na 1ª vez que o ajuste liga)
 fn carrega() {
     if CARREGADO.swap(true, Ordering::Relaxed) {
         return;
     }
-    std::thread::spawn(|| unsafe {
+    let epoch = HISTORY_EPOCH.load(Ordering::Acquire);
+    std::thread::spawn(move || unsafe {
         com_na_thread();
-        let Ok(mut buf) = std::fs::read(pasta().join("indice.bin")) else { return };
-        if buf.is_empty() || buf.len() > 64 * 1024 * 1024 {
-            return;
-        }
+        let Some(mut buf) = bounded_read(&pasta().join("indice.bin"), 64 * 1024 * 1024) else { return };
         let inb = CRYPT_INTEGER_BLOB { cbData: buf.len() as u32, pbData: buf.as_mut_ptr() };
         let mut out = CRYPT_INTEGER_BLOB::default();
         if CryptUnprotectData(&inb, None, None, None, None, CRYPTPROTECT_UI_FORBIDDEN, &mut out).is_err() {
@@ -243,23 +261,27 @@ fn carrega() {
         let t = String::from_utf16_lossy(w_);
         let _ = LocalFree(HLOCAL(out.pbData as *mut _));
         let lidos = le_indice(&t);
-        let imgs: Vec<u64> = lidos.iter().filter(|i| matches!(i.tipo, Tipo::Imagem { .. })).map(|i| i.id).collect();
-        {
-            // o que já foi copiado desde que ligou fica na frente
+        let imgs = {
             let mut v = ITENS.lock().unwrap();
-            let novos: Vec<Item> = v.drain(..).collect();
-            *v = novos;
+            if !ligado() || HISTORY_EPOCH.load(Ordering::Acquire) != epoch {
+                return;
+            }
             for it in lidos {
                 if !v.iter().any(|x| x.id == it.id) {
                     v.push(it);
                 }
             }
             v.truncate(MAX_ITENS);
-        }
+            v.iter().filter(|i| matches!(i.tipo, Tipo::Imagem { .. })).map(|i| i.id).collect::<Vec<_>>()
+        };
         for id in imgs {
-            if let Some(mut img) = ui::load_png(&png_de(id)) {
-                ui::downscale(&mut img, MINI);
-                MINIS.lock().unwrap().get_or_insert_with(HashMap::new).insert(id, Arc::new(img));
+            if HISTORY_EPOCH.load(Ordering::Acquire) != epoch { return }
+            if let Some(img) = ui::load_photo(&png_de(id), MINI) {
+                let items = ITENS.lock().unwrap();
+                if HISTORY_EPOCH.load(Ordering::Acquire) != epoch { return }
+                if items.iter().any(|item| item.id == id) {
+                    MINIS.lock().unwrap().get_or_insert_with(HashMap::new).insert(id, Arc::new(img));
+                }
             }
         }
         log!("copiados: {} itens no histórico", ITENS.lock().unwrap().len());
@@ -283,9 +305,14 @@ fn apaga_png(it: &Item) {
     }
 }
 /// põe na frente (sem repetir) e corta o excesso
-fn insere(it: Item) {
+fn insere(it: Item, epoch: u32) {
     let fora = {
         let mut v = ITENS.lock().unwrap();
+        if !ligado() || HISTORY_EPOCH.load(Ordering::Acquire) != epoch {
+            drop(v);
+            apaga_png(&it);
+            return;
+        }
         v.insert(0, it);
         if v.len() > MAX_ITENS {
             v.split_off(MAX_ITENS)
@@ -318,7 +345,12 @@ fn apaga(id: u64) {
     salva();
 }
 fn limpa_tudo() {
-    ITENS.lock().unwrap().clear();
+    RESTORE.fetch_add(1, Ordering::AcqRel);
+    {
+        let mut items = ITENS.lock().unwrap();
+        HISTORY_EPOCH.fetch_add(1, Ordering::AcqRel);
+        items.clear();
+    }
     if let Some(m) = MINIS.lock().unwrap().as_mut() {
         m.clear();
     }
@@ -339,33 +371,56 @@ fn hash(px: &[u8]) -> u64 {
     }
     h ^ px.len() as u64
 }
-/// CF_DIB → BGRA pré-multiplicado de cima para baixo (32 e 24 bits; o resto fica de fora)
+struct DibLayout {
+    width: usize,
+    height: usize,
+    bottom_up: bool,
+    bpp: u16,
+    offset: usize,
+    stride: usize,
+    end: usize,
+}
+
+fn dib_layout(header: &[u8], available: usize) -> Option<DibLayout> {
+    if header.len() < 40 { return None; }
+    let field = |at: usize| u32::from_le_bytes(header[at..at + 4].try_into().unwrap());
+    let size = field(0) as usize;
+    let w = field(4) as i32;
+    let h = field(8) as i32;
+    let planes = u16::from_le_bytes([header[12], header[13]]);
+    let bpp = u16::from_le_bytes([header[14], header[15]]);
+    let compression = field(16);
+    if !matches!(size, 40 | 52 | 56 | 108 | 124) || planes != 1
+        || !(1..=16384).contains(&w) || !(1..=16384).contains(&h.unsigned_abs())
+        || !matches!((bpp, compression), (24 | 32, 0) | (32, 3)) {
+        return None;
+    }
+    let width = w as usize;
+    let height = h.unsigned_abs() as usize;
+    let masks = if compression == 3 && size == 40 { 12 } else { 0 };
+    let offset = (size + masks).checked_add((field(32) as usize).checked_mul(4)?)?;
+    let stride = (width * bpp as usize).div_ceil(32) * 4;
+    let end = offset.checked_add(stride.checked_mul(height)?)?;
+    if end > available || end > MAX_DIB || width * height * 4 > MAX_DIB { return None; }
+    Some(DibLayout { width, height, bottom_up: h > 0, bpp, offset, stride, end })
+}
+
+fn copy_dib(bytes: &[u8]) -> Option<Vec<u8>> {
+    let end = dib_layout(bytes, bytes.len())?.end;
+    let mut copy = Vec::new();
+    copy.try_reserve_exact(end).ok()?;
+    copy.extend_from_slice(&bytes[..end]);
+    Some(copy)
+}
+
 fn dib_bgra(b: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
-    let u32_ = |o: usize| u32::from_le_bytes([b[o], b[o + 1], b[o + 2], b[o + 3]]);
-    if b.len() < 40 {
-        return None;
-    }
-    let hs = u32_(0) as usize;
-    let w = u32_(4) as i32;
-    let h = u32_(8) as i32;
-    let bpp = u16::from_le_bytes([b[14], b[15]]) as i32;
-    let comp = u32_(16);
-    if w <= 0 || h == 0 || w > 16384 || h.abs() > 16384 || !(bpp == 32 || bpp == 24) || !(comp == 0 || comp == 3) {
-        return None;
-    }
-    let mut off = hs.max(40);
-    if comp == 3 && hs == 40 {
-        off += 12; // as três máscaras depois do cabeçalho simples
-    }
-    let (wu, hu) = (w as usize, h.unsigned_abs() as usize);
-    let stride = ((wu * bpp as usize + 31) / 32) * 4;
-    if off + stride * hu > b.len() {
-        return None;
-    }
-    let mut px = vec![0u8; wu * hu * 4];
+    let DibLayout { width: wu, height: hu, bottom_up, bpp, offset: off, stride, .. } = dib_layout(b, b.len())?;
+    let mut px = Vec::new();
+    px.try_reserve_exact(wu * hu * 4).ok()?;
+    px.resize(wu * hu * 4, 0u8);
     let mut alfa_zero = true;
     for y in 0..hu {
-        let sy = if h > 0 { hu - 1 - y } else { y };
+        let sy = if bottom_up { hu - 1 - y } else { y };
         let src = &b[off + sy * stride..];
         for x in 0..wu {
             let d = (y * wu + x) * 4;
@@ -393,7 +448,7 @@ fn dib_bgra(b: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
             }
         }
     }
-    Some((w as u32, hu as u32, px))
+    Some((wu as u32, hu as u32, px))
 }
 fn app_da_frente() -> String {
     unsafe {
@@ -404,43 +459,63 @@ fn app_da_frente() -> String {
         n.strip_suffix(".exe").or_else(|| n.strip_suffix(".EXE")).unwrap_or(&n).to_string()
     }
 }
-fn le_area() {
-    let st = s();
-    if !ligado() {
+// The clipboard only exposes its current value. Coalesce updates while decoding
+// an image instead of allowing a backlog of 96 MiB buffers or blocking the UI.
+fn request_read() {
+    static READ: std::sync::OnceLock<std::sync::mpsc::SyncSender<u32>> = std::sync::OnceLock::new();
+    let sender = READ.get_or_init(|| {
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        std::thread::spawn(move || {
+            com_na_thread();
+            while let Ok(epoch) = rx.recv() {
+                le_area(epoch);
+            }
+        });
+        tx
+    });
+    let _ = sender.try_send(HISTORY_EPOCH.load(Ordering::Acquire));
+}
+
+fn le_area(epoch: u32) {
+    let wnd = HWND(WND.load(Ordering::Relaxed) as *mut _);
+    if !ligado() || wnd.0.is_null() || HISTORY_EPOCH.load(Ordering::Acquire) != epoch {
         return;
     }
     unsafe {
-        // o que nós mesmos pusemos (colar do histórico) já está na lista
-        if GetClipboardOwner().ok() == Some(st.wnd) {
-            return;
+        for attempt in 0..=20 {
+            if OpenClipboard(wnd).is_ok() {
+                break;
+            }
+            if attempt == 20 || !ligado() {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
         }
+        // Inspect privacy markers while the clipboard is open, so they apply
+        // to the same item that will be copied.
         let exclui = RegisterClipboardFormatW(w!("ExcludeClipboardContentFromMonitorProcessing"));
         let historico = RegisterClipboardFormatW(w!("CanIncludeInClipboardHistory"));
         let ignora = RegisterClipboardFormatW(w!("Clipboard Viewer Ignore"));
-        if IsClipboardFormatAvailable(exclui).is_ok() || IsClipboardFormatAvailable(ignora).is_ok() {
+        if exclui == 0 || historico == 0 || ignora == 0 || GetClipboardOwner().ok() == Some(wnd)
+            || IsClipboardFormatAvailable(exclui).is_ok() || IsClipboardFormatAvailable(ignora).is_ok() {
+            let _ = CloseClipboard();
             return;
         }
         let tem_texto = IsClipboardFormatAvailable(13).is_ok();
         let tem_img = IsClipboardFormatAvailable(8).is_ok();
         if !tem_texto && !tem_img {
+            let _ = CloseClipboard();
             return;
         }
-        // quem copiou ainda segura a área: tenta de novo por timer (até ~2 s), como as cópias da Ilha
-        if OpenClipboard(st.wnd).is_err() {
-            st.tentativas += 1;
-            if st.tentativas <= 20 {
-                SetTimer(st.wnd, T_LER, 100, None);
-            }
-            return;
-        }
-        st.tentativas = 0;
-        let _ = KillTimer(st.wnd, T_LER);
-        let mut pular = false;
-        if let Ok(hh) = GetClipboardData(historico) {
-            let v = GlobalLock(HGLOBAL(hh.0)) as *const u32;
-            if !v.is_null() {
-                pular = *v == 0;
-                let _ = GlobalUnlock(HGLOBAL(hh.0));
+        // Treat an unreadable privacy marker as an opt-out.
+        let mut pular = IsClipboardFormatAvailable(historico).is_ok();
+        if pular {
+            if let Ok(hh) = GetClipboardData(historico) {
+                let v = GlobalLock(HGLOBAL(hh.0)) as *const u32;
+                if !v.is_null() {
+                    pular = GlobalSize(HGLOBAL(hh.0)) < 4 || v.read_unaligned() != 1;
+                    let _ = GlobalUnlock(HGLOBAL(hh.0));
+                }
             }
         }
         let mut texto = String::new();
@@ -463,8 +538,8 @@ fn le_area() {
                 let n = GlobalSize(HGLOBAL(h.0));
                 let p = GlobalLock(HGLOBAL(h.0)) as *const u8;
                 if !p.is_null() {
-                    if n <= MAX_DIB {
-                        dib = std::slice::from_raw_parts(p, n).to_vec();
+                    if n <= isize::MAX as usize {
+                        dib = copy_dib(std::slice::from_raw_parts(p, n)).unwrap_or_default();
                     }
                     let _ = GlobalUnlock(HGLOBAL(h.0));
                 }
@@ -480,34 +555,30 @@ fn le_area() {
             let repetido = ITENS.lock().unwrap().iter().find(|x| matches!(&x.tipo, Tipo::Texto(t) if *t == texto)).map(|x| x.id);
             match repetido {
                 Some(id) => sobe(id),
-                None => insere(Item { id: novo_id(), quando: agora(), app, tipo: Tipo::Texto(texto) }),
+                None => insere(Item { id: novo_id(), quando: agora(), app, tipo: Tipo::Texto(texto) }, epoch),
             }
             avisa();
             return;
         }
         if !dib.is_empty() {
-            // converter e gravar o PNG pesa (uma captura 4K): numa thread
-            std::thread::spawn(move || {
-                com_na_thread();
-                let Some((w_, h_, px)) = dib_bgra(&dib) else { return };
-                let hs = hash(&px);
-                let repetido = ITENS.lock().unwrap().iter().find(|x| matches!(x.tipo, Tipo::Imagem { hash, .. } if hash == hs)).map(|x| x.id);
-                if let Some(id) = repetido {
-                    sobe(id);
-                    avisa();
-                    return;
-                }
-                let id = novo_id();
-                if !apps::save_png(&png_de(id), w_, h_, &px) {
-                    log!("copiados: não deu para gravar a imagem {w_}x{h_}");
-                    return;
-                }
-                let mut mini = ui::Img { w: w_, h: h_, px };
-                ui::downscale(&mut mini, MINI);
-                MINIS.lock().unwrap().get_or_insert_with(HashMap::new).insert(id, Arc::new(mini));
-                insere(Item { id, quando: agora(), app, tipo: Tipo::Imagem { w: w_, h: h_, hash: hs } });
+            let Some((w_, h_, px)) = dib_bgra(&dib) else { return };
+            let hs = hash(&px);
+            let repetido = ITENS.lock().unwrap().iter().find(|x| matches!(x.tipo, Tipo::Imagem { hash, .. } if hash == hs)).map(|x| x.id);
+            if let Some(id) = repetido {
+                sobe(id);
                 avisa();
-            });
+                return;
+            }
+            let id = novo_id();
+            if !apps::save_png(&png_de(id), w_, h_, &px) {
+                log!("copiados: não deu para gravar a imagem {w_}x{h_}");
+                return;
+            }
+            let mut mini = ui::Img { w: w_, h: h_, px };
+            ui::downscale(&mut mini, MINI);
+            MINIS.lock().unwrap().get_or_insert_with(HashMap::new).insert(id, Arc::new(mini));
+            insere(Item { id, quando: agora(), app, tipo: Tipo::Imagem { w: w_, h: h_, hash: hs } }, epoch);
+            avisa();
         }
     }
 }
@@ -526,8 +597,12 @@ unsafe fn global_com(bytes: &[u8]) -> Option<HGLOBAL> {
     Some(g)
 }
 /// PBGRA de cima para baixo → CF_DIB de 32 bits (de baixo para cima, sem alfa pré-multiplicado)
-fn dib_de(w_: u32, h_: u32, px: &[u8]) -> Vec<u8> {
-    let mut b = Vec::with_capacity(40 + px.len());
+fn dib_de(w_: u32, h_: u32, px: &[u8]) -> Option<Vec<u8>> {
+    if px.len() > MAX_RESTORE || (w_ as usize).checked_mul(h_ as usize)?.checked_mul(4)? != px.len() {
+        return None;
+    }
+    let mut b = Vec::new();
+    b.try_reserve_exact(40 + px.len()).ok()?;
     let le32 = |b: &mut Vec<u8>, v: u32| b.extend_from_slice(&v.to_le_bytes());
     le32(&mut b, 40);
     le32(&mut b, w_);
@@ -551,75 +626,186 @@ fn dib_de(w_: u32, h_: u32, px: &[u8]) -> Vec<u8> {
             }
         }
     }
-    b
+    Some(b)
 }
-fn poe_na_area(it: &Item) -> bool {
-    let st = s();
-    unsafe {
-        let mut ok = false;
-        for _ in 0..8 {
-            if OpenClipboard(st.wnd).is_ok() {
-                ok = true;
-                break;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(15));
-        }
-        if !ok {
-            return false;
-        }
-        let _ = EmptyClipboard();
-        let mut certo = false;
-        match &it.tipo {
-            Tipo::Texto(t) => {
-                let w_: Vec<u16> = t.encode_utf16().chain(std::iter::once(0)).collect();
-                let bytes = std::slice::from_raw_parts(w_.as_ptr() as *const u8, w_.len() * 2);
-                if let Some(g) = global_com(bytes) {
-                    certo = SetClipboardData(13, HANDLE(g.0)).is_ok();
-                    if !certo {
-                        let _ = GlobalFree(g);
-                    }
-                }
-            }
-            Tipo::Imagem { .. } => {
-                let arq = png_de(it.id);
-                if let Some(img) = ui::load_png(&arq) {
-                    if let Some(g) = global_com(&dib_de(img.w, img.h, &img.px)) {
-                        certo = SetClipboardData(8, HANDLE(g.0)).is_ok();
-                        if !certo {
-                            let _ = GlobalFree(g);
-                        }
-                    }
-                }
-                // o PNG junto: Office, navegadores e o Discord preferem (mantém a transparência)
-                if let Ok(bytes) = std::fs::read(&arq) {
-                    if let Some(g) = global_com(&bytes) {
-                        if SetClipboardData(RegisterClipboardFormatW(w!("PNG")), HANDLE(g.0)).is_err() {
-                            let _ = GlobalFree(g);
-                        }
-                    }
-                }
-            }
-        }
-        let _ = CloseClipboard();
-        certo
+struct PreparedFormat(u32, HGLOBAL);
+
+impl Drop for PreparedFormat {
+    fn drop(&mut self) {
+        unsafe { let _ = GlobalFree(self.1); }
     }
 }
-/// Ctrl+V no app que estava na frente. As teclas vão marcadas como nossas (o gancho do Shell não as troca)
-fn manda_colar(alvo: HWND) {
+
+fn bounded_read(path: &std::path::Path, limit: usize) -> Option<Vec<u8>> {
+    use std::io::Read;
+    let file = std::fs::File::open(path).ok()?;
+    let mut bytes = Vec::new();
+    file.take(limit as u64 + 1).read_to_end(&mut bytes).ok()?;
+    (!bytes.is_empty() && bytes.len() <= limit).then_some(bytes)
+}
+
+fn prepare_formats(it: &Item) -> Option<Vec<PreparedFormat>> {
+    unsafe {
+        match &it.tipo {
+            Tipo::Texto(t) => {
+                let text: Vec<u16> = t.encode_utf16().chain(std::iter::once(0)).collect();
+                let bytes = std::slice::from_raw_parts(text.as_ptr() as *const u8, text.len() * 2);
+                Some(vec![PreparedFormat(13, global_com(bytes)?)])
+            }
+            Tipo::Imagem { .. } => {
+                let file = png_de(it.id);
+                let bytes = bounded_read(std::path::Path::new(&file), MAX_RESTORE + 8 * 1024 * 1024)?;
+                let img = ui::decode_history_png(&bytes, MAX_RESTORE)?;
+                let dib = global_com(&dib_de(img.w, img.h, &img.px)?)?;
+                drop(img);
+                let mut formats = vec![PreparedFormat(8, dib)];
+                let png = RegisterClipboardFormatW(w!("PNG"));
+                if png != 0 {
+                    if let Some(handle) = global_com(&bytes) {
+                        formats.push(PreparedFormat(png, handle));
+                    }
+                }
+                Some(formats)
+            }
+        }
+    }
+}
+
+fn poe_na_area(it: &Item, wnd: HWND, request: u32, sequence: u32) -> Option<u32> {
+    if RESTORE.load(Ordering::Acquire) != request || !ligado() {
+        return None;
+    }
+    if sequence == 0 { return None; }
+    let formats = prepare_formats(it)?;
+    unsafe {
+        for attempt in 0..8 {
+            if RESTORE.load(Ordering::Acquire) != request || !ligado() {
+                return None;
+            }
+            if OpenClipboard(wnd).is_err() {
+                if attempt < 7 {
+                    std::thread::sleep(std::time::Duration::from_millis(15));
+                }
+                continue;
+            }
+            let mut copied = false;
+            if RESTORE.load(Ordering::Acquire) == request && paste_current(sequence, GetClipboardSequenceNumber(), false) && EmptyClipboard().is_ok() {
+                for format in formats {
+                    if SetClipboardData(format.0, HANDLE(format.1.0)).is_ok() {
+                        std::mem::forget(format); // Windows now owns the HGLOBAL.
+                        copied = true;
+                    }
+                }
+            }
+            let restored = copied.then(|| GetClipboardSequenceNumber());
+            let _ = CloseClipboard();
+            return restored;
+        }
+    }
+    None
+}
+
+#[cfg(test)]
+mod clipboard_tests {
+    use super::*;
+
+    #[test]
+    fn history_index_keeps_only_the_newest_items() {
+        let items: Vec<_> = (0..MAX_ITENS + 5).map(|n| Item {
+            id: n as u64, quando: 0, app: String::new(), tipo: Tipo::Texto(n.to_string()),
+        }).collect();
+        let loaded = le_indice(&serializa(&items));
+        assert_eq!(loaded.len(), MAX_ITENS);
+        assert_eq!(loaded.last().unwrap().id, MAX_ITENS as u64 - 1);
+    }
+
+    #[test]
+    fn stale_or_ambiguous_paste_is_cancelled() {
+        assert!(paste_current(41, 41, false));
+        assert!(!paste_current(41, 42, false));
+        assert!(!paste_current(41, 41, true));
+        assert!(!paste_current(0, 0, false));
+    }
+
+    #[test]
+    fn history_decodes_one_snapshot_with_a_strict_pixel_budget() {
+        unsafe { CoInitializeEx(None, COINIT_MULTITHREADED).ok().unwrap(); }
+        let file = std::env::temp_dir().join(format!("wacos-history-{}-{}.png", std::process::id(), novo_id()));
+        let pixels = [10, 20, 30, 255, 50, 60, 70, 255];
+        assert!(apps::save_png(file.to_str().unwrap(), 2, 1, &pixels));
+        let bytes = bounded_read(&file, 4096).unwrap();
+        std::fs::remove_file(file).unwrap();
+        assert!(ui::decode_history_png(&bytes, 7).is_none());
+        assert!(ui::decode_history_png(&bytes[..4], 8).is_none());
+        let image = ui::decode_history_png(&bytes, 8).unwrap();
+        assert_eq!((image.w, image.h), (2, 1));
+        assert_eq!(image.px, pixels);
+        unsafe { comum::windows::Win32::System::Com::CoUninitialize(); }
+    }
+
+    #[test]
+    fn history_copies_only_pixels_and_validates_header_extent() {
+        let mut dib = dib_de(1, 1, &[10, 20, 30, 255]).unwrap();
+        dib.resize(4096, 0xaa);
+        assert_eq!(copy_dib(&dib).unwrap(), dib[..44]);
+        dib[12] = 2;
+        assert!(copy_dib(&dib).is_none());
+        dib[12] = 1;
+        dib[32..36].copy_from_slice(&u32::MAX.to_le_bytes());
+        assert!(copy_dib(&dib).is_none());
+    }
+
+    #[test]
+    fn history_accepts_4k_but_checks_expanded_24_bit_size() {
+        let mut header = dib_de(1, 1, &[0; 4]).unwrap();
+        header[4..8].copy_from_slice(&4096i32.to_le_bytes());
+        header[8..12].copy_from_slice(&(-2160i32).to_le_bytes());
+        assert_eq!(dib_layout(&header, MAX_DIB).unwrap().end, 40 + 4096 * 2160 * 4);
+        header[14] = 24;
+        header[8..12].copy_from_slice(&3000i32.to_le_bytes());
+        assert!(dib_layout(&header, MAX_DIB).is_none());
+        assert!(dib_de(2, 1, &[0; 4]).is_none());
+    }
+
+    #[test]
+    fn invalid_bitmap_dimensions_and_truncated_rows_are_rejected() {
+        let mut dib = dib_de(1, 1, &[10, 20, 30, 255]).unwrap();
+        assert_eq!(dib_bgra(&dib).unwrap().2, [10, 20, 30, 255]);
+        assert!(dib_bgra(&dib[..dib.len() - 1]).is_none());
+        dib[8..12].copy_from_slice(&i32::MIN.to_le_bytes());
+        assert!(dib_bgra(&dib).is_none());
+    }
+
+    #[test]
+    fn rejects_oversized_history_without_returning_partial_data() {
+        let path = std::env::temp_dir().join(format!("wacos-clipboard-limit-{}.bin", std::process::id()));
+        std::fs::write(&path, b"abcd").unwrap();
+        assert_eq!(bounded_read(&path, 4).unwrap(), b"abcd");
+        assert!(bounded_read(&path, 3).is_none());
+        std::fs::remove_file(path).unwrap();
+    }
+}
+
+fn paste_current(expected: u32, sequence: u32, modifiers: bool) -> bool {
+    expected != 0 && expected == sequence && !modifiers
+}
+
+fn manda_colar(alvo: HWND, sequence: u32, request: u32) {
     let alvo = alvo.0 as isize;
     std::thread::spawn(move || unsafe {
         let alvo = HWND(alvo as *mut _);
         // espera soltar Win/Alt/Ctrl/Shift (Win+V segurado viraria outro atalho)
+        let modifiers = || [VK_LWIN, VK_RWIN, VK_MENU, VK_CONTROL, VK_SHIFT].iter().any(|v| GetAsyncKeyState(v.0 as i32) < 0);
         for _ in 0..40 {
-            let preso = [VK_LWIN, VK_RWIN, VK_MENU, VK_CONTROL, VK_SHIFT].iter().any(|v| GetAsyncKeyState(v.0 as i32) < 0);
-            if !preso {
+            if !modifiers() {
                 break;
             }
             std::thread::sleep(std::time::Duration::from_millis(20));
         }
         std::thread::sleep(std::time::Duration::from_millis(50));
         let fg = GetForegroundWindow();
-        if fg != alvo && GetAncestor(fg, GA_ROOTOWNER) != GetAncestor(alvo, GA_ROOTOWNER) {
+        if fg.0.is_null() || !IsWindow(alvo).as_bool()
+            || (fg != alvo && GetAncestor(fg, GA_ROOTOWNER) != GetAncestor(alvo, GA_ROOTOWNER)) {
             log!("copiados: o app da frente mudou; ficou só copiado");
             return;
         }
@@ -629,7 +815,11 @@ fn manda_colar(alvo: HWND) {
             i
         };
         let e = [tecla(VK_CONTROL, false), tecla(VK_V, false), tecla(VK_V, true), tecla(VK_CONTROL, true)];
-        SendInput(&e, std::mem::size_of::<INPUT>() as i32);
+        if ligado() && RESTORE.load(Ordering::Acquire) == request
+            && paste_current(sequence, GetClipboardSequenceNumber(), modifiers())
+        {
+            SendInput(&e, std::mem::size_of::<INPUT>() as i32);
+        }
     });
 }
 
@@ -802,10 +992,16 @@ fn bmp_previa(rt: &ID2D1RenderTarget, id: u64) -> Option<ID2D1Bitmap> {
     let mut p = PEDIDA.lock().unwrap();
     if *p != id {
         *p = id;
+        let epoch = HISTORY_EPOCH.load(Ordering::Acquire);
         std::thread::spawn(move || {
             com_na_thread();
             if let Some(img) = ui::load_photo(&png_de(id), 1400) {
-                *PREVIA.lock().unwrap() = Some((id, Arc::new(img)));
+                let requested = PEDIDA.lock().unwrap();
+                let mut preview = PREVIA.lock().unwrap();
+                if *requested != id || HISTORY_EPOCH.load(Ordering::Acquire) != epoch { return }
+                *preview = Some((id, Arc::new(img)));
+                drop(preview);
+                drop(requested);
                 avisa();
             }
         });
@@ -1042,6 +1238,7 @@ fn fecha(volta_foco: bool) {
     if !st.aberto {
         return;
     }
+    RESTORE.fetch_add(1, Ordering::AcqRel);
     st.aberto = false;
     st.menu = false;
     unsafe {
@@ -1062,17 +1259,59 @@ fn fecha(volta_foco: bool) {
 fn usa(i: usize, colar: bool) {
     let lista = filtrados();
     let Some(it) = lista.get(i).cloned() else { return };
-    if !poe_na_area(&it) {
-        log!("copiados: a área de transferência não abriu");
-        return;
+    let request = RESTORE.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
+    let wnd = s().wnd.0 as isize;
+    let sequence = unsafe { GetClipboardSequenceNumber() };
+    // Keep at most one active image decode and one pending selection.
+    static QUEUE: Mutex<Option<RestoreRequest>> = Mutex::new(None);
+    static WORKER: Mutex<Option<std::sync::mpsc::SyncSender<()>>> = Mutex::new(None);
+    let mut worker = WORKER.lock().unwrap();
+    if worker.is_none() {
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        if std::thread::Builder::new().name("clipboard-restore".into()).spawn(move || {
+            com_na_thread();
+            while rx.recv().is_ok() {
+                let next = QUEUE.lock().unwrap().take();
+                if let Some(job) = next {
+                    job.run();
+                }
+            }
+        }).is_err() {
+            log!("copiados: falha ao iniciar restauração");
+            return;
+        }
+        *worker = Some(tx);
     }
-    sobe(it.id);
-    let antes = s().antes;
-    fecha(true);
-    if colar && !antes.0.is_null() {
-        manda_colar(antes);
+    *QUEUE.lock().unwrap() = Some(RestoreRequest { it, wnd, request, sequence, colar });
+    if let Some(tx) = worker.as_ref() {
+        let _ = tx.try_send(());
     }
 }
+
+struct RestoreRequest {
+    it: Item,
+    wnd: isize,
+    request: u32,
+    sequence: u32,
+    colar: bool,
+}
+
+impl RestoreRequest {
+    fn run(self) {
+        let Self { it, wnd, request, sequence, colar } = self;
+        let wnd = HWND(wnd as *mut _);
+        if let Some(restored) = poe_na_area(&it, wnd, request, sequence) {
+            sobe(it.id);
+            let paste_sequence = if colar { restored } else { 0 };
+            unsafe {
+                let _ = PostMessageW(wnd, WM_CP_RESTORED, WPARAM(request as usize), LPARAM(paste_sequence as isize));
+            }
+        } else if RESTORE.load(Ordering::Acquire) == request {
+            log!("copiados: não foi possível restaurar o item");
+        }
+    }
+}
+
 fn menu_item(x: i32, y: i32, i: Option<usize>) {
     let st = s();
     let mut itens = Vec::new();
@@ -1133,17 +1372,22 @@ unsafe extern "system" fn proc_(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRES
             }
             return LRESULT(0);
         }
+        WM_CP_RESTORED => {
+            if st.aberto && RESTORE.load(Ordering::Acquire) == wp.0 as u32 && GetClipboardOwner().ok() == Some(h) {
+                let antes = st.antes;
+                fecha(true);
+                if lp.0 != 0 && !antes.0.is_null() {
+                    manda_colar(antes, lp.0 as u32, (wp.0 as u32).wrapping_add(1));
+                }
+            }
+            return LRESULT(0);
+        }
         WM_CLIPBOARDUPDATE => {
-            st.tentativas = 0;
-            le_area();
+            request_read();
             return LRESULT(0);
         }
         WM_TIMER => {
             match wp.0 {
-                T_LER => {
-                    let _ = KillTimer(h, T_LER);
-                    le_area();
-                }
                 T_ESCONDER => {
                     let _ = KillTimer(h, T_ESCONDER);
                     if !st.aberto {
@@ -1368,14 +1612,16 @@ pub fn sync() {
         return;
     }
     let on = shell::setting("historico_copiar", "0") == "1" && !shell::foto();
-    LIGADO.store(on, Ordering::Relaxed);
+    let was_on = LIGADO.swap(on, Ordering::AcqRel);
     unsafe {
         if on && !st.ouvindo {
             st.ouvindo = AddClipboardFormatListener(st.wnd).is_ok();
             carrega();
             log!("copiados: ligado (Win+V abre o histórico)");
-        } else if !on && st.ouvindo {
-            let _ = RemoveClipboardFormatListener(st.wnd);
+        } else if !on && was_on {
+            if st.ouvindo {
+                let _ = RemoveClipboardFormatListener(st.wnd);
+            }
             st.ouvindo = false;
             fecha(false);
             // como o histórico do Windows: desligar apaga o que foi guardado

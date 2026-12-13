@@ -70,6 +70,8 @@ struct S {
     hooks: HashMap<u32, HHOOK>,
     /// threads entregues ao host de 32 bits
     hooks32: HashSet<u32>,
+    helper: Option<HelperQueue>,
+    takeover: Option<(HANDLE, std::time::Instant)>,
     /// thread -> quando nasceu (o Windows reaproveita os números de thread)
     nasc: HashMap<u32, u64>,
     proc_ok: HashMap<u32, Permissao>,
@@ -453,24 +455,177 @@ fn host32() -> Option<HWND> {
     unsafe { FindWindowExW(HWND_MESSAGE, None, w!("MacJanela32Host"), None).ok().filter(|h| !h.0.is_null()) }
 }
 /// põe o gancho na thread `tid` da janela `h` (64 bits direto; 32 bits pelo hospedeiro, esperando a resposta)
-fn hook(h: HWND, tid: u32, is32: bool, onde: &str) {
+#[derive(Clone, Copy)]
+struct HelperRequest {
+    window: isize,
+    host: isize,
+    tid: u32,
+    born: u64,
+    source: &'static str,
+}
+impl HelperRequest {
+    fn current(&self) -> bool {
+        self.born != 0 && unsafe { GetWindowThreadProcessId(HWND(self.window as *mut _), None) } == self.tid
+            && nasc_thread(self.tid) == self.born
+            && host32().is_some_and(|h| h.0 as isize == self.host)
+    }
+    fn run(self) -> Option<u32> {
+        if !self.current() { return None; }
+        let mut result = 0usize;
+        let sent = unsafe { SendMessageTimeoutW(HWND(self.host as *mut _), HOST_HOOK, WPARAM(self.tid as usize),
+            LPARAM(self.window), SMTO_ABORTIFHUNG, 200, Some(&mut result)) };
+        (sent.0 != 0).then_some(result as u32)
+    }
+}
+
+// The UI owns all registration state. Dropping a queue invalidates its results
+// and cancels requests that have not started yet.
+struct HelperQueue {
+    pending: HashSet<u32>,
+    send: std::sync::mpsc::SyncSender<HelperRequest>,
+    results: std::sync::mpsc::Receiver<(HelperRequest, Option<u32>)>,
+    cancelled: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
+impl Drop for HelperQueue {
+    fn drop(&mut self) {
+        self.cancelled.store(true, std::sync::atomic::Ordering::Release);
+    }
+}
+impl HelperQueue {
+    fn new(run: impl Fn(HelperRequest) -> Option<u32> + Send + 'static) -> Option<Self> {
+        let (send, requests) = std::sync::mpsc::sync_channel::<HelperRequest>(128);
+        let (reply, results) = std::sync::mpsc::channel();
+        let cancelled = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stopped = cancelled.clone();
+        std::thread::Builder::new().name("window-helper".into()).spawn(move || {
+            for req in requests {
+                if stopped.load(std::sync::atomic::Ordering::Acquire) { break; }
+                let result = run(req);
+                if reply.send((req, result)).is_err() { break; }
+            }
+        }).ok()?;
+        Some(Self { pending: HashSet::new(), send, results, cancelled })
+    }
+    fn submit(&mut self, req: HelperRequest) -> bool {
+        if self.pending.contains(&req.tid) { return true; }
+        if self.pending.len() >= 128 || self.send.try_send(req).is_err() { return false; }
+        self.pending.insert(req.tid);
+        true
+    }
+    fn next(&mut self) -> Option<(HelperRequest, Option<u32>)> {
+        let (req, result) = self.results.try_recv().ok()?;
+        self.pending.remove(&req.tid);
+        Some((req, result))
+    }
+}
+
+#[test]
+fn stalled_helper_timeout_allows_retry() {
+    use std::sync::mpsc::channel;
+    use std::time::Duration;
+    let (ready, window) = channel();
+    let (release, wait) = channel();
+    let owner = std::thread::spawn(move || unsafe {
+        let h = CreateWindowExW(WINDOW_EX_STYLE(0), w!("STATIC"), w!(""), WS_OVERLAPPED,
+            0, 0, 1, 1, HWND_MESSAGE, None, None, None).unwrap();
+        ready.send(h.0 as isize).unwrap();
+        let _ = wait.recv_timeout(Duration::from_secs(5));
+        DestroyWindow(h).unwrap();
+    });
+    let host = window.recv_timeout(Duration::from_secs(3)).unwrap();
+    let (started, calls) = channel();
+    let mut queue = HelperQueue::new(move |req| unsafe {
+        let _ = started.send(req.tid);
+        let sent = SendMessageTimeoutW(HWND(req.host as *mut _), WM_NULL, WPARAM(0), LPARAM(0),
+            SMTO_ABORTIFHUNG, 200, None);
+        (sent.0 != 0).then_some(0)
+    }).unwrap();
+    let req = HelperRequest { host, window: 0, tid: 1, born: 0, source: "test" };
+    assert!(queue.submit(req));
+    assert_eq!(calls.recv_timeout(Duration::from_secs(2)).unwrap(), 1);
+    assert!(queue.submit(req));
+    assert_eq!(queue.pending.len(), 1);
+    let until = std::time::Instant::now() + Duration::from_secs(3);
+    loop {
+        if let Some((_, result)) = queue.next() {
+            assert!(result.is_none());
+            break;
+        }
+        assert!(std::time::Instant::now() < until);
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    assert!(calls.try_recv().is_err());
+    assert!(queue.submit(req));
+    drop(queue);
+    release.send(()).unwrap();
+    owner.join().unwrap();
+}
+
+#[test]
+fn helper_queue_is_bounded_and_drops_old_work_on_stop() {
+    use std::sync::mpsc::channel;
+    use std::time::Duration;
+    let (release, wait) = channel();
+    let (started, calls) = channel();
+    let mut queue = HelperQueue::new(move |req| {
+        started.send(req.tid).unwrap();
+        let _ = wait.recv_timeout(Duration::from_secs(3));
+        Some(0)
+    }).unwrap();
+    for tid in 1..=129 {
+        let req = HelperRequest { host: 0, window: 0, tid, born: 0, source: "test" };
+        assert_eq!(queue.submit(req), tid <= 128);
+    }
+    assert_eq!(calls.recv_timeout(Duration::from_secs(2)).unwrap(), 1);
+    drop(queue);
+    release.send(()).unwrap();
+    assert_eq!(calls.recv_timeout(Duration::from_secs(2)), Err(std::sync::mpsc::RecvTimeoutError::Disconnected));
+    let expired = UndoBatch { message: 0, start: std::time::Instant::now() - Duration::from_secs(1) };
+    assert_eq!(expired.remaining(), 0);
+}
+
+pub(crate) fn helper_tick() {
+    if let Some((process, started)) = s().takeover {
+        let status = unsafe { WaitForSingleObject(process, 0) };
+        if status == WAIT_TIMEOUT && started.elapsed().as_secs() < 3 { return; }
+        s().takeover = None;
+        unsafe { let _ = CloseHandle(process); }
+        if status == WAIT_OBJECT_0 {
+            start();
+        } else {
+            log!("janelas: WacOSTitleBars ainda ativo, sem assumir as barras");
+        }
+        return;
+    }
+    while let Some((req, result)) = s().helper.as_mut().and_then(HelperQueue::next) {
+        let Some(err) = result else { continue };
+        if !req.current() { continue; }
+        if err != 0 {
+            gancho_falhou(req.tid, err, req.source, true);
+            if err == ERROR_MOD_NOT_FOUND.0 {
+                s().helper = None;
+                break;
+            }
+        } else {
+            s().hooks32.insert(req.tid);
+            s().nasc.insert(req.tid, req.born);
+        }
+    }
+}
+
+fn hook(h: HWND, tid: u32, is32: bool, onde: &'static str) {
     let st = s();
     unsafe {
         if is32 {
             let Some(host) = host32() else { return };
-            if st.cheio32 {
-                return;
+            if st.cheio32 { return; }
+            if st.helper.is_none() {
+                st.helper = HelperQueue::new(HelperRequest::run);
             }
-            let mut r = 0usize;
-            if SendMessageTimeoutW(host, HOST_HOOK, WPARAM(tid as usize), LPARAM(h.0 as isize), SMTO_ABORTIFHUNG, 200, Some(&mut r)).0 == 0 {
-                return;
+            let req = HelperRequest { window: h.0 as isize, host: host.0 as isize, tid, born: nasc_thread(tid), source: onde };
+            if !st.helper.as_mut().is_some_and(|q| q.submit(req)) {
+                adiar(h);
             }
-            if r != 0 {
-                gancho_falhou(tid, r as u32, onde, true);
-                return;
-            }
-            st.hooks32.insert(tid);
-            st.nasc.insert(tid, nasc_thread(tid));
             return;
         }
         // Erro 126: o Windows guarda no máximo 32 DLLs de gancho diferentes. NUNCA cair para a DLL sem cópia: um programa
@@ -674,13 +829,25 @@ unsafe extern "system" fn undo_cb(h: HWND, l: LPARAM) -> BOOL {
     }
     TRUE
 }
+struct UndoBatch {
+    message: u32,
+    start: std::time::Instant,
+}
+impl UndoBatch {
+    fn remaining(&self) -> u32 {
+        300u128.saturating_sub(self.start.elapsed().as_millis()) as u32
+    }
+}
+
 unsafe extern "system" fn undo_send_cb(h: HWND, l: LPARAM) -> BOOL {
     if !GetPropW(h, w!("MacJanela")).is_invalid() || !GetPropW(h, w!("MacJanelaLeve")).is_invalid() || !GetPropW(h, w!("WacOSZoomWindow")).is_invalid() {
-        let r = SendMessageTimeoutW(h, l.0 as u32, WPARAM(0), LPARAM(0), SMTO_ABORTIFHUNG, 300, None);
+        let batch = &*(l.0 as *const UndoBatch);
+        let remaining = batch.remaining();
+        let queued = remaining == 0 || SendMessageTimeoutW(h, batch.message, WPARAM(0), LPARAM(0), SMTO_ABORTIFHUNG, remaining, None).0 == 0;
         // um programa ocupado não respondia a tempo e ficava com os botões do Mac depois de o WacOS fechar: o pedido fica
         // na fila dele (a DLL continua carregada lá) e é atendido quando ele voltar
-        if r.0 == 0 {
-            let _ = PostMessageW(h, l.0 as u32, WPARAM(0), LPARAM(0));
+        if queued {
+            let _ = PostMessageW(h, batch.message, WPARAM(0), LPARAM(0));
             log!("janelas: uma janela não respondeu ao desfazer a barra: pedido deixado na fila dela");
         }
     }
@@ -698,7 +865,7 @@ fn load(path: &str) -> HMODULE {
 }
 pub fn start() {
     let st = s();
-    if !st.dll.is_invalid() {
+    if !st.dll.is_invalid() || st.takeover.is_some() {
         return;
     }
     unsafe {
@@ -708,13 +875,13 @@ pub fn start() {
             let mut pid = 0u32;
             GetWindowThreadProcessId(only, Some(&mut pid));
             if pid != GetCurrentProcessId() {
-                let ph = OpenProcess(PROCESS_SYNCHRONIZE, false, pid);
-                let _ = PostMessageW(only, WM_CLOSE, WPARAM(0), LPARAM(0));
-                if let Ok(ph) = ph {
-                    WaitForSingleObject(ph, 3000);
+                let Ok(ph) = OpenProcess(PROCESS_SYNCHRONIZE, false, pid) else { return };
+                if PostMessageW(only, WM_CLOSE, WPARAM(0), LPARAM(0)).is_ok() {
+                    st.takeover = Some((ph, std::time::Instant::now()));
+                } else {
                     let _ = CloseHandle(ph);
                 }
-                log!("janelas: WacOSTitleBars fechado (o Shell assume as barras)");
+                return;
             }
         }
         let undo = RegisterWindowMessageW(w!("MacJanelaDesfazer"));
@@ -822,6 +989,7 @@ pub fn start() {
 /// depois (reabrir o programa garante: a DLL que se desfez não volta sozinha)
 pub fn lista_mudou() {
     let st = s();
+    st.helper = None;
     let velha = st.extra.clone();
     load_extra();
     sincronizar_zen();
@@ -886,6 +1054,13 @@ fn soltar() {
 }
 pub fn stop() {
     let st = s();
+    st.helper = None;
+    if let Some((ph, _)) = st.takeover.take() {
+        unsafe { let _ = CloseHandle(ph); }
+    }
+    let timer = ADIADAS_TIMER.swap(0, std::sync::atomic::Ordering::Relaxed);
+    if timer != 0 { unsafe { let _ = KillTimer(None, timer); } }
+    ADIADAS.lock().unwrap_or_else(|e| e.into_inner()).clear();
     if st.dll.is_invalid() {
         return;
     }
@@ -914,7 +1089,8 @@ pub fn stop() {
     // devolve o visual do Windows a todas as janelas transformadas (a DLL desfaz na thread de cada uma)
     unsafe {
         let undo = RegisterWindowMessageW(w!("MacJanelaDesfazer"));
-        let _ = EnumWindows(Some(undo_send_cb), LPARAM(undo as isize));
+        let batch = UndoBatch { message: undo, start: std::time::Instant::now() };
+        let _ = EnumWindows(Some(undo_send_cb), LPARAM(&batch as *const UndoBatch as isize));
     }
     soltar();
     st.nasc.clear();

@@ -20,6 +20,7 @@ use crate::ponteiro;
 use crate::{apps, backdrop, cantos, log, menubar, mesa, shell};
 
 /// lido também por outras threads (índice)
+static GAME_PID: AtomicU32 = AtomicU32::new(0);
 static ON: AtomicBool = AtomicBool::new(false);
 /// o jogo está na frente (o vidro real só sai enquanto ele estiver, issue #160)
 static FRENTE: AtomicBool = AtomicBool::new(false);
@@ -173,6 +174,7 @@ fn eco(on: bool) {
 }
 fn apply(on: bool) {
     let st = s();
+    GAME_PID.store(if on { st.pid } else { 0 }, Ordering::Release);
     ON.store(on, Ordering::Relaxed);
     FRENTE.store(on, Ordering::Relaxed);
     if on {
@@ -338,5 +340,5 @@ pub fn na_frente() -> bool {
     }
     let mut pid = 0u32;
     unsafe { GetWindowThreadProcessId(GetForegroundWindow(), Some(&mut pid)) };
-    pid != 0 && pid == s().pid
+    pid != 0 && pid == GAME_PID.load(Ordering::Acquire)
 }

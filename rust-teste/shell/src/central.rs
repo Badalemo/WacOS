@@ -1923,6 +1923,7 @@ fn push_opacity(dc: &ID2D1DeviceContext, op: f32, clip: Option<RectF>) {
 unsafe fn push_geo(dc: &ID2D1DeviceContext, g: &ID2D1Geometry, op: f32) {
     let lp = D2D1_LAYER_PARAMETERS1 { contentBounds: rf(-1e7, -1e7, 1e7, 1e7), geometricMask: std::mem::ManuallyDrop::new(Some(g.clone())), maskAntialiasMode: D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, maskTransform: mat::ident(), opacity: op, opacityBrush: std::mem::ManuallyDrop::new(None), layerOptions: D2D1_LAYER_OPTIONS1_NONE };
     dc.PushLayer(&lp, None);
+    drop(std::mem::ManuallyDrop::into_inner(lp.geometricMask));
 }
 /// a capa em cantos arredondados (preenchendo a caixa)
 unsafe fn draw_art(dc: &ID2D1DeviceContext, art: RectF, rad: f32, side: f32) {

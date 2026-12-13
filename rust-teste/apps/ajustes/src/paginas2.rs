@@ -447,7 +447,7 @@ pub(crate) fn estilo_bateria() -> Row {
     )
 }
 pub fn central_controle() -> Page {
-    let mut p = Page::default();
+    let mut p = Page::settings_only();
     // som e Bluetooth: fora da barra por padrão, como no Mac; a Siri no canto da barra
     p.groups.push(g(vec![
         show_hide("Wi\u{2011}Fi", "barra_wifi", "1", 0xE701, C_BLUE),

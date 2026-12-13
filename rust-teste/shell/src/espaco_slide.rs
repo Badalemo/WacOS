@@ -240,6 +240,13 @@ fn capture_monitor(mon: RECT) -> Option<ID2D1Bitmap> {
     }
 }
 
+fn cache_bytes<K>(cache: &[(K, MonKey, ID2D1Bitmap)]) -> u64 {
+    cache.iter().map(|(_, _, bitmap)| {
+        let size = unsafe { bitmap.GetPixelSize() };
+        u64::from(size.width) * u64::from(size.height) * 4
+    }).sum()
+}
+const PREVIEW_BUDGET: u64 = 64 * 1024 * 1024; // per cache
 fn cache_space_bmp(st: &mut S, guid: GUID, mk: MonKey, bmp: ID2D1Bitmap) {
     if guid == GUID::zeroed() {
         return;
@@ -248,7 +255,7 @@ fn cache_space_bmp(st: &mut S, guid: GUID, mk: MonKey, bmp: ID2D1Bitmap) {
         st.space_cache.remove(pos);
     }
     st.space_cache.push((guid, mk, bmp));
-    while st.space_cache.len() > 12 {
+    while st.space_cache.len() > 12 || cache_bytes(&st.space_cache) > PREVIEW_BUDGET {
         st.space_cache.remove(0);
     }
 }
@@ -261,7 +268,7 @@ fn cache_app_bmp(st: &mut S, id: &str, mk: MonKey, bmp: ID2D1Bitmap) {
         st.app_cache.remove(pos);
     }
     st.app_cache.push((id.to_string(), mk, bmp));
-    while st.app_cache.len() > 14 {
+    while st.app_cache.len() > 14 || cache_bytes(&st.app_cache) > PREVIEW_BUDGET {
         st.app_cache.remove(0);
     }
 }
@@ -785,7 +792,7 @@ pub fn scrub_update(delta_norm: f32) {
     } else if st.offset > 0.004 && st.can_prev && !st.prev_built {
         ensure_neighbor(st, -1);
     }
-    paint();
+    ui::frame_clock(st.wnd, WM_SLIDE_FRAME, true);
 }
 
 pub fn scrub_end(vel_norm_per_sec: f32) {
@@ -816,6 +823,11 @@ unsafe extern "system" fn proc_(h: HWND, m: u32, w_: WPARAM, l: LPARAM) -> LRESU
         }
         WM_SLIDE_FRAME => {
             ui::frame_ack(h, WM_SLIDE_FRAME);
+            if st.scrub_active {
+                ui::frame_clock(h, WM_SLIDE_FRAME, false);
+                paint();
+                return LRESULT(0);
+            }
             if let Some(target) = st.settle_target {
                 let now = anim::now();
                 let dt = ((now - st.last_ms) / 1000.0).clamp(0.001, 0.05) as f32;

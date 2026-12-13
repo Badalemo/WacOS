@@ -9,7 +9,7 @@
 
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use comum::windows::core::*;
 use comum::windows::Win32::Foundation::*;
@@ -423,8 +423,7 @@ pub struct GpuSurface {
     pub foto_pos: (f32, f32),
     /// geração do dispositivo em que a swap chain foi criada (muda quando o dispositivo é recriado)
     pub ger: u32,
-    /// quadros seguidos desta superfície em erro: o contador geral zera quando OUTRA superfície desenha, e uma que
-    /// ficou presa a um recurso do dispositivo morto nunca chegaria aos 30 do abort
+    /// Falhas consecutivas desta superfície, sem misturar superfícies independentes.
     pub falhas: u32,
 }
 unsafe fn bind_back(s: &mut GpuSurface, dc: &ID2D1DeviceContext) {
@@ -471,35 +470,51 @@ pub fn gpu_begin(s: &mut GpuSurface, w: i32, h: i32, scale: f32) -> Option<ID2D1
             let sw = match fac.CreateSwapChainForComposition(&g.d3d, &d, None) {
                 Ok(sw) => sw,
                 Err(e) => {
-                    log!("erro: swap chain {:08X}", e.code().0 as u32);
+                    gpu_error(s, e.code().0 as u32);
                     return None;
                 }
             };
-            let target = g.dcomp.CreateTargetForHwnd(s.hwnd, true).ok()?;
-            let visual = g.dcomp.CreateVisual().ok()?;
-            let _ = visual.SetContent(&sw);
-            let _ = target.SetRoot(&visual);
-            let _ = g.dcomp.Commit();
+            let attach = (|| -> comum::windows::core::Result<_> {
+                let target = g.dcomp.CreateTargetForHwnd(s.hwnd, true)?;
+                let visual = g.dcomp.CreateVisual()?;
+                visual.SetContent(&sw)?;
+                target.SetRoot(&visual)?;
+                g.dcomp.Commit()?;
+                Ok((target, visual))
+            })();
+            let (target, visual) = match attach {
+                Ok(pair) => pair,
+                Err(e) => {
+                    gpu_error(s, e.code().0 as u32);
+                    return None;
+                }
+            };
             s.swap = Some(sw);
             s.target = Some(target);
             s.visual = Some(visual);
             s.w = w;
             s.h = h;
-            bind_back(s, &g.dc);
         } else if s.w != w || s.h != h {
             g.dc.SetTarget(None);
             s.back = None;
             if let Some(sw) = &s.swap {
-                let _ = sw.ResizeBuffers(2, w as u32, h as u32, DXGI_FORMAT_UNKNOWN, DXGI_SWAP_CHAIN_FLAG(0));
+                if let Err(e) = sw.ResizeBuffers(2, w as u32, h as u32, DXGI_FORMAT_UNKNOWN, DXGI_SWAP_CHAIN_FLAG(0)) {
+                    gpu_error(s, e.code().0 as u32);
+                    return None;
+                }
             }
             s.w = w;
             s.h = h;
+        }
+        if s.back.is_none() {
             bind_back(s, &g.dc);
         }
-        match &s.back {
-            Some(b) => g.dc.SetTarget(b),
-            None => g.dc.SetTarget(None),
-        }
+        let Some(back) = &s.back else {
+            let code = g.d3d.GetDeviceRemovedReason().err().map(|e| e.code().0 as u32).unwrap_or(0);
+            gpu_error(s, code);
+            return None;
+        };
+        g.dc.SetTarget(back);
         g.dc.SetDpi(96.0 * scale, 96.0 * scale);
         g.dc.BeginDraw();
         g.dc.SetTransform(&mat::ident());
@@ -518,34 +533,26 @@ pub fn gpu_end_sujo(s: &mut GpuSurface, sujo: Option<RECT>) {
     if r.right <= r.left || r.bottom <= r.top || foto().is_some() {
         return gpu_end(s);
     }
-    unsafe {
-        let Some(g) = GPU.get().as_ref() else { return };
-        if let Err(e) = g.dc.EndDraw(None, None) {
-            log!("erro: EndDraw {:08X}", e.code().0 as u32);
-        }
-        if let Some(sw) = &s.swap {
-            let p = DXGI_PRESENT_PARAMETERS { DirtyRectsCount: 1, pDirtyRects: &mut r, pScrollRect: std::ptr::null_mut(), pScrollOffset: std::ptr::null_mut() };
-            if sw.Present1(0, DXGI_PRESENT(0), &p).is_err() {
-                let _ = sw.Present(0, DXGI_PRESENT(0));
-            }
-        }
-        g.dc.SetTarget(None);
-        ULTIMO_DESENHO.store(GetTickCount() | 1, Ordering::Relaxed);
-        diag::quadro_termina(s.hwnd);
-    }
+    gpu_finish(s, Some(r));
 }
-/// EndDraw + Present (sem esperar a tela: o ritmo vem do FrameClock)
-/// Dispositivo gráfico caído (D2DERR_RECREATE_TARGET 8899000C, dispositivo removido 887A0005, reiniciado 887A0007):
-/// sem tratamento, TODO EndDraw falha para sempre e a UI fica branca até reiniciar o Shell na mão. Aqui: no 3º
-/// quadro seguido em erro (e de novo no 10º) o dispositivo é recriado no processo e cada superfície refaz a sua
-/// swap chain no quadro seguinte (a geração GPU_GER avisa as que ficaram com o dispositivo morto). Se mesmo assim
-/// chegar a 30 seguidos, o Shell sai com o código de abort e o vigia da mesa abre ele de novo (o mesmo caminho de
-/// um pânico). Um erro isolado só é anotado.
-static GPU_FALHAS: AtomicU32 = AtomicU32::new(0);
+fn device_lost(code: u32) -> bool {
+    // Recreate target, device removed, hung, reset or internal driver error.
+    matches!(code, 0x8899_000C | 0x887A_0005 | 0x887A_0006 | 0x887A_0007 | 0x887A_0020)
+}
+pub(crate) fn gpu_generation() -> u32 {
+    GPU_GER.load(Ordering::Relaxed)
+}
+#[test]
+fn invalid_draw_arguments_do_not_recreate_the_device() {
+    assert!(!device_lost(0x8007_0057));
+    assert!(device_lost(0x887A_0005));
+    assert!(device_lost(0x887A_0007));
+    assert!(device_lost(0x8899_000C));
+}
 /// geração do dispositivo: gpu_recria aumenta; as superfícies com geração velha refazem a swap chain
 static GPU_GER: AtomicU32 = AtomicU32::new(0);
 /// O dispositivo novo sem passar pelo compartilhado do processo (comum::gpu: quem registrou primeiro ficou com o
-/// morto). Volta false se nem a placa da tela, nem o padrão, nem o WARP criaram: aí o abort continua valendo.
+/// morto). Se a criação falhar, a próxima tentativa usa o mesmo dispositivo.
 fn gpu_recria() -> bool {
     unsafe {
         let mut d3d: Option<ID3D11Device> = None;
@@ -582,53 +589,59 @@ pub fn gpu_end(s: &mut GpuSurface) {
             f.dc.SetTransform(&mat::ident());
             return;
         }
+    }
+    gpu_finish(s, None);
+}
+fn gpu_finish(s: &mut GpuSurface, dirty: Option<RECT>) {
+    // Release the old target and end every borrow of GPU before recovery replaces it.
+    let failure = unsafe {
         let Some(g) = GPU.get().as_ref() else { return };
-        let mut caiu = false;
-        if let Err(e) = g.dc.EndDraw(None, None) {
-            let codigo = e.code().0 as u32;
-            let n = GPU_FALHAS.fetch_add(1, Ordering::Relaxed) + 1;
-            if n == 1 {
-                log!("erro: EndDraw {:08X}", codigo);
-            }
-            s.falhas += 1;
-            if n == 3 || n == 10 || s.falhas == 3 || s.falhas == 10 {
-                // o quadro se perde; no próximo, cada superfície refaz a sua swap chain no dispositivo novo
-                if gpu_recria() {
-                    // os bitmaps de ícone (Dock, Alt+Tab, Launchpad, Apps, notificações) eram do dispositivo morto:
-                    // usados no contexto novo, o EndDraw falharia para sempre. Os outros caches presos ao morto fazem
-                    // a superfície continuar em erro e caem no abort dos 30 quadros dela (o vigia reabre o Shell)
-                    // fora deste quadro (reload_icons repinta o Dock, que pode ser esta mesma superfície)
-                    unsafe extern "system" fn icones_de_novo(_: HWND, _: u32, id: usize, _: u32) {
-                        let _ = KillTimer(None, id);
-                        crate::apps::reload_icons();
-                    }
-                    let _ = SetTimer(None, 0, 0, Some(icones_de_novo));
-                }
-            }
-            caiu = n >= 30 || s.falhas >= 30;
-        } else {
-            GPU_FALHAS.store(0, Ordering::Relaxed);
-            s.falhas = 0;
-        }
-        if let Some(sw) = &s.swap {
-            let hr = sw.Present(0, DXGI_PRESENT(0));
-            if hr.is_err() {
-                let codigo = hr.0 as u32;
-                if codigo == 0x887A_0005 || codigo == 0x887A_0007 {
-                    // DEVICE_REMOVED / DEVICE_RESET: o EndDraw seguinte falha; só o registro vale aqui
-                    log!("erro: Present {:08X} (dispositivo gráfico)", codigo);
-                }
-            }
-        }
+        let result = g.dc.EndDraw(None, None);
         g.dc.SetTarget(None);
         ULTIMO_DESENHO.store(GetTickCount() | 1, Ordering::Relaxed);
-        diag::quadro_termina(s.hwnd);
-        if caiu {
-            let n = GPU_FALHAS.load(Ordering::Relaxed).max(s.falhas);
-            log!("erro: {n} quadros seguidos sem desenhar: o dispositivo gráfico caiu; o vigia abre o Shell de novo");
-            crate::shell::log_descarrega();
-            std::process::abort(); // código 3: o vigia da mesa reinicia o Shell sozinho
+        if let Err(e) = result {
+            Some(e.code().0 as u32)
+        } else if let Some(sw) = &s.swap {
+            let hr = if let Some(mut rect) = dirty {
+                let p = DXGI_PRESENT_PARAMETERS { DirtyRectsCount: 1, pDirtyRects: &mut rect, pScrollRect: std::ptr::null_mut(), pScrollOffset: std::ptr::null_mut() };
+                let hr = sw.Present1(0, DXGI_PRESENT(0), &p);
+                if hr.is_err() && !device_lost(hr.0 as u32) { sw.Present(0, DXGI_PRESENT(0)) } else { hr }
+            } else {
+                sw.Present(0, DXGI_PRESENT(0))
+            };
+            hr.is_err().then_some(hr.0 as u32)
+        } else {
+            None
         }
+    };
+    diag::quadro_termina(s.hwnd);
+    if let Some(code) = failure {
+        gpu_error(s, code);
+    } else {
+        s.falhas = 0;
+    }
+}
+fn gpu_error(s: &mut GpuSurface, code: u32) {
+    s.falhas = s.falhas.saturating_add(1);
+    if s.falhas.is_power_of_two() {
+        log!("GPU: falha {:08X} ({} quadros)", code, s.falhas);
+    }
+    if !device_lost(code) {
+        // A local surface failure is not a reason to abort the shell.
+        if s.falhas >= 3 && s.falhas.is_power_of_two() {
+            s.back = None;
+            s.visual = None;
+            s.target = None;
+            s.swap = None;
+        }
+        return;
+    }
+    if s.ger == gpu_generation() && (s.falhas <= 3 || s.falhas.is_power_of_two()) && gpu_recria() {
+        unsafe extern "system" fn icones_de_novo(_: HWND, _: u32, id: usize, _: u32) {
+            let _ = KillTimer(None, id);
+            crate::apps::reload_icons();
+        }
+        unsafe { SetTimer(None, 0, 0, Some(icones_de_novo)); }
     }
 }
 pub fn gpu_free(s: &mut GpuSurface) {
@@ -982,6 +995,8 @@ struct Clock {
     msg: u32,
     on: AtomicBool,
     wake: isize,
+    quit: AtomicBool,
+    interval: std::sync::atomic::AtomicU64,
     pending: AtomicBool,
     acks: AtomicBool,
     posted_at: AtomicU32,
@@ -1000,49 +1015,101 @@ fn ms_set(a: &std::sync::atomic::AtomicU64, v: f64) {
 fn ms_get(a: &std::sync::atomic::AtomicU64) -> f64 {
     f64::from_bits(a.load(Ordering::Relaxed))
 }
-static CLOCKS: Global<Vec<&'static Clock>> = Global::new(Vec::new());
-/// no começo do tratamento do quadro: o próximo só vem depois deste (sem fila)
-pub fn frame_ack(hwnd: HWND, msg: u32) {
-    for c in CLOCKS.get().iter() {
-        if c.hwnd == hwnd.0 as isize && c.msg == msg {
-            c.acks.store(true, Ordering::Relaxed);
-            c.pending.store(false, Ordering::Relaxed);
-            if crate::desempenho::ligado() {
-                let agora = crate::anim::now();
-                let (ult, ped) = (ms_get(&c.ultimo), ms_get(&c.pedido));
-                ms_set(&c.ultimo, agora);
-                ms_set(&c.pedido, 0.0);
-                crate::desempenho::quadro(&c.nome, if ult > 0.0 { agora - ult } else { 0.0 }, (agora - ms_get(&c.aviso)).max(0.0), if ped > 0.0 { agora - ped } else { 0.0 });
-            }
-            timer_vez(c);
-            return;
-        }
+static CLOCKS: Mutex<Vec<Arc<Clock>>> = Mutex::new(Vec::new());
+impl Drop for Clock {
+    fn drop(&mut self) {
+        unsafe { let _ = CloseHandle(HANDLE(self.wake as *mut c_void)); }
     }
 }
-/// WM_TIMER só sai quando a fila não tem mensagens postadas: com um quadro sempre na fila, os timers da thread
-/// (fim do gênio, esconder o Dock...) nunca vencem e a animação não termina. Se há um timer vencido, o próximo
-/// quadro espera uma atualização da tela (no máximo um a cada 250 ms)
-fn timer_vez(c: &Clock) {
-    unsafe {
-        if (GetQueueStatus(QS_TIMER) >> 16) & QS_TIMER.0 != 0 {
-            let now = GetTickCount();
-            if now.wrapping_sub(c.yielded_at.load(Ordering::Relaxed)) >= 250 {
-                c.yielded_at.store(now, Ordering::Relaxed);
-                c.yield_.store(true, Ordering::Relaxed);
-            }
+fn find_clock(h: HWND, msg: u32) -> Option<Arc<Clock>> {
+    CLOCKS.lock().unwrap().iter().find(|c| c.hwnd == h.0 as isize && c.msg == msg).cloned()
+}
+pub fn release_clocks(h: HWND) {
+    CLOCKS.lock().unwrap().retain(|c| {
+        if c.hwnd != h.0 as isize {
+            return true;
         }
+        c.quit.store(true, Ordering::Release);
+        unsafe { let _ = SetEvent(HANDLE(c.wake as *mut c_void)); }
+        false
+    });
+}
+fn frame_due(now: f64, interval: f64, deadline: &mut f64) -> bool {
+    if interval == 0.0 {
+        *deadline = 0.0;
+    } else if now + 0.25 < *deadline {
+        return false;
+    } else {
+        *deadline = if *deadline == 0.0 || now - *deadline >= interval { now + interval } else { *deadline + interval };
     }
+    true
+}
+#[test]
+fn light_clock_targets_sixty_without_rounding_refresh_divisors() {
+    for hz in [60, 90, 120, 144, 165] {
+        let mut deadline = 0.0;
+        let frames = (0..hz).filter(|&i| frame_due(i as f64 * 1000.0 / hz as f64, 1000.0 / 60.0, &mut deadline)).count();
+        assert_eq!(frames, 60);
+    }
+}
+/// no começo do tratamento do quadro: o próximo só vem depois deste (sem fila)
+pub fn frame_ack(hwnd: HWND, msg: u32) {
+    if let Some(c) = find_clock(hwnd, msg) {
+        c.acks.store(true, Ordering::Relaxed);
+        c.pending.store(false, Ordering::Relaxed);
+        if crate::desempenho::ligado() {
+            let agora = crate::anim::now();
+            let (ult, ped) = (ms_get(&c.ultimo), ms_get(&c.pedido));
+            ms_set(&c.ultimo, agora);
+            ms_set(&c.pedido, 0.0);
+            crate::desempenho::quadro(&c.nome, ms_get(&c.interval), if ult > 0.0 { agora - ult } else { 0.0 }, (agora - ms_get(&c.aviso)).max(0.0), if ped > 0.0 { agora - ped } else { 0.0 });
+        }
+        timer_vez(&c);
+    }
+}
+// Only yield a refresh if a timer is still waiting across frames. A timer
+// actually dequeued by this UI thread resets the observation for every clock.
+thread_local! {
+    static TIMER_PENDING_SINCE: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
+}
+
+fn overdue_timer(since: Option<u32>, now: u32, last_yield: u32) -> bool {
+    since.is_some_and(|start| now.wrapping_sub(start) >= 32) && now.wrapping_sub(last_yield) >= 250
+}
+
+#[test]
+fn only_starved_timers_cost_a_frame() {
+    assert!(!overdue_timer(None, 600, 0));
+    assert!(!overdue_timer(Some(590), 600, 0));
+    assert!(overdue_timer(Some(560), 600, 0));
+    assert!(!overdue_timer(Some(560), 600, 550));
+    assert!(overdue_timer(Some(u32::MAX - 20), 20, u32::MAX - 500));
+}
+
+fn timer_vez(c: &Clock) {
+    TIMER_PENDING_SINCE.with(|since| unsafe {
+        if (GetQueueStatus(QS_TIMER) >> 16) & QS_TIMER.0 == 0 {
+            since.set(None);
+            return;
+        }
+        let now = GetTickCount();
+        if since.get().is_none() {
+            since.set(Some(now));
+        } else if overdue_timer(since.get(), now, c.yielded_at.load(Ordering::Relaxed)) {
+            c.yielded_at.store(now, Ordering::Relaxed);
+            c.yield_.store(true, Ordering::Relaxed);
+        }
+    });
 }
 unsafe extern "system" fn quadro_saiu(code: i32, w: WPARAM, l: LPARAM) -> LRESULT {
     if code >= 0 && w.0 == PM_REMOVE.0 as usize && l.0 != 0 {
         let m = &*(l.0 as *const MSG);
-        if m.message >= WM_USER {
-            for c in CLOCKS.get().iter() {
-                if c.hwnd == m.hwnd.0 as isize && c.msg == m.message {
-                    c.pending.store(false, Ordering::Relaxed);
-                    timer_vez(c);
-                    break;
-                }
+        if m.message == WM_TIMER {
+            TIMER_PENDING_SINCE.with(|since| since.set(None));
+        } else if m.message >= WM_USER {
+            if let Some(c) = find_clock(m.hwnd, m.message) {
+                c.pending.store(false, Ordering::Relaxed);
+                timer_vez(&c);
             }
         }
     }
@@ -1053,27 +1120,30 @@ pub fn frame_clock(hwnd: HWND, msg: u32, on: bool) {
     if em_foto() || hwnd.0.is_null() {
         return;
     }
-    for c in CLOCKS.get().iter() {
-        if c.hwnd == hwnd.0 as isize && c.msg == msg {
-            if on && !c.on.load(Ordering::Relaxed) {
-                ms_set(&c.pedido, crate::anim::now());
-                ms_set(&c.ultimo, 0.0);
-                c.on.store(true, Ordering::Relaxed);
-                unsafe {
-                    let _ = SetEvent(HANDLE(c.wake as *mut c_void));
-                }
-            } else if !on {
-                c.on.store(false, Ordering::Relaxed);
+    if let Some(c) = find_clock(hwnd, msg) {
+        if on && !c.on.load(Ordering::Relaxed) {
+            ms_set(&c.pedido, crate::anim::now());
+            ms_set(&c.ultimo, 0.0);
+            c.on.store(true, Ordering::Relaxed);
+            unsafe {
+                let _ = SetEvent(HANDLE(c.wake as *mut c_void));
             }
-            return;
+        } else if !on {
+            c.on.store(false, Ordering::Relaxed);
         }
+        return;
     }
     if !on {
         return;
     }
     unsafe {
-        let wake = CreateEventW(None, false, false, PCWSTR::null()).unwrap_or_default();
-        let c: &'static Clock = Box::leak(Box::new(Clock {
+        let Ok(wake) = CreateEventW(None, false, false, PCWSTR::null()) else {
+            log!("relógio de quadros: falta evento");
+            return;
+        };
+        let c = Arc::new(Clock {
+            quit: AtomicBool::new(false),
+            interval: std::sync::atomic::AtomicU64::new(0),
             hwnd: hwnd.0 as isize,
             msg,
             on: AtomicBool::new(true),
@@ -1087,7 +1157,7 @@ pub fn frame_clock(hwnd: HWND, msg: u32, on: bool) {
             aviso: std::sync::atomic::AtomicU64::new(0),
             yield_: AtomicBool::new(false),
             yielded_at: AtomicU32::new(0),
-        }));
+        });
         thread_local!(static GANCHO: std::cell::Cell<isize> = const { std::cell::Cell::new(0) });
         let me = GetCurrentThreadId();
         if GetWindowThreadProcessId(hwnd, None) == me {
@@ -1098,58 +1168,40 @@ pub fn frame_clock(hwnd: HWND, msg: u32, on: bool) {
             }
             c.acks.store(GANCHO.with(|g| g.get()) != 0, Ordering::Relaxed);
         }
-        CLOCKS.get().push(c);
-        std::thread::spawn(move || {
-            let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
-            let (mut since, mut frames, mut vsync, mut passo) = (GetTickCount(), 0u32, 0u32, 1u32);
-            // modo leve: numa tela rápida, um quadro a cada `passo` da tela (~60 por segundo)
-            let mede_passo = |passo: &mut u32| {
-                *passo = 1;
-                let mut ti = DWM_TIMING_INFO { cbSize: std::mem::size_of::<DWM_TIMING_INFO>() as u32, ..Default::default() };
-                if DwmGetCompositionTimingInfo(HWND::default(), &mut ti).is_ok() && ti.rateRefresh.uiDenominator != 0 {
-                    let hz = ti.rateRefresh.uiNumerator as f64 / ti.rateRefresh.uiDenominator as f64;
-                    if hz > 75.0 {
-                        *passo = (hz / 60.0).round() as u32;
-                    }
-                }
-            };
-            if crate::leve::ativo() {
-                mede_passo(&mut passo);
-            }
+        CLOCKS.lock().unwrap().push(c.clone());
+        let worker = c.clone();
+        if std::thread::Builder::new().spawn(move || {
+            let c = worker;
+            let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
+            let (mut since, mut frames, mut deadline) = (GetTickCount(), 0u32, 0.0);
             let h = HWND(c.hwnd as *mut c_void);
-            loop {
+            while !c.quit.load(Ordering::Acquire) && IsWindow(h).as_bool() {
                 if !c.on.load(Ordering::Relaxed) {
-                    WaitForSingleObject(HANDLE(c.wake as *mut c_void), INFINITE);
+                    match WaitForSingleObject(HANDLE(c.wake as *mut c_void), 10000) {
+                        WAIT_OBJECT_0 | WAIT_TIMEOUT => {}
+                        _ => break,
+                    }
                     since = GetTickCount();
                     frames = 0;
-                    vsync = 0;
-                    if crate::leve::ativo() {
-                        mede_passo(&mut passo);
-                    } else {
-                        passo = 1;
-                    }
+                    deadline = 0.0;
                     continue;
                 }
-                let _ = DwmFlush();
+                if DwmFlush().is_err() {
+                    std::thread::sleep(std::time::Duration::from_millis(16));
+                }
                 if !c.on.load(Ordering::Relaxed) {
                     continue;
                 }
                 if c.yield_.swap(false, Ordering::Relaxed) {
                     continue; // um timer da thread está esperando: esta atualização fica para ele
                 }
-                if passo > 1 {
-                    vsync += 1;
-                    if (vsync - 1) % passo != 0 {
-                        continue; // modo leve: pula este quadro da tela
-                    }
+                if c.quit.load(Ordering::Acquire) || !IsWindow(h).as_bool() {
+                    break;
                 }
-                if !IsWindow(h).as_bool() {
-                    c.on.store(false, Ordering::Relaxed);
-                    continue;
-                }
-                // issue #490: na bateria, um relógio ligado há mais de 2 s (visualizador, mola que não assenta, painel
-                // animado) vai a ~30 quadros por segundo; as animações curtas (abrir, Dock) continuam inteiras
-                if crate::leve::economia() && GetTickCount().wrapping_sub(since) > 2000 && GetTickCount().wrapping_sub(c.posted_at.load(Ordering::Relaxed)) < 30 {
+                let battery = crate::leve::economia() && GetTickCount().wrapping_sub(since) > 2000;
+                let interval = if battery { 1000.0 / 30.0 } else if crate::leve::ativo() { 1000.0 / 60.0 } else { 0.0 };
+                ms_set(&c.interval, interval);
+                if !frame_due(crate::anim::now(), interval, &mut deadline) {
                     continue;
                 }
                 if c.acks.load(Ordering::Relaxed) && c.pending.load(Ordering::Relaxed) && GetTickCount().wrapping_sub(c.posted_at.load(Ordering::Relaxed)) < 250 {
@@ -1159,13 +1211,20 @@ pub fn frame_clock(hwnd: HWND, msg: u32, on: bool) {
                 ms_set(&c.aviso, crate::anim::now());
                 c.pending.store(true, Ordering::Relaxed);
                 c.posted_at.store(GetTickCount(), Ordering::Relaxed);
-                let _ = PostMessageW(h, c.msg, WPARAM(0), LPARAM(0));
+                if PostMessageW(h, c.msg, WPARAM(0), LPARAM(0)).is_err() {
+                    c.pending.store(false, Ordering::Relaxed);
+                    continue;
+                }
                 frames += 1;
                 if frames == 60 * 20 {
                     log!("relógio de quadros: msg {} ligado há {} s", c.msg, GetTickCount().wrapping_sub(since) / 1000);
                 }
             }
-        });
+            CLOCKS.lock().unwrap().retain(|old| !Arc::ptr_eq(old, &c));
+        }).is_err() {
+            CLOCKS.lock().unwrap().retain(|old| !Arc::ptr_eq(old, &c));
+            log!("relógio de quadros: sem thread");
+        }
     }
 }
 // ---------------------------------------------------------------------------
@@ -2245,24 +2304,37 @@ pub fn load_png(path: &str) -> Option<Img> {
     let (w, h, px) = png_pixels(std::path::Path::new(path))?;
     Some(Img { w, h, px })
 }
+pub(crate) fn decode_history_png(bytes: &[u8], limit: usize) -> Option<Img> {
+    use comum::windows::Win32::UI::Shell::SHCreateMemStream;
+    unsafe {
+        let stream = SHCreateMemStream(Some(bytes))?;
+        let wic: IWICImagingFactory = CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER).ok()?;
+        let dec = wic.CreateDecoderFromStream(&stream, std::ptr::null(), WICDecodeMetadataCacheOnDemand).ok()?;
+        let (w, h, px) = decode_pixels(&wic, &dec, limit)?;
+        Some(Img { w, h, px })
+    }
+}
 pub fn png_pixels(file: &std::path::Path) -> Option<(u32, u32, Vec<u8>)> {
     unsafe {
         let wic: IWICImagingFactory = CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER).ok()?;
         let wf = wz(&file.to_string_lossy());
         let dec = wic.CreateDecoderFromFilename(pc(&wf), None, GENERIC_READ, WICDecodeMetadataCacheOnDemand).ok()?;
-        let fr = dec.GetFrame(0).ok()?;
-        let cv = wic.CreateFormatConverter().ok()?;
-        cv.Initialize(&fr, &GUID_WICPixelFormat32bppPBGRA, WICBitmapDitherTypeNone, None, 0.0, WICBitmapPaletteTypeCustom).ok()?;
-        let (mut w, mut h) = (0, 0);
-        cv.GetSize(&mut w, &mut h).ok()?;
-        // a imagem pode vir da internet (seletor de ícones, GitHub #69): tamanho absurdo não vira alocação gigante
-        if w == 0 || h == 0 || w as u64 * h as u64 > 80_000_000 {
-            return None;
-        }
-        let mut px = vec![0u8; (w * h * 4) as usize];
-        cv.CopyPixels(std::ptr::null(), w * 4, &mut px).ok()?;
-        Some((w, h, px))
+        decode_pixels(&wic, &dec, 320_000_000)
     }
+}
+unsafe fn decode_pixels(wic: &IWICImagingFactory, dec: &IWICBitmapDecoder, limit: usize) -> Option<(u32, u32, Vec<u8>)> {
+    let fr = dec.GetFrame(0).ok()?;
+    let cv = wic.CreateFormatConverter().ok()?;
+    cv.Initialize(&fr, &GUID_WICPixelFormat32bppPBGRA, WICBitmapDitherTypeNone, None, 0.0, WICBitmapPaletteTypeCustom).ok()?;
+    let (mut w, mut h) = (0, 0);
+    cv.GetSize(&mut w, &mut h).ok()?;
+    let len = (w as usize).checked_mul(h as usize)?.checked_mul(4)?;
+    if len == 0 || len > limit || len > u32::MAX as usize { return None; }
+    let mut px = Vec::new();
+    px.try_reserve_exact(len).ok()?;
+    px.resize(len, 0);
+    cv.CopyPixels(std::ptr::null(), w * 4, &mut px).ok()?;
+    Some((w, h, px))
 }
 /// foto inteira (JPG, PNG, WebP, HEIC...) pelo WIC, girada pelo EXIF e reduzida até max_side (o Quick Look)
 pub fn load_photo(path: &str, max_side: u32) -> Option<Img> {

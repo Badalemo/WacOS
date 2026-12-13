@@ -92,6 +92,7 @@ struct RadarWin {
     hover: RHit,
     press: RHit,
     phase: f32,
+    phase_at: f64,
     picking: bool,
     tab_history: bool,
     hist_scroll: f32,
@@ -146,6 +147,7 @@ fn rw() -> &'static mut RadarWin {
         hover: RHit::None,
         press: RHit::None,
         phase: 0.0,
+        phase_at: 0.0,
         picking: false,
         tab_history: false,
         hist_scroll: 0.0,
@@ -654,6 +656,16 @@ fn peer_status_text<'a>(snap: &'a Snapshot, peer: &Peer) -> (String, Option<&'a 
 
 fn hist_has_action(e: &HistoryEntry) -> bool {
     !e.url.is_empty() || (!e.folder.is_empty() && std::path::Path::new(&e.folder).is_dir())
+}
+
+fn advance_phase(phase: f32, elapsed_ms: f64) -> f32 {
+    (phase + (elapsed_ms.max(0.0) * 0.012 / 33.0) as f32).fract()
+}
+
+#[test]
+fn radar_phase_tracks_elapsed_time_even_when_ticks_are_skipped() {
+    let stepped = (0..10).fold(0.98, |p, _| advance_phase(p, 33.0));
+    assert!((advance_phase(0.98, 330.0) - stepped).abs() < 0.00001);
 }
 
 fn paint_radar() {
@@ -1791,8 +1803,12 @@ unsafe extern "system" fn radar_proc(h: HWND, m: u32, w_: WPARAM, l: LPARAM) -> 
             LRESULT(0)
         }
         WM_TIMER if w_.0 == T_ANIM => {
-            if IsWindowVisible(h).as_bool() {
-                r.phase = (r.phase + 0.012).fract();
+            if !IsWindowVisible(h).as_bool() || anim::reduce_motion() {
+                let _ = KillTimer(h, T_ANIM);
+            } else {
+                let now = anim::now();
+                r.phase = advance_phase(r.phase, now - r.phase_at);
+                r.phase_at = now;
                 paint_radar();
             }
             LRESULT(0)
@@ -2144,6 +2160,7 @@ pub fn show() {
             let _ = SetWindowPos(r.wnd, HWND_TOPMOST, x, y, wpx, hpx, SWP_NOACTIVATE);
             let _ = ShowWindow(r.wnd, SW_SHOW);
             if !anim::reduce_motion() {
+                r.phase_at = anim::now();
                 let _ = SetTimer(r.wnd, T_ANIM, 33, None);
             }
         }
@@ -2229,6 +2246,7 @@ pub fn on_theme_or_settings_changed() {
             if anim::reduce_motion() {
                 let _ = KillTimer(r.wnd, T_ANIM);
             } else {
+                r.phase_at = anim::now();
                 let _ = SetTimer(r.wnd, T_ANIM, 33, None);
             }
             paint_radar();

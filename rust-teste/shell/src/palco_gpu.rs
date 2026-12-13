@@ -373,6 +373,7 @@ struct DragOverlay {
 }
 
 struct State {
+    generation: u32,
     pipe: Pipeline,
     texs: HashMap<isize, TexEntry>,
     strip: StripGpu,
@@ -387,6 +388,7 @@ static FLYING: AtomicBool = AtomicBool::new(false);
 
 fn st() -> &'static mut State {
     STATE.get().get_or_insert_with(|| State {
+        generation: ui::gpu_generation(),
         pipe: Pipeline {
             tried: false,
             ok: false,
@@ -414,6 +416,11 @@ fn st() -> &'static mut State {
 }
 
 fn ensure_pipeline() -> bool {
+    if st().generation != ui::gpu_generation() {
+        st().generation = ui::gpu_generation();
+        free_all();
+        *STATE.get() = None;
+    }
     let p = &mut st().pipe;
     if p.tried {
         return p.ok;
@@ -1459,6 +1466,7 @@ pub fn free_all() {
     state.shadow_brush = None;
     if !state.fly.hwnd.0.is_null() {
         let h = state.fly.hwnd;
+        ui::release_clocks(h);
         apps::ours().retain(|&x| x != h);
         unsafe {
             let _ = DestroyWindow(h);

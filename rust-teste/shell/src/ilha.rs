@@ -58,7 +58,7 @@ const WM_IL_IA: u32 = WM_APP + 8;
 const WM_IL_PALAVRA: u32 = WM_APP + 9;
 const WM_IL_VOZ: u32 = WM_APP + 10;
 const WM_IL_IARESP: u32 = WM_APP + 11;
-const WM_IL_LETRA: u32 = WM_APP + 32;
+const WM_IL_LETRA: u32 = WM_APP + 33;
 const TM_IA: usize = 15;
 const TM_IAFIM: usize = 16;
 const TM_IAMUSICA: usize = 17;
@@ -741,7 +741,8 @@ fn priv_efetivo(reg: i32) -> i32 {
 /// mexer no registro, porque o microfone continua aberto pela escuta do nome)
 const TM_PRIVSEM: usize = 148;
 /// a saída animada para um vídeo em tela cheia passou do tempo (o relógio de quadros parou): some de vez
-const TM_SOME: usize = 149;
+const TM_SOME: usize = 150;
+const _: () = assert!(TM_SOME != TM_CLAUDE && WM_IL_LETRA != WM_IL_CLAUDE);
 
 // ================= mídia (thread própria, por eventos)
 struct MediaShared {
@@ -1943,6 +1944,20 @@ fn size_of(m: Mode) -> Size {
 static STATS_ARMADO: AtomicBool = AtomicBool::new(false);
 /// o período armado do TM_IA (0 = desligado)
 static RITMO_IA: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+static EQ_INTERVAL: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+/// TM_TICK period currently armed (0 = off)
+static COUNTDOWN_MS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+/// Visible countdowns repaint four times a second. A hidden one only has to notice the end, so it wakes once at
+/// the deadline instead of every 250 ms (S20).
+fn countdown_interval(shown: bool, left_ms: f64) -> u32 {
+    if shown || !left_ms.is_finite() {
+        250
+    } else {
+        (left_ms.ceil() + 5.0).clamp(250.0, 0x7FFF_FFFF as f64) as u32
+    }
+}
+
 fn update_timers() {
     let st = s();
     if st.foto.is_some() {
@@ -1951,14 +1966,21 @@ fn update_timers() {
     unsafe {
         let eq = st.shown && st.m.has && (st.mode == Mode::Media || (st.mode == Mode::Open && (st.tab == TAB_HOME || (ia().grande && st.tab == TAB_IA && ia().sub == SUB_INICIO)))) && (st.m.playing || st.bars.iter().any(|b| (b - 0.18).abs() > 0.01));
         // issue #490: na bateria, 10 quadros por segundo; com a tela apagada, parado (energia_mudou religa)
+        // Repeated updates from faster animations must not reset slower timers.
         if eq && !crate::leve::tela_apagada() {
-            SetTimer(st.wnd, TM_EQ, if crate::leve::economia() { 100 } else { 33 }, None);
-        } else {
+            let ms = if crate::leve::economia() { 100 } else { 33 };
+            if EQ_INTERVAL.load(Ordering::Relaxed) != ms && SetTimer(st.wnd, TM_EQ, ms, None) != 0 {
+                EQ_INTERVAL.store(ms, Ordering::Relaxed);
+            }
+        } else if EQ_INTERVAL.swap(0, Ordering::Relaxed) != 0 {
             let _ = KillTimer(st.wnd, TM_EQ);
         }
         if st.t_run && !st.t_paused {
-            SetTimer(st.wnd, TM_TICK, 250, None); // corre mesmo escondido: precisa avisar ao acabar
-        } else {
+            let ms = countdown_interval(st.shown, timer_left());
+            if COUNTDOWN_MS.load(Ordering::Relaxed) != ms && SetTimer(st.wnd, TM_TICK, ms, None) != 0 {
+                COUNTDOWN_MS.store(ms, Ordering::Relaxed);
+            }
+        } else if COUNTDOWN_MS.swap(0, Ordering::Relaxed) != 0 {
             let _ = KillTimer(st.wnd, TM_TICK);
         }
         // GitLab #27: o update_timers roda a cada quadro do TM_IA/TM_EQ (66/33 ms); re-armar o TM_STATS a cada chamada
@@ -8155,6 +8177,7 @@ unsafe extern "system" fn proc_(h: HWND, m: u32, wp: WPARAM, l: LPARAM) -> LRESU
                 TM_TICK => {
                     if st.t_run && !st.t_paused && timer_left() <= 0.0 {
                         st.t_run = false;
+                        COUNTDOWN_MS.store(0, Ordering::Relaxed);
                         let _ = KillTimer(h, TM_TICK);
                         shell::sound(&px_som_timer()); // o som escolhido no Timer do painel
                         log!("ilha: timer concluído");
@@ -8165,6 +8188,8 @@ unsafe extern "system" fn proc_(h: HWND, m: u32, wp: WPARAM, l: LPARAM) -> LRESU
                         }
                     } else if st.shown && !st.running {
                         paint();
+                    } else if !st.shown {
+                        update_timers(); // hidden: rearm once for the remaining time
                     }
                 }
                 _ => {}
@@ -8960,6 +8985,7 @@ fn apply_full(cheia: Option<HWND>) {
 fn hide_now() {
     let st = s();
     unsafe {
+        EQ_INTERVAL.store(0, Ordering::Relaxed);
         let _ = KillTimer(st.wnd, TM_EQ);
         let _ = KillTimer(st.wnd, TM_HOVER);
         let _ = KillTimer(st.wnd, TM_LEAVE);
@@ -9284,3 +9310,17 @@ pub fn foto(tela_w: f32, estilo: &str, modo: &str) {
 // ---- o painel: chat, memória, timer, copiados, Meu PC, Início, edição do campo e molas
 include!("ilha_painel.rs");
 include!("ilha_claude_ui.rs");
+
+#[cfg(test)]
+mod countdown_tests {
+    use super::countdown_interval;
+
+    #[test]
+    fn hidden_countdown_wakes_once_at_deadline() {
+        assert_eq!(countdown_interval(true, 90_000.0), 250);
+        assert_eq!(countdown_interval(false, 90_000.0), 90_005);
+        assert_eq!(countdown_interval(false, 10.0), 250);
+        assert_eq!(countdown_interval(false, f64::NAN), 250);
+        assert_eq!(countdown_interval(false, 1e12), 0x7FFF_FFFF);
+    }
+}

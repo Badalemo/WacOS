@@ -156,7 +156,10 @@ fn guardado(h: HWND) -> DaJanela {
     let tid = unsafe { GetWindowThreadProcessId(h, Some(&mut pid)) };
     let mut g = JAN.lock().unwrap();
     let m = g.get_or_insert_with(HashMap::new);
-    if m.len() > 1024 {
+    static LAST_SWEEP: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let now = unsafe { GetTickCount64() };
+    if m.len() > 1024 && now.wrapping_sub(LAST_SWEEP.load(std::sync::atomic::Ordering::Relaxed)) >= 5000 {
+        LAST_SWEEP.store(now, std::sync::atomic::Ordering::Relaxed);
         m.retain(|k, _| unsafe { IsWindow(HWND(*k as *mut c_void)).as_bool() });
     }
     let d = m.entry(h.0 as isize).or_default();

@@ -97,9 +97,10 @@ fn worker() {
         let mut items = ITEMS.lock().unwrap();
         let mut any = false;
         let now = anim::now();
+        let duration = dur();
         for it in items.iter_mut().filter(|i| !i.done) {
             any = true;
-            let u = ((now - it.t0) / dur()) as f32;
+            let u = ((now - it.t0) / duration) as f32;
             frame(it, u);
             if u >= 1.0 {
                 it.done = true;
@@ -163,7 +164,7 @@ unsafe extern "system" fn proc_(h: HWND, m: u32, w_: WPARAM, l: LPARAM) -> LRESU
                 items.retain(|it| {
                     let hw = HWND(it.h as *mut _);
                     let gone = !IsWindow(hw).as_bool() || IsIconic(hw).as_bool() || !IsWindowVisible(hw).as_bool();
-                    if gone || now - it.t0 > dur() + 700.0 {
+                    if gone || now - it.t0 > (dur() + 700.0).min(2000.0) {
                         log!("abrir: miniatura presa removida ({:.0} ms{})", now - it.t0, if gone { ", janela sumiu" } else { "" });
                         unreg(it);
                         if !gone {

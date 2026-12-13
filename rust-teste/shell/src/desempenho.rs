@@ -50,15 +50,23 @@ fn com<R>(f: impl FnOnce(&mut Est) -> R) -> Option<R> {
 
 /// período da tela em ms (para contar trancos)
 pub fn periodo_ms() -> f64 {
-    static P: std::sync::OnceLock<f64> = std::sync::OnceLock::new();
-    *P.get_or_init(|| unsafe {
+    static PERIOD: Mutex<Option<(std::time::Instant, f64)>> = Mutex::new(None);
+    let mut cached = PERIOD.lock().unwrap();
+    if let Some((at, ms)) = *cached {
+        if at.elapsed().as_secs() < 1 {
+            return ms;
+        }
+    }
+    let ms = unsafe {
         let mut ti = DWM_TIMING_INFO { cbSize: std::mem::size_of::<DWM_TIMING_INFO>() as u32, ..Default::default() };
         if DwmGetCompositionTimingInfo(HWND::default(), &mut ti).is_ok() && ti.rateRefresh.uiNumerator != 0 {
             1000.0 * ti.rateRefresh.uiDenominator as f64 / ti.rateRefresh.uiNumerator as f64
         } else {
             1000.0 / 60.0
         }
-    })
+    };
+    *cached = Some((std::time::Instant::now(), ms));
+    ms
 }
 
 pub fn nome_janela(h: HWND) -> String {
@@ -75,11 +83,11 @@ pub fn perdido(nome: &str) {
 }
 /// relógio de quadros: a interface começou a tratar um quadro. `intervalo` desde o quadro anterior tratado (0 = o
 /// primeiro desta corrida), `atraso` entre o aviso e o tratamento, `desde_pedido` > 0 no 1º quadro da corrida
-pub fn quadro(nome: &str, intervalo: f64, atraso: f64, desde_pedido: f64) {
+pub fn quadro(nome: &str, cadence: f64, intervalo: f64, atraso: f64, desde_pedido: f64) {
     if !ligado() {
         return;
     }
-    let per = periodo_ms();
+    let per = periodo_ms().max(cadence);
     com(|e| {
         e.animou = true;
         let r = e.relogios.entry(nome.to_string()).or_default();

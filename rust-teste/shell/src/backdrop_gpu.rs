@@ -259,16 +259,46 @@ float4 ps_vidro(V i) : SV_Target {
         log!("vidro GPU: shaders prontos em {:.1} ms", t0.elapsed().as_secs_f64() * 1000.0);
         Ok(())
     }
-    /// uma textura de trabalho de pelo menos w x h (cresce em degraus de 64 px: a animação de um painel não recria)
+    // Three BGRA targets. Bound retained pixels even if a single panel is huge.
+    const TARGET_BYTES: u64 = 40 * 1024 * 1024;
+
+    fn target_size(w: u32, h: u32, old: Option<(u32, u32)>) -> Option<(u32, u32)> {
+        if w == 0 || h == 0 || w > 16384 || h > 16384 { return None; }
+        let size = (w.div_ceil(64) * 64, h.div_ceil(64) * 64);
+        let bytes = |(x, y): (u32, u32)| u64::from(x) * u64::from(y) * 4;
+        if bytes(size) > TARGET_BYTES { return None; }
+        if let Some((ow, oh)) = old {
+            let combined = (size.0.max(ow), size.1.max(oh));
+            if bytes(combined) <= (16 * 1024 * 1024).max(bytes(size) * 2).min(TARGET_BYTES) {
+                return Some(combined);
+            }
+        }
+        Some(size)
+    }
+
+    #[test]
+    fn glass_targets_bound_alternating_orientation_and_shrink_after_large_panels() {
+        let mut old = None;
+        for _ in 0..100 {
+            for (w, h) in [(3840, 2160), (2160, 3840)] {
+                let (aw, ah) = target_size(w, h, old).unwrap();
+                assert!(aw >= w && ah >= h && u64::from(aw) * u64::from(ah) * 4 <= TARGET_BYTES);
+                assert!(aw < 3840 || ah < 3840);
+                old = Some((aw, ah));
+            }
+        }
+        assert_eq!(target_size(300, 250, old), Some((320, 256)));
+        assert_eq!(target_size(310, 251, Some((320, 256))), Some((320, 256)));
+        assert_eq!(target_size(7680, 4320, None), None);
+        assert_eq!(target_size(u32::MAX, 1, None), None);
+        assert_eq!(target_size(0, 10, None), None);
+    }
+
     fn alvo(d3d: &ID3D11Device, i: usize, w: u32, h: u32, com_bmp: bool) -> Result<&'static Alvo> {
         let g = G.get().as_mut().ok_or(Error::from(E_FAIL))?;
-        let serve = matches!(&g.alvos[i], Some(a) if a.w >= w && a.h >= h);
-        if !serve {
-            let (aw, ah) = ((w + 63) / 64 * 64, (h + 63) / 64 * 64);
-            let (aw, ah) = match &g.alvos[i] {
-                Some(a) => (aw.max(a.w), ah.max(a.h)),
-                None => (aw, ah),
-            };
+        let old = g.alvos[i].as_ref().map(|a| (a.w, a.h));
+        let (aw, ah) = target_size(w, h, old).ok_or(Error::from(E_INVALIDARG))?;
+        if old != Some((aw, ah)) {
             let desc = D3D11_TEXTURE2D_DESC {
                 Width: aw,
                 Height: ah,
@@ -337,7 +367,7 @@ float4 ps_vidro(V i) : SV_Target {
         let t0 = std::time::Instant::now();
         let r = rg();
         let (Some(d3d), Some(ctx), Some(tex)) = (r.d3d.clone(), r.ctx.clone(), r.tex.clone()) else { return false };
-        let res = (|| -> Result<()> {
+        let res = (|| -> Result<bool> {
             preparar(&d3d).map_err(|e| {
                 desistir("preparar os shaders", &e);
                 e
@@ -374,6 +404,10 @@ float4 ps_vidro(V i) : SV_Target {
             // a média de caixa já desfoca um pouco (variância (ds² - 1) / 12): o gaussiano faz só o resto
             let sd = ((sigma * sigma - (ds * ds - 1.0) / 12.0).max(0.0)).sqrt() / ds;
             let pares = if sd < 0.3 { 0.0 } else { (3.0 * sd).ceil().min(63.0) };
+            // A panel over budget uses D2D for this draw only. It is not a device failure.
+            if target_size(bw, bh, None).is_none() || target_size(wc, hc, None).is_none() {
+                return Ok(false);
+            }
             let a0 = alvo(&d3d, 0, bw, bh, false)?;
             let a1 = alvo(&d3d, 1, bw, bh, false)?;
             let out = alvo(&d3d, 2, wc, hc, true)?;
@@ -431,10 +465,11 @@ float4 ps_vidro(V i) : SV_Target {
             dc.DrawBitmap(bmp, Some(&rf(ox, oy, ox + wc as f32, oy + hc as f32)), 1.0, D2D1_INTERPOLATION_MODE_LINEAR, Some(&rf(0.0, 0.0, wc as f32, hc as f32)), None);
             // o D2D guarda os desenhos até o EndDraw; a próxima peça reescreve a mesma textura: entrega esta já
             dc.Flush(None, None)?;
-            Ok(())
+            Ok(true)
         })();
         match res {
-            Ok(()) => {
+            Ok(false) => false,
+            Ok(true) => {
                 N.fetch_add(1, Ordering::Relaxed);
                 US.fetch_add(t0.elapsed().as_micros() as u64, Ordering::Relaxed);
                 true

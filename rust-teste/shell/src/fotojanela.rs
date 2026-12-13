@@ -8,6 +8,79 @@
 #![allow(dead_code)]
 
 use std::sync::{Arc, Mutex, Weak};
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+// Overlapping transitions share these limits, including sessions still closing.
+const MAX_CAPTURES: usize = 8;
+const MAX_FRAME_BYTES: usize = 128 * 1024 * 1024;
+const MAX_POOL_BYTES: usize = 256 * 1024 * 1024;
+static ACTIVE: AtomicUsize = AtomicUsize::new(0);
+static POOL_BYTES: AtomicUsize = AtomicUsize::new(0);
+
+struct Reservation<'a>(&'a AtomicUsize, usize);
+impl<'a> Reservation<'a> {
+    fn take(counter: &'a AtomicUsize, amount: usize, limit: usize) -> Option<Self> {
+        counter.try_update(Ordering::Relaxed, Ordering::Relaxed, |used| {
+            used.checked_add(amount).filter(|&total| total <= limit)
+        }).ok()?;
+        Some(Self(counter, amount))
+    }
+}
+impl Drop for Reservation<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(self.1, Ordering::Relaxed);
+    }
+}
+
+pub(crate) fn pixel_count(w: i32, h: i32) -> Option<usize> {
+    if !(4..=16384).contains(&w) || !(4..=16384).contains(&h) {
+        return None;
+    }
+    let count = w as usize * h as usize;
+    (count <= MAX_FRAME_BYTES / 4).then_some(count)
+}
+
+fn crop(mut src: RECT, fw: i32, fh: i32) -> Option<(RECT, u32, u32)> {
+    if fw <= 0 || fh <= 0 {
+        return None;
+    }
+    src.left = src.left.clamp(0, fw);
+    src.right = src.right.clamp(0, fw);
+    src.top = src.top.clamp(0, fh);
+    src.bottom = src.bottom.clamp(0, fh);
+    let (w, h) = (src.right - src.left, src.bottom - src.top);
+    pixel_count(w, h)?;
+    Some((src, w as u32, h as u32))
+}
+
+#[cfg(test)]
+mod capture_tests {
+    use super::*;
+
+    #[test]
+    fn overlapping_batches_release_capacity_only_after_teardown() {
+        let active = AtomicUsize::new(0);
+        let old = Reservation::take(&active, 7, 8).unwrap();
+        let new = Reservation::take(&active, 1, 8).unwrap();
+        assert!(Reservation::take(&active, 1, 8).is_none());
+        assert!(Reservation::take(&active, usize::MAX, 8).is_none());
+        drop(old);
+        assert_eq!(active.load(Ordering::Relaxed), 1);
+        drop(new);
+        assert_eq!(active.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn rejects_empty_inverted_and_oversized_capture_frames() {
+        let src = RECT { left: -20, top: 0, right: 800, bottom: 600 };
+        assert!(crop(src, -1, 600).is_none());
+        assert!(crop(RECT { left: 900, ..src }, 1000, 600).is_none());
+        let (_, w, h) = crop(src, 700, 480).unwrap();
+        assert_eq!((w, h), (700, 480));
+        assert_eq!(pixel_count(7680, 4320), Some(33_177_600));
+        assert!(pixel_count(16384, 16384).is_none());
+    }
+}
 
 use comum::windows::core::*;
 use comum::windows::Foundation::TypedEventHandler;
@@ -74,19 +147,80 @@ fn corners(px: &mut [u8], w: u32, h: u32, r: f32) {
         }
     }
 }
+// Only inspect a selected, initialized bitmap after GDI finishes writing.
+// Run the copy before teardown, but never keep a Rust slice across PrintWindow.
+pub(crate) fn read_capture<T>(cap: HWND, w: i32, h: i32, retry: bool, copy: impl Fn(&[u32]) -> Option<T>) -> Option<T> {
+    let count = pixel_count(w, h)?;
+    unsafe {
+        let screen = GetDC(None);
+        if screen.is_invalid() {
+            return None;
+        }
+        let dc = CreateCompatibleDC(screen);
+        let mut out = None;
+        if !dc.is_invalid() {
+            let bi = BITMAPINFO {
+                bmiHeader: BITMAPINFOHEADER {
+                    biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                    biWidth: w, biHeight: -h, biPlanes: 1, biBitCount: 32, ..Default::default()
+                }, ..Default::default()
+            };
+            let mut bits = std::ptr::null_mut();
+            if let Ok(bm) = CreateDIBSection(screen, &bi, DIB_RGB_COLORS, &mut bits, None, 0) {
+                let old = SelectObject(dc, bm);
+                if !old.is_invalid() {
+                    if !bits.is_null() {
+                        for attempt in 0..=usize::from(retry) {
+                            if attempt > 0 && DwmFlush().is_err() { break }
+                            let printed = PrintWindow(cap, dc, PRINT_WINDOW_FLAGS(PW_RENDERFULLCONTENT));
+                            if !GdiFlush().as_bool() { break }
+                            if !printed.as_bool() { continue }
+                            let pixels = std::slice::from_raw_parts(bits.cast::<u32>(), count);
+                            if pixels.chunks_exact(w as usize).step_by(7)
+                                .any(|row| row.iter().step_by(7).any(|p| p & 0xFFFFFF != 0))
+                            {
+                                out = copy(pixels);
+                                break;
+                            }
+                        }
+                    }
+                    SelectObject(dc, old);
+                }
+                let _ = DeleteObject(bm);
+            }
+            let _ = DeleteDC(dc);
+        }
+        ReleaseDC(None, screen);
+        out
+    }
+}
+
+pub(crate) fn copy_pixels<T: Copy>(pixels: &[T]) -> Option<Vec<T>> {
+    let mut out = Vec::new();
+    out.try_reserve_exact(pixels.len()).ok()?;
+    out.extend_from_slice(pixels);
+    Some(out)
+}
+
 /// foto pela CPU: BGRA pré-multiplicado, (px, w, h)
 pub fn window(h: HWND, src: RECT, corner: f32) -> Option<(Vec<u8>, u32, u32)> {
+    capture(h, src, corner, None)
+}
+pub fn sample(h: HWND, src: RECT, size: (u32, u32)) -> Option<(Vec<u8>, u32, u32)> {
+    capture(h, src, 0.0, Some(size))
+}
+fn capture(h: HWND, src: RECT, corner: f32, size: Option<(u32, u32)>) -> Option<(Vec<u8>, u32, u32)> {
     let cap = ensure()?;
     unsafe {
         if !IsWindow(h).as_bool() {
             return None;
         }
-        let (w, hh) = ((src.right - src.left).max(0) as u32, (src.bottom - src.top).max(0) as u32);
-        if !(4..=16384).contains(&w) || !(4..=16384).contains(&hh) {
-            return None;
-        }
+        let (sw, sh) = (src.right.checked_sub(src.left)?, src.bottom.checked_sub(src.top)?);
+        if sw < 4 || sh < 4 { return None }
+        let (w, hh) = size.unwrap_or((sw as u32, sh as u32));
+        pixel_count(w as i32, hh as i32)?;
         let th = DwmRegisterThumbnail(cap, h).ok()?;
-        let _ = SetWindowPos(cap, None, 0, 0, w as i32, hh as i32, SWP_NOACTIVATE | SWP_NOZORDER | SWP_SHOWWINDOW);
+        let positioned = SetWindowPos(cap, None, 0, 0, w as i32, hh as i32, SWP_NOACTIVATE | SWP_NOZORDER | SWP_SHOWWINDOW);
         let tp = DWM_THUMBNAIL_PROPERTIES {
             dwFlags: DWM_TNP_RECTDESTINATION | DWM_TNP_RECTSOURCE | DWM_TNP_VISIBLE | DWM_TNP_OPACITY | DWM_TNP_SOURCECLIENTAREAONLY,
             rcSource: src,
@@ -95,51 +229,21 @@ pub fn window(h: HWND, src: RECT, corner: f32) -> Option<(Vec<u8>, u32, u32)> {
             opacity: 255,
             fSourceClientAreaOnly: false.into(),
         };
-        let _ = DwmUpdateThumbnailProperties(th, &tp);
-        let sdc = GetDC(None);
-        let mdc = CreateCompatibleDC(sdc);
-        let bi = BITMAPINFO { bmiHeader: BITMAPINFOHEADER { biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32, biWidth: w as i32, biHeight: -(hh as i32), biPlanes: 1, biBitCount: 32, ..Default::default() }, ..Default::default() };
-        let mut bits: *mut core::ffi::c_void = std::ptr::null_mut();
-        let mut out = None;
-        if let Ok(bm) = CreateDIBSection(sdc, &bi, DIB_RGB_COLORS, &mut bits, None, 0) {
-            let old = SelectObject(mdc, bm);
-            let mut got = false;
-            for tries in 0..2 {
-                if got {
-                    break;
-                }
-                if tries > 0 {
-                    let _ = DwmFlush();
-                }
-                if !PrintWindow(cap, mdc, PRINT_WINDOW_FLAGS(PW_RENDERFULLCONTENT)).as_bool() {
-                    continue;
-                }
-                let _ = GdiFlush();
-                let p = std::slice::from_raw_parts(bits as *const u32, (w * hh) as usize);
-                'y: for y in (0..hh).step_by(7) {
-                    for x in (0..w).step_by(7) {
-                        if p[(y * w + x) as usize] & 0xFFFFFF != 0 {
-                            got = true;
-                            break 'y;
-                        }
-                    }
-                }
-            }
-            if got {
-                let mut px = std::slice::from_raw_parts(bits as *const u8, (w * hh * 4) as usize).to_vec();
-                for i in (3..px.len()).step_by(4) {
-                    px[i] = 255; // opaca
+        let out = if positioned.is_ok() && DwmUpdateThumbnailProperties(th, &tp).is_ok() {
+            read_capture(cap, w as i32, hh as i32, size.is_none(), |pixels| {
+                let bytes = std::slice::from_raw_parts(pixels.as_ptr().cast::<u8>(), std::mem::size_of_val(pixels));
+                let mut px = copy_pixels(bytes)?;
+                for p in px.chunks_exact_mut(4) {
+                    p[3] = 255;
                 }
                 if corner > 0.0 {
                     corners(&mut px, w, hh, corner);
                 }
-                out = Some((px, w, hh));
-            }
-            SelectObject(mdc, old);
-            let _ = DeleteObject(bm);
-        }
-        let _ = DeleteDC(mdc);
-        ReleaseDC(None, sdc);
+                Some((px, w, hh))
+            })
+        } else {
+            None
+        };
         let _ = DwmUnregisterThumbnail(th);
         let _ = ShowWindow(cap, SW_HIDE);
         out
@@ -149,19 +253,27 @@ pub fn window(h: HWND, src: RECT, corner: f32) -> Option<(Vec<u8>, u32, u32)> {
 struct Cap {
     h: isize,
     src: RECT,
-    item: Mutex<Option<GraphicsCaptureItem>>,
-    pool: Mutex<Option<Direct3D11CaptureFramePool>>,
-    session: Mutex<Option<GraphicsCaptureSession>>,
     /// o último quadro que chegou
     frame: Mutex<Option<Direct3D11CaptureFrame>>,
     /// sinal: chegou o primeiro
     ev: isize,
     failed: Mutex<bool>,
 }
+impl Drop for Cap {
+    fn drop(&mut self) {
+        // A late FrameArrived callback may hold the final Arc during stop().
+        if self.ev != 0 {
+            unsafe { let _ = CloseHandle(HANDLE(self.ev as *mut _)); }
+        }
+    }
+}
 unsafe impl Send for Cap {}
 unsafe impl Sync for Cap {}
 pub struct Live {
     caps: Vec<Arc<Cap>>,
+    // Dropping the senders tells each worker to close its own session.
+    shutdown: Vec<std::sync::mpsc::Sender<()>>,
+    generation: u32,
 }
 pub struct Gpu {
     pub surf: Option<IDCompositionSurface>,
@@ -170,7 +282,12 @@ pub struct Gpu {
 }
 static DEV: Global<Option<IDirect3DDevice>> = Global::new(None);
 fn dev() -> Option<IDirect3DDevice> {
+    static GENERATION: Global<u32> = Global::new(0);
     let g = DEV.get();
+    if *GENERATION.get() != ui::gpu_generation() {
+        *g = None;
+        *GENERATION.get() = ui::gpu_generation();
+    }
     if g.is_none() {
         let d3d = ui::d3d()?;
         let dx: IDXGIDevice = d3d.cast().ok()?;
@@ -186,26 +303,33 @@ pub fn start(hs: &[HWND], srcs: &[RECT]) -> Option<Live> {
         return None;
     }
     let dv = dev()?;
-    let n = hs.len().min(60);
-    let mut live = Live { caps: Vec::with_capacity(n) };
-    let mut ths = Vec::new(); // todas ao mesmo tempo, uma thread por janela
+    let n = hs.len().min(srcs.len()).min(MAX_CAPTURES);
+    let mut live = Live { caps: Vec::with_capacity(n), shutdown: Vec::with_capacity(n), generation: ui::gpu_generation() };
     for i in 0..n {
+        let Some(slot) = Reservation::take(&ACTIVE, 1, MAX_CAPTURES) else { break };
         let ev = unsafe { CreateEventW(None, true, false, None) }.map(|e| e.0 as isize).unwrap_or(0);
-        let c = Arc::new(Cap { h: hs[i].0 as isize, src: srcs[i], item: Mutex::new(None), pool: Mutex::new(None), session: Mutex::new(None), frame: Mutex::new(None), ev, failed: Mutex::new(false) });
+        let c = Arc::new(Cap { h: hs[i].0 as isize, src: srcs[i], frame: Mutex::new(None), ev, failed: Mutex::new(false) });
         live.caps.push(c.clone());
         let dv = dv.clone();
         struct SendDev(IDirect3DDevice);
         unsafe impl Send for SendDev {}
         let sd = SendDev(dv);
-        ths.push(std::thread::spawn(move || {
+        let (stop, stopped) = std::sync::mpsc::channel::<()>();
+        let worker = std::thread::Builder::new().name("window-capture".into()).spawn(move || {
+            let _slot = slot;
             let sd = sd;
-            unsafe {
-                let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
-            }
+            let initialized = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) }.is_ok();
             let r = (|| -> Result<()> {
+                if !initialized || !matches!(stopped.try_recv(), Err(std::sync::mpsc::TryRecvError::Empty)) {
+                    return Err(E_ABORT.into());
+                }
                 let interop = factory::<GraphicsCaptureItem, IGraphicsCaptureItemInterop>()?;
                 let item: GraphicsCaptureItem = unsafe { interop.CreateForWindow(HWND(c.h as *mut _)) }?;
-                let pool = Direct3D11CaptureFramePool::CreateFreeThreaded(&sd.0, DirectXPixelFormat::B8G8R8A8UIntNormalized, 2, item.Size()?)?;
+                let size = item.Size()?;
+                let pixels = pixel_count(size.Width, size.Height).ok_or_else(|| Error::from(E_INVALIDARG))?;
+                let _memory = Reservation::take(&POOL_BYTES, pixels * 8, MAX_POOL_BYTES)
+                    .ok_or_else(|| Error::from(E_OUTOFMEMORY))?;
+                let pool = Direct3D11CaptureFramePool::CreateFreeThreaded(&sd.0, DirectXPixelFormat::B8G8R8A8UIntNormalized, 2, size)?;
                 let ses = pool.CreateCaptureSession(&item)?;
                 let _ = ses.SetIsCursorCaptureEnabled(false);
                 let _ = ses.SetIsBorderRequired(false);
@@ -223,10 +347,21 @@ pub fn start(hs: &[HWND], srcs: &[RECT]) -> Option<Live> {
                     }
                     Ok(())
                 }))?;
-                ses.StartCapture()?;
-                *c.item.lock().unwrap() = Some(item);
-                *c.pool.lock().unwrap() = Some(pool);
-                *c.session.lock().unwrap() = Some(ses);
+                let started = if matches!(stopped.try_recv(), Err(std::sync::mpsc::TryRecvError::Empty)) {
+                    ses.StartCapture()
+                } else {
+                    Err(E_ABORT.into())
+                };
+                if started.is_ok() {
+                    let _ = stopped.recv();
+                }
+                let _ = ses.Close();
+                let _ = pool.Close();
+                let last = c.frame.lock().unwrap().take();
+                if let Some(f) = last {
+                    let _ = f.Close();
+                }
+                started?;
                 Ok(())
             })();
             if r.is_err() {
@@ -235,16 +370,24 @@ pub fn start(hs: &[HWND], srcs: &[RECT]) -> Option<Live> {
                     let _ = SetEvent(HANDLE(c.ev as *mut _));
                 }
             }
-            unsafe { CoUninitialize() };
-        }));
-    }
-    for t in ths {
-        let _ = t.join();
+            drop(sd);
+            if initialized {
+                unsafe { CoUninitialize() };
+            }
+        });
+        if worker.is_ok() {
+            live.shutdown.push(stop);
+        } else {
+            *live.caps[i].failed.lock().unwrap() = true;
+            if ev != 0 {
+                unsafe { let _ = SetEvent(HANDLE(ev as *mut _)); }
+            }
+        }
     }
     Some(live)
 }
 pub fn grab(live: Option<&Live>, timeout_ms: u32) -> Vec<Gpu> {
-    let Some(live) = live else { return Vec::new() };
+    let Some(live) = live.filter(|l| l.generation == ui::gpu_generation()) else { return Vec::new() };
     let mut out: Vec<Gpu> = live.caps.iter().map(|_| Gpu { surf: None, w: 0, h: 0 }).collect();
     let (Some(d3d), Some(cd)) = (ui::d3d(), ui::comp()) else { return out };
     unsafe {
@@ -268,21 +411,18 @@ pub fn grab(live: Option<&Live>, timeout_ms: u32) -> Vec<Gpu> {
                 // o quadro é a janela inteira (com a borda invisível), como a miniatura do DWM: o mesmo recorte
                 let h = HWND(c.h as *mut _);
                 let mut wr = RECT::default();
-                let _ = GetWindowRect(h, &mut wr);
+                GetWindowRect(h, &mut wr)?;
                 let mut s = c.src;
                 let (fw, fh) = (cs.Width.min(d.Width as i32), cs.Height.min(d.Height as i32));
-                if fw != wr.right - wr.left || fh != wr.bottom - wr.top {
+                if fw != wr.right.saturating_sub(wr.left) || fh != wr.bottom.saturating_sub(wr.top) {
                     // quadro só da parte visível
                     let mut efb = wr;
                     let _ = DwmGetWindowAttribute(h, DWMWA_EXTENDED_FRAME_BOUNDS, &mut efb as *mut _ as *mut _, std::mem::size_of::<RECT>() as u32);
-                    let (dx, dy) = (efb.left - wr.left, efb.top - wr.top);
-                    s = RECT { left: s.left - dx, top: s.top - dy, right: s.right - dx, bottom: s.bottom - dy };
+                    let (dx, dy) = (efb.left.saturating_sub(wr.left), efb.top.saturating_sub(wr.top));
+                    s = RECT { left: s.left.saturating_sub(dx), top: s.top.saturating_sub(dy),
+                        right: s.right.saturating_sub(dx), bottom: s.bottom.saturating_sub(dy) };
                 }
-                s = RECT { left: s.left.clamp(0, fw), right: s.right.clamp(0, fw), top: s.top.clamp(0, fh), bottom: s.bottom.clamp(0, fh) };
-                let (w, hh) = ((s.right - s.left) as u32, (s.bottom - s.top) as u32);
-                if w < 4 || hh < 4 {
-                    return Ok(None);
-                }
+                let Some((s, w, hh)) = crop(s, fw, fh) else { return Ok(None) };
                 let surf = cd.CreateSurface(w, hh, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_ALPHA_MODE_PREMULTIPLIED)?;
                 let mut off = POINT::default();
                 let dst: ID3D11Texture2D = surf.BeginDraw(None, &mut off)?;
@@ -300,23 +440,7 @@ pub fn grab(live: Option<&Live>, timeout_ms: u32) -> Vec<Gpu> {
     out
 }
 pub fn stop(live: Live) {
-    for c in &live.caps {
-        if let Some(s) = c.session.lock().unwrap().take() {
-            let _ = s.Close();
-        }
-        if let Some(p) = c.pool.lock().unwrap().take() {
-            let _ = p.Close(); // fora da trava do quadro: um quadro chegando termina antes
-        }
-        if let Some(f) = c.frame.lock().unwrap().take() {
-            let _ = f.Close();
-        }
-        c.item.lock().unwrap().take();
-        if c.ev != 0 {
-            unsafe {
-                let _ = CloseHandle(HANDLE(c.ev as *mut _));
-            }
-        }
-    }
+    drop(live);
 }
 /// tudo de uma vez: abre, fotografa e fecha
 pub fn windows(hs: &[HWND], srcs: &[RECT], timeout_ms: u32) -> Vec<Gpu> {

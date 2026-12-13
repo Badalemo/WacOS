@@ -276,5 +276,8 @@ pub fn rodar(out: &str, args: &[String]) -> Result<()> {
         linha += "\r\n";
         let _ = std::fs::write(format!("{out}.medir.txt"), linha);
     }
+    if val(args, "--painel=").and_then(|p| p.split(':').next()) == Some("missioncontrol") {
+        crate::missioncontrol::foto_fim();
+    }
     ui::foto_end(out)
 }

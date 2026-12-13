@@ -119,6 +119,10 @@ fn find_ev(id: i32) -> Option<&'static mut Ev> {
     a().ev.iter_mut().find(|e| e.id == id)
 }
 
+thread_local! {
+    static SAVE_FAILED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 fn save() {
     if let Some(hc) = find_cal(HOL_CAL) {
         a().hol_on = hc.on;
@@ -133,13 +137,43 @@ fn save() {
     for e in a.ev.iter().filter(|e| e.id >= 0) {
         out.push(format!("E\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}", e.id, e.start, e.end, if e.all_day { 1 } else { 0 }, esc(&e.title), e.color, esc(&e.notes), e.cal));
     }
-    write_lines(&a.file, &out);
+    let failed = !write_lines(&a.file, &out);
+    SAVE_FAILED.with(|flag| flag.set(failed));
+    if failed {
+        message_box(&tr("Não foi possível salvar o documento."), &tr("Calendário"), MB_OK | MB_ICONERROR);
+    }
 }
-fn load() {
+fn valid_record(line: &str) -> bool {
+    if line.trim().is_empty() || line.starts_with('#') {
+        return true;
+    }
+    let mut fields = line.split('\t');
+    let kind = fields.next().unwrap_or_default();
+    let required = match kind {
+        "C" => 5, "E" => 7, "S" => 3,
+        _ => return false,
+    };
+    let Some(key) = fields.next() else { return false };
+    (kind == "S" || key.parse::<i32>().is_ok_and(|id| id < i32::MAX)) && fields.count() >= required - 2
+}
+
+#[test]
+fn truncated_record_cannot_replace_live_data() {
+    assert!(valid_record("# metadata"));
+    assert!(!valid_record("C\t1"));
+    assert!(!valid_record("C\t2147483647\t\t\t\t\t\t\t\t\t\t"));
+}
+
+fn load(initial: bool) -> bool {
     let a = a();
+    let Ok(lines) = read_store(&a.file, initial) else { return false };
+    // Reject a truncated row before replacing any live records.
+    if !lines.iter().all(|line| valid_record(line)) {
+        return false;
+    }
     a.ev.clear();
     a.cals.clear();
-    for line in read_lines(&a.file) {
+    for line in lines {
         let f = split(&line);
         let ni = |i: usize| f[i].parse::<i32>().unwrap_or(0);
         let nl = |i: usize| f[i].parse::<i64>().unwrap_or(0);
@@ -193,6 +227,7 @@ fn load() {
     for c in &a.cals {
         a.next_id = a.next_id.max(c.id + 1);
     }
+    true
 }
 
 fn reminders() -> Vec<RemItem> {
@@ -1386,7 +1421,7 @@ extern "system" fn proc_(h: HWND, m: u32, w_: WPARAM, l: LPARAM) -> LRESULT {
                     let d = a().sel_day;
                     new_event(d, d + 9 * 60, a().view == V_MONTH);
                 } else if ctrl && k == 'W' as u32 {
-                    let _ = DestroyWindow(h);
+                    let _ = PostMessageW(h, WM_CLOSE, WPARAM(0), LPARAM(0));
                 } else if ctrl && k == 'T' as u32 {
                     nav(0);
                 } else if k == VK_LEFT.0 as u32 {
@@ -1403,6 +1438,15 @@ extern "system" fn proc_(h: HWND, m: u32, w_: WPARAM, l: LPARAM) -> LRESULT {
                     rename(a().sel_ev);
                 }
                 return LRESULT(0);
+            }
+            WM_CLOSE => {
+                if SAVE_FAILED.with(|flag| flag.get()) {
+                    save();
+                    if SAVE_FAILED.with(|flag| flag.get()) {
+                        return LRESULT(0);
+                    }
+                }
+                return DefWindowProcW(h, m, w_, l);
             }
             WM_DESTROY => {
                 PostQuitMessage(0);
@@ -1439,7 +1483,10 @@ fn main() {
     if let Some(v) = arg_valor("--visao") {
         a().view = v.parse().unwrap_or(V_MONTH);
     }
-    load();
+    if !load(true) {
+        message_box(&tr("Não foi possível abrir o arquivo."), &tr("Calendário"), MB_OK | MB_ICONERROR);
+        return;
+    }
     a().anchor = day_start(now_min());
     a().sel_day = a().anchor;
     let disp = if has_font("SF Pro Display") { "SF Pro Display".to_string() } else { family() };

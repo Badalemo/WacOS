@@ -373,21 +373,19 @@ pub fn pedir_etiquetas(list: &[Entry]) {
     }
     let paths: Vec<String> = list.iter().map(|e| e.path.clone()).collect();
     let h = s().hwnd.0 as isize;
-    std::thread::spawn(move || {
-        let out: Vec<(String, u32)> = paths.into_iter().filter_map(|p| {
-            let m = tags::read(&p);
-            if m != 0 {
-                Some((p, m))
-            } else {
-                None
+    let generation = crate::listing::current_gen();
+    let _ = std::thread::Builder::new().name("finder-tags".into()).spawn(move || {
+        let mut out = Vec::new();
+        for p in paths {
+            if generation != crate::listing::current_gen() {
+                return;
             }
-        }).collect();
-        if out.is_empty() {
-            return;
+            let mask = tags::read(&p);
+            out.push((p, mask));
         }
         let raw = Box::into_raw(Box::new(out));
         unsafe {
-            if PostMessageW(HWND(h as *mut c_void), crate::WM_APP_TAGS, WPARAM(0), LPARAM(raw as isize)).is_err() {
+            if PostMessageW(HWND(h as *mut c_void), crate::WM_APP_TAGS, WPARAM(generation as usize), LPARAM(raw as isize)).is_err() {
                 drop(Box::from_raw(raw));
             }
         }
@@ -474,6 +472,8 @@ impl Drop for WatchComGuard {
 }
 
 pub fn stop_watching() {
+    crate::kill_timer(crate::T_REWATCH);
+    s().watch_gen = 0;
     WATCH_PIDL_GEN.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     unsafe {
         if s().notify_id != 0 {
@@ -573,7 +573,16 @@ fn start_async_list(is_reload: bool, silent: bool) {
         sort_asc: s().sort_asc,
         group_by: group_by(),
     };
-    s().list_gen = crate::listing::start_list(job);
+    match crate::listing::start_list(job) {
+        Ok(gen) => s().list_gen = gen,
+        Err(_) => {
+            s().list_gen = crate::listing::current_gen();
+            s().loading = false;
+            s().pending_prev_tags.clear();
+            flash(&tr("Não foi possível abrir a pasta. Tente novamente."));
+            crate::invalidate();
+        }
+    }
 }
 pub fn reload_silent() {
     if s().rename_idx >= 0 || s().searching || s().tag_view >= 0 || s().hwnd.0.is_null() || crate::modo_foto() || s().folder.is_empty() {
@@ -854,11 +863,16 @@ pub fn on_list_result(res: crate::listing::ListResult) {
                         crate::vistas::navigate_tag_ex(tv, false);
                     } else {
                         navigate(&prev, false, "", false);
+                        // The failed destination must never become the fallback for this retry.
+                        s().prev_folder.clear();
                     }
                     flash(&msg);
                     return;
                 }
+                crate::vistas::navigate_tag_ex(VIEW_COMPUTER, false);
                 flash(&msg);
+            } else if !silent {
+                flash(&tr("Não foi possível atualizar a pasta."));
             }
             crate::invalidate();
         }
@@ -981,6 +995,12 @@ pub fn on_list_result(res: crate::listing::ListResult) {
 }
 pub fn on_watch_msg(msg: crate::watch::WatchMsg) {
     match msg {
+        crate::watch::WatchMsg::Failed { gen, folder } => {
+            if gen == s().watch_gen && !s().searching && s().tag_view < 0 && same_path(&folder, &s().folder) {
+                flash(&tr("Pasta desatualizada. Tentando reconectar…"));
+                crate::set_timer(crate::T_REWATCH, 3000);
+            }
+        }
         crate::watch::WatchMsg::Rescan { gen, folder } => {
             if gen != s().watch_gen || s().searching || s().tag_view >= 0 || !same_path(&folder, &s().folder) {
                 return;
@@ -1000,26 +1020,23 @@ pub fn on_watch_msg(msg: crate::watch::WatchMsg) {
                 return;
             }
             let sel: HashSet<String> = s().items.iter().filter(|e| e.sel).map(|e| e.path.clone()).collect();
-            let mut need_tags: Vec<Entry> = Vec::new();
-            for (name, opt) in updates {
-                let mut prev_tags = 0u32;
-                s().all.retain(|e| {
-                    if same_path(&e.name, &name) {
-                        prev_tags |= e.tags;
-                        let key = e.key();
-                        discard_image(&key);
-                        discard_image(&format!("{key}|G"));
-                        false
-                    } else {
-                        true
-                    }
-                });
-                if let Some(mut e) = opt {
-                    if prev_tags != 0 {
-                        e.tags = prev_tags;
-                    } else {
-                        need_tags.push(e.clone());
-                    }
+            let mut need_tags = Vec::new();
+            let names: HashSet<_> = updates.iter().map(|(name, _)| name.to_lowercase()).collect();
+            let mut removed = Vec::new();
+            s().all.retain(|e| {
+                if !names.contains(&e.name.to_lowercase()) {
+                    return true;
+                }
+                removed.push(e.key());
+                false
+            });
+            for key in removed {
+                discard_image(&key);
+                discard_image(&format!("{key}|G"));
+            }
+            for (_, entry) in updates {
+                if let Some(e) = entry {
+                    need_tags.push(e.clone());
                     s().all.push(e);
                 }
             }

@@ -138,10 +138,7 @@ impl Results<'_> {
         self.seen.insert(key);
         self.batch.entries.push(entry);
         if !self.job.photo
-            && (self.batch.entries.len() >= 100
-                || self
-                    .last_flush
-                    .is_none_or(|last| last.elapsed() >= Duration::from_millis(100)))
+            && self.last_flush.is_none_or(|last| last.elapsed() >= Duration::from_millis(100))
         {
             self.flush();
         }
@@ -577,6 +574,7 @@ mod tests {
 
     #[test]
     fn switching_scope_and_tabs_discards_stale_search_results() {
+        let _watch = crate::watch::TEST_LOCK.lock().unwrap_or_else(|error| error.into_inner());
         let _guard = SEARCH_TEST.lock().unwrap_or_else(|error| error.into_inner());
         assert!(comum::app2d::init());
         let (fonts, ui, icons, body) = crate::create_formats();

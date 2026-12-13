@@ -198,7 +198,7 @@ fn atualiza_previa(hv: i32) {
         crate::previa::solta();
         return;
     }
-    let wins: Vec<(HWND, String)> = apps::list().get(it.app as usize).map(|a| a.wins.iter().map(|w| (w.hwnd, w.title.clone())).collect()).unwrap_or_default();
+    let wins = apps::list().get(it.app as usize).map(|a| a.wins.as_slice()).unwrap_or_default();
     // centrada no ícone como está agora (ampliado e deslocado pela ampliação), logo acima dele
     let topo = st.bg.top + pad_top() + st.tile - it.size.max(st.tile);
     crate::previa::quer(wins, to_screen(it.cx, topo - 4.0), pos(), sc());
@@ -2412,9 +2412,9 @@ fn label_geom(lab: i32) -> Option<LabelBox> {
     }
     const MAXW: f32 = 250.0;
     if tw > MAXW {
-        while t.chars().count() > 1 && ui::text_width(&tf, &(t.clone() + "…")) + 22.0 > MAXW {
-            t.pop();
-        }
+        let cuts: Vec<usize> = t.char_indices().map(|(i, _)| i).collect();
+        let keep = cuts.partition_point(|&i| ui::text_width(&tf, &format!("{}…", &t[..i])) + 22.0 <= MAXW);
+        t.truncate(cuts[keep.saturating_sub(1)].max(t.chars().next()?.len_utf8()));
         t.push('…');
         tw = ui::text_width(&tf, &t) + 22.0;
     }
@@ -4187,8 +4187,10 @@ unsafe fn icons_proc_v(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT {
             let an = animating();
             paint_v();
             if !an && !st.autohide {
+                st.last_frame = 0.0;
                 ui::frame_clock(st.icons, WM_DOCKFRAME, false);
             } else if !an && st.autohide && st.reveal == if st.hidden { 0.0 } else { 1.0 } {
+                st.last_frame = 0.0;
                 // ocultação parada: sem quadro a cada atualização, só uma olhada a cada 100 ms
                 ui::frame_clock(st.icons, WM_DOCKFRAME, false);
                 SetTimer(st.icons, TIMER_HIDECHECK, 100, None);
@@ -4557,6 +4559,7 @@ fn sync_displays() {
             continue;
         }
         let v = ex.remove(i);
+        ui::release_clocks(v.icons);
         unsafe {
             let _ = RevokeDragDrop(v.icons);
             for w in [v.icons, v.back, v.thumb_wnd, v.owner] {

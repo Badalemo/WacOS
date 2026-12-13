@@ -2454,14 +2454,24 @@ fn run(id: i32, app: Option<&mut App>) {
         return;
     }
     if let Some(k) = KEY_CMDS.iter().find(|k| k.id == id) {
-        // atalho de teclado para o app ativo
-        unsafe {
-            if !s().fg.0.is_null() {
-                let _ = SetForegroundWindow(s().fg);
+        let target = s().fg;
+        if target.0.is_null() || unsafe { GetForegroundWindow() } == target {
+            send_keys(k.keys);
+        } else {
+            unsafe { let _ = SetForegroundWindow(target); }
+            if unsafe { GetForegroundWindow() } == target {
+                send_keys(k.keys);
+            } else {
+                // Never send the shortcut to a different app during a slow focus change.
+                let hwnd = target.0 as isize;
+                let _ = std::thread::Builder::new().spawn(move || {
+                    std::thread::sleep(std::time::Duration::from_millis(30));
+                    if unsafe { GetForegroundWindow() }.0 as isize == hwnd {
+                        send_keys(k.keys);
+                    }
+                });
             }
         }
-        std::thread::sleep(std::time::Duration::from_millis(30));
-        send_keys(k.keys);
         return;
     }
     if (1000..1100).contains(&id) {

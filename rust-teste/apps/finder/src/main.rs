@@ -87,6 +87,7 @@ pub const T_CARET: usize = 1;
 pub const T_SEARCH: usize = 2;
 pub const T_SCROLLBAR: usize = 3;
 pub const T_RELOAD: usize = 4;
+pub const T_REWATCH: usize = 14;
 pub const T_AUTOSCROLL: usize = 5;
 pub const T_QL: usize = 6;
 pub const T_SLOWRENAME: usize = 7;
@@ -243,7 +244,7 @@ fn take_thumb(rt: &ID2D1RenderTarget, r: thumbs::Resultado) {
         return;
     }
     let bytes = r.bgra.len();
-    let bounded = s().thumbnail_cache && !modo_foto();
+    let bounded = !modo_foto();
     if r.kind != thumbs::Kind::Image || (bounded && !thumbs::GpuCache::fits(bytes)) {
         s().kinds.insert(r.key, if r.kind == thumbs::Kind::Image { thumbs::Kind::Document } else { r.kind });
         return;
@@ -276,6 +277,7 @@ pub unsafe fn push_round_clip(rt: &ID2D1RenderTarget, r: RectF, rad: f32) -> boo
     let Ok(g) = app2d::d2d().CreateRoundedRectangleGeometry(&rr(r, rad, rad)) else { return false };
     let lp = D2D1_LAYER_PARAMETERS { contentBounds: rf(-1e7, -1e7, 1e7, 1e7), geometricMask: std::mem::ManuallyDrop::new(Some(g.into())), maskAntialiasMode: D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, maskTransform: mat::ident(), opacity: 1.0, opacityBrush: std::mem::ManuallyDrop::new(None), layerOptions: D2D1_LAYER_OPTIONS_NONE };
     rt.PushLayer(&lp, None);
+    drop(std::mem::ManuallyDrop::into_inner(lp.geometricMask));
     true
 }
 // ---------------------------------------------------------------------------
@@ -1570,7 +1572,7 @@ unsafe extern "system" fn wnd_proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRE
         }
         quicklook::WM_APP_QLTEXT => {
             // texto do Quick Look lido pela thread (load_ql_text, issue #117)
-            quicklook::ql_text_chegou(l);
+            quicklook::ql_text_chegou(w, l);
             return LRESULT(0);
         }
         WM_APP_THUMB => {
@@ -1611,7 +1613,9 @@ unsafe extern "system" fn wnd_proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRE
         }
         WM_APP_TAGS => {
             let r = Box::from_raw(l.0 as *mut Vec<(String, u32)>);
-            apply_tags(&r);
+            if w.0 as u32 == listing::current_gen() {
+                apply_tags(&r);
+            }
             return LRESULT(0);
         }
         WM_APP_CHANGE => {
@@ -2230,6 +2234,13 @@ unsafe fn on_timer(h: HWND, id: usize) {
                 scroll_by(14.0, false);
             }
             update_band(p);
+        }
+        T_REWATCH => {
+            kill_timer(T_REWATCH);
+            if !s().searching && s().tag_view < 0 && !s().folder.is_empty() {
+                pasta::watch_folder();
+                reload();
+            }
         }
         T_RELOAD => {
             let _ = KillTimer(h, T_RELOAD);

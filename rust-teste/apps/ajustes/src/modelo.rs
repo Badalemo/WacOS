@@ -92,6 +92,8 @@ pub struct Row {
     pub min_glyph: String,
     pub max_glyph: String,
     /// Slider: valor padrão (marca "Padrão" embaixo e ímã ao arrastar)
+    pub padrao_bool: Option<bool>,
+    pub padrao_opcao: Option<i32>,
     pub has_def: bool,
     pub def: f32,
     pub click: Option<F0>,
@@ -134,6 +136,8 @@ impl Default for Row {
             slider_readout: None,
             min_glyph: String::new(),
             max_glyph: String::new(),
+            padrao_bool: None,
+            padrao_opcao: None,
             has_def: false,
             def: 0.0,
             click: None,
@@ -170,6 +174,27 @@ pub struct Page {
     /// When present, only rebuild on the existing refresh tick if state changed.
     pub refresh_when_idle: Option<FBool>,
 }
+impl Page {
+    pub fn settings_only() -> Self {
+        Self { refresh_when_idle: Some(Rc::new(|| false)), ..Self::default() }
+    }
+
+    pub fn needs_rebuild(&self, changed: bool, storage_page: bool) -> bool {
+        changed || (!storage_page && self.refresh_when_idle.as_ref().is_none_or(|refresh| refresh()))
+    }
+}
+
+#[test]
+fn settings_only_pages_skip_idle_builds_and_keep_explicit_changes() {
+    let page = Page::settings_only();
+    let idle_builds = (0..24).filter(|_| page.needs_rebuild(false, false)).count();
+    assert_eq!(idle_builds, 0);
+    assert!(page.needs_rebuild(true, false));
+    assert!(Page::default().needs_rebuild(false, false));
+    assert!(!Page::default().needs_rebuild(false, true));
+    assert!(Page::default().needs_rebuild(true, true));
+}
+
 pub struct SideItem {
     pub name: String,
     pub glyph: u16,

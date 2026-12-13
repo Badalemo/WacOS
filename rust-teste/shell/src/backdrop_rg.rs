@@ -103,6 +103,7 @@ pub mod rg {
     static ST_FORA: AtomicI32 = AtomicI32::new(0);
     static ST_COMPOSES: AtomicI32 = AtomicI32::new(0);
     static ST_REDRAWS: AtomicI32 = AtomicI32::new(0);
+    static REFRESH_PENDING: AtomicBool = AtomicBool::new(false);
     static CAP_DIRTY: AtomicBool = AtomicBool::new(false);
     static ALL_DIRTY: AtomicBool = AtomicBool::new(true);
     static FRAME_DIRTY: AtomicBool = AtomicBool::new(false);
@@ -141,6 +142,7 @@ pub mod rg {
         preto: AtomicI32,
         /// intervalo mínimo entre quadros pedido à captura, ms
         ritmo: AtomicI32,
+        retry_at: AtomicU64,
         /// último quadro que mudou atrás de alguma peça
         toque_at: AtomicU64,
         /// GitHub #9/#140 (o Shell travava e era reiniciado ao trocar de área de trabalho): o FrameArrived roda dentro do
@@ -346,10 +348,19 @@ pub mod rg {
         shell::class_name(h)
     }
     fn post_frame(w: usize) {
+        // Preserve both requests when a pixel notification and a topology change coalesce.
+        if w == 0 {
+            REFRESH_PENDING.store(true, Ordering::SeqCst);
+            CAP_DIRTY.store(true, Ordering::SeqCst);
+        } else {
+            FRAME_DIRTY.store(true, Ordering::SeqCst);
+        }
         let mw = MSG_WND.load(Ordering::Relaxed);
         if mw != 0 && !POSTED.swap(true, Ordering::SeqCst) {
             unsafe {
-                let _ = PostMessageW(HWND(mw as *mut _), WM_RG_FRAME, WPARAM(w), LPARAM(0));
+                if PostMessageW(HWND(mw as *mut _), WM_RG_FRAME, WPARAM(w), LPARAM(0)).is_err() {
+                    POSTED.store(false, Ordering::SeqCst);
+                }
             }
         }
     }
@@ -557,6 +568,7 @@ pub mod rg {
                 mesa,
                 preto: AtomicI32::new(-1),
                 ritmo: AtomicI32::new(0),
+                retry_at: AtomicU64::new(0),
                 toque_at: AtomicU64::new(tick64()),
                 uso: Arc::new(Mutex::new(())),
             });
@@ -591,14 +603,23 @@ pub mod rg {
                 // Quantos quadros desta janela o DWM entrega (24H2+, MinUpdateInterval): mudando perto de uma peça, ritmo
                 // cheio; 1 s seguido mudando só longe dela, 10 por segundo; fora de trás de qualquer peça, 4 por segundo
                 let ritmo = |ms: i32| {
-                    let ms = if SEM_RITMO.load(Ordering::Relaxed) { 0 } else { ms };
-                    if ms == c.ritmo.load(Ordering::Relaxed) {
+                    let ms = if SEM_RITMO.load(Ordering::Relaxed) {
+                        0
+                    } else if LIMITADO.load(Ordering::Relaxed) {
+                        ms.max(LIM_GAP as i32)
+                    } else {
+                        ms
+                    };
+                    if ms == c.ritmo.load(Ordering::Relaxed) || tick64() < c.retry_at.load(Ordering::Relaxed) {
                         return;
                     }
                     let s = c.m.lock().unwrap().session.clone(); // a chamada fica fora da trava
                     if let Some(s) = s {
-                        let _ = s.SetMinUpdateInterval(TimeSpan { Duration: ms as i64 * 10_000 });
-                        c.ritmo.store(ms, Ordering::Relaxed);
+                        if s.SetMinUpdateInterval(TimeSpan { Duration: ms as i64 * 10_000 }).is_ok() {
+                            c.ritmo.store(ms, Ordering::Relaxed);
+                        } else {
+                            c.retry_at.store(tick64() + 5000, Ordering::Relaxed);
+                        }
                     }
                 };
                 let agora = tick64();
@@ -1260,8 +1281,9 @@ pub mod rg {
         }
         r.busy = true;
         let t0 = crate::anim::now();
-        if refresh {
-            refresh_windows();
+        let pending = REFRESH_PENDING.swap(false, Ordering::SeqCst);
+        if refresh || pending {
+            crate::ui::diag::trecho("vidro real: janelas", refresh_windows);
         }
         // uma peça apareceu ou cresceu para fora da área montada
         if glass_areas().iter().any(|a| !inside(a, &r.composed)) {
@@ -1295,9 +1317,7 @@ pub mod rg {
                 let Some(e) = st().entries.get_mut(&k) else { continue };
                 let wr = offset(win_rect(e.hwnd), -mon.left, -mon.top);
                 if dirty.iter().any(|a| inter(&wr, a).is_some()) {
-                    r.busy = false; // redraw pode pedir uma montagem nova: aqui não
-                    r.busy = true;
-                    redraw(e); // o fundo atrás desta peça mudou
+                    crate::ui::diag::trecho("vidro real: peça", || redraw(e));
                 }
             }
             let ms_ = crate::anim::now() - t0;
@@ -1545,15 +1565,30 @@ pub mod rg {
     }
     /// Brilho especular da borda (o "rim" do Liquid Glass): a luz vem de cima; um fio nítido na beirada e um brilho
     /// suave que entra um pouco no vidro. Branco pré-multiplicado, desenhado por cima da peça.
+    fn cache_bitmap(cache: &mut HashMap<String, ID2D1Bitmap>, key: String, bitmap: &ID2D1Bitmap, limit: usize) {
+        const MAX_BYTES: u64 = 32 * 1024 * 1024;
+        let bytes = |b: &ID2D1Bitmap| {
+            let size = unsafe { b.GetPixelSize() };
+            u64::from(size.width) * u64::from(size.height) * 4
+        };
+        if bytes(bitmap) > MAX_BYTES {
+            return;
+        }
+        let mut used = bytes(bitmap) + cache.values().map(bytes).sum::<u64>();
+        while cache.len() >= limit || used > MAX_BYTES {
+            let Some(victim) = cache.keys().next().cloned() else { break };
+            if let Some(old) = cache.remove(&victim) {
+                used -= bytes(&old);
+            }
+        }
+        cache.insert(key, bitmap.clone());
+    }
     fn spec_for(w: i32, h: i32, rad: f32, px: f32, dark: bool) -> Option<ID2D1Bitmap> {
         let fio = comum::vidro::contorno(); // vidro_contorno (GitHub #3)
         let key = format!("{w}|{h}|{rad:.1}|{px:.2}|{}|{fio:.2}", dark as i32);
         let r = rg();
         if let Some(b) = r.specs.get(&key) {
             return Some(b.clone());
-        }
-        if r.specs.len() > 48 {
-            r.specs.clear();
         }
         let mut out = vec![0u32; (w * h).max(0) as usize];
         let rr_ = rad.min(w as f32 / 2.0).min(h as f32 / 2.0);
@@ -1586,7 +1621,7 @@ pub mod rg {
             }
         }
         let b = bitmap(&out, w, h)?;
-        r.specs.insert(key, b.clone());
+        cache_bitmap(&mut r.specs, key, &b, 48);
         Some(b)
     }
     /// Mapa de deslocamento de uma peça arredondada (px): na faixa da borda cada ponto lê a tela um pouco mais para
@@ -1596,9 +1631,6 @@ pub mod rg {
         let r = rg();
         if let Some(b) = r.maps.get(&key) {
             return Some(b.clone());
-        }
-        if r.maps.len() > 64 {
-            r.maps.clear();
         }
         let rr_ = rad.min(w as f32 / 2.0).min(h as f32 / 2.0);
         let mut px = vec![0u32; (w * h).max(0) as usize];
@@ -1614,7 +1646,7 @@ pub mod rg {
             }
         }
         let b = bitmap(&px, w, h)?;
-        r.maps.insert(key, b.clone());
+        cache_bitmap(&mut r.maps, key, &b, 64);
         Some(b)
     }
     /// Receita limpa derivada do CoreMaterial do macOS 27 (dockLight/Dark, platformContentThin/Content)

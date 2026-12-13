@@ -213,6 +213,7 @@ enum Sheet {
 
 #[derive(Default)]
 struct Coleta {
+    account_names: HashMap<Vec<u8>, String>,
     procs: HashMap<u32, Proc>,
     buf: Vec<u8>,
     ntqsi: Option<NtQsi>,
@@ -387,11 +388,19 @@ fn identify(p: &mut Proc) {
                 let mut tb = vec![0u8; sz as usize];
                 if sz > 0 && GetTokenInformation(tok, TokenUser, Some(tb.as_mut_ptr() as *mut c_void), sz, &mut sz).is_ok() {
                     let tu = &*(tb.as_ptr() as *const TOKEN_USER);
-                    let (mut nmb, mut dom) = ([0u16; 128], [0u16; 128]);
-                    let (mut nn, mut dn) = (128u32, 128u32);
-                    let mut usev = SID_NAME_USE::default();
-                    if LookupAccountSidW(PCWSTR::null(), tu.User.Sid, PWSTR(nmb.as_mut_ptr()), &mut nn, PWSTR(dom.as_mut_ptr()), &mut dn, &mut usev).is_ok() {
-                        p.user = from_w(&nmb[..nn as usize]);
+                    let sid = std::slice::from_raw_parts(tu.User.Sid.0.cast::<u8>(), GetLengthSid(tu.User.Sid) as usize);
+                    if let Some(name) = co.account_names.get(sid) {
+                        p.user = name.clone();
+                    } else {
+                        let (mut nmb, mut dom) = ([0u16; 128], [0u16; 128]);
+                        let (mut nn, mut dn) = (128u32, 128u32);
+                        let mut usev = SID_NAME_USE::default();
+                        if LookupAccountSidW(PCWSTR::null(), tu.User.Sid, PWSTR(nmb.as_mut_ptr()), &mut nn, PWSTR(dom.as_mut_ptr()), &mut dn, &mut usev).is_ok() {
+                            p.user = from_w(&nmb[..nn as usize]);
+                            if co.account_names.len() < 256 {
+                                co.account_names.insert(sid.to_vec(), p.user.clone());
+                            }
+                        }
                     }
                 }
                 let _ = CloseHandle(tok);
@@ -2210,6 +2219,9 @@ extern "system" fn wnd_proc(h: HWND, m: u32, w_: WPARAM, l: LPARAM) -> LRESULT {
             WM_TIMER => match w_.0 {
                 T_SAMPLE => {
                     SetTimer(h, T_SAMPLE, SAMPLE_MS, None);
+                    if IsIconic(h).as_bool() || !IsWindowVisible(h).as_bool() {
+                        return LRESULT(0);
+                    }
                     sample();
                     build_rows();
                     invalidate();
@@ -2477,6 +2489,7 @@ fn main() {
     let exe = exe_dir();
     let win = std::env::var("WINDIR").unwrap_or("C:\\Windows".into());
     let co = Coleta {
+        account_names: HashMap::new(),
         first: true,
         h_cpu_sys: vec![0.0; HIST],
         h_cpu_user: vec![0.0; HIST],

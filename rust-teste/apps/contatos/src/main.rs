@@ -88,6 +88,10 @@ macro_rules! tf {
     };
 }
 
+thread_local! {
+    static SAVE_FAILED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 fn save() {
     let a = a();
     let mut out = vec!["# Contatos do WacOS: P id nome empresa celular e-mail endereço aniversário notas".to_string()];
@@ -99,12 +103,42 @@ fn save() {
         }
         out.push(l);
     }
-    write_lines(&a.file, &out);
+    let failed = !write_lines(&a.file, &out);
+    SAVE_FAILED.with(|flag| flag.set(failed));
+    if failed {
+        message_box(&tr("Não foi possível salvar o documento."), &tr("Contatos"), MB_OK | MB_ICONERROR);
+    }
 }
-fn load() {
+fn valid_record(line: &str) -> bool {
+    if line.trim().is_empty() || line.starts_with('#') {
+        return true;
+    }
+    let mut fields = line.split('\t');
+    let kind = fields.next().unwrap_or_default();
+    let required = match kind {
+        "P" => 2 + F_COUNT,
+        _ => return false,
+    };
+    let Some(key) = fields.next() else { return false };
+    key.parse::<i32>().is_ok_and(|id| id < i32::MAX) && fields.count() >= required - 2
+}
+
+#[test]
+fn truncated_record_cannot_replace_live_data() {
+    assert!(valid_record("# metadata"));
+    assert!(!valid_record("P\t1"));
+    assert!(!valid_record("P\t2147483647\t\t\t\t\t\t\t\t\t\t"));
+}
+
+fn load(initial: bool) -> bool {
     let a = a();
+    let Ok(lines) = read_store(&a.file, initial) else { return false };
+    // Reject a truncated row before replacing any live records.
+    if !lines.iter().all(|line| valid_record(line)) {
+        return false;
+    }
     a.c.clear();
-    for l in read_lines(&a.file) {
+    for l in lines {
         let f = split(&l);
         if f.len() >= 2 + F_COUNT && f[0] == "P" {
             let mut c = Contact { id: f[1].parse().unwrap_or(0), ..Default::default() };
@@ -117,6 +151,7 @@ fn load() {
     for c in &a.c {
         a.next_id = a.next_id.max(c.id + 1);
     }
+    true
 }
 fn find(id: i32) -> Option<&'static mut Contact> {
     a().c.iter_mut().find(|c| c.id == id)
@@ -734,7 +769,7 @@ extern "system" fn proc_(h: HWND, m: u32, w_: WPARAM, l: LPARAM) -> LRESULT {
                         post(h, WM_LBUTTONDOWN, 0, makelparam(((ht.r.left + 30.0) * s_) as i32, ((ht.r.top + 5.0) * s_) as i32).0);
                     }
                 } else if ctrl && k == 'W' as u32 {
-                    let _ = DestroyWindow(h);
+                    let _ = PostMessageW(h, WM_CLOSE, WPARAM(0), LPARAM(0));
                 } else if k == VK_UP.0 as u32 || k == VK_DOWN.0 as u32 {
                     let v = shown();
                     if !v.is_empty() {
@@ -750,6 +785,15 @@ extern "system" fn proc_(h: HWND, m: u32, w_: WPARAM, l: LPARAM) -> LRESULT {
                     }
                 }
                 return LRESULT(0);
+            }
+            WM_CLOSE => {
+                if SAVE_FAILED.with(|flag| flag.get()) {
+                    save();
+                    if SAVE_FAILED.with(|flag| flag.get()) {
+                        return LRESULT(0);
+                    }
+                }
+                return DefWindowProcW(h, m, w_, l);
             }
             WM_DESTROY => {
                 PostQuitMessage(0);
@@ -770,7 +814,10 @@ fn main() {
     if let Some(p) = arg_valor("--dados") {
         a().file = p.into();
     }
-    load();
+    if !load(true) {
+        message_box(&tr("Não foi possível abrir o arquivo."), &tr("Contatos"), MB_OK | MB_ICONERROR);
+        return;
+    }
     if let Some(&id) = shown().first() {
         a().sel = id;
     }

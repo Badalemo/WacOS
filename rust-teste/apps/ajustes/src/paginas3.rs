@@ -38,10 +38,14 @@ fn set_num(k: &'static str) -> impl Fn(f32) {
     move |v| set_setting(k, &(v.round() as i32).to_string())
 }
 fn flag(label: &str, k: &'static str, def: &'static str, detail: &str) -> Row {
-    toggle(label, move || setting(k, def) != "0", move |on| set_setting(k, if on { "1" } else { "0" }), detail)
+    let mut r = toggle(label, move || setting(k, def) != "0", move |on| set_setting(k, if on { "1" } else { "0" }), detail);
+    r.padrao_bool = Some(def != "0");
+    r
 }
 fn flag1(label: &str, k: &'static str, def: &'static str) -> Row {
-    toggle(label, move || setting(k, def) == "1", move |on| set_setting(k, if on { "1" } else { "0" }), "")
+    let mut r = toggle(label, move || setting(k, def) == "1", move |on| set_setting(k, if on { "1" } else { "0" }), "");
+    r.padrao_bool = Some(def == "1");
+    r
 }
 fn def(mut r: Row, d: f32) -> Row {
     r.has_def = true;
@@ -73,6 +77,9 @@ fn file_stem(f: &str) -> String {
 // ================= Personalizar o Dock / a Mesa (pedido de 20/11/2026, na linha do MyDockFinder)
 pub fn personalizar_dock() -> Page {
     let mut p = Page::default();
+    if crate::navegacao::ativa() && !crate::indexando_busca() {
+        p.groups.push(plain(custom(134.0, crate::previas::dock)));
+    }
     let tahoe = setting("liquid_glass", "0") == "1";
     let esp = def(slider("Espaço entre os ícones", 0.0, 32.0, || num_setting("dock_espaco", 0.0), set_num("dock_espaco"), "Juntos", "Separados"), 0.0);
     let marg = def(slider("Distância da borda da tela", 0.0, 40.0, || num_setting("dock_margem", 5.0), set_num("dock_margem"), "Encostado", "Longe"), 5.0);
@@ -251,7 +258,7 @@ pub fn personalizar_dock() -> Page {
     p
 }
 pub fn personalizar_palco() -> Page {
-    let mut p = Page::default();
+    let mut p = Page::settings_only();
     p.groups.push(g(vec![
         flag(&tr_pick("Mostrar apps recentes", "Show Recent Applications"), "palco_recentes", "1", &tr_pick("Desligado: a faixa oculta automaticamente e desliza ao encostar na borda da tela.", "Off: auto-hides the strip and slides it in when your pointer hits the screen edge.")),
         flag(&tr_pick("Mostrar itens na Mesa", "Show Desktop Items"), "palco_mesa_icones", "1", &tr_pick("Desligado: oculta os ícones da mesa enquanto o Organizador Visual está ativo (reaparecem ao clicar no papel de parede).", "Off: hides desktop icons while Stage Manager is active (they reappear when clicking the wallpaper).")),
@@ -264,7 +271,10 @@ pub fn personalizar_palco() -> Page {
     p
 }
 pub fn personalizar_mesa() -> Page {
-    let mut p = Page::default();
+    let mut p = Page::settings_only();
+    if crate::navegacao::ativa() && !crate::indexando_busca() {
+        p.groups.push(plain(custom(120.0, crate::previas::mesa)));
+    }
     let tam = def(slider("Tamanho dos ícones", 16.0, 128.0, || num_setting("mesa_icone_tamanho", 64.0), set_num("mesa_icone_tamanho"), "Pequeno", "Grande"), 64.0);
     let esp = def(slider("Espaço da grade", -20.0, 80.0, || num_setting("mesa_espaco", 0.0), set_num("mesa_espaco"), "Junto", "Separado"), 0.0);
     let txt = def(slider("Tamanho do texto", 10.0, 16.0, || num_setting("mesa_texto", 12.0), set_num("mesa_texto"), "10", "16"), 12.0);
@@ -328,7 +338,7 @@ pub fn mesa_dock() -> Page {
     let mut mag_size = def(slider("Tamanho da ampliação", 16.0, 256.0, move || numf("ampliacao_tamanho", "128"), set_num("ampliacao_tamanho"), "Pequeno", "Grande"), 128.0);
     mag_size.enabled = setting("ampliacao", "0") == "1";
     // dock_posicao = baixo | esquerda | direita
-    let pos = popup("Posição na tela", &["Esquerda", "Embaixo", "Direita"], || match setting("dock_posicao", "baixo").as_str() {
+    let mut pos = popup("Posição na tela", &["Esquerda", "Embaixo", "Direita"], || match setting("dock_posicao", "baixo").as_str() {
         "esquerda" => 0,
         "direita" => 2,
         _ => 1,
@@ -337,6 +347,7 @@ pub fn mesa_dock() -> Page {
         2 => "direita",
         _ => "baixo",
     }));
+    pos.padrao_opcao = Some(1);
     // Monitor do Dock (dock_monitor = nome do monitor, ex. \\.\DISPLAY2; vazio = o principal)
     // PR #355: "todos" = um Dock em cada monitor
     let mut mons: Vec<(String, String)> = vec![(String::new(), "Tela principal".into()), ("todos".into(), "Todos os monitores".into())];
@@ -367,7 +378,7 @@ pub fn mesa_dock() -> Page {
         }
         rebuild();
     }, "Desligado, o Dock não aparece e não reserva espaço na tela (para usar outro, como o MyDockFinder).");
-    let hide = popup("Ocultar o Dock", &["Nunca", "Automaticamente", "Quando uma janela encostar nele"], || match setting("ocultar", "0").as_str() {
+    let mut hide = popup("Ocultar o Dock", &["Nunca", "Automaticamente", "Quando uma janela encostar nele"], || match setting("ocultar", "0").as_str() {
         "1" => 1,
         "inteligente" => 2,
         _ => 0,
@@ -376,13 +387,20 @@ pub fn mesa_dock() -> Page {
         2 => "inteligente",
         _ => "0",
     }));
+    hide.padrao_opcao = Some(0);
     // barrinha na borda onde o Dock oculto fica (sugestão do Discord)
     let mut barra = flag1("Mostrar barra quando o Dock estiver oculto", "dock_barra_oculto", "1");
     barra.enabled = matches!(setting("ocultar", "0").as_str(), "1" | "inteligente");
     // issue #8: a janela minimizada vai para o ícone do app
     let min_icon = flag1("Minimizar janelas no ícone do aplicativo", "dock_minimizar_no_icone", "0");
     // Discord (Mahdi): "Minimizar janelas usando" do Mac: o gênio ou a escala (a janela encolhe sem deformar)
-    let mut min_efeito = popup("Minimizar janelas usando", &["Efeito gênio", "Efeito escala"], || if setting("minimizar_efeito", "genio") == "escala" { 1 } else { 0 }, |i| set_setting("minimizar_efeito", if i == 1 { "escala" } else { "genio" }));
+    let mut min_efeito = popup("Minimizar janelas usando", &["Efeito gênio", "Efeito escala"],
+        || if setting("minimizar_efeito", "genio") == "escala" { 1 } else { 0 },
+        |i| {
+            set_setting("minimizar_efeito", if i == 1 { "escala" } else { "genio" });
+            crate::previas::reproduzir();
+        });
+    min_efeito.padrao_opcao = Some(0);
     min_efeito.enabled = setting("genio", "1") == "1";
     // como o macOS: o que o duplo clique na barra de título faz (titulo_duplo; o padrão é o zoom de sempre)
     let titulo_duplo = popup("Clicar duas vezes na barra de título de uma janela para", &["Preencher", "Zoom", "Minimizar", "Não Fazer Nada"], || match setting("titulo_duplo", "zoom").as_str() {
@@ -415,9 +433,17 @@ pub fn mesa_dock() -> Page {
     // issue #452: as janelas voltam para dentro ao soltar por cima da barra de menus ou do Dock (como no Mac)
     let limites = flag1("Manter as janelas entre a barra de menus e o Dock", "limitar_janelas", "1");
     let pers = link_subpagina("Personalizar o Dock…", "Personalizar o Dock", personalizar_dock, 0, 0);
+    let previas = dock_on && crate::navegacao::ativa() && !crate::indexando_busca();
+    if previas {
+        p.groups.push(plain(custom(134.0, crate::previas::dock)));
+    }
     let mut linhas = vec![dock];
     if dock_on {
-        linhas.extend([size, mag, mag_size, pos, mon_row, barra_win, hide, barra, min_efeito, titulo_duplo, min_icon, anim, velocidade, ind, previa, meio_fechar, previa_tam, previa_atraso, limites, dl, mesa_btn, pers]);
+        linhas.extend([size, mag, mag_size, pos, mon_row, barra_win, hide, barra, min_efeito]);
+        if previas {
+            linhas.push(crate::previas::efeito());
+        }
+        linhas.extend([titulo_duplo, min_icon, anim, velocidade, ind, previa, meio_fechar, previa_tam, previa_atraso, limites, dl, mesa_btn, pers]);
     }
     p.groups.push(g(linhas, "Dock", ""));
     // como no macOS 15/26 (Mesa e Dock > Área de Trabalho e Organizador Visual)
@@ -739,7 +765,7 @@ pub fn protetor() -> Page {
 
 // ================= Spotlight
 pub fn spotlight() -> Page {
-    let mut p = Page::default();
+    let mut p = Page::settings_only();
     // issue #50: o atalho que abre o Spotlight
     let atalho = popup("Atalho do Spotlight", &["Win+Espaço", "Alt+Espaço", "Ctrl+Espaço"], || match setting("atalho_spotlight", "win").as_str() {
         "alt" => 1,
@@ -1617,7 +1643,7 @@ fn grava_atalho(id: &str) {
     rebuild();
 }
 pub fn trackpad() -> Page {
-    let mut p = Page::default();
+    let mut p = Page::settings_only();
     p.groups.push(g0(vec![uri("Toque e Gestos", "ms-settings:devices-touchpad", 0xEFA5, C_GRAY)]));
     // pedido do Discord: três dedos trocam de app direto, sem a tela do Alt+Tab (shell/src/gestos.rs); desligado por padrão
     let mut tres = flag1("Três dedos como no Mac", "gesto_tres_dedos", "0");
@@ -1690,6 +1716,9 @@ pub fn impressoras() -> Page {
 pub fn experimental() -> Page {
     let mut p = Page::default();
     p.groups.push(plain(hero(0xE945, C_ORANGE, "Experimental", "Recursos que ainda estão em teste. Podem mudar ou ter falhas: ligue para experimentar e conte o que achou no GitLab do WacOS.")));
+    let mut navegacao = flag1(&tr_pick("Navegação avançada nos Ajustes", "Enhanced Settings Navigation"), crate::navegacao::CHAVE, "1");
+    navegacao.detail = tr_pick("Buscas recentes nesta janela, atalhos, ajuda, links, prévias e transições. Clique com o botão direito em um ajuste para ver opções.", "Recent searches in this window, shortcuts, help, links, previews and transitions. Right-click a setting for options.");
+    p.groups.push(g0(vec![navegacao]));
     // a barra de título do Mac nos programas do Windows (WacOSWindow.dll): ligada por padrão; desligar reinicia o Shell
     let tit = toggle("Barra de título do Mac em todos os apps", || setting("janelas_mac", "1") != "0", |v| {
         set_setting("janelas_mac", if v { "1" } else { "0" });

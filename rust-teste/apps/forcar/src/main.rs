@@ -255,19 +255,19 @@ fn refresh() {
     unsafe {
         let _ = EnumWindows(Some(on_win), LPARAM(&mut f as *mut _ as isize));
     }
-    let mut parent: HashMap<u32, u32> = HashMap::new();
-    unsafe {
-        if let Ok(snap) = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) {
-            let mut pe = PROCESSENTRY32W { dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32, ..Default::default() };
-            let mut ok = Process32FirstW(snap, &mut pe).is_ok();
-            while ok {
-                parent.insert(pe.th32ProcessID, pe.th32ParentProcessID);
-                ok = Process32NextW(snap, &mut pe).is_ok();
-            }
-            let _ = CloseHandle(snap);
-        }
-    }
     if a().memory {
+        let mut parent: HashMap<u32, u32> = HashMap::new();
+        unsafe {
+            if let Ok(snap) = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) {
+                let mut pe = PROCESSENTRY32W { dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32, ..Default::default() };
+                let mut ok = Process32FirstW(snap, &mut pe).is_ok();
+                while ok {
+                    parent.insert(pe.th32ProcessID, pe.th32ParentProcessID);
+                    ok = Process32NextW(snap, &mut pe).is_ok();
+                }
+                let _ = CloseHandle(snap);
+            }
+        }
         for &pid in parent.keys() {
             let mut cur = pid;
             for _ in 0..6 {
@@ -531,7 +531,7 @@ extern "system" fn proc_(h: HWND, m: u32, w_: WPARAM, l: LPARAM) -> LRESULT {
             WM_DPICHANGED => on_dpi(w_, l),
             WM_SETTINGCHANGE => invalidate(),
             WM_TIMER => {
-                if a().sheet == 0 {
+                if a().sheet == 0 && !IsIconic(h).as_bool() && IsWindowVisible(h).as_bool() {
                     refresh();
                 }
             }

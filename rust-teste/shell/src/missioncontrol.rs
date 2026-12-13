@@ -135,6 +135,7 @@ struct S {
     x_pending: HWND,
     x_hot: bool,
     // compositor
+    generation: u32,
     cd: Option<IDCompositionDevice>,
     ct: Option<IDCompositionTarget>,
     croot: Option<IDCompositionVisual>,
@@ -342,7 +343,7 @@ pub(crate) fn win_thumb_opacity(minimized: bool, picked: bool, closing: bool, p:
         (255.0 * (1.0 - u)).round() as u8
     }
 }
-fn wanted(h: HWND, mon: &RECT, app: Option<&str>, vdm: Option<&IVirtualDesktopManager>) -> bool {
+fn wanted(h: HWND, mon: &RECT, shell_cloaked: &mut bool) -> bool {
     unsafe {
         // janelas minimizadas da Mesa atual também entram no Mission Control e no Exposé do app
         if !IsWindowVisible(h).as_bool() || apps::is_shell_window(h) {
@@ -359,7 +360,8 @@ fn wanted(h: HWND, mon: &RECT, app: Option<&str>, vdm: Option<&IVirtualDesktopMa
         }
         let mut cloaked = 0u32;
         let _ = DwmGetWindowAttribute(h, DWMWA_CLOAKED, &mut cloaked as *mut _ as *mut _, 4);
-        if cloaked != 0 && (app.is_none() || cloaked & !DWM_CLOAKED_SHELL != 0) {
+        *shell_cloaked = cloaked != 0;
+        if cloaked & !DWM_CLOAKED_SHELL != 0 {
             return false;
         }
         if GetWindowTextLengthW(h) == 0 && !lone {
@@ -374,15 +376,6 @@ fn wanted(h: HWND, mon: &RECT, app: Option<&str>, vdm: Option<&IVirtualDesktopMa
         let mut afinidade = 0u32;
         if ex & WS_EX_TOPMOST.0 != 0 && GetWindowDisplayAffinity(h, &mut afinidade).is_ok() && afinidade != 0 {
             return false;
-        }
-        if let Some(id) = app {
-            if apps::expose_id(h) != id {
-                return false;
-            }
-        } else if let Some(v) = vdm {
-            if v.IsWindowOnCurrentVirtualDesktop(h).is_ok_and(|on| !on.as_bool()) {
-                return false;
-            }
         }
         if IsIconic(h).as_bool() {
             // minimizada: conta no monitor de onde ela estava (sem vazar de outras Mesas)
@@ -406,22 +399,35 @@ fn wanted(h: HWND, mon: &RECT, app: Option<&str>, vdm: Option<&IVirtualDesktopMa
         IntersectRect(&mut x, &r, mon).as_bool()
     }
 }
-fn overview_windows(mon: &RECT, app: Option<&str>) -> Vec<HWND> {
-    let vdm: Option<IVirtualDesktopManager> = if app.is_some() || mesa::standalone() {
+// App Exposé includes windows from other desktops, but only current desktop
+// windows may nominate an app for cycling. Preserve z-order in both cases.
+fn visit_overview(mon: &RECT, check_desktop: bool, mut visit: impl FnMut(HWND, bool)) {
+    let vdm: Option<IVirtualDesktopManager> = if !check_desktop || mesa::standalone() {
         None
     } else {
         unsafe { CoCreateInstance(&VirtualDesktopManager, None, CLSCTX_ALL).ok() }
     };
-    let mut windows = Vec::new();
     unsafe {
         let mut h = GetTopWindow(None).unwrap_or_default();
         while !h.0.is_null() {
-            if wanted(h, mon, app, vdm.as_ref()) {
-                windows.push(h);
+            let mut cloaked = false;
+            if wanted(h, mon, &mut cloaked) {
+                let current = !cloaked && !vdm.as_ref().is_some_and(|v|
+                    v.IsWindowOnCurrentVirtualDesktop(h).is_ok_and(|on| !on.as_bool()));
+                visit(h, current);
             }
             h = GetWindow(h, GW_HWNDNEXT).unwrap_or_default();
         }
     }
+}
+
+fn overview_windows(mon: &RECT, app: Option<&str>) -> Vec<HWND> {
+    let mut windows = Vec::new();
+    visit_overview(mon, app.is_none(), |h, current| {
+        if app.map_or(current, |id| apps::expose_id(h) == id) {
+            windows.push(h);
+        }
+    });
     windows
 }
 fn unregister(w: &mut Win) {
@@ -562,7 +568,8 @@ fn overview_targets(frames: &[RECT], area: RectF, preferred_gap: f32) -> Vec<Rec
     let mut order: Vec<_> = (0..n).collect();
     order.sort_by_key(|&i| i64::from(frames[i].top) + i64::from(frames[i].bottom));
 
-    let mut best_rows = Vec::new();
+    let mut best_rows = Vec::with_capacity(n);
+    let mut rows = Vec::with_capacity(n);
     let mut best_scale = 0.0;
     let mut best_gap = 0.0;
     for row_count in 1..=n {
@@ -571,7 +578,8 @@ fn overview_targets(frames: &[RECT], area: RectF, preferred_gap: f32) -> Vec<Rec
             .min(width * 0.45 / columns.saturating_sub(1).max(1) as f32)
             .min(height * 0.45 / row_count.saturating_sub(1).max(1) as f32);
         let mut remaining = order.as_slice();
-        let rows: Vec<_> = (0..row_count)
+        rows.clear();
+        rows.extend((0..row_count)
             .map(|row| {
                 let count = n / row_count + usize::from(row < n % row_count);
                 let (windows, rest) = remaining.split_at(count);
@@ -581,15 +589,14 @@ fn overview_targets(frames: &[RECT], area: RectF, preferred_gap: f32) -> Vec<Rec
                     width: windows.iter().map(|&i| frame_width(i)).sum(),
                     height: windows.iter().map(|&i| frame_height(i)).fold(0.0, f32::max),
                 }
-            })
-            .collect();
+            }));
         let total_height: f32 = rows.iter().map(|row| row.height).sum();
         let mut scale = 0.86_f32.min((height - gap * (row_count - 1) as f32) / total_height);
         for row in &rows {
             scale = scale.min((width - gap * (row.windows.len() - 1) as f32) / row.width);
         }
         if scale > best_scale * 1.02 {
-            best_rows = rows;
+            std::mem::swap(&mut best_rows, &mut rows);
             best_scale = scale;
             best_gap = gap;
         }
@@ -1058,6 +1065,28 @@ fn vis(cd: &IDCompositionDevice) -> Option<IDCompositionVisual> {
 }
 fn comp_init() -> bool {
     let st = s();
+    if st.generation != ui::gpu_generation() {
+        st.generation = ui::gpu_generation();
+        if let Some(live) = st.live.take() {
+            fotojanela::stop(live);
+        }
+        st.live_hs.clear();
+        st.ct = None;
+        st.cd = None;
+        st.croot = None;
+        st.cblack = None;
+        st.cwall = None;
+        st.cwins = None;
+        st.black_sc = None;
+        st.wall_fx = None;
+        st.bar_fx = None;
+        st.wall_surf = None;
+        st.wall_key.clear();
+        st.wall = None;
+        st.desk_wall = None;
+        st.wall_bmp_key.clear();
+        st.desk_key.clear();
+    }
     if st.ct.is_some() {
         return true;
     }
@@ -1175,14 +1204,17 @@ fn snap_win(w: &mut Win) -> bool {
 fn snap_all() -> bool {
     let st = s();
     let t0 = anim::now();
-    // todas de uma vez pela placa de vídeo; a que falhar, pela CPU
+    // Large overviews can animate live DWM thumbnails without opening a capture per window.
+    if st.wins.len() > 8 || st.generation != ui::gpu_generation() {
+        return false;
+    }
     let hs: Vec<HWND> = st.wins.iter().map(|w| w.h).collect();
     let srcs: Vec<RECT> = st.wins.iter().map(|w| w.src).collect();
     if st.live.is_none() {
         st.live = fotojanela::start(&hs, &srcs);
         st.live_hs = hs.clone();
     }
-    let got = fotojanela::grab(st.live.as_ref(), 120);
+    let got = fotojanela::grab(st.live.as_ref(), 32);
     // na ordem de agora (a escolhida pode ter ido para cima)
     let mut gpu: Vec<Option<fotojanela::Gpu>> = (0..st.wins.len()).map(|_| None).collect();
     for (kk, g) in got.into_iter().enumerate() {
@@ -1201,7 +1233,7 @@ fn snap_all() -> bool {
                 continue;
             }
         }
-        if !snap_win(&mut st.wins[i]) {
+        if anim::now() - t0 >= 32.0 || !snap_win(&mut st.wins[i]) {
             log!("mission control: sem foto de \"{}\"; quadro a quadro", st.wins[i].title);
             return false;
         }
@@ -2142,26 +2174,45 @@ fn expose_can_switch() -> bool {
     is_app_expose_open() && !st.scrub_active && st.scrub_settle_target.is_none()
         && !L_DOWN.load(std::sync::atomic::Ordering::Relaxed) && st.x_pending.0.is_null()
 }
-fn expose_destination(dir: i32, mon: RECT) -> Option<(String, String, Vec<HWND>)> {
-    let st = s();
-    let mut candidates = Vec::<(String, String)>::new();
-    for h in overview_windows(&mon, None) {
-        if let Some(app) = apps::of_window(h) {
-            let id = apps::expose_id_of(&app.id, &app.exe);
-            if !id.is_empty() && !candidates.iter().any(|(other, _)| other == &id) {
-                candidates.push((id, app.name.clone()));
+#[derive(Default)]
+struct ExposeGroups {
+    candidates: Vec<(String, String)>,
+    seen: std::collections::HashSet<String>,
+    windows: std::collections::HashMap<String, Vec<HWND>>,
+}
+impl ExposeGroups {
+    fn add(&mut self, h: HWND, window_id: String, candidate: Option<(String, String)>) {
+        self.windows.entry(window_id).or_default().push(h);
+        if let Some((id, name)) = candidate {
+            if !id.is_empty() && self.seen.insert(id.clone()) {
+                self.candidates.push((id, name));
             }
         }
     }
-    let moved = mon != st.mon;
-    let current = if moved { None } else { candidates.iter().position(|(id, _)| *id == st.app_id) };
-    let next = match current {
-        Some(i) => gestos::wrap_step(i, dir, candidates.len()),
-        None => Some(0),
-    };
-    let (id, name) = next.and_then(|i| candidates.into_iter().nth(i))?;
-    let hs = overview_windows(&mon, Some(&id));
-    (!hs.is_empty()).then_some((id, name, hs))
+
+    fn destination(mut self, current: Option<&str>, dir: i32) -> Option<(String, String, Vec<HWND>)> {
+        let pos = current.and_then(|key| self.candidates.iter().position(|(id, _)| id == key));
+        let next = match pos {
+            Some(i) => gestos::wrap_step(i, dir, self.candidates.len())?,
+            None => 0,
+        };
+        let (id, name) = self.candidates.into_iter().nth(next)?;
+        let windows = self.windows.remove(&id)?;
+        Some((id, name, windows))
+    }
+}
+fn expose_destination(dir: i32, mon: RECT) -> Option<(String, String, Vec<HWND>)> {
+    let mut groups = ExposeGroups::default();
+    visit_overview(&mon, true, |h, current| {
+        let candidate = if current {
+            apps::of_window(h).map(|app| (apps::expose_id_of(&app.id, &app.exe), app.name.clone()))
+        } else {
+            None
+        };
+        groups.add(h, apps::expose_id(h), candidate);
+    });
+    let st = s();
+    groups.destination((mon == st.mon).then_some(st.app_id.as_str()), dir)
 }
 fn move_expose(mon: RECT) -> bool {
     let st = s();
@@ -2509,7 +2560,7 @@ pub fn foto(tela_w: f32, tela_h: f32, aberta: bool) {
     st.mon = RECT { left: 0, top: 0, right: (tela_w * k) as i32, bottom: (tela_h * k) as i32 };
     formats();
     load_desks();
-    st.wall = load_wall_bitmap(&wallpaper_path());
+    ensure_wall_cached(st, &crate::foto::papel().unwrap_or_else(wallpaper_path));
     st.desk_wall = st.wall.clone();
     st.comp = false;
     if st.cd.is_some() && st.cwins.is_some() {
@@ -2526,7 +2577,12 @@ pub fn foto(tela_w: f32, tela_h: f32, aberta: bool) {
     st.hover_desk = if aberta && st.desks.len() > 1 { 0 } else { -1 };
     st.s.foto_pos = (0.0, 0.0);
     paint();
+}
+// paint() exige open também nas repinturas de --medir.
+pub fn foto_fim() {
+    let st = s();
     st.open = false;
+    MC_MODE.store(MC_CLOSED, std::sync::atomic::Ordering::Release);
     st.wall = None;
     st.wall_bmp_key.clear();
     st.desk_wall = None;
@@ -2539,6 +2595,36 @@ pub fn foto_repinta() {
 #[cfg(test)]
 mod missioncontrol_tests {
     use super::*;
+
+    #[test]
+    fn expose_groups_keep_other_desktops_in_z_order_without_nominating_them() {
+        let groups = || {
+            let mut groups = ExposeGroups::default();
+            for i in 1..=40 {
+                let id = ["a", "b", "c", "hidden"][i % 4];
+                groups.add(HWND(i as *mut _), id.into(),
+                    (i > 2 && id != "hidden").then(|| (id.into(), id.into())));
+            }
+            assert_eq!(groups.candidates.len(), 3);
+            groups
+        };
+        let (id, _, wins) = groups().destination(Some("a"), 1).unwrap();
+        assert_eq!(id, "b");
+        assert_eq!(wins.len(), 10);
+        assert_eq!(wins[0].0 as usize, 1);
+        assert_eq!(wins[9].0 as usize, 37);
+        assert_eq!(groups().destination(Some("a"), -1).unwrap().0, "c");
+        assert_eq!(groups().destination(Some("c"), 1).unwrap().0, "a");
+        assert_eq!(groups().destination(None, -1).unwrap().0, "a");
+        let frames = [RECT { left: 0, top: 0, right: 900, bottom: 600 }; 40];
+        let start = std::time::Instant::now();
+        for _ in 0..100 {
+            let targets = overview_targets(&frames, rf(0.0, 0.0, 1920.0, 1080.0), 34.0);
+            assert_eq!(targets.len(), 40);
+            assert!(targets.iter().all(|t| t.left >= -0.01 && t.right <= 1920.01 && t.top >= -0.01 && t.bottom <= 1080.01));
+        }
+        eprintln!("100 layouts with 40 cached frames: {:?}", start.elapsed());
+    }
 
     #[test]
     fn slide_thumbnail_clips_destination_and_source_together() {

@@ -206,9 +206,9 @@ impl Runtime {
         }
     }
 
-    pub(super) fn stop_fast(&mut self) {
+    pub(super) fn stop_until(&mut self, deadline: std::time::Instant) {
         for mut worker in self.workers.iter_mut().filter_map(Option::take) {
-            worker.process.stop_fast();
+            worker.process.stop_until(deadline);
         }
         self.profile = None;
         self.retry_at = [0; 2];

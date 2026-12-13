@@ -429,7 +429,11 @@ pub fn enumerate_stream(
                     }
                 }
             }
-            if FindNextFileW(f, &mut fd).is_err() {
+            if let Err(error) = FindNextFileW(f, &mut fd) {
+                if error.code() != comum::windows::core::HRESULT::from_win32(ERROR_NO_MORE_FILES.0) {
+                    let _ = FindClose(f);
+                    return Err(error.code().0 as u32);
+                }
                 break;
             }
         }
@@ -441,14 +445,13 @@ pub fn enumerate_stream(
 }
 
 /// Inicia a listagem assíncrona em thread de fundo e devolve a geração atribuída.
-pub fn start_list(mut job: ListJob) -> u32 {
+pub fn start_list(mut job: ListJob) -> std::io::Result<u32> {
     let gen = cancel();
     job.gen = gen;
     std::thread::Builder::new()
         .name("finder-list".into())
-        .spawn(move || run_job(job))
-        .ok();
-    gen
+        .spawn(move || run_job(job))?;
+    Ok(gen)
 }
 
 fn run_job(job: ListJob) {
@@ -541,7 +544,8 @@ fn run_job(job: ListJob) {
     }
 
     let first_limit = if job.is_reload { 0 } else { 1024 };
-    let next_limit = if job.is_reload { 0 } else { 4096 };
+    // Preserve fast first paint, then sort the accumulated rows only once.
+    let next_limit = 0;
     let mut streamed = false;
     let res = enumerate_stream(
         &job.folder,

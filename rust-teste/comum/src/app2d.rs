@@ -753,6 +753,54 @@ pub fn colorref(r: u8, g: u8, b: u8) -> COLORREF {
 }
 
 // ---- dados em %APPDATA%\Shell
+/// Read an editable data file before replacing the in-memory model. Only a
+/// first launch may treat an absent file as a new document.
+pub fn read_store(path: &std::path::Path, allow_missing: bool) -> std::io::Result<Vec<String>> {
+    let text = match std::fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(e) if allow_missing && e.kind() == std::io::ErrorKind::NotFound && !path.try_exists()? => {
+            return Ok(Vec::new());
+        }
+        Err(e) => return Err(e),
+    };
+    Ok(text.strip_prefix('\u{feff}').unwrap_or(&text).lines().map(str::to_owned).collect())
+}
+
+#[cfg(test)]
+mod store_tests {
+    use super::read_store;
+
+    #[test]
+    fn absent_store_is_only_valid_at_startup() {
+        let file = std::env::temp_dir().join(format!("wacos-store-absent-{}", std::process::id()));
+        assert!(read_store(&file, true).unwrap().is_empty());
+        assert!(read_store(&file, false).is_err());
+        assert!(read_store(&std::env::temp_dir(), true).is_err());
+    }
+
+    #[test]
+    fn locked_store_is_never_treated_as_empty() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let path = std::env::temp_dir().join(format!("wacos-store-locked-{}", std::process::id()));
+        let lock = std::fs::OpenOptions::new().create_new(true).write(true).share_mode(0).open(&path).unwrap();
+        assert!(read_store(&path, true).is_err());
+        drop(lock);
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn store_round_trip_and_corrupt_encoding() {
+        let file = std::env::temp_dir().join(format!("wacos-store-test-{}", std::process::id()));
+        let lines = vec!["# lista".to_string(), "L\t1\tCafé\t0".to_string()];
+        assert!(super::write_lines(&file, &lines));
+        assert_eq!(read_store(&file, false).unwrap(), lines);
+        std::fs::write(&file, [0xff, 0xfe]).unwrap();
+        assert!(read_store(&file, true).is_err());
+        assert_eq!(std::fs::read(&file).unwrap(), [0xff, 0xfe]);
+        std::fs::remove_file(file).unwrap();
+    }
+}
+
 pub fn read_lines(path: &std::path::Path) -> Vec<String> {
     match std::fs::read(path) {
         Ok(b) => {

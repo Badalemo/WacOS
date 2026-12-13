@@ -48,8 +48,10 @@ fn set_val(key: &str, on: bool) {
 }
 /// o nome de um pacote da Store (família) para mostrar
 fn nome_pacote(pfn: &str) -> String {
-    if let Some(n) = wc::nome_aumid(&format!("{pfn}!App")) {
-        return n;
+    if !crate::indexando_busca() {
+        if let Some(n) = wc::nome_aumid(&format!("{pfn}!App")) {
+            return n;
+        }
     }
     let base = pfn.split('_').next().unwrap_or(pfn);
     let base = base.rsplit('.').next().unwrap_or(base);
@@ -128,7 +130,8 @@ pub fn recurso(i: usize) -> Page {
     let (n1, n2) = (np.clone(), np.clone());
     prog.rows.push(toggle("Permitir que os programas usem", move || val(HKEY_CURRENT_USER, &n1).unwrap_or(true), move |on| set_val(&n2, on), ""));
     let mut usados: Vec<(String, bool)> = Vec::new();
-    for k in wc::subkeys(HKEY_CURRENT_USER, &np) {
+    // O histórico de uso lê os metadados de cada executável e não contém controles.
+    for k in (!crate::indexando_busca()).then(|| wc::subkeys(HKEY_CURRENT_USER, &np)).into_iter().flatten() {
         let kp = format!("{np}\\{k}");
         let agora = wc::binary(HKEY_CURRENT_USER, &kp, "LastUsedTimeStop").map(|b| b.iter().all(|x| *x == 0)).unwrap_or(false)
             || crate::w_comum::dword(HKEY_CURRENT_USER, &kp, "LastUsedTimeStop") == Some(0);

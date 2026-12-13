@@ -13,6 +13,8 @@ mod accessibility_keyboard;
 mod busca;
 mod excluidas;
 mod modelo;
+mod navegacao;
+mod previas;
 mod paginas;
 mod paginas2;
 mod paginas3;
@@ -84,6 +86,8 @@ const T_REFRESH: usize = 1;
 const T_CARET: usize = 3;
 const T_FRENTE: usize = 4;
 const T_BARRA: usize = 5;
+const T_BUSCA: usize = 6;
+const T_HISTORICO: usize = 7;
 const T_SLIDE: usize = 0x534C;
 
 /// Mola criticamente amortecida para rolagem suave (conteúdo e barra lateral), independente da taxa de atualização
@@ -218,6 +222,8 @@ enum H {
     SheetCancel,
     SheetField,
     ShowAll,
+    Recente,
+    Ajuda,
 }
 #[derive(Clone, Copy)]
 struct Hit {
@@ -325,7 +331,12 @@ struct App {
     drag: (i32, i32, RectF),
     slider_preview: Option<f32>,
     toggle_anim: HashMap<String, (std::time::Instant, bool)>,
-    side_visible: Rc<[(usize, Option<ResultadoPagina>)]>,
+    side_visible: ResultadosBusca,
+    side_desenhada: ResultadosBusca,
+    timer_busca: bool,
+    nav: navegacao::Navegacao,
+    previa: Option<previas::Reproducao>,
+    nav_ativa: bool,
     search_query: String,
     foco_busca: Option<FocoBusca>,
     barra_ate: u32,
@@ -380,8 +391,13 @@ fn flush_slide() {
 }
 /// grava e avisa o Shell para recarregar. No modo foto, só na memória (a foto nunca muda os ajustes do usuário).
 pub fn set_setting(k: &str, v: &str) {
+    if k == navegacao::CHAVE && v != "1" && A.get().is_some() {
+        a().nav.recentes.clear();
+        a().nav.selecao = None;
+        a().nav.transicao = None;
+    }
     if k != "ajustes_pagina" && !indexando_busca() && setting(k, "") != v {
-        SIDE_TEXTO.get().1.clear();
+        *SIDE_TEXTO.get() = None;
     }
     if modo_foto() {
         SETTINGS.get().insert(k.into(), v.into());
@@ -555,6 +571,7 @@ pub fn push(title: &str, b: Builder) {
     }
     a().foco_busca = None;
     registra_subpagina(title, b.clone());
+    navegacao::transicao(1.0);
     let mut p = b();
     p.title = title.into();
     a().page = Rc::new(p);
@@ -1131,6 +1148,20 @@ fn side_rolo_px() -> f32 {
 }
 
 // ================= Navegação
+// Do not consume the change signal until the active editor can safely rebuild.
+fn idle_settings_read(busy: bool, read: impl FnOnce() -> bool) -> Option<bool> {
+    if busy { None } else { Some(read()) }
+}
+
+#[test]
+fn settings_edits_defer_external_changes_until_interaction_ends() {
+    let mut changed = true;
+    let mut read = || std::mem::take(&mut changed);
+    assert_eq!(idle_settings_read(true, &mut read), None);
+    assert_eq!(idle_settings_read(false, &mut read), Some(true));
+    assert_eq!(idle_settings_read(false, &mut read), Some(false));
+}
+
 fn show_page() {
     if a().hist_at < 0 {
         return;
@@ -1213,6 +1244,9 @@ fn go(delta: i32) {
         return;
     }
     a().foco_busca = None;
+    if !a().hist[a().hist_at as usize].stack.is_empty() || !a().hist[to as usize].stack.is_empty() {
+        navegacao::transicao(delta.signum() as f32);
+    }
     a().hist_at = to;
     show_page();
     a().scroll_s.snap(0.0);
@@ -1223,6 +1257,7 @@ struct PaginaIndexada {
     rota: Rc<[String]>,
     caminho: Rc<str>,
     indice: IndicePainel,
+    atalhos: Vec<(Alvo, Rc<[String]>)>,
 }
 
 struct ResultadoPagina {
@@ -1231,7 +1266,21 @@ struct ResultadoPagina {
     texto: Resultado,
 }
 
-static SIDE_TEXTO: Global<(usize, Vec<Option<Vec<PaginaIndexada>>>)> = Global::new((0, Vec::new()));
+type ResultadosBusca = Rc<[(usize, Option<ResultadoPagina>)]>;
+
+struct PaginaPendente {
+    painel: usize,
+    rota: Vec<String>,
+    montar: Builder,
+}
+
+struct IndiceBusca {
+    idioma: usize,
+    paineis: Vec<Vec<PaginaIndexada>>,
+    pendentes: Vec<PaginaPendente>,
+}
+
+static SIDE_TEXTO: Global<Option<IndiceBusca>> = Global::new(None);
 
 thread_local! {
     static INDEXANDO_BUSCA: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
@@ -1292,32 +1341,103 @@ fn textos_do_painel(it: &SideItem, pg: &Page, rota: &[String]) -> IndicePainel {
     indice.adicionar(titulo.clone(), 18, None);
     if rota.is_empty() {
         indice.adicionar(it.keywords.clone(), -16, None);
+        if navegacao::ativa() {
+            indice.adicionar(navegacao::sinonimos(&it.id).into(), -22, None);
+        }
     }
     indice
 }
 
-fn indexar_subpaginas(it: &SideItem, pg: &Page, rota: &mut Vec<String>, paginas: &mut Vec<PaginaIndexada>) {
+fn indexar_pagina(it: &SideItem, pg: &Page, rota: &[String]) -> PaginaIndexada {
     let caminho = std::iter::once(tr(&it.name)).chain(rota.iter().map(|s| tr(s)))
-        .collect::<Vec<_>>().join(" › ");
-    paginas.push(PaginaIndexada {
-        rota: Rc::from(rota.as_slice()),
+        .collect::<Vec<_>>().join(busca::SEPARADOR_CAMINHO);
+    let atalhos = pg.groups.iter().enumerate().flat_map(|(grupo, g)| {
+        g.rows.iter().enumerate().filter_map(move |(linha, r)| {
+            r.subpagina.as_ref().map(|sub| (Alvo { grupo, linha: Some(linha) }, sub))
+        })
+    }).map(|(alvo, sub)| {
+        let rota = rota.iter().cloned().chain(std::iter::once(sub.titulo.clone())).collect();
+        (alvo, rota)
+    }).collect();
+    PaginaIndexada {
+        rota: Rc::from(rota),
         caminho: caminho.into(),
         indice: textos_do_painel(it, pg, rota),
-    });
-    for sub in pg.groups.iter().flat_map(|g| &g.rows).filter_map(|r| r.subpagina.as_ref()) {
-        if rota.contains(&sub.titulo) {
-            continue;
-        }
-        rota.push(sub.titulo.clone());
-        indexar_subpaginas(it, &(sub.montar)(), rota, paginas);
-        rota.pop();
+        atalhos,
     }
 }
+
+impl IndiceBusca {
+    fn novo(idioma: usize, items: &[SideItem]) -> Self {
+        let mut paineis = Vec::with_capacity(items.len());
+        let mut pendentes = Vec::new();
+        for (painel, it) in items.iter().enumerate() {
+            if it.id == "conta" {
+                paineis.push(Vec::new());
+                continue;
+            }
+            // Nomes e palavras-chave disponíveis antes de montar qualquer painel.
+            paineis.push(vec![indexar_pagina(it, &Page::default(), &[])]);
+            pendentes.push(PaginaPendente { painel, rota: Vec::new(), montar: Rc::clone(&it.build) });
+        }
+        pendentes.reverse();
+        Self { idioma, paineis, pendentes }
+    }
+
+    fn indexar_proxima(&mut self, items: &[SideItem]) -> bool {
+        let Some(PaginaPendente { painel, rota, montar }) = self.pendentes.pop() else {
+            return false;
+        };
+        let pg = montar_indice(|| montar());
+        let indexada = indexar_pagina(&items[painel], &pg, &rota);
+        for sub in pg.groups.iter().rev().flat_map(|g| g.rows.iter().rev()).filter_map(|r| r.subpagina.as_ref()) {
+            if !rota.contains(&sub.titulo) {
+                let mut rota = rota.clone();
+                rota.push(sub.titulo.clone());
+                self.pendentes.push(PaginaPendente { painel, rota, montar: builder(sub.montar) });
+            }
+        }
+        if rota.is_empty() {
+            self.paineis[painel][0] = indexada;
+        } else {
+            self.paineis[painel].push(indexada);
+        }
+        true
+    }
+
+    fn buscar(&self, consulta: &Consulta) -> ResultadosBusca {
+        let buscar = |corrigir| {
+            self.paineis.iter().enumerate().flat_map(|(i, paginas)| {
+                paginas.iter().filter_map(move |p| {
+                    let (pontos, texto) = p.indice.buscar(consulta, corrigir)?;
+                    let atalho = p.atalhos.iter().find(|(alvo, _)| Some(*alvo) == texto.alvo).map(|(_, rota)| rota.clone());
+                    Some((i, pontos, ResultadoPagina { rota: p.rota.clone(), caminho: p.caminho.clone(), texto }, atalho))
+                })
+            }).collect::<Vec<_>>()
+        };
+        let mut vis = buscar(false);
+        if vis.is_empty() && self.pendentes.is_empty() && consulta.aceita_correcao() {
+            vis = buscar(true);
+        }
+        // Se a subpágina já aparece como resultado, omite a linha que só leva a ela.
+        let paginas_diretas: HashSet<_> = vis.iter().filter(|(_, _, r, _)| r.texto.alvo.is_none())
+            .map(|(i, _, r, _)| (*i, r.rota.clone())).collect();
+        vis.retain(|(i, _, _, atalho)| atalho.as_ref().is_none_or(|rota| !paginas_diretas.contains(&(*i, rota.clone()))));
+        vis.sort_by_key(|(_, pontos, _, _)| std::cmp::Reverse(*pontos));
+        vis.into_iter().map(|(i, _, resultado, _)| (i, Some(resultado))).collect()
+    }
+}
+
+fn indice_desatualizado(indice: &Option<IndiceBusca>, items: &[SideItem]) -> bool {
+    indice.as_ref().is_none_or(|i| i.idioma != idioma::current() || i.paineis.len() != items.len())
+}
+
 fn searching() -> bool {
     !a().search_query.is_empty()
 }
 fn update_side_visible() {
     let consulta = Consulta::new(&a().search.string());
+    a().nav.selecao = None;
     if consulta.frase != a().search_query {
         a().foco_busca = None;
         a().side_s.snap(0.0);
@@ -1325,44 +1445,73 @@ fn update_side_visible() {
             a().scroll_s.snap(0.0);
         }
     }
-    let idioma = idioma::current();
     let items = sidebar_items();
-    let (idioma_cache, cache) = SIDE_TEXTO.get();
-    if *idioma_cache != idioma || cache.len() != items.len() {
-        *idioma_cache = idioma;
-        cache.clear();
-        cache.resize_with(items.len(), || None);
-    } else if consulta.frase == a().search_query {
+    let cache = SIDE_TEXTO.get();
+    let desatualizado = indice_desatualizado(cache, items);
+    if consulta.frase == a().search_query && !desatualizado {
         return;
     }
-    let paineis = || items.iter().enumerate().filter(|(_, it)| it.id != "conta");
     a().side_visible = if consulta.frase.is_empty() {
-        paineis().map(|(i, _)| (i, None)).collect()
+        items.iter().enumerate().filter(|(_, it)| it.id != "conta").map(|(i, _)| (i, None)).collect()
     } else {
-        for (i, it) in paineis() {
-            cache[i].get_or_insert_with(|| {
-                let mut paginas = Vec::new();
-                montar_indice(|| indexar_subpaginas(it, &(it.build)(), &mut Vec::new(), &mut paginas));
-                paginas
-            });
+        if desatualizado {
+            *cache = Some(IndiceBusca::novo(idioma::current(), items));
         }
-        let buscar = |corrigir| {
-            paineis().flat_map(|(i, _)| {
-                let consulta = &consulta;
-                cache[i].iter().flatten().filter_map(move |p| {
-                    let (pontos, texto) = p.indice.buscar(consulta, corrigir)?;
-                    Some((i, pontos, ResultadoPagina { rota: p.rota.clone(), caminho: p.caminho.clone(), texto }))
-                })
-            }).collect::<Vec<_>>()
-        };
-        let mut vis = buscar(false);
-        if vis.is_empty() && consulta.aceita_correcao() {
-            vis = buscar(true);
-        }
-        vis.sort_by_key(|(_, pontos, _)| std::cmp::Reverse(*pontos));
-        vis.into_iter().map(|(i, _, resultado)| (i, Some(resultado))).collect()
+        cache.as_ref().unwrap().buscar(&consulta)
     };
     a().search_query = consulta.frase;
+    if searching() {
+        agendar_indice_busca();
+    }
+}
+
+fn agendar_indice_busca() {
+    if a().timer_busca || a().hwnd.0.is_null() {
+        return;
+    }
+    let cache = SIDE_TEXTO.get();
+    if indice_desatualizado(cache, sidebar_items()) || cache.as_ref().is_some_and(|i| !i.pendentes.is_empty()) {
+        a().timer_busca = unsafe { SetTimer(a().hwnd, T_BUSCA, 10, None) } != 0;
+    }
+}
+
+fn avancar_indice_busca() -> bool {
+    if !searching() && !a().search_focus {
+        return false;
+    }
+    let items = sidebar_items();
+    let cache = SIDE_TEXTO.get();
+    if indice_desatualizado(cache, items) {
+        *cache = Some(IndiceBusca::novo(idioma::current(), items));
+    }
+    let indice = cache.as_mut().unwrap();
+    let inicio = std::time::Instant::now();
+    // WM_TIMER deixa entrada e pintura passarem entre lotes.
+    while indice.indexar_proxima(items) {
+        if inicio.elapsed() >= std::time::Duration::from_millis(5) {
+            break;
+        }
+    }
+    if searching() {
+        let nova = indice.buscar(&Consulta::new(&a().search_query));
+        if let Some(pos) = a().nav.selecao {
+            a().nav.selecao = a().side_visible.get(pos).and_then(|(i, r)| {
+                let rota = &r.as_ref()?.rota;
+                nova.iter().position(|(j, s)| i == j && s.as_ref().is_some_and(|s| &s.rota == rota))
+            });
+        }
+        a().side_visible = nova;
+        invalidate();
+    }
+    !indice.pendentes.is_empty()
+}
+
+fn estado_busca_vazia() -> String {
+    if a().timer_busca {
+        tr_pick("Buscando…", "Searching…")
+    } else {
+        tr_pick("Nenhum resultado.", "No results.")
+    }
 }
 
 fn resultado_selecionado(i: usize, resultado: Option<&ResultadoPagina>) -> bool {
@@ -1372,36 +1521,42 @@ fn resultado_selecionado(i: usize, resultado: Option<&ResultadoPagina>) -> bool 
     })
 }
 
-fn abrir_resultado_busca(pos: usize) {
-    let vis = Rc::clone(&a().side_visible);
+fn abrir_rota(i: usize, rota: &[String]) -> bool {
+    select_side(i);
+    let mut pagina = Rc::clone(&a().page);
+    let mut caminho = Vec::new();
+    for (n, passo) in rota.iter().enumerate() {
+        let sub = pagina.groups.iter().flat_map(|g| &g.rows)
+            .filter_map(|r| r.subpagina.as_ref()).find(|sub| sub.titulo == *passo).cloned();
+        let Some(sub) = sub else { return false; };
+        if n + 1 < rota.len() {
+            pagina = Rc::new(montar_indice(sub.montar));
+        }
+        caminho.push(sub);
+    }
+    if let Some((destino, ancestrais)) = caminho.split_last() {
+        // Registra os pais para Voltar sem ler dados de cada tela intermediária.
+        for sub in ancestrais {
+            registra_subpagina(&sub.titulo, builder(sub.montar));
+        }
+        if let Some(abrir) = destino.abrir {
+            abrir();
+        } else {
+            push_page(&destino.titulo, destino.montar);
+        }
+    }
+    true
+}
+
+fn abrir_resultado_busca(vis: ResultadosBusca, pos: usize) {
     let Some((i, resultado)) = vis.get(pos) else { return; };
     let i = *i;
     let Some(resultado) = resultado else { select_side(i); return; };
+    navegacao::lembrar();
+    a().nav.selecao = None;
     let consulta = Consulta::new(&a().search_query);
-    if leo() || !resultado_selecionado(i, Some(resultado)) {
-        select_side(i);
-        let mut pagina = Rc::clone(&a().page);
-        let mut caminho = Vec::new();
-        for (n, passo) in resultado.rota.iter().enumerate() {
-            let sub = pagina.groups.iter().flat_map(|g| &g.rows)
-                .filter_map(|r| r.subpagina.as_ref()).find(|sub| sub.titulo == *passo).cloned();
-            let Some(sub) = sub else { return; };
-            if n + 1 < resultado.rota.len() {
-                pagina = Rc::new(montar_indice(sub.montar));
-            }
-            caminho.push(sub);
-        }
-        if let Some((destino, ancestrais)) = caminho.split_last() {
-            // Registra os pais para Voltar sem ler dados de cada tela intermediária.
-            for sub in ancestrais {
-                registra_subpagina(&sub.titulo, builder(sub.montar));
-            }
-            if let Some(abrir) = destino.abrir {
-                abrir();
-            } else {
-                push_page(&destino.titulo, destino.montar);
-            }
-        }
+    if (leo() || !resultado_selecionado(i, Some(resultado))) && !abrir_rota(i, &resultado.rota) {
+        return;
     }
     a().search_focus = false;
     // O painel pode ter mudado desde que entrou no índice. Localiza a linha
@@ -2084,12 +2239,18 @@ fn medir_resultado(resultado: &ResultadoPagina, fontes: (&IDWriteTextFormat, &ID
     }
 }
 
-fn desenhar_resultado(c: &Ctx, resultado: &ResultadoPagina, area: RectF, alturas: &AlturasResultado, fontes: (&IDWriteTextFormat, &IDWriteTextFormat), cores: (Cor, Cor)) {
+fn desenhar_resultado(pos: usize, c: &Ctx, resultado: &ResultadoPagina, area: RectF, alturas: &AlturasResultado, fontes: (&IDWriteTextFormat, &IDWriteTextFormat), cores: (Cor, Cor)) {
     let (x0, x1) = (area.left, area.right);
     let fim_titulo = area.top + alturas.titulo;
     busca::desenhar(c, &resultado.texto.titulo, rf(x0, area.top, x1, fim_titulo), fontes.0, cores.0);
     let fim_caminho = fim_titulo + alturas.caminho;
-    text_raw(c, &resultado.caminho, rf(x0, fim_titulo, x1, fim_caminho), fontes.1, cores.1);
+    let pais = Cor { a: (cores.1.a + 0.08).min(1.0), ..cores.1 };
+    let destino = Cor { a: cores.0.a * 0.9, ..cores.0 };
+    let area_caminho = rf(x0, fim_titulo, x1, fim_caminho);
+    if !resultado.rota.is_empty() && a().nav_ativa {
+        a().nav.caminhos.push((pos, area_caminho));
+    }
+    busca::desenhar_caminho(c, &resultado.caminho, area_caminho, fontes.1, pais, destino);
     if let Some(trecho) = &resultado.texto.trecho {
         busca::desenhar(c, trecho, rf(x0, fim_caminho, x1, fim_caminho + alturas.trecho), fontes.1, cores.1);
     }
@@ -2118,6 +2279,7 @@ fn draw_sidebar(c0: &Ctx, pal: &Pal, hh: f32) {
     let items = sidebar_items();
     let searching = searching();
     let vis = Rc::clone(&a().side_visible);
+    a().side_desenhada = Rc::clone(&vis);
     // conta (no topo, como "Iniciar sessão com sua Conta Apple")
     if !searching {
         let inf = sistema::about();
@@ -2144,7 +2306,7 @@ fn draw_sidebar(c0: &Ctx, pal: &Pal, hh: f32) {
     } else {
         y = m.search_y + SEARCH_H + 14.0 - side_scroll;
         if vis.is_empty() {
-            text(c, "Nenhum resultado.", rf(18.0, y, m.side_w - 10.0, y + m.side_row), &c.body, pal.text2);
+            text(c, &estado_busca_vazia(), rf(18.0, y, m.side_w - 10.0, y + m.side_row), &c.body, pal.text2);
         }
     }
     let mut last_group = -100;
@@ -2158,13 +2320,13 @@ fn draw_sidebar(c0: &Ctx, pal: &Pal, hh: f32) {
         }
         last_group = it.group;
         let (left, right) = if tahoe && !golden() { (13.0, m.side_w - 8.0) } else { (10.0, m.side_w - 10.0) };
-        let icon_size = 20.0;
+        let icon_size = if searching { 18.0 } else { 20.0 };
         let inset = 8.0;
-        let text_left = left + icon_size + 2.0 * inset;
+        let text_left = left + icon_size + inset + if searching { 7.0 } else { inset };
         let text_right = right - inset;
         let fontes = (&busca_f, &c.note);
         let resultado = resultado.as_ref().map(|r| (r, medir_resultado(r, fontes, text_right - text_left)));
-        let altura = resultado.as_ref().map_or(m.side_row, |(_, medidas)| medidas.total() + 8.0);
+        let altura = resultado.as_ref().map_or(m.side_row, |(_, medidas)| medidas.total() + 14.0);
         let r = rf(left, y, right, y + altura);
         let sel = resultado_selecionado(i, resultado.as_ref().map(|(r, _)| *r));
         let sel_r = if golden() {
@@ -2175,8 +2337,12 @@ fn draw_sidebar(c0: &Ctx, pal: &Pal, hh: f32) {
             6.0
         };
         unsafe {
-            if sel && searching {
-                fill_rr(c, r, sel_r, col(pal.text.r, pal.text.g, pal.text.b, 0.12));
+            if searching && navegacao::selecionado(pos) {
+                fill_rr(c, r, sel_r, Cor { a: 0.22, ..c.accent });
+                stroke_rr(c, inflate(r, -0.5), sel_r, Cor { a: 0.55, ..c.accent }, 1.0);
+            } else if sel && searching {
+                fill_rr(c, r, sel_r, col(pal.text.r, pal.text.g, pal.text.b, 0.075));
+                stroke_rr(c, inflate(r, -0.5), sel_r - 0.5, col(pal.text.r, pal.text.g, pal.text.b, 0.12), 1.0);
             } else if sel && leo() {
                 let full = rf(0.0, r.top, m.side_w, r.bottom);
                 let act = a().win_active;
@@ -2190,11 +2356,11 @@ fn draw_sidebar(c0: &Ctx, pal: &Pal, hh: f32) {
         let sym = symbol_for(&it.name);
         a().tile_bare = true;
         // centrado na linha (28 no Sequoia, 32 no Tahoe: o ícone ficava 2 px acima do nome, issue #259)
-        let altura_icone = resultado.as_ref().map_or(m.side_row, |(_, medidas)| medidas.titulo + 8.0);
+        let altura_icone = resultado.as_ref().map_or(m.side_row, |(_, medidas)| medidas.titulo + 14.0);
         let ty = r.top + (altura_icone - icon_size) / 2.0;
         let icon_left = r.left + inset;
         let icon = rf(icon_left, ty, icon_left + icon_size, ty + icon_size);
-        if tahoe && setting("estilo_icones", "padrao") == "transparente" {
+        if searching || (tahoe && setting("estilo_icones", "padrao") == "transparente") {
             tile_clear(c, icon, it.glyph, &sym);
         } else {
             tile(c, icon, it.glyph, it.color, &sym);
@@ -2202,12 +2368,12 @@ fn draw_sidebar(c0: &Ctx, pal: &Pal, hh: f32) {
         a().tile_bare = false;
         let cor = if sel && !searching { pal.side_sel_text } else { pal.text };
         if let Some((resultado, medidas)) = resultado {
-            desenhar_resultado(c, resultado, rf(text_left, r.top + 4.0, text_right, r.bottom), &medidas, fontes, (cor, pal.text2));
+            desenhar_resultado(pos, c, resultado, rf(text_left, r.top + 7.0, text_right, r.bottom), &medidas, fontes, (cor, pal.text2));
         } else {
             text(c, &it.name, rf(text_left, r.top, text_right, r.bottom), &side_f, cor);
         }
         a().hits.push(hit(H::Side, r, i as i32, pos as i32));
-        y += altura;
+        y += altura + if searching { 2.0 } else { 0.0 };
     }
     a().side_h = y + side_scroll + 12.0 - m.account_y;
     unsafe {
@@ -2458,8 +2624,9 @@ fn leo_show_all(c: &Ctx, sw: f32, top: f32) {
     let busca_f = a().f.lf_busca_titulo.clone();
     let fontes = (&busca_f, &lf_sc);
     let vis = Rc::clone(&a().side_visible);
+    a().side_desenhada = Rc::clone(&vis);
     if q && vis.is_empty() {
-        text(c, "Nenhum resultado.", rf(12.0, top + 12.0, sw - 12.0, top + 36.0), &lf_sc, c.text2);
+        text(c, &estado_busca_vazia(), rf(12.0, top + 12.0, sw - 12.0, top + 36.0), &lf_sc, c.text2);
     }
     let bands: Vec<(&str, Vec<usize>)> = if q {
         vec![("", (0..vis.len()).collect())]
@@ -2501,6 +2668,9 @@ fn leo_show_all(c: &Ctx, sw: f32, top: f32) {
             let resultado = resultado.as_ref();
             let x = 14.0 + (k % per_row) as f32 * pitch;
             let iy = y + band_top + (k / per_row) as f32 * row_h;
+            if q && navegacao::selecionado(pos) {
+                unsafe { fill_rr(c, rf(x, iy, x + pitch, iy + row_h), 7.0, Cor { a: 0.22, ..c.accent }); }
+            }
             if let Some(b) = bitmap_from_file(&leo_icon_path(&items[i].id), 64) {
                 unsafe {
                     c.rt.DrawBitmap(&b, Some(&rf(x + pitch / 2.0 - 20.0, iy, x + pitch / 2.0 + 20.0, iy + 40.0)), 1.0, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, None);
@@ -2509,7 +2679,7 @@ fn leo_show_all(c: &Ctx, sw: f32, top: f32) {
             let label = rf(x + 2.0, iy + 42.0, x + pitch - 2.0, iy + row_h);
             if let Some(resultado) = resultado {
                 let alturas = medir_resultado(resultado, fontes, pitch - 4.0);
-                desenhar_resultado(c, resultado, label, &alturas, fontes, (c.text, c.text2));
+                desenhar_resultado(pos, c, resultado, label, &alturas, fontes, (c.text, c.text2));
             } else {
                 text(c, &items[i].name, label, &lf_sc, c.text);
             }
@@ -2520,7 +2690,8 @@ fn leo_show_all(c: &Ctx, sw: f32, top: f32) {
     a().content_h = y + rolo_px() - top + 8.0;
 }
 fn leo_page(c: &Ctx, sw: f32, sh: f32, top: f32) {
-    let (x0, x1) = (20.0, sw - 20.0);
+    let dx = navegacao::deslocamento();
+    let (x0, x1) = (20.0 + dx, sw - 20.0 + dx);
     let wd = x1 - x0;
     let col_x = x0 + 170f32.max(wd * 0.38);
     let mut y = top + 18.0 - rolo_px();
@@ -2561,6 +2732,9 @@ fn leo_page(c: &Ctx, sw: f32, sh: f32, top: f32) {
             desenhar_foco_busca(c, Alvo { grupo: gi, linha: Some(ri) }, rr_);
             if rr_.bottom > top - 60.0 && rr_.top < sh + 60.0 {
                 leo_row(c, r, rr_, x0, col_x, gi, ri);
+                if a().nav_ativa && !r.nota && r.kind != Kind::Custom {
+                    a().nav.linhas.push(hit(H::Row, rr_, gi as i32, ri as i32));
+                }
             }
             y += rh;
         }
@@ -2671,6 +2845,8 @@ fn render_leopard(rt: &ID2D1RenderTarget) {
         a().search = f;
     }
     a().hits.push(hit(H::Search, sr, -1, -1));
+    if !all { navegacao::botao_ajuda(&c, sr.left - 16.0, 41.0); }
+    navegacao::recentes(&c);
     if a().sheet.open {
         a().hits.clear();
         draw_sheet(&c, &pal);
@@ -2711,6 +2887,9 @@ fn prende_rolo() {
     }
 }
 fn render(rt: &ID2D1RenderTarget) {
+    a().nav_ativa = navegacao::ativa();
+    a().nav.linhas.clear();
+    a().nav.caminhos.clear();
     render_pagina(rt);
     if let Some(foco) = a().foco_busca.as_mut().filter(|f| f.revelar) {
         foco.revelar = false;
@@ -2821,8 +3000,9 @@ fn render_pagina(rt: &ID2D1RenderTarget) {
             leopard::metal(rt, rf(0.0, 0.0, sw, m.tool_h), a().win_active, dark, true, 0.0);
         }
         // conteúdo — Golden Gate: caixas a 21 da barra lateral e 20,5 da direita, a primeira a 64,5 do alto
-        let x0 = m.side_w + if golden() { 21.0 } else { PAD };
-        let x1 = sw - if golden() { 20.5 } else { PAD };
+        let dx = navegacao::deslocamento();
+        let x0 = m.side_w + dx + if golden() { 21.0 } else { PAD };
+        let x1 = sw + dx - if golden() { 20.5 } else { PAD };
         let wd = x1 - x0;
         // Tahoe (com a Composição): o conteúdo rola por baixo de Voltar/Avançar e do título (borda de rolagem desfocada)
         let cdc = match (&main_dc, tahoe) {
@@ -2895,6 +3075,9 @@ fn render_pagina(rt: &ID2D1RenderTarget) {
                         rt_c.FillRectangle(&rf(x0 + 10.0, ry - 0.5, x1 - 10.0, ry + 0.5), &cc.br);
                     }
                     draw_row(&cc, r, rr_, gi, ri);
+                    if a().nav_ativa && !r.nota && r.kind != Kind::Custom {
+                        a().nav.linhas.push(hit(H::Row, rr_, gi as i32, ri as i32));
+                    }
                 }
                 ry += rh;
             }
@@ -2941,7 +3124,7 @@ fn render_pagina(rt: &ID2D1RenderTarget) {
         a().hits.push(hit(H::Fwd, rf(m.side_w + 50.0, 10.0, m.side_w + 80.0, 40.0), -1, -1));
         if !(golden() && a().page.title == "Geral") {
             // macOS 27: a Geral não tem título na barra (tem o cartão grande)
-            text(&c, &a().page.title.clone(), rf(m.side_w + if tahoe { 94.0 } else { 88.0 }, 0.0, sw - 20.0, 50.0), &a().f.title.clone(), pal.text);
+            text(&c, &a().page.title.clone(), rf(m.side_w + if tahoe { 94.0 } else { 88.0 }, 0.0, sw - if a().nav_ativa { 42.0 } else { 20.0 }, 50.0), &a().f.title.clone(), pal.text);
         }
         if tahoe && !golden() && main_dc.is_some() {
             comum::tahoe::panel(rt, &br, panel_rect(sh), panel_r(), dark);
@@ -2963,6 +3146,8 @@ fn render_pagina(rt: &ID2D1RenderTarget) {
         }
     }
     draw_sidebar(&c, &pal, sh);
+    navegacao::botao_ajuda(&c, sw - 25.0, 25.0);
+    navegacao::recentes(&c);
     if a().sheet.open {
         a().hits.clear();
         draw_sheet(&c, &pal);
@@ -3124,7 +3309,11 @@ fn open_popup(h: &Hit) {
     let id = ctxmenu::show_items(a().hwnd, p, &items);
     if id > 0 {
         if let Some(s) = &r.set_idx {
+            a().previa = None;
             s(id - 1);
+            if a().previa.is_some() {
+                previas::revelar_efeito(h.r);
+            }
             show_page();
         }
     }
@@ -3145,12 +3334,14 @@ fn sheet_ok() {
 }
 fn click(p: Ponto) {
     let Some(h) = hit_at(p) else {
+        a().nav.selecao = None;
         if a().search_focus {
             a().search_focus = false;
             invalidate();
         }
         return;
     };
+    a().nav.selecao = None;
     if h.kind != H::Search {
         a().search_focus = false;
     }
@@ -3188,6 +3379,7 @@ fn click(p: Ponto) {
         H::Fwd => go(1),
         H::Search => {
             a().search_focus = true;
+            agendar_indice_busca();
             a().caret_at = unsafe { GetTickCount() };
             let tf = if leo() { a().f.lf.clone() } else { a().f.body.clone() };
             a().search.click(dw(), &tf, p, false);
@@ -3195,7 +3387,13 @@ fn click(p: Ponto) {
                 SetTimer(hw, T_CARET, 530, None);
             }
         }
-        H::Side => abrir_resultado_busca(h.b as usize),
+        H::Recente => navegacao::usar_recente(h.a),
+        H::Ajuda => navegacao::ajuda_pagina(),
+        H::Side => {
+            if !navegacao::caminho(h.b as usize, p) {
+                abrir_resultado_busca(Rc::clone(&a().side_desenhada), h.b as usize);
+            }
+        }
         H::Account => select_side_id("conta"),
         H::Toggle => {
             let Some(r) = row_of(&h) else { return };
@@ -3311,12 +3509,15 @@ fn step_anims() -> bool {
     let duration = if a().tahoe { 0.45 } else { 0.15 };
     a().toggle_anim.retain(|_, (start, _)| now.duration_since(*start).as_secs_f32() < duration);
     more |= !a().toggle_anim.is_empty();
+    more |= navegacao::deslocamento() != 0.0;
     more
 }
 fn snap_anims() {
     a().scroll_s.snap(a().scroll_s.target.clamp(0.0, max_scroll()));
     a().side_s.snap(a().side_s.target.clamp(0.0, side_max_scroll()));
     a().toggle_anim.clear();
+    a().nav.transicao = None;
+    a().previa = None;
 }
 fn side_max_scroll() -> f32 {
     (a().side_h - (client_dip().1 - a().m.account_y)).max(0.0)
@@ -3356,6 +3557,9 @@ fn hit_test_nc(h: HWND, l: LPARAM) -> LRESULT {
                 return LRESULT(HTCLIENT as isize);
             }
             return LRESULT(HTCAPTION as isize);
+        }
+        if a().nav_ativa && d.y < m.tool_h && a().hits.iter().any(|h| h.kind == H::Ajuda && inr(&h.r, d)) {
+            return LRESULT(HTCLIENT as isize);
         }
         let lights = d.x >= 10.0 && d.x < 76.0 && d.y < 40.0;
         let arrows = d.x >= m.side_w + 10.0 && d.x < m.side_w + 84.0 && d.y < m.tool_h;
@@ -3631,9 +3835,16 @@ extern "system" fn wnd_proc(h: HWND, m: u32, w_: WPARAM, l: LPARAM) -> LRESULT {
                 } else {
                     step_anims()
                 };
+                if let Some(previa) = &mut a().previa {
+                    previa.visivel = false;
+                }
                 paint();
                 let _ = EndPaint(h, &ps);
-                if more {
+                // Só continua enquanto a miniatura foi realmente desenhada.
+                if a().previa.as_ref().is_some_and(|p| !p.visivel) {
+                    a().previa = None;
+                }
+                if more || a().previa.is_some() {
                     invalidate();
                 }
                 return LRESULT(0);
@@ -3688,6 +3899,10 @@ extern "system" fn wnd_proc(h: HWND, m: u32, w_: WPARAM, l: LPARAM) -> LRESULT {
                 return LRESULT(0);
             }
             WM_SETCURSOR if loword(l.0 as usize) == HTCLIENT => return LRESULT(1),
+            WM_RBUTTONUP => {
+                navegacao::contexto(pcli());
+                return LRESULT(0);
+            }
             WM_LBUTTONDOWN => {
                 let _ = SetFocus(h);
                 let p = pcli();
@@ -3704,10 +3919,23 @@ extern "system" fn wnd_proc(h: HWND, m: u32, w_: WPARAM, l: LPARAM) -> LRESULT {
                     }
                     return LRESULT(0);
                 }
+                if let Some(voltar) = hit_at(p).filter(|v| v.kind == H::Back && a().hist_at > 0 && a().nav_ativa) {
+                    if SetTimer(h, T_HISTORICO, 410, None) != 0 {
+                        a().nav.voltar = Some(voltar);
+                        SetCapture(h);
+                        return LRESULT(0);
+                    }
+                }
                 click(p);
                 return LRESULT(0);
             }
             WM_LBUTTONUP => {
+                if let Some(voltar) = a().nav.voltar.take() {
+                    let _ = KillTimer(h, T_HISTORICO);
+                    let _ = ReleaseCapture();
+                    if inr(&voltar.r, pcli()) { click(pcli()); }
+                    return LRESULT(0);
+                }
                 if a().barra_pega >= 0.0 {
                     a().barra_pega = -1.0;
                     let _ = ReleaseCapture();
@@ -3722,6 +3950,11 @@ extern "system" fn wnd_proc(h: HWND, m: u32, w_: WPARAM, l: LPARAM) -> LRESULT {
                     finish_slider(true);
                     show_page();
                 }
+                return LRESULT(0);
+            }
+            WM_CAPTURECHANGED | WM_CANCELMODE if a().nav.voltar.is_some() => {
+                a().nav.voltar = None;
+                let _ = KillTimer(h, T_HISTORICO);
                 return LRESULT(0);
             }
             WM_CAPTURECHANGED | WM_CANCELMODE if a().drag.0 >= 0 => {
@@ -3765,6 +3998,19 @@ extern "system" fn wnd_proc(h: HWND, m: u32, w_: WPARAM, l: LPARAM) -> LRESULT {
             WM_TIMER => {
                 match w_.0 {
                     T_SLIDE => flush_slide(),
+                    T_HISTORICO => {
+                        let _ = KillTimer(h, T_HISTORICO);
+                        if let Some(voltar) = a().nav.voltar.take() {
+                            let _ = ReleaseCapture();
+                            navegacao::historico(voltar);
+                        }
+                    }
+                    T_BUSCA => {
+                        if !avancar_indice_busca() {
+                            let _ = KillTimer(h, T_BUSCA);
+                            a().timer_busca = false;
+                        }
+                    }
                     T_BARRA => {
                         let _ = KillTimer(h, T_BARRA);
                         invalidate(); // o indicador de rolagem some
@@ -3778,22 +4024,22 @@ extern "system" fn wnd_proc(h: HWND, m: u32, w_: WPARAM, l: LPARAM) -> LRESULT {
                         let _ = BringWindowToTop(h);
                     }
                     T_REFRESH => {
-                        let settings_changed = load_settings();
-                        let theme_changed = reload_theme();
-                        if theme_changed {
-                            invalidate();
+                        if IsIconic(h).as_bool() || !IsWindowVisible(h).as_bool() || modo_foto() {
+                            return LRESULT(0);
                         }
                         let scrolling = a().scroll_s.is_animating() || a().side_s.is_animating();
-                        if !scrolling && !a().sheet.open && a().drag.0 < 0 && !ctxmenu::is_open() {
+                        let busy = scrolling || a().sheet.open || a().drag.0 >= 0 || ctxmenu::is_open();
+                        if let Some(settings_changed) = idle_settings_read(busy, load_settings) {
+                            let theme_changed = reload_theme();
                             let d = read_dark();
                             let dark_changed = d != a().dark;
                             if dark_changed {
                                 a().dark = d;
                                 apply_window_theme();
                             }
-                            // Armazenamento (!41) e as páginas com refresh_when_idle (!44) não se refazem a cada tique
-                            let idle_refresh = !storage::is_page(&a().page.title) && a().page.refresh_when_idle.as_ref().is_none_or(|refresh| refresh());
-                            if settings_changed || theme_changed || dark_changed || idle_refresh {
+                            // No full Page clone on each tick: the check only needs the title and the idle callback.
+                            let storage_page = storage::is_page(&a().page.title);
+                            if a().page.needs_rebuild(settings_changed || theme_changed || dark_changed, storage_page) {
                                 show_page();
                                 invalidate();
                             } else if storage::sense_changed(&a().page.title) {
@@ -3828,6 +4074,7 @@ extern "system" fn wnd_proc(h: HWND, m: u32, w_: WPARAM, l: LPARAM) -> LRESULT {
                 }
                 if ctrl && k == 0x46 {
                     a().search_focus = true;
+                    agendar_indice_busca();
                     let n = a().search.text.len() as i32;
                     a().search.select(0, n);
                     SetTimer(h, T_CARET, 530, None);
@@ -3847,6 +4094,7 @@ extern "system" fn wnd_proc(h: HWND, m: u32, w_: WPARAM, l: LPARAM) -> LRESULT {
                     return LRESULT(0);
                 }
                 if a().search_focus {
+                    if navegacao::tecla(v) { return LRESULT(0); }
                     if v == VK_ESCAPE {
                         a().search.set_text("", false);
                         a().search_focus = false;
@@ -3856,9 +4104,14 @@ extern "system" fn wnd_proc(h: HWND, m: u32, w_: WPARAM, l: LPARAM) -> LRESULT {
                     }
                     if v == VK_RETURN {
                         if !a().side_visible.is_empty() {
-                            abrir_resultado_busca(0);
+                            abrir_resultado_busca(Rc::clone(&a().side_visible), a().nav.selecao.unwrap_or(0));
                         }
                         return LRESULT(0);
+                    }
+                    if ctrl && k == 0x56 && navegacao::ativa() {
+                        if let Some(link) = clipboard_get_text(h) {
+                            if navegacao::abrir_link(link.trim()) { return LRESULT(0); }
+                        }
                     }
                     if a().search.on_key(k, shift, ctrl) {
                         a().caret_at = GetTickCount();
@@ -3889,7 +4142,7 @@ extern "system" fn wnd_proc(h: HWND, m: u32, w_: WPARAM, l: LPARAM) -> LRESULT {
                     };
                     if pos >= 0 && (pos as usize) < vis.len() {
                         let target_side = vis[pos as usize].0;
-                        abrir_resultado_busca(pos as usize);
+                        abrir_resultado_busca(vis, pos as usize);
                         ensure_side_visible(target_side);
                     }
                 }
@@ -3923,7 +4176,7 @@ extern "system" fn wnd_proc(h: HWND, m: u32, w_: WPARAM, l: LPARAM) -> LRESULT {
                 if cd.dwData == 0x414A5354 && cd.cbData > 0 {
                     let id = String::from_utf16_lossy(std::slice::from_raw_parts(cd.lpData as *const u16, cd.cbData as usize / 2));
                     let i = sidebar_index_for(&id);
-                    if pedido_renomear(&id) {
+                    if navegacao::abrir_link(&id) || pedido_renomear(&id) {
                     } else if w_mapa::abrir(&id) {
                     } else if id == "armazenamento" {
                         select_side_id("geral");
@@ -4116,7 +4369,7 @@ fn main() {
     let foto_dir = args.iter().position(|x| x == "--foto").and_then(|i| args.get(i + 1).cloned());
     let new_window = args.iter().any(|arg| arg == "--nova-janela");
     FOTO.store(foto_dir.is_some(), Ordering::Relaxed);
-    let page = args.iter().skip(1).find_map(|a_| a_.strip_prefix("--pagina=").map(|s| s.to_string()).or_else(|| if a_.starts_with("ms-settings:") { Some(a_.clone()) } else { None })).unwrap_or_default();
+    let page = args.iter().skip(1).find_map(|a_| a_.strip_prefix("--pagina=").map(|s| s.to_string()).or_else(|| if a_.starts_with("ms-settings:") || a_.starts_with(navegacao::PREFIXO) { Some(a_.clone()) } else { None })).unwrap_or_default();
     unsafe {
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
         // uma janela só: se já está aberta, só leva para a página pedida
@@ -4194,6 +4447,11 @@ fn main() {
         slider_preview: None,
         toggle_anim: HashMap::new(),
         side_visible: Rc::from([]),
+        side_desenhada: Rc::from([]),
+        timer_busca: false,
+        nav: Default::default(),
+        previa: None,
+        nav_ativa: false,
         search_query: String::new(),
         foco_busca: None,
         barra_ate: 0,
@@ -4282,6 +4540,7 @@ fn main() {
             storage::open();
         }
         app2d::s().wnd = h;
+        navegacao::abrir_link(&page);
         ampliacao::janela_com_cantos(h);
         a().scale = GetDpiForWindow(h) as f32 / 96.0;
         let mg = MARGINS { cxLeftWidth: -1, cxRightWidth: -1, cyTopHeight: -1, cyBottomHeight: -1 };

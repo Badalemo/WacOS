@@ -19,21 +19,17 @@ use crate::windows::Win32::System::Threading::{CreateMutexW, ReleaseMutex, WaitF
 pub const MISSION_CONTROL_MIDDLE_CLOSE: &str = "mc_meio_fechar";
 
 const BOM: char = '\u{feff}';
-/// quem grava pode ser a thread da interface (Ajustes, Finder): espera pouco pela trava e, passando disso, grava sem
-/// ela, como antes da trava existir (a troca do arquivo inteiro continua atômica)
+/// Bound UI waits. Never publish an unlocked read-modify-write.
 const TEMPO_TRAVA_MS: u32 = 250;
 static CONTADOR_TEMP: AtomicU64 = AtomicU64::new(0);
 
-/// None: sem a trava (não abriu ou demorou), segue sem ela
-struct TravaAjustes(Option<HANDLE>);
+struct TravaAjustes(HANDLE);
 
 impl Drop for TravaAjustes {
     fn drop(&mut self) {
-        if let Some(h) = self.0 {
-            unsafe {
-                let _ = ReleaseMutex(h);
-                let _ = CloseHandle(h);
-            }
+        unsafe {
+            let _ = ReleaseMutex(self.0);
+            let _ = CloseHandle(self.0);
         }
     }
 }
@@ -46,26 +42,26 @@ fn avisar(msg: &str) {
 
 /// A trava abandonada também é adquirida: como a gravação troca um arquivo completo de uma vez,
 /// ler de novo depois de obter a trava recupera o estado anterior ou o estado novo, sem aceitar um parcial.
-/// Nunca falha: sem a trava em até 250 ms (ou sem conseguir criá-la), registra e segue sem ela.
 fn travar_ajustes() -> io::Result<TravaAjustes> {
     let nome: Vec<u16> = "Local\\WacOS_Ajustes_Lock\0".encode_utf16().collect();
     let h = match unsafe { CreateMutexW(None, false, PCWSTR(nome.as_ptr())) } {
         Ok(h) => h,
         Err(e) => {
-            avisar(&format!("trava não criada ({e}); grava sem ela"));
-            return Ok(TravaAjustes(None));
+            avisar(&format!("trava não criada ({e})"));
+            return Err(io::Error::other(e.to_string()));
         }
     };
     let espera = unsafe { WaitForSingleObject(h, TEMPO_TRAVA_MS) }.0;
     match espera {
-        0 | 0x80 => Ok(TravaAjustes(Some(h))), // WAIT_OBJECT_0 ou WAIT_ABANDONED; em ambos somos donos.
+        0 | 0x80 => Ok(TravaAjustes(h)), // WAIT_OBJECT_0 ou WAIT_ABANDONED; em ambos somos donos.
         _ => {
             let erro = if espera == 0x102 { "outro processo segura a trava".to_string() } else { io::Error::last_os_error().to_string() };
             unsafe {
                 let _ = CloseHandle(h);
             }
-            avisar(&format!("sem a trava em {TEMPO_TRAVA_MS} ms ({erro}); grava sem ela"));
-            Ok(TravaAjustes(None))
+            avisar(&format!("sem a trava em {TEMPO_TRAVA_MS} ms ({erro})"));
+            let kind = if espera == 0x102 { io::ErrorKind::TimedOut } else { io::ErrorKind::Other };
+            Err(io::Error::new(kind, erro))
         }
     }
 }
