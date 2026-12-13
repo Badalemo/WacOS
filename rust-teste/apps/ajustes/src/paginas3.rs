@@ -1746,16 +1746,7 @@ pub fn experimental() -> Page {
     // 10/12: as maximizadas também arredondadas (o ajudante tira o teste do DWM que zera o raio delas); só com os cantos ligados
     let mut maxi = flag1("Arredondar também as janelas maximizadas", "cantos_maximizada", "1");
     maxi.detail = "Como no Mac, a janela que ocupa a tela toda continua com os cantos arredondados.".into();
-    let integrada = flag(
-        &tr_pick("Semáforos integrados à esquerda", "Integrated traffic lights on the left"),
-        "barra_integrada",
-        "0",
-        &tr_pick(
-            "Reserva espaço para os botões à esquerda nas barras padrão. Apps com barra própria mantêm os controles originais. Reabra as janelas para aplicar.",
-            "Reserves space for the buttons on the left of standard title bars. Apps with custom title bars keep their original controls. Reopen windows to apply.",
-        ),
-    );
-    let mut linhas = vec![tit, propria, direita, integrada, cantos];
+    let mut linhas = vec![tit, propria, direita, cantos];
     if setting("cantos_dwm", "0") == "1" {
         linhas.push(maxi);
     }
