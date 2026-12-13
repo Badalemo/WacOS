@@ -1496,6 +1496,27 @@ fn shelf_add(p: &str) {
     }
     shelf_save();
 }
+/// a Estante da borda (prateleira.rs) usa a mesma lista
+pub fn estante() -> Vec<String> {
+    s().shelf.clone()
+}
+pub fn estante_adiciona(p: &str) {
+    shelf_add(p);
+}
+pub fn estante_tira(p: &str) {
+    let st = s();
+    let n = st.shelf.len();
+    st.shelf.retain(|x| x != p);
+    if st.shelf.len() != n {
+        shelf_save();
+    }
+}
+/// arrastar um item da Estante da borda para fora (o mesmo do arrasto na Ilha)
+pub fn estante_arrasta(p: &str) {
+    if let Some(i) = s().shelf.iter().position(|x| x == p) {
+        shelf_drag_out(i);
+    }
+}
 fn shelf_icon(rt: &ID2D1RenderTarget, p: &str) -> Option<ID2D1Bitmap> {
     let st = s();
     if let Some(b) = st.shelf_icons.get(p) {

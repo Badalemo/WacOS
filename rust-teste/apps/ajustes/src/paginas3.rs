@@ -515,12 +515,12 @@ pub fn mesa_dock() -> Page {
         link_subpagina(&tr_pick("Personalizar Organizador Visual…", "Customize Stage Manager…"), &tr_pick("Organizador Visual", "Stage Manager"), personalizar_palco, 0, 0),
     ], "Organizador Visual", "Os outros apps ficam numa faixa lateral; clique ou arraste uma miniatura para trazer ou agrupar apps."));
     // Cantos Ativos (como no Mac): uma ação por canto da tela; o Shell lê canto_se/sd/ie/id
-    const VALS: [&str; 11] = ["nada", "mission", "janelas", "mesa", "launchpad", "notificacoes", "central", "spotlight", "bloquear", "tela", "nota"];
-    const NAMES: [&str; 11] = ["Nada", "Mission Control", "Janelas do Aplicativo", "Mesa", "Launchpad", "Central de Notificações", "Central de Controle", "Spotlight", "Bloquear Tela", "Descansar a Tela", "Nota Rápida"];
+    const VALS: [&str; 12] = ["nada", "mission", "janelas", "mesa", "launchpad", "notificacoes", "central", "spotlight", "bloquear", "tela", "nota", "estante"];
+    const NAMES: [&str; 12] = ["Nada", "Mission Control", "Janelas do Aplicativo", "Mesa", "Launchpad", "Central de Notificações", "Central de Controle", "Spotlight", "Bloquear Tela", "Descansar a Tela", "Nota Rápida", "Estante"];
     let corner = |label: &str, k: &'static str, d: &'static str| popup(label, &NAMES, move || {
         let v = setting(k, d);
         VALS.iter().position(|x| *x == v).unwrap_or(0) as i32
-    }, move |i| set_setting(k, VALS[i.clamp(0, 10) as usize]));
+    }, move |i| set_setting(k, VALS[i.clamp(0, 11) as usize]));
     p.groups.push(g(vec![
         corner("Canto superior esquerdo", "canto_se", "nada"),
         corner("Canto superior direito", "canto_sd", "nada"),
@@ -528,6 +528,11 @@ pub fn mesa_dock() -> Page {
         corner("Canto inferior direito", "canto_id", "nada"), // issue #439
         note("Leve o ponteiro até um canto da tela para fazer a ação. Não funciona arrastando nem com um app em tela cheia."),
     ], "Cantos Ativos", ""));
+    // a Estante na borda (shell/src/prateleira.rs): desligada por padrão; a lista é a mesma da Estante da Ilha
+    p.groups.push(g(vec![
+        flag1("Estante na borda da tela", "estante_borda", "0"),
+        note("Uma aba fina na borda direita da tela principal. Solte arquivos nela para guardar; clique para ver a Estante (Ctrl+V cola, Enter abre, Del tira). Também abre pelo Canto Ativo e pelo atalho Estante."),
+    ], "Estante", ""));
     p
 }
 
@@ -1512,7 +1517,7 @@ pub fn teclado() -> Page {
     p
 }
 /// issue #568: as ações com atalho próprio (a mesma lista e ordem do shell/src/teclas.rs) e o atalho fixo de cada uma
-const ATALHOS: [(&str, &str, &str); 13] = [
+const ATALHOS: [(&str, &str, &str); 14] = [
     ("launchpad", "Launchpad", "Win"),
     ("spotlight", "Spotlight", "Win+Espaço"),
     ("mission", "Mission Control", "Win+Tab"),
@@ -1526,6 +1531,7 @@ const ATALHOS: [(&str, &str, &str); 13] = [
     ("captura", "Captura de Tela", "Win+Shift+5"),
     ("monitor", "Monitor de Atividade", "Ctrl+Shift+Esc"),
     ("bloquear", "Bloquear Tela", "Ctrl+Win+Q"),
+    ("estante", "Estante", "Nenhum"),
 ];
 /// "ctrl+win+75" → "Ctrl+Win+K" (o nome da tecla vem do Windows, no idioma do teclado)
 fn atalho_nome(s: &str) -> String {

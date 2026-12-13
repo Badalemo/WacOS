@@ -63,6 +63,7 @@ mod migrar;
 mod missioncontrol;
 mod mouse_atalhos;
 mod notarapida;
+mod prateleira;
 mod notificacoes;
 mod palco;
 mod palco_gpu;

@@ -8,7 +8,7 @@ use std::sync::RwLock;
 use crate::shell;
 
 /// as ações, na mesma ordem dos Ajustes (o índice + 1 é o código guardado no gancho; 0 = nada)
-pub const ACOES: [&str; 13] = ["launchpad", "spotlight", "mission", "siri", "ilha_ia", "central", "notificacoes", "ajustes", "finder", "mesa", "captura", "monitor", "bloquear"];
+pub const ACOES: [&str; 14] = ["launchpad", "spotlight", "mission", "siri", "ilha_ia", "central", "notificacoes", "ajustes", "finder", "mesa", "captura", "monitor", "bloquear", "estante"];
 
 pub const CTRL: u8 = 1;
 pub const ALT: u8 = 2;
