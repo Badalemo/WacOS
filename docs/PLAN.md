@@ -21,10 +21,11 @@ Address S09 clipboard safety, S11 settings write failures and D03 shutdown in sh
 
 ### December 13, round seven (Claude continuation)
 
-Codex stopped mid-round after round six and the S19 follow-up. This round verifies that work, closes S20 and records why the other 21 partial findings stay open. The current count is 49 of 70 fixed in code (70.0%), 21 partial, two stock-only exclusions. No packaging, deployment or commit.
+Codex stopped mid-round after round six and the S19 follow-up. This round verifies that work, closes S20 and A09 and records why the other 21 partial findings stay open. The current count is 50 of 70 fixed in code (71.4%), 20 partial, two stock-only exclusions. No packaging, deployment or commit.
 
 * Round six and S19 follow-up verified. The baseline 20-package suite exited 0 with 300 passed, 0 failed and 4 ignored, including the two new Settings tests.
 * S20 fixed. In `shell/src/ilha.rs` a running countdown arms TM_TICK through `countdown_interval`. It ticks every 250 ms while the Island is shown. While hidden it wakes once at the deadline plus 5 ms. `COUNTDOWN_MS` replaces the boolean so a show or hide re-arms the timer only when the period changes. After a hide, the first 250 ms tick re-arms for the remaining time, and an early wake re-arms again. Equalizer re-arming was already fixed in round six. Hover timers are on demand only. Test `hidden_countdown_wakes_once_at_deadline`.
+* A09 fixed. Activity Monitor now samples on a `monitor-sample` worker thread. That covers process enumeration through NtQuerySystemInformation, new-process identification and account lookup, connection tables, PDH GPU counters and GetIfTable2. The UI timer only asks for a sample while the window is visible, and at most one runs at a time. The worker posts `WM_SAMPLE` with a snapshot. The snapshot leaves out the 1 MiB buffer, the PDH handles and the account cache, and the UI swaps it in. The two startup samples and `--foto` still run synchronously before the window is shown. Force Quit was already limited in round five: no polling while hidden, and the process snapshot only in memory mode. Tests `snapshot_keeps_visible_data_and_drops_worker_state` and `collector_can_move_to_the_worker`. Timing on a busy system is still unmeasured.
 * S19 small cost. On each 2.5 s tick, the Settings T_REFRESH no longer clones the whole `Page` to decide whether to rebuild. It reads the title and the idle callback in place. Behavior is unchanged. S19 stays partial until live-page refresh costs are measured.
 * Deferred, with reasons:
   * R01, R09–10, R13–15, R17, R20 and G01–02 change capture, compositor, frame pacing or GPU memory. The audit and AGENTS.md require M01–M04 traces, light and dark wallpaper checks and a window drag before changing them.
@@ -35,7 +36,6 @@ Codex stopped mid-round after round six and the S19 follow-up. This round verifi
   * S14 still needs a review of the 32-bit helper path against a deliberately unresponsive window.
   * F03 needs a 100k-entry and burst-edit measurement before the listing model changes.
   * A02 still needs tests of simultaneous edits from several programs and of disk-full handling.
-  * A09 needs the Monitor sample (NtQuerySystemInformation, PDH and GetIfTable2) moved to a worker. That is a larger refactor, so measure first.
 * Outside the audit, the staged Settings navigation flag `navegacao::CHAVE` defaults to on. This was the deliberate `1a6eed5` package decision, but it is an exception to the rule that new features are opt-in.
 
 Checks ran from `rust-teste` with `CARGO_TARGET_DIR=C:/Projects/wacos-build-target` and `CARGO_BUILD_JOBS=4`.
@@ -280,20 +280,20 @@ IDs refer to [the audit](C:/Projects/docs/WACOS-B69-AUDIT.md). These are source 
 | F01–07 | Guarded navigation fallback, handled worker failures, batched listing updates, repaired watcher retries and debounce, isolated shared watcher tests, rejected stale tags and bounded preview and thumbnail work | Stress large folders and network paths. F08–09 concern stock only. |
 | A01–03 | Protected unsaved edits and reduced Notes activation work | Whole-store writes can still be expensive. |
 | A04–08 | Bounded Photos, Terminal and GIF work, added package worker deadlines and removed Safari background copies | Saturated Terminal input can be rejected with feedback. Check long sessions and large media. |
-| A09–11 | Cached account lookups, reduced hidden polling, moved history and capture waits off the UI | Visible process lists still enumerate synchronously. |
+| A09–11 | Cached account lookups, reduced hidden polling, Monitor sampling on a worker thread, moved history and capture waits off the UI | Force Quit still lists windows on the UI while visible. |
 
 ### Audit count by finding
 
 This is a conservative code review classification. Count each ID once. A code fix addresses the primary reported defect. Partial includes mitigations, unresolved parts of a finding or insufficient evidence to call the issue fixed. Neither classification certifies live performance.
 
-| Group | Fixed in code (49) | Partial (21) | Stock only (2) |
+| Group | Fixed in code (50) | Partial (20) | Stock only (2) |
 |---|---|---|---|
 | Rendering | R03–08, R11–12, R16, R18–19, R21 | R01–02, R09–10, R13–15, R17, R20, R22 | |
 | Alternate GPU | G03–04 | G01–02 | |
 | Shell | S01–08, S10, S13, S15, S17–18, S20 | S09, S11–12, S14, S16, S19 | |
 | Sharing | D01–06 | | |
 | Finder | F01–02, F04–07 | F03 | F08–09 |
-| Apps | A01, A03–08, A10–11 | A02, A09 | |
+| Apps | A01, A03–11 | A02 | |
 
 ### Verification
 
