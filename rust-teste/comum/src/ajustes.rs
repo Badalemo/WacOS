@@ -16,6 +16,8 @@ use crate::windows::core::PCWSTR;
 use crate::windows::Win32::Foundation::{CloseHandle, HANDLE};
 use crate::windows::Win32::System::Threading::{CreateMutexW, ReleaseMutex, WaitForSingleObject};
 
+pub const MISSION_CONTROL_MIDDLE_CLOSE: &str = "mc_meio_fechar";
+
 const BOM: char = '\u{feff}';
 /// quem grava pode ser a thread da interface (Ajustes, Finder): espera pouco pela trava e, passando disso, grava sem
 /// ela, como antes da trava existir (a troca do arquivo inteiro continua atômica)

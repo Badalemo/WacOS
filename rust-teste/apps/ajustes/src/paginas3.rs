@@ -384,6 +384,7 @@ pub fn mesa_dock() -> Page {
     // Discord (vanerd): um botão no Dock que minimiza tudo e mostra a mesa (de novo, devolve as janelas)
     let mesa_btn = flag1("Mostrar o botão Mostrar Mesa no Dock", "dock_mostrar_mesa", "0");
     let previa = flag1("Mostrar a prévia das janelas ao parar o ponteiro", "dock_previa", "0"); // issue #467
+    let meio_fechar = flag1(&tr_pick("Botão do meio fecha janelas no Dock", "Middle-click closes windows on Dock"), "dock_meio_fechar", "1");
     // issue #548: a prévia era grande demais e demorava para abrir: tamanho e espera ajustáveis
     let previa_tam = popup("Tamanho da prévia", &["Pequeno", "Médio", "Grande"], || match setting("dock_previa_tamanho", "m").as_str() {
         "p" => 0,
@@ -400,7 +401,7 @@ pub fn mesa_dock() -> Page {
     let pers = link("Personalizar o Dock…", || push_page("Personalizar o Dock", personalizar_dock), 0, 0);
     let mut linhas = vec![dock];
     if dock_on {
-        linhas.extend([size, mag, mag_size, pos, mon_row, barra_win, hide, barra, min_efeito, titulo_duplo, min_icon, anim, velocidade, ind, previa, previa_tam, previa_atraso, limites, dl, mesa_btn, pers]);
+        linhas.extend([size, mag, mag_size, pos, mon_row, barra_win, hide, barra, min_efeito, titulo_duplo, min_icon, anim, velocidade, ind, previa, meio_fechar, previa_tam, previa_atraso, limites, dl, mesa_btn, pers]);
     }
     p.groups.push(g(linhas, "Dock", ""));
     // como no macOS 15/26 (Mesa e Dock > Área de Trabalho e Organizador Visual)
@@ -459,6 +460,12 @@ pub fn mesa_dock() -> Page {
         flag("Mostrar o Finder no Alt+Tab mesmo sem janelas", "seletor_finder", "1", ""),
         uri("Navegador padrão", "ms-settings:defaultapps", 0, 0),
     ], "Janelas", ""));
+    p.groups.push(g(vec![flag(
+        &tr_pick("Botão do meio fecha janelas no Mission Control", "Middle-click closes windows in Mission Control"),
+        ajustes::MISSION_CONTROL_MIDDLE_CLOSE,
+        "0",
+        &tr_pick("Clique com o botão do meio numa miniatura para fechar a janela.", "Middle-click a window thumbnail to close it."),
+    )], "Mission Control", ""));
     // Organizador Visual (Stage Manager)
     p.groups.push(g(vec![
         flag1("Organizador Visual", "organizador", "0"),
