@@ -17,7 +17,7 @@ use comum::windows::Win32::Foundation::*;
 use comum::windows::Win32::Graphics::Direct2D::Common::*;
 use comum::windows::Win32::Graphics::Direct2D::*;
 use comum::windows::Win32::Graphics::DirectWrite::*;
-use comum::windows::Win32::Graphics::Gdi::{BeginPaint, ClientToScreen, EndPaint, GetMonitorInfoW, MonitorFromPoint, MONITORINFO, MONITOR_DEFAULTTOPRIMARY, PAINTSTRUCT};
+use comum::windows::Win32::Graphics::Gdi::{BeginPaint, ClientToScreen, EndPaint, PAINTSTRUCT};
 use comum::windows::Win32::Graphics::DirectComposition::*;
 use comum::windows::Win32::System::Com::*;
 use comum::windows::Win32::System::SystemInformation::GetTickCount64;
@@ -2790,11 +2790,7 @@ pub fn warm() {
     if usa_spotlight() || st.open || st.wnd.0.is_null() || st.foto.is_some() || !motor_composicao() || !comp_init() {
         return;
     }
-    let r = unsafe {
-        let mut mi = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
-        let _ = GetMonitorInfoW(MonitorFromPoint(POINT::default(), MONITOR_DEFAULTTOPRIMARY), &mut mi);
-        mi.rcMonitor
-    };
+    let r = ui::cursor_monitor_rect();
     comp_backdrop(r.right - r.left, r.bottom - r.top);
 }
 pub fn toggle() {
@@ -2810,11 +2806,7 @@ pub fn toggle() {
         close();
         return;
     }
-    let r = unsafe {
-        let mut mi = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
-        let _ = GetMonitorInfoW(MonitorFromPoint(POINT::default(), MONITOR_DEFAULTTOPRIMARY), &mut mi);
-        mi.rcMonitor
-    };
+    let r = ui::cursor_monitor_rect();
     unsafe {
         let _ = KillTimer(st.wnd, T_LP_CLOSE); // abrindo de novo no meio do fechar
     }
