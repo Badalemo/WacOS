@@ -19,6 +19,24 @@ Status: CLAUDE_DIRECT
 
 Address S09 clipboard safety, S11 settings write failures and D03 shutdown in shell/src/copiados.rs, shell/src/shell.rs, shell/src/airdrop.rs and direct dependencies. Add regression coverage and run locked Shell and shared tests, workspace check and diff check. Preserve the packaged release and host installation.
 
+### December 13, round eight (deploy, live checks, S09, S19, Force Quit)
+
+This round deploys the branch over the Combined Mods Build 69 binaries on the development machine, runs the shell live checks, and closes S09 and S19. The count is now 52 of 70 fixed in code (74.3%), 18 partial, two stock-only exclusions. Commits `024be76`, `291ee64` and `4cb56ee`.
+
+* Deploy. `C:\Projects\wacos-deploy\deploy-b69-repairs.ps1` replaces only binaries already in the install, backs up the first-run originals to `C:\Projects\wacos-deploy\backup-combined-b69`, and `-Restore` puts them back. The first deploy (`c65086c`, 16 files) ran at 02:55. The second (Shell, Settings, Force Quit from `4cb56ee`) ran at 12:30. No new hang dumps or panics were logged after either deploy. The last dump, `travou-001548.dmp`, predates the first deploy. The "gancho falhou ... erro 87" hook line also appears in the pre-deploy log.
+* Shell live check, scripted, about 9 h after the first deploy. Over six runs, Genie preparation had a median of about 87 ms (71.5–113.3 ms), against a pre-deploy median of 105.5 ms and a p95 of 185.1 ms. The snapshots took 35–58 ms. A close snapshot took 66.5 ms. Slow glass frames peaked at 37.7 ms, with six over 16.67 ms and one over 33 ms. The traffic lights overlapping tabbed title bars predate this branch (`mj4.rs:529`, `eff248a`).
+* CPU over 60 s with the user active, not idle. WacOSShell (three processes) used 13.2 s of CPU (22% of one core) while glass composited the Claude window at about 25 frames per second. That window also got one periodic window photo every 5 s. Explorer used 3.9% and Chrome 3.1%. A clean idle measurement is still open.
+* S09 fixed in code. Restore now decodes before opening the clipboard, and `dib_global` writes the DIB header and bottom-up, unpremultiplied rows straight into the locked HGLOBAL instead of building a Vec and copying it. Retries already run on the clipboard worker, and the read side copies at most 40 MiB on the reader thread. One part remains: if Windows rejects every format after `EmptyClipboard`, the clipboard stays empty. Test `restore_dib_is_built_bottom_up_and_unpremultiplied_in_place`.
+* S19 fixed in code. `Page::fingerprint` hashes the page title, groups and each row's static fields and live values. On the 2.5 s tick, Settings repaints only when a setting, the theme or dark mode changed, the page has custom-drawn rows (no fingerprint), or the fingerprint differs from the last painted one. The page rebuild itself still runs on each tick for eligible pages. Test `fingerprint_follows_live_values_and_skips_custom_rows`.
+* Force Quit (A09 follow-up). The 2 s timer now lists windows on a `forcequit-list` worker, one listing at a time. A result is dropped if a synchronous refresh (startup, mode change, kill) or a mode change came after it. Version-resource file descriptions are cached by path. WacOS app names are filled in on the UI thread, because the translation tables are not thread-safe. Live check, 30 s of WM_NULL pings every 5 ms: replies over 16 ms fell from 11 to 5, and the p99.9 from 37 ms to 15 ms. The roughly 170 ms maximum appeared in both runs and matches machine noise. Test `listing_runs_off_the_ui_thread_and_leaves_wacos_names_to_it`.
+* Still unverified by eye: glass appearance on light and dark wallpaper, frame pacing while dragging a window, and the Island countdown across hide and show. The deferral reasons in round seven still apply to R01–02, R09–10, R13–15, R17, R20, R22, G01–02, S11–12, S14, S16, F03 and A02.
+
+Checks ran from `rust-teste` with `CARGO_TARGET_DIR=C:/Projects/wacos-build-target` and `CARGO_BUILD_JOBS=4`.
+
+* `cargo check --locked --workspace --exclude wacos-ferramentas` exited 0 with 0 errors and the existing warnings.
+* The 20-package `cargo test --locked` suite exited 0 with 305 passed, 0 failed and 4 ignored after S09 and S19. `cargo test --locked -p wacos-forcar` then exited 0 with 1 passed.
+* `git diff --check` was clean.
+
 ### December 13, round seven (Claude continuation)
 
 Codex stopped mid-round after round six and the S19 follow-up. This round verifies that work, closes S20 and A09 and records why the other 21 partial findings stay open. The current count is 50 of 70 fixed in code (71.4%), 20 partial, two stock-only exclusions. No packaging, deployment or commit.
@@ -274,24 +292,24 @@ IDs refer to [the audit](C:/Projects/docs/WACOS-B69-AUDIT.md). These are source 
 | R15–17, R20 | Limited concurrent preview work, used fallback thumbnails, reduced repeated overview work and maximize sampling, coalesced slide frames and limited cache size | Slow window capture and slide preparation can exceed the frame budget. Verify thumbnail fidelity, interrupted swipes and rapid restores. |
 | R18–19 | Reset Dock idle timing, reduced hover work and replaced blocking Stage restoration with timed retries and recovery state | Test interrupted shutdown and repeated enable/disable with real windows. |
 | S01–05 | Drained cancelled watches, validated index records, scheduled maintenance, coalesced queries, limited ranking and checked process identity | Exercise large indexes, drive removal and process churn. |
-| S06–10 | Synchronized hook state, guarded gesture suppression and restoration, handled wheel delivery failure, prepared clipboard data before clearing and checked date syntax | Device and large clipboard behavior need live checks. Clipboard transfer still involves copies. |
+| S06–10 | Synchronized hook state, guarded gesture suppression and restoration, handled wheel delivery failure, prepared clipboard data before clearing, built the restore image in place and checked date syntax | Device and large clipboard behavior need live checks. If Windows rejects every format after clearing, the clipboard stays empty. |
 | S11–16 | Preserved pending settings, reduced redraw and cache churn, cached message IDs, moved bounds work off caller, removed menu sleeps and skipped some hidden title work | File I/O, window scans and 32-bit helper calls can still block. |
-| S17–20 | Handled dialog failure and quit, checked setup deadlines, skipped hidden Settings work and separated Island timers and messages | A hung modal peer can still delay the caller. Visible Settings can still rebuild. Timed-out children may continue. |
+| S17–20 | Handled dialog failure and quit, checked setup deadlines, skipped hidden Settings work, repainted visible Settings only on change and separated Island timers and messages | A hung modal peer can still delay the caller. Visible Settings still rebuilds eligible pages every 2.5 s. Timed-out children may continue. |
 | D01–06 | Consumed supervisor flags, bounded pipe waits, narrowed locking, serialized history saves, propagated cancellation during compression and used elapsed radar time | Test actual transfers, unavailable peers and shutdown under load. |
 | F01–07 | Guarded navigation fallback, handled worker failures, batched listing updates, repaired watcher retries and debounce, isolated shared watcher tests, rejected stale tags and bounded preview and thumbnail work | Stress large folders and network paths. F08–09 concern stock only. |
 | A01–03 | Protected unsaved edits and reduced Notes activation work | Whole-store writes can still be expensive. |
 | A04–08 | Bounded Photos, Terminal and GIF work, added package worker deadlines and removed Safari background copies | Saturated Terminal input can be rejected with feedback. Check long sessions and large media. |
-| A09–11 | Cached account lookups, reduced hidden polling, Monitor sampling on a worker thread, moved history and capture waits off the UI | Force Quit still lists windows on the UI while visible. |
+| A09–11 | Cached account lookups, reduced hidden polling, Monitor and Force Quit listing on worker threads, cached Force Quit names, moved history and capture waits off the UI | Activity Monitor and Force Quit still build rows and paint on the UI thread. |
 
 ### Audit count by finding
 
 This is a conservative code review classification. Count each ID once. A code fix addresses the primary reported defect. Partial includes mitigations, unresolved parts of a finding or insufficient evidence to call the issue fixed. Neither classification certifies live performance.
 
-| Group | Fixed in code (50) | Partial (20) | Stock only (2) |
+| Group | Fixed in code (52) | Partial (18) | Stock only (2) |
 |---|---|---|---|
 | Rendering | R03–08, R11–12, R16, R18–19, R21 | R01–02, R09–10, R13–15, R17, R20, R22 | |
 | Alternate GPU | G03–04 | G01–02 | |
-| Shell | S01–08, S10, S13, S15, S17–18, S20 | S09, S11–12, S14, S16, S19 | |
+| Shell | S01–10, S13, S15, S17–20 | S11–12, S14, S16 | |
 | Sharing | D01–06 | | |
 | Finder | F01–02, F04–07 | F03 | F08–09 |
 | Apps | A01, A03–11 | A02 | |
