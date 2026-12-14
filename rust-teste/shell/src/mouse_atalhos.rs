@@ -105,6 +105,34 @@ fn is_modern_scroll_window(pt: POINT) -> bool {
     }
 }
 
+fn is_middle_close_surface(pt: POINT) -> bool {
+    unsafe {
+        let h = WindowFromPoint(pt);
+        if h.0.is_null() {
+            return false;
+        }
+        let root = GetAncestor(h, GA_ROOT);
+        for w in [h, root] {
+            if w.0.is_null() {
+                continue;
+            }
+            let cls = shell::class_name(w);
+            if matches!(
+                cls.as_str(),
+                "ShellDock"
+                    | "ShellDockFundo"
+                    | "ShellDockMinimizadas"
+                    | "WacOSDockPrevia"
+                    | "ShellMissionControl"
+                    | "ShellMissionControlFechar"
+            ) {
+                return true;
+            }
+        }
+        false
+    }
+}
+
 unsafe extern "system" fn mouse_hook(code: i32, w_: WPARAM, l: LPARAM) -> LRESULT {
     let hk = HHOOK(HOOK.load(Ordering::Relaxed) as *mut _);
     if code != HC_ACTION as i32 || PAUSED.load(Ordering::Relaxed) {
@@ -123,7 +151,7 @@ unsafe extern "system" fn mouse_hook(code: i32, w_: WPARAM, l: LPARAM) -> LRESUL
     match msg {
         WM_MBUTTONDOWN => {
             let act = MOUSE_ACT_MEIO.load(Ordering::Relaxed);
-            if act != 0 && !wnd.0.is_null() {
+            if act != 0 && !wnd.0.is_null() && !is_middle_close_surface(ms.pt) {
                 EAT_MASK.fetch_or(1, Ordering::Relaxed);
                 let _ = PostMessageW(wnd, WM_MOUSE_ACT, WPARAM(act as usize), LPARAM(0));
                 return LRESULT(1);
@@ -159,8 +187,9 @@ unsafe extern "system" fn mouse_hook(code: i32, w_: WPARAM, l: LPARAM) -> LRESUL
         WM_MOUSEWHEEL if WHEEL_SMOOTH_ON.load(Ordering::Relaxed) => {
             if !is_modern_scroll_window(ms.pt) && !wnd.0.is_null() {
                 let delta = (ms.mouseData >> 16) as i16 as isize;
-                let _ = PostMessageW(wnd, WM_MOUSE_WHEEL, WPARAM(delta as usize), LPARAM(0));
-                return LRESULT(1);
+                if PostMessageW(wnd, WM_MOUSE_WHEEL, WPARAM(delta as usize), LPARAM(0)).is_ok() {
+                    return LRESULT(1);
+                }
             }
         }
         _ => {}
@@ -215,8 +244,13 @@ unsafe extern "system" fn proc_(h: HWND, m: u32, w_: WPARAM, l: LPARAM) -> LRESU
         }
         WM_MOUSE_WHEEL => {
             let delta = w_.0 as isize as i32;
-            WHEEL_ACC.lock().unwrap().push(delta);
-            let _ = SetTimer(h, T_WHEEL_SMOOTH, 8, None);
+            let mut acc = WHEEL_ACC.lock().unwrap();
+            if acc.pending == 0.0 && SetTimer(h, T_WHEEL_SMOOTH, 8, None) == 0 {
+                drop(acc);
+                inject_wheel(delta);
+            } else {
+                acc.push(delta);
+            }
             LRESULT(0)
         }
         WM_TIMER if w_.0 == T_WHEEL_SMOOTH => {
@@ -224,23 +258,27 @@ unsafe extern "system" fn proc_(h: HWND, m: u32, w_: WPARAM, l: LPARAM) -> LRESU
             if step == 0 {
                 let _ = KillTimer(h, T_WHEEL_SMOOTH);
             } else {
-                let inp = INPUT {
-                    r#type: INPUT_MOUSE,
-                    Anonymous: INPUT_0 {
-                        mi: MOUSEINPUT {
-                            mouseData: step as u32,
-                            dwFlags: MOUSEEVENTF_WHEEL,
-                            dwExtraInfo: shell::KEY_MARK,
-                            ..Default::default()
-                        },
-                    },
-                };
-                let _ = SendInput(&[inp], std::mem::size_of::<INPUT>() as i32);
+                inject_wheel(step);
             }
             LRESULT(0)
         }
         _ => DefWindowProcW(h, m, w_, l),
     }
+}
+
+unsafe fn inject_wheel(step: i32) {
+    let inp = INPUT {
+        r#type: INPUT_MOUSE,
+        Anonymous: INPUT_0 {
+            mi: MOUSEINPUT {
+                mouseData: step as u32,
+                dwFlags: MOUSEEVENTF_WHEEL,
+                dwExtraInfo: shell::KEY_MARK,
+                ..Default::default()
+            },
+        },
+    };
+    let _ = SendInput(&[inp], std::mem::size_of::<INPUT>() as i32);
 }
 
 pub fn reload() {

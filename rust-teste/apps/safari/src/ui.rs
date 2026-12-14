@@ -1421,8 +1421,8 @@ fn pagina_inicial(p: RectF) {
     // a imagem de fundo escolhida (Personalizar > Imagem de Fundo), cobrindo a página, com um véu para os nomes
     let fundo = a().ajustes.fundo_inicial.clone();
     if !fundo.is_empty() && !a().privado {
-        let png = FUNDO_INICIAL.get().get_or_insert_with(|| std::fs::read(&fundo).unwrap_or_default()).clone();
-        if let Some(b) = (!png.is_empty()).then(|| bitmap((0x7FFF_FFF1, 3), &png)).flatten() {
+        let png = FUNDO_INICIAL.get().get_or_insert_with(|| std::fs::read(&fundo).unwrap_or_default()).as_slice();
+        if let Some(b) = (!png.is_empty()).then(|| bitmap((0x7FFF_FFF1, 3), png)).flatten() {
             desenha_bmp_cobre(&b, p);
             fill(p, if e { col(0.0, 0.0, 0.0, 0.35) } else { col(1.0, 1.0, 1.0, 0.35) }, 0.0);
         }
@@ -1613,6 +1613,7 @@ fn visao_abas(p: RectF) {
             if let Ok(g) = d2d().CreateRoundedRectangleGeometry(&rr(r, 12.0, 12.0)) {
                 let lp = D2D1_LAYER_PARAMETERS { contentBounds: corpo, geometricMask: std::mem::ManuallyDrop::new(Some(g.cast().unwrap())), maskAntialiasMode: D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, maskTransform: comum::windows::Foundation::Numerics::Matrix3x2::identity(), opacity: 1.0, opacityBrush: std::mem::ManuallyDrop::new(None), layerOptions: D2D1_LAYER_OPTIONS_NONE };
                 rt().PushLayer(&lp, None);
+                drop(std::mem::ManuallyDrop::into_inner(lp.geometricMask));
                 if let Some(b) = mini.and_then(|png| bitmap((id, 1), &png)) {
                     desenha_bmp_cobre(&b, corpo);
                 } else if inicio {

@@ -198,7 +198,7 @@ fn atualiza_previa(hv: i32) {
         crate::previa::solta();
         return;
     }
-    let wins: Vec<(HWND, String)> = apps::list().get(it.app as usize).map(|a| a.wins.iter().map(|w| (w.hwnd, w.title.clone())).collect()).unwrap_or_default();
+    let wins = apps::list().get(it.app as usize).map(|a| a.wins.as_slice()).unwrap_or_default();
     // centrada no ícone como está agora (ampliado e deslocado pela ampliação), logo acima dele
     let topo = st.bg.top + pad_top() + st.tile - it.size.max(st.tile);
     crate::previa::quer(wins, to_screen(it.cx, topo - 4.0), pos(), sc());
@@ -267,6 +267,8 @@ const TIMER_HIDECHECK: usize = 7101;
 const TIMER_SAIDA: usize = 7103;
 /// o monte de neve voltando a crescer (neve=1)
 const TIMER_NEVE: usize = 7104;
+/// dock_pulo_mac: acorda o relógio de quadros quando começa a próxima leva de pulos (entre elas ele fica parado)
+const TIMER_ATENCAO: usize = 7105;
 
 struct D {
     tile: f32,
@@ -291,6 +293,10 @@ struct D {
     resize_tile: f32,
     large: f32,
     magnify: bool,
+    /// dock_curva_mac (opcional): curva da ampliação medida no Dock do macOS 27 (meia senoide, alcance de 3 ícones)
+    curva_mac: bool,
+    /// dock_pulo_mac (opcional): app pedindo atenção pula como no Mac (60 s, depois 3 s a cada minuto, até ir para a frente)
+    pulo_mac: bool,
     autohide: bool,
     /// ocultar=desligado (PR #187, issue #179): o Dock nunca aparece e não reserva espaço
     desligado: bool,
@@ -455,6 +461,8 @@ fn new_d() -> D {
         resize_tile: 0.0,
         large: 128.0,
         magnify: false,
+        curva_mac: false,
+        pulo_mac: false,
         autohide: false,
     desligado: false,
         smart: false,
@@ -1043,7 +1051,10 @@ fn layout() {
     base += pad_x();
     let left0 = (w - base) / 2.0;
     // Continuous-integral elastic magnification (smoothstep falloff + exact antiderivative shift)
-    let (m, r) = (st.large / st.tile, if tahoe() { 3.5 } else { 2.6 });
+    // dock_curva_mac: no Dock do macOS 27 o alcance é 3 × o ícone (fSize 3.0) e a borda de cada ícone anda
+    // sin(pi*d/2F), então o tamanho cai como cos(pi*d/2F) (cos, não cos²)
+    let mac = st.curva_mac;
+    let (m, r) = (st.large / st.tile, if mac { 3.0 * st.tile / slot } else if tahoe() { 3.5 } else { 2.6 });
     let mut wv = Vec::new();
     let mut total = pad_x() * 2.0;
     // issue #532: a largura com a ampliação inteira (o fundo é outra janela e chega um quadro depois dos ícones: na
@@ -1058,7 +1069,7 @@ fn layout() {
         if mag_on && kind != Kind::Sep {
             let dd = (mx - (left0 + c0[i])).abs() / slot;
             if dd < r {
-                let f = mag_curve(dd / r);
+                let f = if mac { mag_falloff_curve(dd, r, true) } else { mag_curve(dd / r) };
                 s = 1.0 + (m - 1.0) * f * st.mag_amt;
                 s_cheio = 1.0 + (m - 1.0) * f;
             }
@@ -1068,7 +1079,7 @@ fn layout() {
         if tahoe() && mag_on && kind == Kind::Sep {
             let dd = (mx - (left0 + c0[i])).abs() / slot;
             if dd < r {
-                let f = mag_curve(dd / r);
+                let f = if mac { mag_falloff_curve(dd, r, true) } else { mag_curve(dd / r) };
                 sep_s = 1.0 + (40.0 / 31.0 - 1.0) * f * st.mag_amt;
                 sep_cheio = 1.0 + (40.0 / 31.0 - 1.0) * f;
             }
@@ -1672,11 +1683,47 @@ fn bounce_end_of_hop(origin_ms: f64, now_ms: f64, period_ms: f64) -> f64 {
     let hops = ((now_ms - origin_ms).max(0.0) / period_ms).floor() + 1.0;
     origin_ms + hops * period_ms
 }
+/// dock_curva_mac: queda da ampliação (cos com mac=true, cos² no modo clássico)
+fn mag_falloff_curve(dd: f32, r: f32, mac: bool) -> f32 {
+    if dd >= r || r <= 0.0 {
+        return 0.0;
+    }
+    let k = (dd / r * std::f32::consts::FRAC_PI_2).cos();
+    if mac { k } else { k * k }
+}
+/// dock_pulo_mac, com `e` ms desde o pedido de atenção: os ms desde o começo da leva de pulos em curso, ou None
+/// parado. Dock do macOS 27 (bounce-duration 60, bounce-secondary-interval 60, bounce-secondary-duration 3, em
+/// segundos): pula 60 s, espera 60 s, depois 3 s a cada 60 s até o app ir para a frente. As levas fecham em saltos
+/// inteiros de 620 ms (97 e 5) para o ícone não parar no ar
+fn pulo_mac_fase(e: f64) -> Option<f64> {
+    const PRIMEIRA: f64 = 97.0 * 620.0;
+    const CURTA: f64 = 5.0 * 620.0;
+    const CICLO: f64 = 60000.0;
+    if e < 0.0 {
+        return None;
+    }
+    if e < PRIMEIRA {
+        return Some(e);
+    }
+    if e < 2.0 * CICLO {
+        return None;
+    }
+    let f = (e - 2.0 * CICLO) % CICLO;
+    if f < CURTA { Some(f) } else { None }
+}
+fn attention_phase(elapsed: f64, pulo_mac: bool) -> Option<f64> {
+    if pulo_mac {
+        pulo_mac_fase(elapsed)
+    } else {
+        (0.0..ATTENTION_BOUNCE_MS).contains(&elapsed).then_some(elapsed)
+    }
+}
 fn bounce_offset_with(
     a: &App,
     now: f64,
     tile: f32,
     launch_anim: bool,
+    pulo_mac: bool,
     bounce_tail: &mut HashMap<String, (f64, f64, f32)>,
     nudge: &mut HashMap<String, f64>,
 ) -> f32 {
@@ -1689,11 +1736,12 @@ fn bounce_offset_with(
         }
     }
     if a.attention_at > 0.0 {
-        let dt = now - a.attention_at;
-        if dt < ATTENTION_BOUNCE_MS {
-            let end = bounce_end_of_hop(a.attention_at, now, HOP_MS).min(a.attention_at + ATTENTION_BOUNCE_MS);
-            bounce_tail.insert(a.id.clone(), (a.attention_at, end, 0.65));
-            return -bounce_hop(dt, HOP_MS) * tile * 0.65;
+        let elapsed = now - a.attention_at;
+        if let Some(phase) = attention_phase(elapsed, pulo_mac) {
+            let origin = now - phase;
+            let end = bounce_end_of_hop(origin, now, HOP_MS);
+            bounce_tail.insert(a.id.clone(), (origin, end, 0.65));
+            return -bounce_hop(phase, HOP_MS) * tile * 0.65;
         }
     }
     if let Some(&(orig, end, amp)) = bounce_tail.get(&a.id) {
@@ -1716,18 +1764,19 @@ fn bounce_offset(a: &App) -> f32 {
     let tile = d().tile;
     let launch_anim = shell::setting("animar_abertura", "1") == "1";
     let st = d();
-    bounce_offset_with(a, now, tile, launch_anim, &mut st.bounce_tail, &mut st.nudge)
+    bounce_offset_with(a, now, tile, launch_anim, st.pulo_mac, &mut st.bounce_tail, &mut st.nudge)
 }
 fn bounce_animating_at(
     apps: &[App],
     now: f64,
     launch_anim: bool,
+    pulo_mac: bool,
     bounce_tail: &HashMap<String, (f64, f64, f32)>,
     nudge: &HashMap<String, f64>,
 ) -> bool {
     for a in apps {
         if (launch_anim && a.launched_at > 0.0 && now - a.launched_at < LAUNCH_BOUNCE_MS)
-            || (a.attention_at > 0.0 && now - a.attention_at < ATTENTION_BOUNCE_MS)
+            || (a.attention_at > 0.0 && attention_phase(now - a.attention_at, pulo_mac).is_some())
         {
             return true;
         }
@@ -1842,7 +1891,7 @@ fn want_hidden() -> bool {
 }
 fn bounce_animating(nw: f64) -> bool {
     let launch_anim = shell::setting("animar_abertura", "1") == "1";
-    bounce_animating_at(apps::list(), nw, launch_anim, &d().bounce_tail, &d().nudge)
+    bounce_animating_at(apps::list(), nw, launch_anim, d().pulo_mac, &d().bounce_tail, &d().nudge)
 }
 fn non_bounce_animating(nw: f64) -> bool {
     if d().ghosts.iter().any(|g| nw - g.t0 < SLOT_MS + 20.0) || d().app_in.values().any(|t| nw - t < SLOT_MS + 20.0) {
@@ -2337,6 +2386,11 @@ unsafe fn fg_event_v(h: HWND, obj: i32) {
         return;
     }
     if let Some(a) = apps::of_window(h) {
+        // dock_pulo_mac: o pedido de atenção vale até o app ir para a frente
+        if d().pulo_mac && a.attention_at != 0.0 {
+            a.attention_at = 0.0;
+            paint();
+        }
         let had = badge_count(a) > 0;
         d().seen.insert(a.id.clone(), now_ft());
         if had {
@@ -2373,9 +2427,9 @@ fn label_geom(lab: i32) -> Option<LabelBox> {
     }
     const MAXW: f32 = 250.0;
     if tw > MAXW {
-        while t.chars().count() > 1 && ui::text_width(&tf, &(t.clone() + "…")) + 22.0 > MAXW {
-            t.pop();
-        }
+        let cuts: Vec<usize> = t.char_indices().map(|(i, _)| i).collect();
+        let keep = cuts.partition_point(|&i| ui::text_width(&tf, &format!("{}…", &t[..i])) + 22.0 <= MAXW);
+        t.truncate(cuts[keep.saturating_sub(1)].max(t.chars().next()?.len_utf8()));
         t.push('…');
         tw = ui::text_width(&tf, &t) + 22.0;
     }
@@ -3996,25 +4050,69 @@ unsafe fn icons_proc_v(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT {
             return LRESULT(0);
         }
         WM_MBUTTONUP => {
-            // botão do meio: uma janela nova do app (como na barra do Windows)
             let lp = local_of(l);
             let i = hit_test(lp.x, lp.y);
-            if i < 0 {
+            if i < 0 || (i as usize) >= st.items.len() {
                 return LRESULT(0);
             }
             let it = st.items[i as usize];
             match it.kind {
-                Kind::App => {
-                    let a = &mut apps::list()[it.app as usize];
-                    let exe = a.exe.rsplit('\\').next().unwrap_or("").to_lowercase();
-                    let chromium = ["chrome.exe", "msedge.exe", "brave.exe", "vivaldi.exe", "opera.exe", "thorium.exe"].contains(&exe.as_str());
-                    if a.finder {
-                        open_finder("");
-                    } else {
-                        apps::launch(a, if chromium { "--new-window" } else { "" });
+                Kind::MinWin if middle_click_closes_windows() => {
+                    let hw = it.win;
+                    if !hw.0.is_null() && IsWindow(hw).as_bool() {
+                        crate::previa::esconde();
+                        crate::previa::marcar_fechada(hw);
+                        let _ = PostMessageW(hw, WM_CLOSE, WPARAM(0), LPARAM(0));
+                        log!("dock: fechando janela minimizada (botão do meio)");
                     }
-                    log!("dock: nova janela de {} (botão do meio)", a.name);
-                    ui::frame_clock(st.icons, WM_DOCKFRAME, true);
+                }
+                Kind::App => {
+                    if it.app < 0 || (it.app as usize) >= apps::list().len() {
+                        return LRESULT(0);
+                    }
+                    if middle_click_closes_windows() {
+                        let (app_name, wins): (String, Vec<(HWND, String)>) = {
+                            let a = &apps::list()[it.app as usize];
+                            let w = a
+                                .wins
+                                .iter()
+                                .filter(|w| IsWindow(w.hwnd).as_bool() && !crate::previa::esta_fechada(w.hwnd))
+                                .map(|w| (w.hwnd, w.title.clone()))
+                                .collect();
+                            (a.name.clone(), w)
+                        };
+                        let ids: Vec<isize> = wins.iter().map(|w| w.0 .0 as isize).collect();
+                        match decide_app_middle_click(&ids, crate::previa::aberta_para(&wins)) {
+                            MiddleClickAction::None => {}
+                            MiddleClickAction::HideFlyout => {
+                                crate::previa::esconde();
+                            }
+                            MiddleClickAction::CloseOne(raw) => {
+                                let hw = HWND(raw as *mut _);
+                                crate::previa::esconde();
+                                crate::previa::marcar_fechada(hw);
+                                let _ = PostMessageW(hw, WM_CLOSE, WPARAM(0), LPARAM(0));
+                                log!("dock: fechando {} (botão do meio)", app_name);
+                            }
+                            MiddleClickAction::ShowFlyout => {
+                                let topo = st.bg.top + pad_top() + st.tile - it.size.max(st.tile);
+                                crate::previa::abrir_agora(wins, to_screen(it.cx, topo - 4.0), pos(), sc());
+                                log!("dock: prévia de {} para fechar janela (botão do meio)", app_name);
+                            }
+                        }
+                    } else {
+                        // botão do meio: uma janela nova do app (como na barra do Windows)
+                        let a = &mut apps::list()[it.app as usize];
+                        let exe = a.exe.rsplit('\\').next().unwrap_or("").to_lowercase();
+                        let chromium = ["chrome.exe", "msedge.exe", "brave.exe", "vivaldi.exe", "opera.exe", "thorium.exe"].contains(&exe.as_str());
+                        if a.finder {
+                            open_finder("");
+                        } else {
+                            apps::launch(a, if chromium { "--new-window" } else { "" });
+                        }
+                        log!("dock: nova janela de {} (botão do meio)", a.name);
+                        ui::frame_clock(st.icons, WM_DOCKFRAME, true);
+                    }
                 }
                 Kind::Trash => open_finder("shell:RecycleBinFolder"),
                 Kind::Downloads => open_finder("shell:Downloads"),
@@ -4080,6 +4178,15 @@ unsafe fn icons_proc_v(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT {
             }
             return LRESULT(0);
         }
+        WM_TIMER if w.0 == TIMER_ATENCAO => {
+            if !st.pulo_mac || !apps::list().iter().any(|a| a.attention_at != 0.0) {
+                let _ = KillTimer(h, TIMER_ATENCAO);
+                paint();
+            } else if animating() {
+                ui::frame_clock(st.icons, WM_DOCKFRAME, true);
+            }
+            return LRESULT(0);
+        }
         WM_TIMER if w.0 == TIMER_HIDECHECK => {
             if !st.autohide {
                 let _ = KillTimer(h, TIMER_HIDECHECK);
@@ -4136,8 +4243,10 @@ unsafe fn icons_proc_v(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT {
             let an = animating();
             paint_v();
             if !an && !st.autohide {
+                st.last_frame = 0.0;
                 ui::frame_clock(st.icons, WM_DOCKFRAME, false);
             } else if !an && st.autohide && st.reveal == if st.hidden { 0.0 } else { 1.0 } {
+                st.last_frame = 0.0;
                 // ocultação parada: sem quadro a cada atualização, só uma olhada a cada 100 ms
                 ui::frame_clock(st.icons, WM_DOCKFRAME, false);
                 SetTimer(st.icons, TIMER_HIDECHECK, 100, None);
@@ -4185,6 +4294,42 @@ pub fn hwnd() -> HWND {
 }
 pub fn fundo() -> HWND {
     d().back
+}
+pub fn is_dock_hwnd(h: HWND) -> bool {
+    if h.0.is_null() {
+        return false;
+    }
+    let p = primary();
+    if p.icons == h || p.back == h || p.thumb_wnd == h {
+        return true;
+    }
+    EXTRA.get().iter().any(|b| b.icons == h || b.back == h || b.thumb_wnd == h)
+}
+pub fn has_on_monitor(hm: HMONITOR) -> bool {
+    let Some(v) = view_of_monitor(hm) else {
+        return false;
+    };
+    let _g = UseView::new(v);
+    let st = d();
+    !st.icons.0.is_null() && !st.autohide && !st.desligado
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MiddleClickAction {
+    None,
+    CloseOne(isize),
+    ShowFlyout,
+    HideFlyout,
+}
+pub(crate) fn middle_click_closes_windows() -> bool {
+    shell::setting("dock_meio_fechar", "1") != "0"
+}
+fn decide_app_middle_click(open_wins: &[isize], flyout_showing_same: bool) -> MiddleClickAction {
+    match open_wins.len() {
+        0 => MiddleClickAction::None,
+        1 => MiddleClickAction::CloseOne(open_wins[0]),
+        _ if flyout_showing_same => MiddleClickAction::HideFlyout,
+        _ => MiddleClickAction::ShowFlyout,
+    }
 }
 /// o vidro do Dock na tela (o que o último desenho guardou em "WacOSDockVidro"); None = fora da tela/oculto
 pub fn vidro() -> Option<RECT> {
@@ -4236,6 +4381,8 @@ fn read_settings() {
     st.tile = num("tamanho", 48.0);
     st.large = num("ampliacao_tamanho", 128.0);
     st.magnify = shell::setting("ampliacao", "0") == "1";
+    st.curva_mac = shell::setting("dock_curva_mac", "0") == "1";
+    st.pulo_mac = shell::setting("dock_pulo_mac", "0") == "1";
     let oc = shell::setting("ocultar", "0");
     st.autohide = oc == "1" || oc == "inteligente";
     st.desligado = oc == "desligado";
@@ -4468,6 +4615,7 @@ fn sync_displays() {
             continue;
         }
         let v = ex.remove(i);
+        ui::release_clocks(v.icons);
         unsafe {
             let _ = RevokeDragDrop(v.icons);
             for w in [v.icons, v.back, v.thumb_wnd, v.owner] {
@@ -4650,6 +4798,9 @@ fn refresh_rebuilds_all_docks_after_an_app_disappears() {
 
 fn update_v() {
     build_items();
+    if d().pulo_mac && !d().icons.0.is_null() && apps::list().iter().any(|a| a.attention_at != 0.0) {
+        unsafe { SetTimer(d().icons, TIMER_ATENCAO, 250, None) };
+    }
     redraw_updated_v();
 }
 fn redraw_updated_v() {
@@ -4978,20 +5129,20 @@ mod dock_physics_tests {
         let mut nudge = HashMap::new();
 
         let at_1800 = 1000.0 + 1800.0;
-        assert!(bounce_animating_at(std::slice::from_ref(&app), at_1800, true, &tail, &nudge));
-        let dy_1800 = bounce_offset_with(&app, at_1800, 54.0, true, &mut tail, &mut nudge);
+        assert!(bounce_animating_at(std::slice::from_ref(&app), at_1800, true, false, &tail, &nudge));
+        let dy_1800 = bounce_offset_with(&app, at_1800, 54.0, true, false, &mut tail, &mut nudge);
         assert!(dy_1800 < -5.0, "expected mid-hop at 1800 ms, got {dy_1800}");
 
         let at_1855 = 1000.0 + 1855.0;
-        assert!(bounce_animating_at(std::slice::from_ref(&app), at_1855, true, &tail, &nudge));
-        let _ = bounce_offset_with(&app, at_1855, 54.0, true, &mut tail, &mut nudge);
+        assert!(bounce_animating_at(std::slice::from_ref(&app), at_1855, true, false, &tail, &nudge));
+        let _ = bounce_offset_with(&app, at_1855, 54.0, true, false, &mut tail, &mut nudge);
 
         let at_1860 = 1000.0 + ATTENTION_BOUNCE_MS;
-        assert!(!bounce_animating_at(std::slice::from_ref(&app), at_1860, true, &tail, &nudge));
-        let dy_1860 = bounce_offset_with(&app, at_1860, 54.0, true, &mut tail, &mut nudge);
+        assert!(!bounce_animating_at(std::slice::from_ref(&app), at_1860, true, false, &tail, &nudge));
+        let dy_1860 = bounce_offset_with(&app, at_1860, 54.0, true, false, &mut tail, &mut nudge);
         assert_eq!(dy_1860, 0.0);
         app.attention_at = 0.0;
-        assert!(!bounce_animating_at(std::slice::from_ref(&app), at_1860, true, &tail, &nudge));
+        assert!(!bounce_animating_at(std::slice::from_ref(&app), at_1860, true, false, &tail, &nudge));
     }
 
     #[test]
@@ -5001,18 +5152,18 @@ mod dock_physics_tests {
         let mut nudge = HashMap::new();
 
         let peak = 500.0 + HOP_MS * 0.5;
-        let dy_peak = bounce_offset_with(&app, peak, 54.0, true, &mut tail, &mut nudge);
+        let dy_peak = bounce_offset_with(&app, peak, 54.0, true, false, &mut tail, &mut nudge);
         assert!((dy_peak + 27.0).abs() < 1e-4);
 
         app.launched_at = 0.0;
         let falling = 500.0 + HOP_MS * 0.75;
-        assert!(bounce_animating_at(std::slice::from_ref(&app), falling, true, &tail, &mut nudge));
-        let dy_fall = bounce_offset_with(&app, falling, 54.0, true, &mut tail, &mut nudge);
+        assert!(bounce_animating_at(std::slice::from_ref(&app), falling, true, false, &tail, &mut nudge));
+        let dy_fall = bounce_offset_with(&app, falling, 54.0, true, false, &mut tail, &mut nudge);
         assert!(dy_fall < -10.0 && dy_fall > dy_peak);
 
         let landed = 500.0 + HOP_MS;
-        assert!(!bounce_animating_at(std::slice::from_ref(&app), landed, true, &tail, &nudge));
-        assert_eq!(bounce_offset_with(&app, landed, 54.0, true, &mut tail, &mut nudge), 0.0);
+        assert!(!bounce_animating_at(std::slice::from_ref(&app), landed, true, false, &tail, &nudge));
+        assert_eq!(bounce_offset_with(&app, landed, 54.0, true, false, &mut tail, &mut nudge), 0.0);
         assert!(tail.is_empty());
     }
 
@@ -5045,5 +5196,49 @@ mod dock_physics_tests {
         assert!(!st.bmps.contains_key("proprio:app:changed"));
         assert!(st.custom_icon.contains_key("app:keep"));
         assert!(!st.custom_icon.contains_key("app:changed"));
+    }
+}
+
+#[cfg(test)]
+mod dock_middle_close_tests {
+    use super::*;
+
+    #[test]
+    fn middle_click_decides_none_close_show_and_hide() {
+        assert_eq!(decide_app_middle_click(&[], false), MiddleClickAction::None);
+        assert_eq!(decide_app_middle_click(&[101], false), MiddleClickAction::CloseOne(101));
+        assert_eq!(decide_app_middle_click(&[101, 202], false), MiddleClickAction::ShowFlyout);
+        assert_eq!(decide_app_middle_click(&[101, 202], true), MiddleClickAction::HideFlyout);
+    }
+}
+
+#[cfg(test)]
+mod dock_apple_curves_tests {
+    use super::*;
+
+    #[test]
+    fn mag_falloff_curve_matches_classic_and_mac_shapes() {
+        assert!((mag_falloff_curve(0.0, 3.0, false) - 1.0).abs() < 1e-6);
+        assert!((mag_falloff_curve(0.0, 3.0, true) - 1.0).abs() < 1e-6);
+        assert_eq!(mag_falloff_curve(3.0, 3.0, false), 0.0);
+        assert_eq!(mag_falloff_curve(4.0, 3.0, true), 0.0);
+
+        let mid_classic = mag_falloff_curve(1.5, 3.0, false);
+        let mid_mac = mag_falloff_curve(1.5, 3.0, true);
+        assert!((mid_classic - 0.5).abs() < 1e-6);
+        assert!((mid_mac - std::f32::consts::FRAC_1_SQRT_2).abs() < 1e-6);
+    }
+
+    #[test]
+    fn pulo_mac_fase_schedules_initial_burst_pause_and_minute_repeats() {
+        assert_eq!(pulo_mac_fase(-1.0), None);
+        assert_eq!(pulo_mac_fase(0.0), Some(0.0));
+        assert_eq!(pulo_mac_fase(59_000.0), Some(59_000.0));
+        assert_eq!(pulo_mac_fase(61_000.0), None);
+        assert_eq!(pulo_mac_fase(119_999.0), None);
+        assert_eq!(pulo_mac_fase(120_000.0), Some(0.0));
+        assert_eq!(pulo_mac_fase(122_000.0), Some(2_000.0));
+        assert_eq!(pulo_mac_fase(124_000.0), None);
+        assert_eq!(pulo_mac_fase(180_500.0), Some(500.0));
     }
 }

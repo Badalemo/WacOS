@@ -295,12 +295,14 @@ pub unsafe extern "system" fn owner_proc(h: HWND, m: u32, w_: WPARAM, l: LPARAM,
                 }
                 // barra própria só mudando de lugar (arrastando): a faixa anda junto, sem redesenhar
                 let wr = win_rect(h);
-                let (dx, dy) = (wr.left - i.last_pos.x, wr.top - i.last_pos.y);
+                let prev = i.last_pos;
+                let mudou = wr.left != prev.x || wr.top != prev.y;
                 let sem_tam = wp.flags.0 & SWP_NOSIZE.0 != 0;
                 let especiais = wp.flags.0 & (SWP_SHOWWINDOW.0 | SWP_HIDEWINDOW.0 | SWP_FRAMECHANGED.0) != 0;
-                let so = i.custom && sem_tam && !especiais && i.last_pos.x != i32::MIN && (dx != 0 || dy != 0) && visible(i.overlay);
+                let so = i.custom && sem_tam && !especiais && prev.x != i32::MIN && mudou && visible(i.overlay);
                 i.last_pos = POINT { x: wr.left, y: wr.top };
                 if so {
+                    let (dx, dy) = (wr.left - prev.x, wr.top - prev.y);
                     // a faixa filha já andou junto com o app; anda só a janelinha das miniaturas (ou a faixa solta)
                     let mv = if i.filho { i.minis } else { i.overlay };
                     if visible(mv) {
@@ -314,7 +316,7 @@ pub unsafe extern "system" fn owner_proc(h: HWND, m: u32, w_: WPARAM, l: LPARAM,
                     return r;
                 }
                 // barra própria só mudando de ordem (cada troca de foco): a faixa é filha e já veio junto
-                if i.custom && i.filho && sem_tam && dx == 0 && dy == 0 && !especiais && visible(i.overlay) {
+                if i.custom && i.filho && sem_tam && !mudou && !especiais && visible(i.overlay) {
                     if wp.flags.0 & SWP_NOZORDER.0 == 0 {
                         update_shadow(i);
                         keep_above(i);
@@ -678,7 +680,15 @@ fn cria_fabricas() {
         if let Some(t) = &tf_tool {
             centro(t);
         }
-        *FAB.get() = Some(Fab { d2d, dw, tf, tf_leo, tf_tool });
+        let tf_integrada = cjk::format(&dw, "Segoe UI", DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_STYLE_NORMAL, 12.0, "pt-br");
+        if let Some(t) = &tf_integrada {
+            let _ = t.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+            let _ = t.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
+            let trimming = DWRITE_TRIMMING { granularity: DWRITE_TRIMMING_GRANULARITY_CHARACTER, delimiter: 0, delimiterCount: 0 };
+            let ellipsis = dw.CreateEllipsisTrimmingSign(t).ok();
+            let _ = t.SetTrimming(&trimming, ellipsis.as_ref());
+        }
+        *FAB.get() = Some(Fab { d2d, dw, tf, tf_integrada, tf_leo, tf_tool });
     }
 }
 pub fn attach(h: HWND, mode: i32) {
@@ -707,6 +717,7 @@ pub fn attach(h: HWND, mode: i32) {
             return;
         }
         i.custom = mode == 2;
+        i.integrada = mode == 1 && !i.tool && !own_app() && unified_bar(h) == 0 && barra_integrada();
         if i.custom {
             // as cores lembradas deste programa: a faixa já abre na cor da barra dele, sem o cinza #202020 inicial
             for ativa in [false, true] {
@@ -1178,9 +1189,12 @@ pub unsafe extern "system" fn leve_proc(h: HWND, m: u32, w_: WPARAM, l: LPARAM, 
             let _ = RemovePropW(h, PROP_CANTO);
         }
         if m == WM_TIMER && w_.0 == 0x4D43 {
+            if !visible(h) || iconic(h) {
+                return LRESULT(0);
+            }
             // tema claro/escuro mudou: a cor do contorno. A cor do app: só nas duas primeiras voltas com a janela à mostra
             let vezes = GetPropW(h, w!("MacJanelaFundoN")).0 as isize;
-            if vezes < 2 && visible(h) && !iconic(h) {
+            if vezes < 2 {
                 let _ = SetPropW(h, w!("MacJanelaFundoN"), HANDLE((vezes + 1) as *mut _));
                 let f = amostra_fundo(h);
                 if f != 0 {

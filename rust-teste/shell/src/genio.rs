@@ -22,7 +22,6 @@ use comum::windows::Win32::Graphics::Dwm::*;
 use comum::windows::Win32::Graphics::Dxgi::Common::*;
 use comum::windows::Win32::Graphics::Dxgi::IDXGIDevice;
 use comum::windows::Win32::Graphics::Gdi::*;
-use comum::windows::Win32::Storage::Xps::{PrintWindow, PRINT_WINDOW_FLAGS};
 use comum::windows::Win32::System::SystemInformation::GetTickCount;
 use comum::windows::Win32::UI::Accessibility::*;
 use comum::windows::Win32::UI::HiDpi::{GetDpiForWindow, GetSystemMetricsForDpi};
@@ -36,13 +35,11 @@ const DURATION: f32 = 0.52; // s, ritmo equilibrado do efeito Gênio no macOS
 const WM_GN_FRAME: u32 = WM_APP + 90;
 const WM_GN_MEDIA: u32 = WM_APP + 91;
 const MAX_LEVELS: usize = 6;
-const T_BACK: usize = 1;
 const T_END: usize = 2;
 const T_SETTLE: usize = 3;
 const T_FADE: usize = 4;
 /// ms: a camada some aos poucos no fim do restaurar, com a janela de verdade já pronta por baixo (issue #155)
 const FADE_MS: f32 = 140.0;
-const PW_RENDERFULLCONTENT: u32 = 2;
 
 #[derive(Default)]
 struct Anim {
@@ -83,6 +80,7 @@ struct Strip {
     level: usize,
 }
 /// as cópias feitas na thread: os níveis menores (metade da largura de cada anterior) e as de linhas em média
+static MEDIA_GENERATION: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 struct Medias {
     gen: u32,
     n: usize,
@@ -93,6 +91,8 @@ struct Medias {
 }
 #[derive(Default)]
 struct Comp {
+    media: Option<std::sync::mpsc::Receiver<(usize, Box<Medias>)>>,
+    timer: usize,
     ctx: Option<ID3D11DeviceContext>,
     dev: Option<IDCompositionDesktopDevice>,
     target: Option<IDCompositionTarget>,
@@ -106,7 +106,7 @@ struct Comp {
     cap: HWND,
     cap_th: isize,
     ok: bool,
-    tried: bool,
+    generation: u32,
     active: bool,
     strips: Vec<Strip>,
     gen: u32,
@@ -143,7 +143,7 @@ fn smooth(e0: f32, e1: f32, x: f32) -> f32 {
     t * t * (3.0 - 2.0 * t)
 }
 /// restaurar: a janela de verdade volta escondida atrás da camada (o app tem tempo de redesenhar)
-fn real_back() {
+pub(crate) fn real_back() {
     let st = s();
     if st.a.real_back || !unsafe { IsWindow(st.a.target).as_bool() } {
         return;
@@ -180,7 +180,8 @@ fn finish() {
     end_common();
 }
 /// o fim das duas versões: a janela volta (restaurar sem ter voltado) e o Dock se atualiza
-fn end_common() {
+pub(crate) fn end_common() {
+    hide_cap();
     let st = s();
     let h = st.a.target;
     let (restore, rb) = (st.a.restore, st.a.real_back);
@@ -222,7 +223,7 @@ fn genie_scurve(u: f32) -> f32 {
     0.5 - 0.5 * (std::f32::consts::PI * us).cos()
 }
 /// onde fica a faixa [v0, v1] da janela (v = 0 no alto, 1 no pé) no instante p (0 = janela na tela, 1 = no Dock)
-fn strip_at(p: f32, v0: f32, v1: f32) -> (f32, f32, f32, f32) {
+pub(crate) fn strip_at(p: f32, v0: f32, v1: f32) -> (f32, f32, f32, f32) {
     let a = &s().a;
     if a.escala {
         let (l, t, w_, h) = scale_rect(p);
@@ -255,10 +256,14 @@ fn strip_at(p: f32, v0: f32, v1: f32) -> (f32, f32, f32, f32) {
 // ---------------------------------------------------------------- motor novo: o compositor anima
 fn comp_init(hi: HINSTANCE) -> bool {
     let cm = c();
-    if cm.tried {
-        return cm.ok;
+    let generation = ui::gpu_generation();
+    if cm.ok && cm.generation == generation {
+        return true;
     }
-    cm.tried = true;
+    // Only called between transitions. Reuse the two HWNDs, but release the
+    // old device and target together before binding a replacement.
+    let (wnd, cap) = (cm.wnd, cm.cap);
+    *cm = Comp { wnd, cap, generation, ..Default::default() };
     // o mesmo dispositivo da GPU do resto do Shell, não um só para o gênio
     let Some(d3d) = ui::d3d() else { return false };
     unsafe {
@@ -273,16 +278,24 @@ fn comp_init(hi: HINSTANCE) -> bool {
         };
         RegisterClassW(&WNDCLASSW { lpfnWndProc: Some(comp_proc), hInstance: hi, lpszClassName: w!("ShellGenioComposicao"), ..Default::default() });
         let ex = WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_NOREDIRECTIONBITMAP | WS_EX_TRANSPARENT;
-        cm.wnd = CreateWindowExW(ex, w!("ShellGenioComposicao"), w!(""), WS_POPUP, 0, 0, 1, 1, None, None, hi, None).unwrap_or_default();
-        cm.cap = CreateWindowExW(ex, w!("ShellGenioComposicao"), w!(""), WS_POPUP, 0, 0, 1, 1, None, None, hi, None).unwrap_or_default();
+        if cm.wnd.0.is_null() {
+            cm.wnd = CreateWindowExW(ex, w!("ShellGenioComposicao"), w!(""), WS_POPUP, 0, 0, 1, 1, None, None, hi, None).unwrap_or_default();
+            if !cm.wnd.0.is_null() {
+                apps::ours().push(cm.wnd);
+            }
+        }
+        if cm.cap.0.is_null() {
+            cm.cap = CreateWindowExW(ex, w!("ShellGenioComposicao"), w!(""), WS_POPUP, 0, 0, 1, 1, None, None, hi, None).unwrap_or_default();
+            if !cm.cap.0.is_null() {
+                apps::ours().push(cm.cap);
+            }
+        }
         if cm.wnd.0.is_null() || cm.cap.0.is_null() {
             return false;
         }
-        apps::ours().push(cm.wnd);
-        apps::ours().push(cm.cap);
         let Ok(target) = dev.CreateTargetForHwnd(cm.wnd, true) else { return false };
         let Ok(root) = dev.CreateVisual() else { return false };
-        let root: IDCompositionVisual2 = root.cast().unwrap();
+        let Ok(root) = root.cast::<IDCompositionVisual2>() else { return false };
         cm.fx = dev.CreateEffectGroup().ok();
         if let Some(fx) = &cm.fx {
             let _ = root.SetEffect(fx);
@@ -290,8 +303,9 @@ fn comp_init(hi: HINSTANCE) -> bool {
         let _ = root.SetBitmapInterpolationMode(DCOMPOSITION_BITMAP_INTERPOLATION_MODE_LINEAR);
         // borda suave: o contorno do funil sai suavizado; cada faixa desce 1 linha por baixo da seguinte (sem fresta)
         let _ = root.SetBorderMode(DCOMPOSITION_BORDER_MODE_SOFT);
-        let _ = target.SetRoot(&root);
-        let _ = dev.Commit();
+        if target.SetRoot(&root).is_err() || dev.Commit().is_err() {
+            return false;
+        }
         cm.surf = vec![None; MAX_LEVELS];
         cm.avg = vec![None; MAX_LEVELS];
         cm.level = vec![None; MAX_LEVELS];
@@ -326,13 +340,13 @@ fn curve(v: &[f32], dur: f32) -> Option<IDCompositionAnimation> {
         for k in 0..k_ - 1 {
             let (p0, p1, m0, m1) = (v[k], v[k + 1], slope(k), slope(k + 1));
             let d = (p1 - p0) / dt;
-            let _ = an.AddCubic(k as f64 * dt as f64, p0, m0, (3.0 * d - 2.0 * m0 - m1) / dt, (m0 + m1 - 2.0 * d) / (dt * dt));
+            an.AddCubic(k as f64 * dt as f64, p0, m0, (3.0 * d - 2.0 * m0 - m1) / dt, (m0 + m1 - 2.0 * d) / (dt * dt)).ok()?;
         }
-        let _ = an.End(dur as f64, v[k_ - 1]);
+        an.End(dur as f64, v[k_ - 1]).ok()?;
         Some(an)
     }
 }
-fn hide_cap() {
+pub(crate) fn hide_cap() {
     let cm = c();
     if cm.cap_th != 0 {
         unsafe {
@@ -341,7 +355,9 @@ fn hide_cap() {
         cm.cap_th = 0;
     }
     unsafe {
-        let _ = ShowWindow(cm.cap, SW_HIDE);
+        if !cm.cap.0.is_null() {
+            let _ = ShowWindow(cm.cap, SW_HIDE);
+        }
         let f = HWND(FOTO.load(std::sync::atomic::Ordering::Relaxed) as *mut _);
         if !f.0.is_null() {
             let _ = ShowWindow(f, SW_HIDE);
@@ -355,8 +371,8 @@ static FOTO: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::ne
 /// a foto tratada (cantos do tema, sem margem) no lugar da janela, numa janela em camadas por cima de tudo, até o
 /// compositor entrar; esticada para o tamanho visível da janela, como o compositor a desenha no primeiro quadro
 fn mostra_foto(px: &[u32], w_: i32, hh: i32, vis: RECT) {
-    let (vw, vh) = (vis.right - vis.left, vis.bottom - vis.top);
-    if w_ < 1 || hh < 1 || vw < 1 || vh < 1 || vw > 16384 || vh > 16384 {
+    let (vw, vh) = (vis.right.saturating_sub(vis.left), vis.bottom.saturating_sub(vis.top));
+    if crate::fotojanela::pixel_count(w_, hh) != Some(px.len()) || crate::fotojanela::pixel_count(vw, vh).is_none() {
         return;
     }
     unsafe {
@@ -373,10 +389,21 @@ fn mostra_foto(px: &[u32], w_: i32, hh: i32, vis: RECT) {
             FOTO.store(f.0 as isize, std::sync::atomic::Ordering::Relaxed);
         }
         let sdc = GetDC(None);
+        if sdc.is_invalid() { return }
         let mdc = CreateCompatibleDC(sdc);
+        if mdc.is_invalid() {
+            ReleaseDC(None, sdc);
+            return;
+        }
         let bi = BITMAPINFO { bmiHeader: BITMAPINFOHEADER { biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32, biWidth: vw, biHeight: -vh, biPlanes: 1, biBitCount: 32, biCompression: BI_RGB.0, ..Default::default() }, ..Default::default() };
         let mut bits = std::ptr::null_mut();
         if let Ok(bm) = CreateDIBSection(sdc, &bi, DIB_RGB_COLORS, &mut bits, None, 0) {
+            if bits.is_null() {
+                let _ = DeleteObject(bm);
+                let _ = DeleteDC(mdc);
+                ReleaseDC(None, sdc);
+                return;
+            }
             let out = std::slice::from_raw_parts_mut(bits as *mut u32, (vw * vh) as usize);
             let (wu, vwu) = (w_ as usize, vw as usize);
             for y in 0..vh as usize {
@@ -390,9 +417,12 @@ fn mostra_foto(px: &[u32], w_: i32, hh: i32, vis: RECT) {
             let zero = POINT::default();
             let size = SIZE { cx: vw, cy: vh };
             let bf = BLENDFUNCTION { BlendOp: AC_SRC_OVER as u8, BlendFlags: 0, SourceConstantAlpha: 255, AlphaFormat: AC_SRC_ALPHA as u8 };
-            let _ = UpdateLayeredWindow(f, sdc, Some(&pos), Some(&size), mdc, Some(&zero), COLORREF(0), Some(&bf), ULW_ALPHA);
-            let _ = SetWindowPos(f, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
-            SelectObject(mdc, old);
+            if !old.is_invalid() {
+                if UpdateLayeredWindow(f, sdc, Some(&pos), Some(&size), mdc, Some(&zero), COLORREF(0), Some(&bf), ULW_ALPHA).is_ok() {
+                    let _ = SetWindowPos(f, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
+                }
+                SelectObject(mdc, old);
+            }
             let _ = DeleteObject(bm);
         }
         let _ = DeleteDC(mdc);
@@ -414,7 +444,7 @@ fn clear() {
             }
         }
     }
-    cm.gen = cm.gen.wrapping_add(1);
+    cm.gen = MEDIA_GENERATION.fetch_add(1, std::sync::atomic::Ordering::Relaxed).wrapping_add(1);
     for k in 0..MAX_LEVELS {
         if let (Some(l), Some(root)) = (cm.level[k].take(), &cm.root) {
             unsafe {
@@ -432,14 +462,34 @@ fn clear() {
     }
     hide_cap();
 }
+fn timer_id(generation: u32, phase: usize) -> usize {
+    ((generation as usize) << 3) | phase
+}
+
+#[test]
+fn queued_transition_timers_are_distinct() {
+    assert_ne!(timer_id(2, T_FADE), timer_id(3, T_FADE));
+    assert_ne!(timer_id(2, T_SETTLE), timer_id(2, T_END));
+    assert_ne!(timer_id(0, T_END), 0);
+}
+
+fn arm_timer(phase: usize, ms: u32) -> bool {
+    let cm = c();
+    let id = timer_id(cm.gen, phase);
+    if unsafe { SetTimer(cm.wnd, id, ms, None) } == 0 {
+        return false;
+    }
+    cm.timer = id;
+    true
+}
+
 fn finish_comp() {
     let cm = c();
-    unsafe {
-        let _ = KillTimer(cm.wnd, T_BACK);
-        let _ = KillTimer(cm.wnd, T_END);
-        let _ = KillTimer(cm.wnd, T_SETTLE);
-        let _ = KillTimer(cm.wnd, T_FADE);
+    if cm.timer != 0 {
+        unsafe { let _ = KillTimer(cm.wnd, cm.timer); }
+        cm.timer = 0;
     }
+    cm.media = None;
     clear();
     unsafe {
         let _ = ShowWindow(c().wnd, SW_HIDE);
@@ -464,9 +514,8 @@ fn fade_out() -> bool {
         if fx.SetOpacity(&an).is_err() || dev.Commit().is_err() {
             return false;
         }
-        SetTimer(cm.wnd, T_FADE, ms.round() as u32 + 20, None);
     }
-    true
+    arm_timer(T_FADE, ms.round() as u32 + 20)
 }
 /// diagnóstico (arquivo bin\genio-diag presente): grava a imagem que vai para a placa, para ver os cantos
 fn diag_grava(nome: &str, px: &[u32], w_: i32, hh: i32) {
@@ -493,6 +542,9 @@ fn diag_grava(nome: &str, px: &[u32], w_: i32, hh: i32) {
     let _ = std::fs::write(dir.join(format!("genio-{nome}.bmp")), b);
 }
 fn upload(px: &[u32], w_: i32, hh: i32) -> Option<IDCompositionSurface> {
+    if w_ <= 0 || hh <= 0 || w_ > i32::MAX / 4 || (w_ as usize).checked_mul(hh as usize)? > px.len() {
+        return None;
+    }
     let cm = c();
     let dev = cm.dev.as_ref()?;
     let ctx = cm.ctx.as_ref()?;
@@ -757,8 +809,8 @@ fn snap(h: HWND, show: bool) -> Option<(Vec<u32>, i32, i32)> {
                 st.a.src = RECT { left: 0, top: 0, right: sz.cx, bottom: sz.cy };
             }
         }
-        let (w_, hh) = (st.a.src.right - st.a.src.left, st.a.src.bottom - st.a.src.top);
-        if !(4..=16384).contains(&w_) || !(4..=16384).contains(&hh) {
+        let (w_, hh) = (st.a.src.right.saturating_sub(st.a.src.left), st.a.src.bottom.saturating_sub(st.a.src.top));
+        if crate::fotojanela::pixel_count(w_, hh).is_none() {
             hide_cap();
             return None;
         }
@@ -777,7 +829,7 @@ fn snap(h: HWND, show: bool) -> Option<(Vec<u32>, i32, i32)> {
         // com `medir` a miniatura inteira inclui a borda invisível: a janela de captura vai para a esquerda/cima dessa
         // borda (o palpite `antes`), para a miniatura à mostra bater com a janela de verdade (o PrintWindow não muda)
         let (dx, dy) = (antes.left - st.a.src.left, antes.top - st.a.src.top);
-        let _ = SetWindowPos(cap, HWND_TOPMOST, st.a.win.left - dx, st.a.win.top - dy, w_, hh, SWP_NOACTIVATE | SWP_SHOWWINDOW);
+        let positioned = SetWindowPos(cap, HWND_TOPMOST, st.a.win.left - dx, st.a.win.top - dy, w_, hh, SWP_NOACTIVATE | SWP_SHOWWINDOW);
         let tp = DWM_THUMBNAIL_PROPERTIES {
             dwFlags: DWM_TNP_RECTDESTINATION | DWM_TNP_RECTSOURCE | DWM_TNP_VISIBLE | DWM_TNP_OPACITY | DWM_TNP_SOURCECLIENTAREAONLY,
             rcSource: st.a.src,
@@ -787,37 +839,14 @@ fn snap(h: HWND, show: bool) -> Option<(Vec<u32>, i32, i32)> {
             fSourceClientAreaOnly: false.into(),
             ..Default::default()
         };
-        let _ = DwmUpdateThumbnailProperties(th, &tp);
+        if positioned.is_err() || DwmUpdateThumbnailProperties(th, &tp).is_err() {
+            hide_cap();
+            return None;
+        }
         if show {
             dock::raise();
         }
-        let sdc = GetDC(None);
-        let mdc = CreateCompatibleDC(sdc);
-        let bi = BITMAPINFO { bmiHeader: BITMAPINFOHEADER { biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32, biWidth: w_, biHeight: -hh, biPlanes: 1, biBitCount: 32, biCompression: BI_RGB.0, ..Default::default() }, ..Default::default() };
-        let mut bits = std::ptr::null_mut();
-        let mut got = None;
-        if let Ok(bm) = CreateDIBSection(sdc, &bi, DIB_RGB_COLORS, &mut bits, None, 0) {
-            let old = SelectObject(mdc, bm);
-            let p = std::slice::from_raw_parts(bits as *const u32, (w_ * hh) as usize);
-            for tries in 0..2 {
-                if tries > 0 {
-                    let _ = DwmFlush();
-                }
-                if !PrintWindow(cap, mdc, PRINT_WINDOW_FLAGS(PW_RENDERFULLCONTENT)).as_bool() {
-                    continue;
-                }
-                let _ = GdiFlush();
-                let any = (0..hh as usize).step_by(7).any(|y| (0..w_ as usize).step_by(7).any(|x| p[y * w_ as usize + x] & 0xFF_FFFF != 0));
-                if any {
-                    got = Some(p.to_vec());
-                    break;
-                }
-            }
-            SelectObject(mdc, old);
-            let _ = DeleteObject(bm);
-        }
-        let _ = DeleteDC(mdc);
-        ReleaseDC(None, sdc);
+        let got = crate::fotojanela::read_capture(cap, w_, hh, true, crate::fotojanela::copy_pixels);
         let Some(mut px) = got else {
             hide_cap();
             return None;
@@ -945,6 +974,75 @@ fn snap(h: HWND, show: bool) -> Option<(Vec<u32>, i32, i32)> {
         Some((px, w_, hh))
     }
 }
+/// Captures raw window pixels (opaque BGRA) + corner radius for SDF/shadow shader in genio_gpu.
+pub(crate) fn capture_raw(h: HWND, show: bool) -> Option<(Vec<u32>, i32, i32, f32)> {
+    let st = s();
+    if c().cap_th != 0 {
+        hide_cap();
+    }
+    let cap = c().cap;
+    if cap.0.is_null() {
+        return None;
+    }
+    unsafe {
+        let th = DwmRegisterThumbnail(cap, h).ok()?;
+        c().cap_th = th;
+        if let Ok(sz) = DwmQueryThumbnailSourceSize(th) {
+            let ins = st.a.inset;
+            if sz.cx > 2 * ins && sz.cy > 2 * ins {
+                st.a.src = RECT { left: ins, top: if st.a.maxed { ins } else { 0 }, right: sz.cx - ins, bottom: sz.cy - ins };
+            }
+        }
+        let (w_, hh) = (st.a.src.right.saturating_sub(st.a.src.left), st.a.src.bottom.saturating_sub(st.a.src.top));
+        if crate::fotojanela::pixel_count(w_, hh).is_none() {
+            hide_cap();
+            return None;
+        }
+        let cloak: i32 = if show { 0 } else { 1 };
+        let _ = DwmSetWindowAttribute(cap, DWMWA_CLOAK, &cloak as *const _ as *const _, 4);
+        let corner: u32 = if st.a.maxed { 1 } else { 2 };
+        let _ = DwmSetWindowAttribute(cap, DWMWINDOWATTRIBUTE(33), &corner as *const _ as *const _, 4);
+        let positioned = SetWindowPos(cap, HWND_TOPMOST, st.a.win.left, st.a.win.top, w_, hh, SWP_NOACTIVATE | SWP_SHOWWINDOW);
+        let tp = DWM_THUMBNAIL_PROPERTIES {
+            dwFlags: DWM_TNP_RECTDESTINATION | DWM_TNP_RECTSOURCE | DWM_TNP_VISIBLE | DWM_TNP_OPACITY | DWM_TNP_SOURCECLIENTAREAONLY,
+            rcSource: st.a.src,
+            rcDestination: RECT { left: 0, top: 0, right: w_, bottom: hh },
+            fVisible: true.into(),
+            opacity: 255,
+            fSourceClientAreaOnly: false.into(),
+            ..Default::default()
+        };
+        if positioned.is_err() || DwmUpdateThumbnailProperties(th, &tp).is_err() {
+            hide_cap();
+            return None;
+        }
+        if show {
+            dock::raise();
+        }
+        let got = crate::fotojanela::read_capture(cap, w_, hh, true, crate::fotojanela::copy_pixels);
+        let Some(mut px) = got else {
+            hide_cap();
+            return None;
+        };
+        let mut dpi = GetDpiForWindow(h);
+        if dpi == 0 {
+            dpi = 96;
+        }
+        let mut r = if st.a.maxed { 0.0 } else { 8.0 * dpi as f32 / 96.0 };
+        if !st.a.maxed {
+            let mut b = (h, false);
+            let _ = EnumWindows(Some(canto_cb), LPARAM(&mut b as *mut _ as isize));
+            if b.1 {
+                r = (if liquid::on() { 16.0 } else { 12.0 }) * dpi as f32 / 96.0;
+            }
+        }
+        px.iter_mut().for_each(|c_| *c_ |= 0xFF00_0000);
+        if !show {
+            hide_cap();
+        }
+        Some((px, w_, hh, r))
+    }
+}
 /// o visual de referência do AddVisual (a interface base)
 fn vis1(v: &Option<IDCompositionVisual2>) -> Option<IDCompositionVisual> {
     v.as_ref().and_then(|x| x.cast().ok())
@@ -984,7 +1082,7 @@ fn comp_start(h: HWND) -> bool {
     let n_min = if leve { 8 } else { 10 };
     let strips_of = |lvl: usize| if escala { 1 } else if lvl == 0 { n0 } else { n_min.max((n0 as f32 * 0.55f32.powi(lvl as i32)).round() as i32) };
     let cm = c();
-    cm.gen = cm.gen.wrapping_add(1);
+    cm.gen = MEDIA_GENERATION.fetch_add(1, std::sync::atomic::Ordering::Relaxed).wrapping_add(1);
     // só o nível 0 (a foto inteira) sobe agora; os menores e as médias são feitos na thread
     diag_grava("nivel0", &px, sw, sh);
     let Some(s0) = upload(&px, sw, sh) else {
@@ -1014,7 +1112,10 @@ fn comp_start(h: HWND) -> bool {
     }
     md.px[0] = px;
     md.n = cm.levels;
-    let (dev, root) = (cm.dev.clone().unwrap(), cm.root.clone().unwrap());
+    let (Some(dev), Some(root)) = (cm.dev.clone(), cm.root.clone()) else {
+        clear();
+        return false;
+    };
     unsafe {
         // grupos de cada nível: o de baixo (o menor) primeiro, cada um por cima do anterior
         for k in (0..cm.levels).rev() {
@@ -1022,20 +1123,37 @@ fn comp_start(h: HWND) -> bool {
                 clear();
                 return false;
             };
-            let v: IDCompositionVisual2 = v.cast().unwrap();
+            let Ok(v) = v.cast::<IDCompositionVisual2>() else {
+                clear();
+                return false;
+            };
             let refv = if k + 1 < cm.levels { cm.level[k + 1].clone() } else { None };
-            let _ = root.AddVisual(&v, true, vis1(&refv).as_ref());
+            if root.AddVisual(&v, true, vis1(&refv).as_ref()).is_err() {
+                clear();
+                return false;
+            }
             cm.level[k] = Some(v);
         }
         let ovr = st.ov_rect;
-        let _ = SetWindowPos(cm.wnd, HWND_TOPMOST, ovr.left, ovr.top, ovr.right - ovr.left, ovr.bottom - ovr.top, SWP_NOACTIVATE);
+        if SetWindowPos(cm.wnd, HWND_TOPMOST, ovr.left, ovr.top, ovr.right - ovr.left, ovr.bottom - ovr.top, SWP_NOACTIVATE).is_err() {
+            clear();
+            return false;
+        }
     }
     let d = st.a.dur;
     const K: usize = 28; // pontos por curva (Hermite entre eles: curva S profunda sem quebras)
     let mut total = 0;
     let restore = st.a.restore;
     let ovr = st.ov_rect;
+    let progress: [f32; K] = std::array::from_fn(|k| {
+        let t = k as f32 / (K - 1) as f32;
+        let eased = if escala { anim::ease(t) } else { t };
+        if restore { 1.0 - eased } else { eased }
+    });
+    let first_edge = progress.map(|p| strip_at(p, 0.0, 0.0));
     for lvl in 0..cm.levels {
+        // Adjacent strips share an identical edge at every keyframe.
+        let mut edge = first_edge;
         let n = strips_of(lvl);
         let mut prev: Option<IDCompositionVisual2> = None; // cada faixa entra por baixo da anterior
         let (lw2, lh2) = (dims[lvl].0 as f32, dims[lvl].1 as f32);
@@ -1048,7 +1166,10 @@ fn comp_start(h: HWND) -> bool {
                     clear();
                     return false;
                 };
-                let v: IDCompositionVisual2 = v.cast().unwrap();
+                let Ok(v) = v.cast::<IDCompositionVisual2>() else {
+                    clear();
+                    return false;
+                };
                 if let Some(sf) = &c().surf[lvl] {
                     let _ = v.SetContent(sf);
                 }
@@ -1061,11 +1182,9 @@ fn comp_start(h: HWND) -> bool {
                 let (mut op, mut op2) = ([0f32; K], [0f32; K]);
                 let (mut fades, mut fades2, mut low) = (false, false, false);
                 for k in 0..K {
-                    let t = k as f32 / (K - 1) as f32;
-                    let u = if escala { anim::ease(t) } else { t };
-                    let pp = if restore { 1.0 - u } else { u };
-                    let (mut l0, mut r0, ya, _) = strip_at(pp, v0, v0);
-                    let (mut l1, mut r1, yb, _) = strip_at(pp, v1, v1);
+                    let (mut l0, mut r0, ya, _) = edge[k];
+                    edge[k] = strip_at(progress[k], v1, v1);
+                    let (mut l1, mut r1, yb, _) = edge[k];
                     l0 -= ovr.left as f32;
                     r0 -= ovr.left as f32;
                     l1 -= ovr.left as f32;
@@ -1107,8 +1226,16 @@ fn comp_start(h: HWND) -> bool {
                 let _ = m3.SetMatrix(&mat4(m[0][0], m[1][0], m[2][0], m[3][0], m[4][0], m[5][0], m[6][0]));
                 let rc = [(0, 0), (1, 0), (3, 0), (1, 1), (1, 3), (3, 1), (3, 3)];
                 for j in 0..7 {
-                    if let Some(an) = curve(&m[j], d) {
-                        let _ = m3.SetMatrixElement(rc[j].0, rc[j].1, &an);
+                    if m[j].iter().all(|&value| value == m[j][0]) {
+                        continue; // SetMatrix already supplied the constant component
+                    }
+                    let Some(an) = curve(&m[j], d) else {
+                        clear();
+                        return false;
+                    };
+                    if m3.SetMatrixElement(rc[j].0, rc[j].1, &an).is_err() {
+                        clear();
+                        return false;
                     }
                 }
                 // a transformação 3D direto na faixa (IDCompositionVisual3); pelo grupo de efeitos a faixa sumia
@@ -1123,10 +1250,13 @@ fn comp_start(h: HWND) -> bool {
                     }
                 }
                 let _ = v.SetEffect(&fx);
-                let lvlv = c().level[lvl].clone().unwrap();
+                let Some(lvlv) = c().level[lvl].clone() else {
+                    clear();
+                    return false;
+                };
                 let mut st_ = Strip { v: Some(v.clone()), v2: None, level: lvl };
                 // a mesma faixa na cópia de linhas em média, logo por baixo (mesmo recorte e mesmo movimento)
-                let v2 = if low { dev.CreateVisual().ok().map(|x| x.cast::<IDCompositionVisual2>().unwrap()) } else { None };
+                let v2 = if low { dev.CreateVisual().and_then(|x| x.cast::<IDCompositionVisual2>()).ok() } else { None };
                 if let Some(v2) = v2 {
                     if let Some(av) = &c().avg[lvl] {
                         let _ = v2.SetContent(av);
@@ -1141,12 +1271,17 @@ fn comp_start(h: HWND) -> bool {
                         }
                         let _ = v2.SetEffect(&fx2);
                     }
-                    let _ = lvlv.AddVisual(&v2, false, vis1(&prev).as_ref());
-                    let _ = lvlv.AddVisual(&v, true, &v2);
+                    if lvlv.AddVisual(&v2, false, vis1(&prev).as_ref()).is_err() || lvlv.AddVisual(&v, true, &v2).is_err() {
+                        clear();
+                        return false;
+                    }
                     prev = Some(v2.clone());
                     st_.v2 = Some(v2);
                 } else {
-                    let _ = lvlv.AddVisual(&v, false, vis1(&prev).as_ref());
+                    if lvlv.AddVisual(&v, false, vis1(&prev).as_ref()).is_err() {
+                        clear();
+                        return false;
+                    }
                     prev = Some(v);
                 }
                 c().strips.push(st_);
@@ -1171,17 +1306,25 @@ fn comp_start(h: HWND) -> bool {
             }
         }
     }
+    st.a.t0 = anim::now();
+    if unsafe { dev.Commit() }.is_err() {
+        clear();
+        c().ok = false;
+        return false;
+    }
     st.running = true;
     c().active = true;
-    st.a.t0 = anim::now();
-    unsafe {
-        let _ = dev.Commit();
-    }
     // as cópias em média e os níveis menores, fora desta thread (o preparo todo levava 115 ms: issue #29)
     let wnd = c().wnd.0 as isize;
-    std::thread::spawn(move || {
+    // At most two results per transition. Cancelling releases queued images
+    // immediately, even if Windows never dispatches their wakeup messages.
+    let (media, rx) = std::sync::mpsc::sync_channel(2);
+    c().media = Some(rx);
+    let _ = std::thread::Builder::new().spawn(move || {
         let mut job = md;
+        let current = |generation| MEDIA_GENERATION.load(std::sync::atomic::Ordering::Relaxed) == generation;
         for k in 1..job.n {
+            if !current(job.gen) { return; }
             let (p, w_, h_) = half(&job.px[k - 1], job.w[k - 1], job.h[k - 1]);
             let (p, h_) = if escala { half_v(&p, w_, h_) } else { (p, h_) };
             job.px[k] = p;
@@ -1191,22 +1334,33 @@ fn comp_start(h: HWND) -> bool {
         if job.n > 1 {
             diag_grava("nivel1", &job.px[1], job.w[1], job.h[1]);
         }
+        if !current(job.gen) { return; }
         if escala {
-            post_medias(wnd, 1, Box::new(job)); // sem as médias de linhas (não há faixas baixas)
+            job.px[0] = Vec::new();
+            post_medias(&media, wnd, 1, Box::new(job)); // sem as médias de linhas (não há faixas baixas)
             return;
         }
-        let niveis = Box::new(Medias { gen: job.gen, n: job.n, px: job.px.clone(), w: job.w.clone(), h: job.h.clone(), strips: job.strips.clone() });
-        post_medias(wnd, 1, niveis);
+        // Level zero is already on the GPU. Only send the lower levels.
+        let mut px = Vec::with_capacity(job.n);
+        px.push(Vec::new());
+        px.extend(job.px[1..job.n].iter().cloned());
+        let niveis = Box::new(Medias { gen: job.gen, n: job.n, px, w: job.w.clone(), h: job.h.clone(), strips: job.strips.clone() });
+        post_medias(&media, wnd, 1, niveis);
         for k in 0..job.n {
+            if !current(job.gen) { return; }
             job.px[k] = row_avg(&job.px[k], job.w[k], job.h[k], job.strips[k]);
             if k == 0 {
                 diag_grava("media0", &job.px[0], job.w[0], job.h[0]);
             }
         }
-        post_medias(wnd, 0, Box::new(job));
+        post_medias(&media, wnd, 0, Box::new(job));
     });
     unsafe {
-        let _ = SetWindowPos(c().wnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW); // por cima da foto
+        if SetWindowPos(c().wnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW).is_err() {
+            hide_cap();
+            finish_comp();
+            return true;
+        }
     }
     dock::raise();
     if !restore {
@@ -1216,24 +1370,25 @@ fn comp_start(h: HWND) -> bool {
         hide_cap(); // o compositor já está na tela: a foto parada sai
     }
     // restaurar: a janela de verdade só volta no fim, por baixo do último quadro (nada cobre o resto da tela)
-    unsafe {
-        SetTimer(c().wnd, T_END, (d * 1000.0).round() as u32 + 20, None);
+    if !arm_timer(T_END, (d * 1000.0).round() as u32 + 20) {
+        finish_comp();
+        return true;
     }
     log!("gênio (compositor): {total} faixas em {} níveis, foto {sw}x{sh} em {t_snap:.1} ms, faixas até {t_strips:.1} ms, preparo {:.1} ms; o resto é com o DWM", c().levels, anim::now() - t0);
     dock::update();
     true
 }
-fn post_medias(wnd: isize, w_: usize, m: Box<Medias>) {
+fn post_medias(media: &std::sync::mpsc::SyncSender<(usize, Box<Medias>)>, wnd: isize, w_: usize, m: Box<Medias>) {
     // diagnóstico: bin\genio-sem-medias / genio-sem-niveis desligam as cópias (para achar qual muda o canto)
     if let Some(dir) = std::env::current_exe().ok().and_then(|e| e.parent().map(|p| p.to_path_buf())) {
         if dir.join(if w_ == 1 { "genio-sem-niveis" } else { "genio-sem-medias" }).exists() {
             return;
         }
     }
-    let p = Box::into_raw(m);
-    unsafe {
-        if PostMessageW(HWND(wnd as *mut _), WM_GN_MEDIA, WPARAM(w_), LPARAM(p as isize)).is_err() {
-            drop(Box::from_raw(p));
+    let generation = m.gen;
+    if media.try_send((w_, m)).is_ok() {
+        unsafe {
+            let _ = PostMessageW(HWND(wnd as *mut _), WM_GN_MEDIA, WPARAM(generation as usize), LPARAM(0));
         }
     }
 }
@@ -1243,26 +1398,24 @@ unsafe extern "system" fn comp_proc(h: HWND, m: u32, w_: WPARAM, l: LPARAM) -> L
         return LRESULT(MA_NOACTIVATE as isize);
     }
     if m == WM_TIMER && h == cm.wnd {
-        match w_.0 {
-            T_BACK => {
-                let _ = KillTimer(h, T_BACK);
-                real_back();
-                let _ = SetWindowPos(cm.wnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
-                dock::raise();
-            }
+        // KillTimer does not remove already queued WM_TIMER messages.
+        if !cm.active || cm.timer == 0 || w_.0 != cm.timer {
+            return LRESULT(0);
+        }
+        let _ = KillTimer(h, cm.timer);
+        cm.timer = 0;
+        match w_.0 & 7 {
             T_END => {
-                let _ = KillTimer(h, T_END);
                 if s().a.restore {
                     // o último quadro fica enquanto a janela redesenha
                     real_back();
                     let _ = SetWindowPos(cm.wnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
-                    SetTimer(h, T_SETTLE, 320, None);
+                    if !arm_timer(T_SETTLE, 320) { finish_comp(); }
                 } else {
                     finish_comp();
                 }
             }
             T_SETTLE => {
-                let _ = KillTimer(h, T_SETTLE);
                 if !fade_out() {
                     finish_comp();
                 }
@@ -1274,11 +1427,13 @@ unsafe extern "system" fn comp_proc(h: HWND, m: u32, w_: WPARAM, l: LPARAM) -> L
     }
     if m == WM_GN_MEDIA && h == cm.wnd {
         // as cópias chegaram da thread: sobem para a placa e entram por baixo
-        let md = Box::from_raw(l.0 as *mut Medias);
-        if md.gen != cm.gen || !cm.active {
+        if !cm.active || w_.0 != cm.gen as usize {
             return LRESULT(0);
         }
-        if w_.0 == 1 {
+        let Some((kind, md)) = cm.media.as_ref().and_then(|rx| rx.try_recv().ok()) else {
+            return LRESULT(0);
+        };
+        if kind == 1 {
             // os níveis menores
             for k in 1..md.n.min(cm.levels) {
                 if cm.surf[k].is_none() {
@@ -1525,6 +1680,9 @@ unsafe extern "system" fn esconde_anexo(w_: HWND, l: LPARAM) -> BOOL {
     TRUE
 }
 fn start(h: HWND, slot: RECT, restore: bool) {
+    if crate::genio_gpu::is_active() {
+        crate::genio_gpu::finish();
+    }
     let st = s();
     if !restore {
         unsafe {
@@ -1564,7 +1722,20 @@ fn start(h: HWND, slot: RECT, restore: bool) {
     }
     let escala = shell::setting("minimizar_efeito", "genio") == "escala";
     st.a = Anim { target: h, win: vis, slot, src, restore, inset, maxed, escala, dur: DURATION * anim::velocidade(), n: ((vis.bottom - vis.top) / 5).clamp(24, MAX_STRIPS), ..Default::default() };
-    if shell::setting("genio_motor", "composicao") == "composicao" && comp_start(h) {
+    let motor = shell::setting("genio_motor", "composicao");
+    if !escala && motor == "gpu" && comp_init(shell::inst()) {
+        // Mesh vertices interpolate from the source window to the slot, plus the shadow.
+        let bounds = RECT {
+            left: vis.left.min(slot.left) - 64,
+            top: vis.top.min(slot.top) - 64,
+            right: vis.right.max(slot.right) + 64,
+            bottom: vis.bottom.max(slot.bottom) + 64,
+        };
+        if crate::genio_gpu::start(shell::inst(), h, bounds, restore) {
+            return;
+        }
+    }
+    if (motor == "composicao" || motor == "gpu") && comp_init(shell::inst()) && comp_start(h) {
         return;
     }
     let o = st.ov_rect;
@@ -1649,9 +1820,8 @@ unsafe extern "system" fn on_minimize(_: HWINEVENTHOOK, ev: u32, h: HWND, obj: i
     if revelar::owns(h) || (oculta && !apps::oculta_com_genio(h)) || paused() {
         return; // Ocultar: só a da frente vai pelo gênio; Win+D: sem o gênio
     }
-    let st = s();
-    if st.running && st.a.target == h {
-        log!("gênio: aviso de minimizou {:.1} ms depois do começo", anim::now() - st.a.t0);
+    if busy(h) {
+        log!("gênio: aviso de minimizou {:.1} ms depois do começo", anim::now() - s().a.t0);
         return; // já começou pela pergunta do Windows
     }
     if burst_minimize(h) {
@@ -1718,7 +1888,9 @@ pub fn create(hi: HINSTANCE) -> bool {
             }
             st.changed_anim = st.prev_anim; // ao sair devolve a do usuário, mesmo que um Shell anterior a tenha deixado desligada
         }
-        if !COMP_INICIADO.load(std::sync::atomic::Ordering::Relaxed) && shell::setting("genio_motor", "composicao") == "composicao" {
+        if !COMP_INICIADO.load(std::sync::atomic::Ordering::Relaxed)
+            && matches!(shell::setting("genio_motor", "composicao").as_str(), "composicao" | "gpu")
+        {
             comp_init(hi);
             COMP_INICIADO.store(true, std::sync::atomic::Ordering::Relaxed);
         }
@@ -1744,6 +1916,7 @@ pub fn stop() {
             finish();
         }
     }
+    crate::genio_gpu::finish();
     if st.changed_anim {
         // devolve a animação do Windows
         let mut ai = ANIMATIONINFO { cbSize: std::mem::size_of::<ANIMATIONINFO>() as u32, iMinAnimate: st.prev_anim as i32 };
@@ -1757,6 +1930,7 @@ pub fn stop() {
 /// termina aqui. Chamado pelo Dock a cada quadro; sem isto um timer perdido deixa o Dock animando para sempre.
 /// Porte: o limite usa a duração real (`a.dur`, já com a Velocidade das animações), não a constante
 pub fn vigia() {
+    crate::genio_gpu::watchdog();
     let (cm, st) = (c(), s());
     if !cm.active || !st.running {
         return;
@@ -1769,7 +1943,7 @@ pub fn vigia() {
     }
 }
 pub fn busy(h: HWND) -> bool {
-    s().running && s().a.target == h
+    (s().running && s().a.target == h) || crate::genio_gpu::busy(h)
 }
 /// Win+D: sem gênio por `ms`
 pub fn pause(ms: u32) {
@@ -1778,14 +1952,13 @@ pub fn pause(ms: u32) {
 /// HSHELL_GETMINRECT: o Windows vai minimizar `h` (ela ainda está na tela). Começa o gênio agora e responde com o lugar
 /// no Dock. false: não é uma janela nossa de animar
 pub fn on_min_rect(h: HWND, out: &mut RECT) -> bool {
-    let st = s();
     let mut wr = RECT::default();
     let off_screen = unsafe { IsIconic(h).as_bool() && (GetWindowRect(h, &mut wr).is_err() || wr.left <= -30000 || wr.top <= -30000) };
-    if st.ov.0.is_null() || !ligado() || !wanted(h) || revelar::owns(h) || off_screen || paused() {
+    if s().ov.0.is_null() || !ligado() || !wanted(h) || revelar::owns(h) || off_screen || paused() {
         return false;
     }
-    if st.running && st.a.target == h {
-        *out = st.a.slot;
+    if busy(h) {
+        *out = s().a.slot;
         return true;
     }
     if burst_minimize(h) {
@@ -1808,6 +1981,10 @@ pub fn on_min_rect(h: HWND, out: &mut RECT) -> bool {
 }
 /// 0 parado, 1 minimizando, 2 restaurando
 pub fn phase(h: HWND) -> i32 {
+    let gp = crate::genio_gpu::phase(h);
+    if gp != 0 {
+        return gp;
+    }
     let st = s();
     if st.running && st.a.target == h {
         if st.a.restore {
@@ -1837,4 +2014,17 @@ pub fn restore_auto(h: HWND) -> bool {
         return restore(h, from);
     }
     false
+}
+/// última posição visível lembrada antes de minimizar (mesmo se minimizada encaixada)
+pub fn remembered_rect(h: HWND) -> Option<RECT> {
+    unsafe {
+        let mut wp = WINDOWPLACEMENT { length: std::mem::size_of::<WINDOWPLACEMENT>() as u32, ..Default::default() };
+        GetWindowPlacement(h, &mut wp).ok()?;
+        let l = s().lembradas.get(&(h.0 as isize))?;
+        if l.normal == wp.rcNormalPosition && l.vis.right > l.vis.left && l.vis.bottom > l.vis.top {
+            Some(l.vis)
+        } else {
+            None
+        }
+    }
 }

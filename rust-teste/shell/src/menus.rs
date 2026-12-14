@@ -752,11 +752,8 @@ fn choose(li: usize, idx: i32) {
         open_sub(li, idx); // o nativo abre o submenu; o nosso aparece no evento
         return;
     }
-    // pisca o item escolhido, como no Mac, e confirma no nativo
+    // Confirm immediately, without sleeping in the native menu message loop.
     let l = &mut st.levels[li];
-    l.hover = -1;
-    paint(l);
-    std::thread::sleep(std::time::Duration::from_millis(70));
     l.hover = idx;
     paint(l);
     // alguns programas ignoram a tecla (Omnisphere): se o menu ainda estiver aberto em 250 ms, o clique interno

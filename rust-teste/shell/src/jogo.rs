@@ -265,7 +265,7 @@ fn check(fg: HWND, periodic: bool) {
     }
     let pid = window_pid(fg);
     let Some((exe, why)) = is_game(fg, pid) else { return };
-    GAME_PID.store(pid, Ordering::Relaxed);
+    GAME_PID.store(pid, Ordering::Release);
     remember_fullscreen_window(fg, false);
     st.name = exe;
     st.gone = 0;
@@ -393,7 +393,10 @@ pub fn minimizar_para(alvo: HWND) {
 }
 
 pub fn na_frente() -> bool {
-    let pid = GAME_PID.load(Ordering::Relaxed);
+    if !ON.load(Ordering::Relaxed) {
+        return false;
+    }
+    let pid = GAME_PID.load(Ordering::Acquire);
     pid != 0 && window_pid(unsafe { GetForegroundWindow() }) == pid
 }
 

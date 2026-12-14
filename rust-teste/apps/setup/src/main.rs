@@ -213,6 +213,16 @@ fn kill(exe: &str) {
         }
     }
 }
+// A timed-out helper may still be writing. Stop before touching its files.
+fn helper_finished(exe: &str, args: &str, ms: u32, hide: bool) -> bool {
+    if run_wait(exe, args, ms, hide) != u32::MAX {
+        return true;
+    }
+    fail(&t("Não foi possível confirmar o fim do processo auxiliar. Verifique-o antes de tentar novamente.",
+            "Could not confirm that the helper finished. Check it before retrying."));
+    false
+}
+
 fn run_wait(exe: &str, args: &str, ms: u32, hide: bool) -> u32 {
     unsafe {
         let mut cmd = wz(&format!("\"{exe}\" {args}"));
@@ -226,9 +236,12 @@ fn run_wait(exe: &str, args: &str, ms: u32, hide: bool) -> u32 {
         if CreateProcessW(None, PWSTR(cmd.as_mut_ptr()), None, None, FALSE, if hide { CREATE_NO_WINDOW } else { PROCESS_CREATION_FLAGS(0) }, None, pc(&dir), &si, &mut pi).is_err() {
             return u32::MAX;
         }
-        WaitForSingleObject(pi.hProcess, ms);
-        let mut code = 0u32;
-        let _ = GetExitCodeProcess(pi.hProcess, &mut code);
+        let wait = WaitForSingleObject(pi.hProcess, ms);
+        let mut code = u32::MAX;
+        if wait != WAIT_OBJECT_0 || GetExitCodeProcess(pi.hProcess, &mut code).is_err() {
+            anota(&format!("helper: {exe}, wait={}, pid={}", wait.0, pi.dwProcessId));
+            code = u32::MAX;
+        }
         let _ = CloseHandle(pi.hThread);
         let _ = CloseHandle(pi.hProcess);
         code
@@ -870,7 +883,9 @@ fn close_everything() -> bool {
     if running("WacOSShell.exe") {
         status(&t("Fechando o WacOS…", "Quitting WacOS…"));
         if !help.is_empty() {
-            run_wait(&help, "--sair", 20000, true);
+            if !helper_finished(&help, "--sair", 20000, true) {
+                return false;
+            }
         }
         if !wait_gone("WacOSShell.exe", 20000) {
             request_close_pids(&pids("WacOSShell.exe"));
@@ -886,7 +901,9 @@ fn close_everything() -> bool {
     if running("WacOSTitleBars.exe") {
         let tb = format!("{}\\bin\\WacOSTitleBars.exe", p().dest);
         if exists(&tb) {
-            run_wait(&tb, "--sair", 10000, true);
+            if !helper_finished(&tb, "--sair", 10000, true) {
+                return false;
+            }
         }
         if running("WacOSTitleBars.exe") {
             request_close_pids(&pids("WacOSTitleBars.exe"));
@@ -1225,7 +1242,10 @@ fn do_install_impl(update: bool, defer_done: bool) -> bool {
         let aj = format!("{cfg}\\ajustes.txt");
         let finder = format!("{dest}\\bin\\WacOSFinder.exe");
         if finder_on && !read_text(&aj).contains("finder_padrao=0") && exists(&finder) {
-            run_wait(&finder, "--quieto --padrao on", 30000, true);
+            if !helper_finished(&finder, "--quieto --padrao on", 30000, true) {
+                if !defer_done { done(false); }
+                return false;
+            }
             anota("pastas no Finder: WacOSFinder.exe --padrao on");
         }
         let exe = format!("{dest}\\bin\\WacOSShell.exe");
@@ -1336,7 +1356,10 @@ fn do_uninstall() {
     set_prog(0.15);
     if !help.is_empty() {
         status(&t("Devolvendo as janelas ao visual do Windows…", "Restoring the Windows look of open windows…"));
-        run_wait(&help, "--desfazer-janelas", 30000, true);
+        if !helper_finished(&help, "--desfazer-janelas", 30000, true) {
+            done(false);
+            return;
+        }
     }
     // barra do Windows nos outros monitores
     let aj = format!("{}\\Shell\\ajustes.txt", env("APPDATA"));
@@ -1369,7 +1392,10 @@ fn do_uninstall() {
     }
     let finder = format!("{dest}\\bin\\WacOSFinder.exe");
     if exists(&finder) {
-        run_wait(&finder, "--quieto --padrao off", 30000, true);
+        if !helper_finished(&finder, "--quieto --padrao off", 30000, true) {
+            done(false);
+            return;
+        }
     }
     let progs = programs();
     del_file(&format!("{progs}\\{}.lnk", comum::edicao::NOME));
@@ -1392,7 +1418,10 @@ fn do_uninstall() {
         if exists(&ps1) {
             status(&t("Devolvendo os ícones do Windows…", "Restoring the Windows icons…"));
             let ps = format!("{}\\System32\\WindowsPowerShell\\v1.0\\powershell.exe", env("WINDIR"));
-            run_wait(&ps, &format!("-NoProfile -File \"{ps1}\" -Desfazer"), 300000, false);
+            if !helper_finished(&ps, &format!("-NoProfile -File \"{ps1}\" -Desfazer"), 300000, false) {
+                done(false);
+                return;
+            }
         }
         if backups() {
             fail(&t("Parte dos ícones do Windows não voltou. A pasta da instalação fica (os backups estão nela); tente desinstalar de novo.", "Some Windows icons were not restored. The install folder stays (the backups are in it); try uninstalling again."));

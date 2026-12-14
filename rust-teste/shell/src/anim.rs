@@ -20,7 +20,10 @@ pub fn velocidade() -> f32 {
     if reduce_motion() {
         return 1.0;
     }
-    crate::shell::setting("anim_velocidade", "100").trim().parse::<f32>().map(|v| (v / 100.0).clamp(0.5, 2.0)).unwrap_or(1.0)
+    speed_factor(&crate::shell::setting("anim_velocidade", "100"))
+}
+fn speed_factor(raw: &str) -> f32 {
+    raw.trim().parse::<f32>().ok().filter(|v| v.is_finite()).map(|v| (v / 100.0).clamp(0.5, 2.0)).unwrap_or(1.0)
 }
 /// opt-in (animacao_molas=1): Dock magnification and auto-hide follow an interruptible spring, and wheel scrolling in
 /// the Widgets gallery glides with momentum. Off: the original exponential ease, linear reveal and direct scrolling.
@@ -31,8 +34,13 @@ pub fn springs_on() -> bool {
 /// ms, QueryPerformanceCounter
 pub fn now() -> f64 {
     unsafe {
-        let (mut f, mut c) = (0i64, 0i64);
-        let _ = QueryPerformanceFrequency(&mut f);
+        static FREQ: std::sync::OnceLock<i64> = std::sync::OnceLock::new();
+        let f = *FREQ.get_or_init(|| {
+            let mut freq = 0;
+            let _ = QueryPerformanceFrequency(&mut freq);
+            freq
+        });
+        let mut c = 0;
         let _ = QueryPerformanceCounter(&mut c);
         c as f64 * 1000.0 / f.max(1) as f64
     }
@@ -337,6 +345,15 @@ impl MomentumScroll {
 mod spring_motion_tests {
     use super::*;
 
+    #[test]
+    fn speed_rejects_non_finite_and_bounds_finite_values() {
+        for value in ["NaN", "-inf", "inf", "invalid"] {
+            assert_eq!(speed_factor(value), 1.0);
+        }
+        assert_eq!(speed_factor(" 75 "), 0.75);
+        assert_eq!(speed_factor("0"), 0.5);
+        assert_eq!(speed_factor("300"), 2.0);
+    }
     #[test]
     fn spring_settles_without_overshoot_and_is_framerate_independent() {
         let mut s_slow = Spring::at(0.0, 28.0);

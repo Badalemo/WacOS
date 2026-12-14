@@ -449,84 +449,79 @@ fn list_windows() -> Vec<WinItem> {
 /// Numa thread MTA com o próprio dispositivo Direct3D (como o C++, que não pode travar a thread da janela).
 fn wgc_capture(h: HWND, efb: RECT, mon: Option<HMONITOR>) -> Option<Img> {
     let (hh, mm) = (h.0 as isize, mon.map(|m| m.0 as isize));
-    std::thread::spawn(move || -> Option<Img> {
-        unsafe {
-            let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
-            let r = (|| -> Result<Option<Img>> {
-                let (mut dev, mut ctx) = (None, None);
-                D3D11CreateDevice(None, D3D_DRIVER_TYPE_HARDWARE, HMODULE::default(), D3D11_CREATE_DEVICE_BGRA_SUPPORT, None, D3D11_SDK_VERSION, Some(&mut dev), None, Some(&mut ctx))?;
-                let (dev, ctx): (ID3D11Device, ID3D11DeviceContext) = (dev.unwrap(), ctx.unwrap());
-                let dx: IDXGIDevice = dev.cast()?;
-                let wdev: IDirect3DDevice = CreateDirect3D11DeviceFromDXGIDevice(&dx)?.cast()?;
-                if !GraphicsCaptureSession::IsSupported()? {
-                    return Ok(None);
+    unsafe {
+        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+        let r = (|| -> Result<Option<Img>> {
+            let (mut dev, mut ctx) = (None, None);
+            D3D11CreateDevice(None, D3D_DRIVER_TYPE_HARDWARE, HMODULE::default(), D3D11_CREATE_DEVICE_BGRA_SUPPORT, None, D3D11_SDK_VERSION, Some(&mut dev), None, Some(&mut ctx))?;
+            let (dev, ctx): (ID3D11Device, ID3D11DeviceContext) = (dev.unwrap(), ctx.unwrap());
+            let dx: IDXGIDevice = dev.cast()?;
+            let wdev: IDirect3DDevice = CreateDirect3D11DeviceFromDXGIDevice(&dx)?.cast()?;
+            if !GraphicsCaptureSession::IsSupported()? {
+                return Ok(None);
+            }
+            let interop = factory::<GraphicsCaptureItem, IGraphicsCaptureItemInterop>()?;
+            let item: GraphicsCaptureItem = match mm {
+                Some(m) => interop.CreateForMonitor(HMONITOR(m as *mut c_void))?,
+                None => interop.CreateForWindow(HWND(hh as *mut c_void))?,
+            };
+            let pool = Direct3D11CaptureFramePool::CreateFreeThreaded(&wdev, DirectXPixelFormat::B8G8R8A8UIntNormalized, 1, item.Size()?)?;
+            let ses = pool.CreateCaptureSession(&item)?;
+            let _ = ses.SetIsCursorCaptureEnabled(false);
+            let _ = ses.SetIsBorderRequired(false);
+            ses.StartCapture()?;
+            let mut f = None;
+            for _ in 0..120 {
+                if let Ok(x) = pool.TryGetNextFrame() {
+                    f = Some(x);
+                    break;
                 }
-                let interop = factory::<GraphicsCaptureItem, IGraphicsCaptureItemInterop>()?;
-                let item: GraphicsCaptureItem = match mm {
-                    Some(m) => interop.CreateForMonitor(HMONITOR(m as *mut c_void))?,
-                    None => interop.CreateForWindow(HWND(hh as *mut c_void))?,
-                };
-                let pool = Direct3D11CaptureFramePool::CreateFreeThreaded(&wdev, DirectXPixelFormat::B8G8R8A8UIntNormalized, 1, item.Size()?)?;
-                let ses = pool.CreateCaptureSession(&item)?;
-                let _ = ses.SetIsCursorCaptureEnabled(false);
-                let _ = ses.SetIsBorderRequired(false);
-                ses.StartCapture()?;
-                let mut f = None;
-                for _ in 0..120 {
-                    if let Ok(x) = pool.TryGetNextFrame() {
-                        f = Some(x);
-                        break;
-                    }
-                    std::thread::sleep(std::time::Duration::from_millis(5));
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            let mut out = None;
+            if let Some(f) = f {
+                let access: IDirect3DDxgiInterfaceAccess = f.Surface()?.cast()?;
+                let tex: ID3D11Texture2D = access.GetInterface()?;
+                let mut d = D3D11_TEXTURE2D_DESC::default();
+                tex.GetDesc(&mut d);
+                let cs = f.ContentSize()?;
+                let (fw, fh) = (cs.Width.min(d.Width as i32), cs.Height.min(d.Height as i32));
+                // o quadro é a janela inteira (com a borda invisível) ou só a parte visível (EXTENDED_FRAME_BOUNDS)
+                let mut wr = efb;
+                if mm.is_none() {
+                    let _ = GetWindowRect(HWND(hh as *mut c_void), &mut wr);
                 }
-                let mut out = None;
-                if let Some(f) = f {
-                    let access: IDirect3DDxgiInterfaceAccess = f.Surface()?.cast()?;
-                    let tex: ID3D11Texture2D = access.GetInterface()?;
-                    let mut d = D3D11_TEXTURE2D_DESC::default();
-                    tex.GetDesc(&mut d);
-                    let cs = f.ContentSize()?;
-                    let (fw, fh) = (cs.Width.min(d.Width as i32), cs.Height.min(d.Height as i32));
-                    // o quadro é a janela inteira (com a borda invisível) ou só a parte visível (EXTENDED_FRAME_BOUNDS)
-                    let mut wr = efb;
-                    if mm.is_none() {
-                        let _ = GetWindowRect(HWND(hh as *mut c_void), &mut wr);
-                    }
-                    let mut s = RECT { left: 0, top: 0, right: efb.right - efb.left, bottom: efb.bottom - efb.top };
-                    if fw == wr.right - wr.left && fh == wr.bottom - wr.top {
-                        s = offset(s, efb.left - wr.left, efb.top - wr.top);
-                    }
-                    s = RECT { left: s.left.clamp(0, fw), right: s.right.clamp(0, fw), top: s.top.clamp(0, fh), bottom: s.bottom.clamp(0, fh) };
-                    let sd = D3D11_TEXTURE2D_DESC { Usage: D3D11_USAGE_STAGING, BindFlags: 0, CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32, MiscFlags: 0, MipLevels: 1, ArraySize: 1, ..d };
-                    let mut stg = None;
-                    if s.right - s.left >= 4 && s.bottom - s.top >= 4 && dev.CreateTexture2D(&sd, None, Some(&mut stg)).is_ok() {
-                        let stg = stg.unwrap();
-                        ctx.CopyResource(&stg, &tex);
-                        let mut m = D3D11_MAPPED_SUBRESOURCE::default();
-                        if ctx.Map(&stg, 0, D3D11_MAP_READ, 0, Some(&mut m)).is_ok() {
-                            let (w_, h_) = (s.right - s.left, s.bottom - s.top);
-                            let mut px = vec![0u8; (w_ * h_ * 4) as usize];
-                            for y in 0..h_ as usize {
-                                let src = (m.pData as *const u8).add((s.top as usize + y) * m.RowPitch as usize + s.left as usize * 4);
-                                std::ptr::copy_nonoverlapping(src, px.as_mut_ptr().add(y * w_ as usize * 4), w_ as usize * 4);
-                            }
-                            ctx.Unmap(&stg, 0);
-                            out = Some(Img { w: w_, h: h_, px, alpha: true });
+                let mut s = RECT { left: 0, top: 0, right: efb.right - efb.left, bottom: efb.bottom - efb.top };
+                if fw == wr.right - wr.left && fh == wr.bottom - wr.top {
+                    s = offset(s, efb.left - wr.left, efb.top - wr.top);
+                }
+                s = RECT { left: s.left.clamp(0, fw), right: s.right.clamp(0, fw), top: s.top.clamp(0, fh), bottom: s.bottom.clamp(0, fh) };
+                let sd = D3D11_TEXTURE2D_DESC { Usage: D3D11_USAGE_STAGING, BindFlags: 0, CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32, MiscFlags: 0, MipLevels: 1, ArraySize: 1, ..d };
+                let mut stg = None;
+                if s.right - s.left >= 4 && s.bottom - s.top >= 4 && dev.CreateTexture2D(&sd, None, Some(&mut stg)).is_ok() {
+                    let stg = stg.unwrap();
+                    ctx.CopyResource(&stg, &tex);
+                    let mut m = D3D11_MAPPED_SUBRESOURCE::default();
+                    if ctx.Map(&stg, 0, D3D11_MAP_READ, 0, Some(&mut m)).is_ok() {
+                        let (w_, h_) = (s.right - s.left, s.bottom - s.top);
+                        let mut px = vec![0u8; (w_ * h_ * 4) as usize];
+                        for y in 0..h_ as usize {
+                            let src = (m.pData as *const u8).add((s.top as usize + y) * m.RowPitch as usize + s.left as usize * 4);
+                            std::ptr::copy_nonoverlapping(src, px.as_mut_ptr().add(y * w_ as usize * 4), w_ as usize * 4);
                         }
+                        ctx.Unmap(&stg, 0);
+                        out = Some(Img { w: w_, h: h_, px, alpha: true });
                     }
-                    let _ = f.Close();
                 }
-                let _ = ses.Close();
-                let _ = pool.Close();
-                Ok(out)
-            })();
-            CoUninitialize();
-            r.ok().flatten()
-        }
-    })
-    .join()
-    .ok()
-    .flatten()
+                let _ = f.Close();
+            }
+            let _ = ses.Close();
+            let _ = pool.Close();
+            Ok(out)
+        })();
+        CoUninitialize();
+        r.ok().flatten()
+    }
 }
 /// cantos arredondados do Windows 11 (alfa direto)
 fn corners(im: &mut Img, r: f32) {
@@ -937,10 +932,51 @@ impl Default for Job {
         Job { kind: JobKind::Screens, r: RECT::default(), w: HWND::default(), mon: -1, clip: false, shadow: true }
     }
 }
-fn run(j: Job, frozen: Option<&Shot>) {
+// Only the window thread touches the screenshot UI and output configuration.
+const WM_WINDOW_READY: u32 = WM_APP + 2;
+struct CaptureResult {
+    pixels: Img,
+    bounds: RECT,
+    scale: f32,
+    clip: bool,
+}
+static CAPTURE_RESULT: std::sync::Mutex<Option<CaptureResult>> = std::sync::Mutex::new(None);
+static WINDOW_BUSY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+fn capture_window(j: Job, frozen: Option<Shot>) {
+    use std::sync::atomic::Ordering;
+    if !unsafe { IsWindow(j.w).as_bool() } || WINDOW_BUSY.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    let bounds = efb_of(j.w);
+    let mons = monitors();
+    let scale = mon_index_at(&mons, center(&bounds)).map(|i| mons[i].sc).unwrap_or(1.0);
+    let (window, notify) = (j.w.0 as isize, a().msg.0 as isize);
+    let fallback = frozen.map(|s| (s.vr, s.img));
+    let (shadow, clip) = (j.shadow, j.clip);
+    if std::thread::Builder::new().name("screenshot-window".into()).spawn(move || {
+        let shot = fallback.map(|(vr, img)| Shot { vr, img, ..Default::default() });
+        let pixels = window_image(HWND(window as *mut _), bounds, shot.as_ref(), shadow, scale);
+        *CAPTURE_RESULT.lock().unwrap() = Some(CaptureResult { pixels, bounds, scale, clip });
+        unsafe {
+            if PostMessageW(HWND(notify as *mut _), WM_WINDOW_READY, WPARAM(0), LPARAM(0)).is_err() {
+                CAPTURE_RESULT.lock().unwrap().take();
+                WINDOW_BUSY.store(false, Ordering::Release);
+            }
+        }
+    }).is_err() {
+        WINDOW_BUSY.store(false, Ordering::Release);
+    }
+}
+
+fn run(j: Job, frozen: Option<Shot>) {
+    if j.kind == JobKind::Window {
+        capture_window(j, frozen);
+        return;
+    }
     let mut fresh = Shot::default();
     let mons = monitors();
-    let shot: &Shot = match frozen {
+    let shot: &Shot = match frozen.as_ref() {
         Some(s) => s,
         None => {
             if j.kind != JobKind::Window {
@@ -988,16 +1024,7 @@ fn run(j: Job, frozen: Option<&Shot>) {
             ims.push(im);
             dpis.push(wh.map(|i| 96.0 * mons[i].sc).unwrap_or(96.0));
         }
-        JobKind::Window => {
-            if unsafe { !IsWindow(j.w).as_bool() } {
-                return;
-            }
-            let efb = efb_of(j.w);
-            wh = mon_index_at(&mons, center(&efb));
-            let sc = wh.map(|i| mons[i].sc).unwrap_or(1.0);
-            ims.push(window_image(j.w, efb, frozen, j.shadow, sc));
-            dpis.push(96.0 * sc);
-        }
+        JobKind::Window => return,
     }
     let Some(wh) = wh else { return };
     deliver(&mut ims, &dpis, j.clip, &mons[wh]);
@@ -1707,7 +1734,7 @@ fn launch(mut j: Job) {
         start_countdown(j, timer);
         return;
     }
-    run(j, Some(&shot));
+    run(j, Some(shot));
 }
 fn capture_now() {
     let s = ss();
@@ -1840,7 +1867,7 @@ fn start_session(kind: i32, clip: bool) {
         if !snap(&mut sh) {
             return;
         }
-        run(Job { kind: JobKind::Screens, clip: clip || a().cfg.dest == 2, ..Default::default() }, Some(&sh));
+        run(Job { kind: JobKind::Screens, clip: clip || a().cfg.dest == 2, ..Default::default() }, Some(sh));
         return;
     }
     a().s = Sess::default();
@@ -2518,7 +2545,7 @@ extern "system" fn msg_proc(h: HWND, m: u32, w_: WPARAM, l: LPARAM) -> LRESULT {
             let kind = w_.0 as i32;
             let clip = l.0 & 1 != 0;
             if matches!(kind, 3..=5) {
-                if a().count.is_some() {
+                if a().count.is_some() || WINDOW_BUSY.load(std::sync::atomic::Ordering::Acquire) {
                     return LRESULT(0); // contagem em andamento
                 }
                 if ss().on {
@@ -2535,6 +2562,14 @@ extern "system" fn msg_proc(h: HWND, m: u32, w_: WPARAM, l: LPARAM) -> LRESULT {
             return LRESULT(0);
         }
         match m {
+            WM_WINDOW_READY => {
+                let Some(result) = CAPTURE_RESULT.lock().unwrap().take() else { return LRESULT(0) };
+                WINDOW_BUSY.store(false, std::sync::atomic::Ordering::Release);
+                let mons = monitors();
+                if let Some(i) = mon_index_at(&mons, center(&result.bounds)) {
+                    deliver(&mut [result.pixels], &[96.0 * result.scale], result.clip, &mons[i]);
+                }
+            }
             WM_APP_KEY => on_key(w_.0 as u16, l.0 != 0),
             WM_TIMER if w_.0 == T_COUNT => tick_count(),
             WM_DISPLAYCHANGE => {

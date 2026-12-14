@@ -28,7 +28,7 @@ use comum::windows::Win32::UI::Shell::{IVirtualDesktopManager, VirtualDesktopMan
 use comum::windows::Win32::UI::WindowsAndMessaging::*;
 use comum::*;
 
-use crate::{anim, apps, dock, fotojanela, liquid, log, mesa, mesas, shell, ui};
+use crate::{anim, apps, dock, espaco_slide, fotojanela, gestos, liquid, log, mesa, mesas, shell, ui};
 
 const WM_MC_FRAME: u32 = WM_APP + 60;
 const ANIM_MS: f32 = 300.0;
@@ -46,6 +46,8 @@ const WM_MOUSELEAVE_: u32 = 0x02A3;
 #[derive(Clone, Default)]
 struct Win {
     h: HWND,
+    /// minimizada (mostrada com miniatura em cache do DWM ou cartão com título)
+    minimized: bool,
     /// PR #355: minimizada ou noutra Mesa (sem miniatura viva): um cartão com o título
     placeholder: bool,
     th: isize,
@@ -71,6 +73,19 @@ struct Fly {
     from: RectF,
     to: RectF,
     t0: f64,
+}
+struct ExposeSlide {
+    id: String,
+    name: String,
+    wins: Vec<Win>,
+    origin: Option<RECT>,
+    direction: f32,
+    raw: f32,
+    offset: f32,
+    dirty: bool,
+    settle: Option<f32>,
+    vel: f32,
+    last_ms: f64,
 }
 #[derive(Default)]
 struct S {
@@ -112,6 +127,7 @@ struct S {
     app_id: String,
     app_name: String,
     app_next: bool,
+    expose_slide: Option<ExposeSlide>,
     hover_desk: i32,
     hover_x: bool,
     x_wnd: HWND,
@@ -119,6 +135,7 @@ struct S {
     x_pending: HWND,
     x_hot: bool,
     // compositor
+    generation: u32,
     cd: Option<IDCompositionDevice>,
     ct: Option<IDCompositionTarget>,
     croot: Option<IDCompositionVisual>,
@@ -286,10 +303,50 @@ fn efb(h: HWND) -> Option<RECT> {
     let mut r = RECT::default();
     unsafe { DwmGetWindowAttribute(h, DWMWA_EXTENDED_FRAME_BOUNDS, &mut r as *mut _ as *mut _, std::mem::size_of::<RECT>() as u32) }.ok().map(|_| r)
 }
-fn wanted(h: HWND, vdm: Option<&IVirtualDesktopManager>) -> bool {
+pub(crate) fn minimized_screen_rect(normal: RECT, flags: u32, mon_rect: RECT, work_rect: RECT) -> RECT {
+    if flags & WPF_RESTORETOMAXIMIZED.0 != 0 {
+        return work_rect;
+    }
+    let (dx, dy) = (work_rect.left - mon_rect.left, work_rect.top - mon_rect.top);
+    RECT {
+        left: normal.left + dx,
+        top: normal.top + dy,
+        right: normal.right + dx,
+        bottom: normal.bottom + dy,
+    }
+}
+fn minimized_window_rect(h: HWND) -> Option<RECT> {
+    if let Some(r) = crate::genio::remembered_rect(h) {
+        return Some(r);
+    }
     unsafe {
-        // PR #355: no Exposé do app as minimizadas e as das outras Mesas também entram (como cartões)
-        if !IsWindowVisible(h).as_bool() || apps::is_shell_window(h) || (IsIconic(h).as_bool() && !app_expose()) {
+        let mut wp = WINDOWPLACEMENT { length: std::mem::size_of::<WINDOWPLACEMENT>() as u32, ..Default::default() };
+        GetWindowPlacement(h, &mut wp).ok()?;
+        let hm = MonitorFromRect(&wp.rcNormalPosition, MONITOR_DEFAULTTONEAREST);
+        let mut mi = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
+        if !GetMonitorInfoW(hm, &mut mi).as_bool() {
+            return Some(wp.rcNormalPosition);
+        }
+        Some(minimized_screen_rect(wp.rcNormalPosition, wp.flags.0, mi.rcMonitor, mi.rcWork))
+    }
+}
+pub(crate) fn win_thumb_opacity(minimized: bool, picked: bool, closing: bool, p: f32) -> u8 {
+    if !minimized {
+        return 255;
+    }
+    let u = p.clamp(0.0, 1.0);
+    if !closing {
+        (255.0 * u).round() as u8
+    } else if picked {
+        255
+    } else {
+        (255.0 * (1.0 - u)).round() as u8
+    }
+}
+fn wanted(h: HWND, mon: &RECT, shell_cloaked: &mut bool) -> bool {
+    unsafe {
+        // janelas minimizadas da Mesa atual também entram no Mission Control e no Exposé do app
+        if !IsWindowVisible(h).as_bool() || apps::is_shell_window(h) {
             return false;
         }
         let ex = GetWindowLongW(h, GWL_EXSTYLE) as u32;
@@ -303,7 +360,8 @@ fn wanted(h: HWND, vdm: Option<&IVirtualDesktopManager>) -> bool {
         }
         let mut cloaked = 0u32;
         let _ = DwmGetWindowAttribute(h, DWMWA_CLOAKED, &mut cloaked as *mut _ as *mut _, 4);
-        if cloaked != 0 && (!app_expose() || cloaked & !DWM_CLOAKED_SHELL != 0) {
+        *shell_cloaked = cloaked != 0;
+        if cloaked & !DWM_CLOAKED_SHELL != 0 {
             return false;
         }
         if GetWindowTextLengthW(h) == 0 && !lone {
@@ -319,22 +377,15 @@ fn wanted(h: HWND, vdm: Option<&IVirtualDesktopManager>) -> bool {
         if ex & WS_EX_TOPMOST.0 != 0 && GetWindowDisplayAffinity(h, &mut afinidade).is_ok() && afinidade != 0 {
             return false;
         }
-        if app_expose() {
-            if apps::expose_id(h) != s().app_id {
+        if IsIconic(h).as_bool() {
+            // minimizada: conta no monitor de onde ela estava (sem vazar de outras Mesas)
+            let Some(r) = minimized_window_rect(h) else {
+                return false;
+            };
+            if r.right - r.left < 60 || r.bottom - r.top < 40 {
                 return false;
             }
-            if IsIconic(h).as_bool() {
-                // minimizada: conta no monitor de onde ela estava
-                let mut p = WINDOWPLACEMENT { length: std::mem::size_of::<WINDOWPLACEMENT>() as u32, ..Default::default() };
-                if GetWindowPlacement(h, &mut p).is_err() {
-                    return false;
-                }
-                return MonitorFromRect(&p.rcNormalPosition, MONITOR_DEFAULTTONEAREST) == MonitorFromRect(&s().mon, MONITOR_DEFAULTTONEAREST);
-            }
-        } else if let Some(v) = vdm {
-            if v.IsWindowOnCurrentVirtualDesktop(h).is_ok_and(|on| !on.as_bool()) {
-                return false;
-            }
+            return MonitorFromRect(&r, MONITOR_DEFAULTTONEAREST) == MonitorFromRect(mon, MONITOR_DEFAULTTONEAREST);
         }
         let r = efb(h).unwrap_or_else(|| {
             let mut r = RECT::default();
@@ -345,8 +396,39 @@ fn wanted(h: HWND, vdm: Option<&IVirtualDesktopManager>) -> bool {
             return false;
         }
         let mut x = RECT::default();
-        IntersectRect(&mut x, &r, &s().mon).as_bool()
+        IntersectRect(&mut x, &r, mon).as_bool()
     }
+}
+// App Exposé includes windows from other desktops, but only current desktop
+// windows may nominate an app for cycling. Preserve z-order in both cases.
+fn visit_overview(mon: &RECT, check_desktop: bool, mut visit: impl FnMut(HWND, bool)) {
+    let vdm: Option<IVirtualDesktopManager> = if !check_desktop || mesa::standalone() {
+        None
+    } else {
+        unsafe { CoCreateInstance(&VirtualDesktopManager, None, CLSCTX_ALL).ok() }
+    };
+    unsafe {
+        let mut h = GetTopWindow(None).unwrap_or_default();
+        while !h.0.is_null() {
+            let mut cloaked = false;
+            if wanted(h, mon, &mut cloaked) {
+                let current = !cloaked && !vdm.as_ref().is_some_and(|v|
+                    v.IsWindowOnCurrentVirtualDesktop(h).is_ok_and(|on| !on.as_bool()));
+                visit(h, current);
+            }
+            h = GetWindow(h, GW_HWNDNEXT).unwrap_or_default();
+        }
+    }
+}
+
+fn overview_windows(mon: &RECT, app: Option<&str>) -> Vec<HWND> {
+    let mut windows = Vec::new();
+    visit_overview(mon, app.is_none(), |h, current| {
+        if app.map_or(current, |id| apps::expose_id(h) == id) {
+            windows.push(h);
+        }
+    });
+    windows
 }
 fn unregister(w: &mut Win) {
     unsafe {
@@ -362,20 +444,20 @@ fn unregister(w: &mut Win) {
 }
 fn collect() {
     let st = s();
+    let app = (!st.app_id.is_empty()).then_some(st.app_id.as_str());
+    collect_windows(&overview_windows(&st.mon, app));
+}
+fn collect_windows(hs: &[HWND]) {
+    let st = s();
     for w in st.wins.iter_mut() {
         unregister(w);
     }
-    st.wins.clear();
-    let vdm: Option<IVirtualDesktopManager> = if mesa::standalone() { None } else { unsafe { CoCreateInstance(&VirtualDesktopManager, None, CLSCTX_ALL).ok() } }; // sem o Explorador não há mesas virtuais
-    let mut hs = Vec::new();
+    st.wins = make_windows(hs);
+}
+fn make_windows(hs: &[HWND]) -> Vec<Win> {
+    let st = s();
+    let mut windows = Vec::with_capacity(hs.len());
     unsafe {
-        let mut h = GetTopWindow(None).unwrap_or_default();
-        while !h.0.is_null() {
-            if wanted(h, vdm.as_ref()) {
-                hs.push(h);
-            }
-            h = GetWindow(h, GW_HWNDNEXT).unwrap_or_default();
-        }
         // registra de baixo para cima: a miniatura registrada por último fica por cima
         for &h in hs.iter().rev() {
             let mut w = Win { h, ..Default::default() };
@@ -388,14 +470,30 @@ fn collect() {
             w.title = String::from_utf16_lossy(&t[..n.max(0) as usize]);
             let mut cloaked = 0u32;
             let _ = DwmGetWindowAttribute(h, DWMWA_CLOAKED, &mut cloaked as *mut _ as *mut _, 4);
-            w.placeholder = IsIconic(h).as_bool() || cloaked != 0;
-            if w.placeholder {
-                let mut p = WINDOWPLACEMENT { length: std::mem::size_of::<WINDOWPLACEMENT>() as u32, ..Default::default() };
-                if GetWindowPlacement(h, &mut p).is_ok() {
-                    w.frame = p.rcNormalPosition;
-                }
+            let iconic = IsIconic(h).as_bool();
+            w.minimized = iconic;
+            if iconic || cloaked != 0 {
+                w.frame = minimized_window_rect(h).unwrap_or(w.frame);
                 if w.frame.right - w.frame.left < 60 || w.frame.bottom - w.frame.top < 40 {
                     w.frame = RECT { left: st.mon.left, top: st.mon.top, right: st.mon.left + 640, bottom: st.mon.top + 400 };
+                }
+                if iconic && cloaked == 0 {
+                    match DwmRegisterThumbnail(st.wnd, h) {
+                        Ok(th) => {
+                            let sz = DwmQueryThumbnailSourceSize(th).unwrap_or_default();
+                            if sz.cx >= 60 && sz.cy >= 40 {
+                                w.th = th;
+                                w.src = RECT { left: 0, top: 0, right: sz.cx, bottom: sz.cy };
+                                w.placeholder = false;
+                            } else {
+                                let _ = DwmUnregisterThumbnail(th);
+                                w.placeholder = true;
+                            }
+                        }
+                        Err(_) => w.placeholder = true,
+                    }
+                } else {
+                    w.placeholder = true;
                 }
             } else {
                 match DwmRegisterThumbnail(st.wnd, h) {
@@ -403,13 +501,14 @@ fn collect() {
                     Err(_) => w.placeholder = true,
                 }
             }
-            if bar() && !w.placeholder {
+            if bar() && !w.placeholder && !w.minimized {
                 w.mini = DwmRegisterThumbnail(st.wnd, h).unwrap_or(0);
             }
             log!("mission control: janela \"{}\" ({}) {}x{} ex={:08X}", w.title, class_of(h), w.frame.right - w.frame.left, w.frame.bottom - w.frame.top, GetWindowLongW(h, GWL_EXSTYLE) as u32);
-            st.wins.push(w);
+            windows.push(w);
         }
     }
+    windows
 }
 /// topo da área das janelas: abaixo da barra de Mesas (fina ou aberta); no Exposé do app, só o nome em cima
 fn bar_height_px(b: f32) -> f32 {
@@ -419,19 +518,21 @@ fn bar_height_px(b: f32) -> f32 {
         64.0 * sc()
     }
 }
-/// arrumação como a do Mac: as janelas em linhas, na ordem em que estão na tela (de cima para baixo, da esquerda para
-/// a direita). Testa de 1 a n linhas e fica com a que deixa as janelas maiores.
+/// Área disponível para as janelas, descontando a barra de Mesas e o Dock.
 fn layout(b: f32) {
+    layout_windows(&mut s().wins, b);
+}
+fn layout_windows(wins: &mut [Win], b: f32) {
     let st = s();
-    let n = st.wins.len();
-    if n == 0 {
+    if wins.is_empty() {
         return;
     }
     let k_ = sc();
     let top = bar_height_px(b) + 14.0 * k_;
-    // o Dock embaixo tira espaço de baixo; à esquerda ou à direita, daquele lado
+    // o Dock embaixo tira espaço de baixo; à esquerda ou à direita, daquele lado (só se há Dock visível neste monitor)
+    let dock_here = dock::has_on_monitor(unsafe { MonitorFromRect(&st.mon, MONITOR_DEFAULTTONEAREST) });
     let dpos = dock::posicao();
-    let rh = dock::reserved_height() as f32;
+    let rh = if dock_here { dock::reserved_height() as f32 } else { 0.0 };
     let (dock_b, dock_l, dock_r) = (if dpos == 0 { rh } else { 0.0 }, if dpos == 1 { rh } else { 0.0 }, if dpos == 2 { rh } else { 0.0 });
     let bottom = hh() - dock_b - 18.0 * k_;
     let mut area = rf(dock_l + 28.0 * k_, top, ww() - dock_r - 28.0 * k_, bottom);
@@ -440,70 +541,87 @@ fn layout(b: f32) {
         area.left = dock_l + 20.0 * k_;
         area.right = ww() - dock_r - 20.0 * k_;
         area.top = top.max(80.0 * k_);
-        area.bottom = hh() - if dpos == 0 { 104.0 * k_ } else { 24.0 * k_ };
+        area.bottom = hh() - if dock_here && dpos == 0 { 104.0 * k_ } else { 24.0 * k_ };
     }
-    let (aw, ah, gap) = (area.right - area.left, area.bottom - area.top, 34.0 * k_);
-    let fr: Vec<RECT> = st.wins.iter().map(|w| w.frame).collect();
-    let cy = |i: usize| (fr[i].top + fr[i].bottom) as f32 / 2.0;
-    let cx = |i: usize| (fr[i].left + fr[i].right) as f32 / 2.0;
-    let wd = |i: usize| (fr[i].right - fr[i].left) as f32;
-    let ht = |i: usize| (fr[i].bottom - fr[i].top) as f32;
-    let mut order: Vec<usize> = (0..n).collect();
-    order.sort_by(|&x, &y| cy(x).partial_cmp(&cy(y)).unwrap_or(std::cmp::Ordering::Equal));
-    let (mut best_rows, mut best_score) = (1usize, -1f32);
-    for rows in 1..=n {
-        let cols = n.div_ceil(rows);
-        let (cw, ch) = ((aw - gap * (cols as f32 - 1.0)) / cols as f32, (ah - gap * (rows as f32 - 1.0)) / rows as f32);
-        if cw <= 0.0 || ch <= 0.0 {
-            continue;
-        }
-        let score: f32 = (0..n).map(|i| {
-            let k = (cw / wd(i)).min(ch / ht(i)).min(0.86);
-            wd(i) * ht(i) * k * k
-        }).sum();
-        if score > best_score * 1.02 {
-            best_score = score;
-            best_rows = rows;
-        }
+    let frames: Vec<_> = wins.iter().map(|w| w.frame).collect();
+    for (window, target) in wins.iter_mut().zip(overview_targets(&frames, area, 34.0 * k_)) {
+        window.to = target;
     }
-    let rows = best_rows;
-    let cols = n.div_ceil(rows);
-    let (cw, ch) = ((aw - gap * (cols as f32 - 1.0)) / cols as f32, (ah - gap * (rows as f32 - 1.0)) / rows as f32);
-    for r in 0..rows {
-        let (a, bb) = (r * cols, (r * cols + cols).min(n));
-        if a >= n {
-            break;
-        }
-        let mut row: Vec<usize> = order[a..bb].to_vec();
-        row.sort_by(|&x, &y| cx(x).partial_cmp(&cx(y)).unwrap_or(std::cmp::Ordering::Equal));
-        // largura real da linha (janelas encolhidas) para centralizar a linha incompleta
-        let ks: Vec<f32> = row.iter().map(|&i| (cw / wd(i)).min(ch / ht(i)).min(0.86)).collect();
-        let total: f32 = row.iter().zip(&ks).map(|(&i, k)| wd(i) * k).sum::<f32>() + gap * (row.len() as f32 - 1.0);
-        let mut x = area.left + (aw - total) / 2.0;
-        let yc = area.top + r as f32 * (ch + gap) + ch / 2.0;
-        for (j, &i) in row.iter().enumerate() {
-            let (w2, h2) = (wd(i) * ks[j], ht(i) * ks[j]);
-            st.wins[i].to = rf(x, yc - h2 / 2.0, x + w2, yc + h2 / 2.0);
-            x += w2 + gap;
-        }
+}
+
+/// Arruma linhas compactas, com a mesma escala para todas as janelas.
+fn overview_targets(frames: &[RECT], area: RectF, preferred_gap: f32) -> Vec<RectF> {
+    struct Row<'a> {
+        windows: &'a [usize],
+        width: f32,
+        height: f32,
     }
-    // trava: tudo dentro da área (nada cortado na borda nem por baixo do Dock)
-    let mut bb = st.wins[0].to;
-    for w in &st.wins {
-        bb.left = bb.left.min(w.to.left);
-        bb.top = bb.top.min(w.to.top);
-        bb.right = bb.right.max(w.to.right);
-        bb.bottom = bb.bottom.max(w.to.bottom);
+
+    let n = frames.len();
+    if n == 0 {
+        return Vec::new();
     }
-    let k = 1f32.min(aw / (bb.right - bb.left).max(1.0)).min(ah / (bb.bottom - bb.top).max(1.0));
-    if k < 0.999 || bb.left < area.left - 0.5 || bb.top < area.top - 0.5 || bb.right > area.right + 0.5 || bb.bottom > area.bottom + 0.5 {
-        log!("mission control: arrumação passou da área ({:.0},{:.0},{:.0},{:.0} em {:.0},{:.0},{:.0},{:.0}); encolhendo", bb.left, bb.top, bb.right, bb.bottom, area.left, area.top, area.right, area.bottom);
-        let (bcx, bcy, acx, acy) = ((bb.left + bb.right) / 2.0, (bb.top + bb.bottom) / 2.0, (area.left + area.right) / 2.0, (area.top + area.bottom) / 2.0);
-        let f = |v: f32, c0: f32, c1: f32| c1 + (v - c0) * k;
-        for w in st.wins.iter_mut() {
-            w.to = rf(f(w.to.left, bcx, acx), f(w.to.top, bcy, acy), f(w.to.right, bcx, acx), f(w.to.bottom, bcy, acy));
+    let width = (area.right - area.left).max(1.0);
+    let height = (area.bottom - area.top).max(1.0);
+    let frame_width = |i: usize| (frames[i].right - frames[i].left).max(1) as f32;
+    let frame_height = |i: usize| (frames[i].bottom - frames[i].top).max(1) as f32;
+    let mut order: Vec<_> = (0..n).collect();
+    order.sort_by_key(|&i| i64::from(frames[i].top) + i64::from(frames[i].bottom));
+
+    let mut best_rows = Vec::with_capacity(n);
+    let mut rows = Vec::with_capacity(n);
+    let mut best_scale = 0.0;
+    let mut best_gap = 0.0;
+    for row_count in 1..=n {
+        let columns = n.div_ceil(row_count);
+        let gap = preferred_gap
+            .min(width * 0.45 / columns.saturating_sub(1).max(1) as f32)
+            .min(height * 0.45 / row_count.saturating_sub(1).max(1) as f32);
+        let mut remaining = order.as_slice();
+        rows.clear();
+        rows.extend((0..row_count)
+            .map(|row| {
+                let count = n / row_count + usize::from(row < n % row_count);
+                let (windows, rest) = remaining.split_at(count);
+                remaining = rest;
+                Row {
+                    windows,
+                    width: windows.iter().map(|&i| frame_width(i)).sum(),
+                    height: windows.iter().map(|&i| frame_height(i)).fold(0.0, f32::max),
+                }
+            }));
+        let total_height: f32 = rows.iter().map(|row| row.height).sum();
+        let mut scale = 0.86_f32.min((height - gap * (row_count - 1) as f32) / total_height);
+        for row in &rows {
+            scale = scale.min((width - gap * (row.windows.len() - 1) as f32) / row.width);
+        }
+        if scale > best_scale * 1.02 {
+            std::mem::swap(&mut best_rows, &mut rows);
+            best_scale = scale;
+            best_gap = gap;
         }
     }
+
+    let stack_height = best_rows.iter().map(|row| row.height * best_scale).sum::<f32>()
+        + best_gap * (best_rows.len() - 1) as f32;
+    let mut y = area.top + (height - stack_height) / 2.0;
+    let mut targets = vec![RectF::default(); n];
+    for row in best_rows {
+        let row_width = row.width * best_scale + best_gap * (row.windows.len() - 1) as f32;
+        let row_height = row.height * best_scale;
+        let mut x = area.left + (width - row_width) / 2.0;
+        let mut windows = row.windows.to_vec();
+        windows.sort_by_key(|&i| i64::from(frames[i].left) + i64::from(frames[i].right));
+        for i in windows {
+            let window_width = frame_width(i) * best_scale;
+            let window_height = frame_height(i) * best_scale;
+            let top = y + (row_height - window_height) / 2.0;
+            targets[i] = rf(x, top, x + window_width, top + window_height);
+            x += window_width + best_gap;
+        }
+        y += row_height + best_gap;
+    }
+    targets
 }
 /// nova posição a partir de onde estão agora (barra cresceu/encolheu)
 fn retarget(b: f32) {
@@ -550,9 +668,39 @@ fn update_fly() {
         }
     });
 }
+fn shifted(r: RectF, x: f32) -> RectF {
+    rf(r.left + x, r.top, r.right + x, r.bottom)
+}
+fn slide_thumb(w: &Win, dst: RectF, width: f32, visible: bool) -> DWM_THUMBNAIL_PROPERTIES {
+    let left = dst.left.max(0.0);
+    let right = dst.right.min(width);
+    if !visible || left.round() >= right.round() {
+        return thumb_props(dst, w.src, false, 255);
+    }
+    let scale = (w.src.right - w.src.left) as f32 / (dst.right - dst.left);
+    let mut src = w.src;
+    src.left += ((left - dst.left) * scale).round() as i32;
+    src.right -= ((dst.right - right) * scale).round() as i32;
+    thumb_props(rf(left, dst.top, right, dst.bottom), src, src.left < src.right, 255)
+}
 fn update_thumbs() {
     update_fly();
     let st = s();
+    if let Some(slide) = &st.expose_slide {
+        let width = ww();
+        let outgoing = slide.offset * width;
+        let incoming = (slide.offset - slide.direction) * width;
+        for (wins, offset, visible) in [
+            (&st.wins, outgoing, slide.origin.is_none()),
+            (&slide.wins, incoming, true),
+        ] {
+            for w in wins.iter().filter(|w| w.th != 0) {
+                let dst = shifted(w.to, offset);
+                unsafe { let _ = DwmUpdateThumbnailProperties(w.th, &slide_thumb(w, dst, width, visible)); }
+            }
+        }
+        return;
+    }
     let (b, k) = (bar_now(), sc());
     let a = (b * 2.0 - 1.0).clamp(0.0, 1.0);
     let dr = desk_thumb_rect(st.cur, k);
@@ -567,9 +715,14 @@ fn update_thumbs() {
             let _ = DwmUpdateThumbnailProperties(w.mini, &thumb_props(d, w.src, a > 0.01 && !st.closing, (255.0 * a).round() as u8));
         }
     }
+    let p = progress();
     for w in &st.wins {
+        if w.th == 0 {
+            continue;
+        }
+        let op = win_thumb_opacity(w.minimized, w.h == st.pick, st.closing, p);
         unsafe {
-            let _ = DwmUpdateThumbnailProperties(w.th, &thumb_props(current(w), w.src, !st.comp_anim, 255));
+            let _ = DwmUpdateThumbnailProperties(w.th, &thumb_props(current(w), w.src, !st.comp_anim && op > 0, op));
         }
     }
 }
@@ -587,14 +740,21 @@ fn desk_label_rect(i: usize, k: f32) -> RectF {
     }
     rf(x, 10.0, x + tw(&st.desks[i]) + 24.0, 38.0)
 }
-/// barra aberta: miniaturas das mesas
+/// barra aberta: miniaturas das mesas (limitadas para caber na barra em monitores verticais ou estreitos)
+fn calc_desk_thumb_rect(i: usize, n: usize, wd: f32, hd: f32) -> RectF {
+    let count = n.max(1) as f32;
+    let aspect = (hd / wd.max(1.0)).clamp(0.25, 4.0);
+    let available = (wd - 120.0).max(0.0);
+    let gap = 24.0_f32.min((wd * 0.03).max(8.0)).min(available / (2.0 * count));
+    let width = 180.0_f32.min(112.0 / aspect).min((available - (count - 1.0) * gap) / count);
+    let height = width * aspect;
+    let total = count * width + (count - 1.0) * gap;
+    let x = (wd - total) / 2.0 + i as f32 * (width + gap);
+    let top = 26.0 + (112.0 - height) * 0.35;
+    rf(x, top, x + width, top + height)
+}
 fn desk_thumb_rect(i: usize, k: f32) -> RectF {
-    let n = s().desks.len().max(1) as f32;
-    let (tw_, gap) = (180.0, 24.0);
-    let th = tw_ * hh() / ww();
-    let total = n * tw_ + (n - 1.0) * gap;
-    let x = ww() / k / 2.0 - total / 2.0 + i as f32 * (tw_ + gap);
-    rf(x, 26.0, x + tw_, 26.0 + th)
+    calc_desk_thumb_rect(i, s().desks.len(), ww() / k, hh() / k)
 }
 fn plus_rect(k: f32) -> RectF {
     rf(ww() / k - 58.0, 8.0, ww() / k - 18.0, 48.0)
@@ -625,6 +785,28 @@ unsafe fn push_op(dc: &ID2D1DeviceContext, op: f32, mask: Option<&ID2D1Geometry>
 unsafe fn text(dc: &ID2D1DeviceContext, t: &str, tf: &Option<IDWriteTextFormat>, r: RectF, br: &ID2D1SolidColorBrush) {
     if let Some(tf) = tf {
         dc.DrawText(&w(t), tf, &r, br, D2D1_DRAW_TEXT_OPTIONS_NONE, DWRITE_MEASURING_MODE_NATURAL);
+    }
+}
+unsafe fn draw_preview(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, w: &Win, r: RectF, op: f32, title: bool) {
+    let tf = &s().tf_title;
+    if w.placeholder {
+        let dark = ui::dark();
+        br.SetColor(&if dark { col(0.12, 0.13, 0.15, 0.98 * op) } else { col(0.92, 0.93, 0.95, 0.98 * op) });
+        dc.FillRoundedRectangle(&rr(r, 10.0, 10.0), br);
+        br.SetColor(&if dark { col(0.63, 0.64, 0.67, 0.75 * op) } else { col(0.32, 0.35, 0.39, 0.75 * op) });
+        dc.DrawRoundedRectangle(&rr(r, 10.0, 10.0), br, 1.0, None);
+        let cy = (r.top + r.bottom) / 2.0;
+        br.SetColor(&if dark { col(1.0, 1.0, 1.0, op) } else { col(0.10, 0.11, 0.13, op) });
+        text(dc, &w.title, tf, rf(r.left + 10.0, cy - 10.0, r.right - 10.0, cy + 10.0), br);
+        return;
+    }
+    if w.minimized && op > 0.01 {
+        br.SetColor(&if ui::dark() { col(0.12, 0.13, 0.15, 0.35 * op) } else { col(0.92, 0.93, 0.95, 0.35 * op) });
+        dc.FillRoundedRectangle(&rr(r, 10.0, 10.0), br);
+    }
+    if title {
+        br.SetColor(&col(1.0, 1.0, 1.0, 0.90 * op));
+        text(dc, &w.title, tf, rf(r.left, r.bottom + 5.0, r.right, r.bottom + 24.0), br);
     }
 }
 fn paint() {
@@ -670,7 +852,13 @@ unsafe fn draw(dc: &ID2D1DeviceContext, k: f32) {
         // Exposé do app: o nome do app no alto, no lugar da faixa de Mesas
         push_op(dc, dim, None);
         br.SetColor(&col(1.0, 1.0, 1.0, 0.92));
-        if !st.app_id.is_empty() {
+        if let Some(slide) = &st.expose_slide {
+            let title = rf(0.0, 18.0, wd, 50.0);
+            if slide.origin.is_none() {
+                text(dc, &st.app_name, &st.tf_desk, shifted(title, slide.offset * wd), &br);
+            }
+            text(dc, &slide.name, &st.tf_desk, shifted(title, (slide.offset - slide.direction) * wd), &br);
+        } else if !st.app_id.is_empty() {
             text(dc, &st.app_name, &st.tf_desk, rf(0.0, 18.0, wd, 50.0), &br);
         }
         dc.PopLayer();
@@ -751,32 +939,29 @@ unsafe fn draw(dc: &ID2D1DeviceContext, k: f32) {
         draw_strokes(dc, &br, &[(pt(px - 9.0, py), pt(px + 9.0, py)), (pt(px, py - 9.0), pt(px, py + 9.0))], 2.0, None);
         dc.PopLayer();
     }
-    // PR #355: as minimizadas e as de outra Mesa (sem miniatura viva) viram cartões com o título; no Exposé do app,
-    // todas as janelas têm o título embaixo
-    for (i, wn) in st.wins.iter().enumerate() {
-        let card = wn.placeholder || IsIconic(wn.h).as_bool();
-        if !card && (!app_expose() || i as i32 == st.hover || st.closing) {
-            continue;
+    // PR #355: as minimizadas sem miniatura e as de outra Mesa viram cartões com o título; minimizadas com
+    // miniatura viva do DWM ganham fundo sutil; no Exposé do app, todas têm o título embaixo
+    let dips = |c: RectF| rf(c.left / k, c.top / k, c.right / k, c.bottom / k);
+    if let Some(slide) = &st.expose_slide {
+        let incoming = (slide.offset - slide.direction) * wd;
+        if slide.origin.is_none() {
+            for w in &st.wins {
+                draw_preview(dc, &br, w, shifted(dips(w.to), slide.offset * wd), 1.0, true);
+            }
         }
-        let c = current(wn);
-        let r = rf(c.left / k, c.top / k, c.right / k, c.bottom / k);
-        let mut title = rf(r.left, r.bottom + 5.0, r.right, r.bottom + 24.0);
-        if card {
-            let dark = ui::dark();
-            br.SetColor(&if dark { col(0.12, 0.13, 0.15, 0.98) } else { col(0.92, 0.93, 0.95, 0.98) });
-            dc.FillRoundedRectangle(&rr(r, 10.0, 10.0), &br);
-            br.SetColor(&if dark { col(0.63, 0.64, 0.67, 0.75) } else { col(0.32, 0.35, 0.39, 0.75) });
-            dc.DrawRoundedRectangle(&rr(r, 10.0, 10.0), &br, 1.0, None);
-            let cy = (r.top + r.bottom) / 2.0;
-            title = rf(r.left + 10.0, cy - 10.0, r.right - 10.0, cy + 10.0);
-            br.SetColor(&if dark { col(1.0, 1.0, 1.0, 1.0) } else { col(0.10, 0.11, 0.13, 1.0) });
-        } else {
-            br.SetColor(&col(1.0, 1.0, 1.0, 0.90));
+        for w in &slide.wins {
+            draw_preview(dc, &br, w, shifted(dips(w.to), incoming), 1.0, true);
         }
-        text(dc, &wn.title, &st.tf_title, title, &br);
+        return;
+    }
+    let p = progress();
+    for (i, w) in st.wins.iter().enumerate() {
+        let op = win_thumb_opacity(w.minimized, w.h == st.pick, st.closing, p) as f32 / 255.0;
+        let title = app_expose() && i as i32 != st.hover && !st.closing;
+        draw_preview(dc, &br, w, dips(current(w)), op, title);
     }
     // janela sob o mouse: contorno azul e o título embaixo
-    let hover_card = st.hover >= 0 && (st.hover as usize) < st.wins.len() && { let w = &st.wins[st.hover as usize]; w.placeholder || IsIconic(w.h).as_bool() };
+    let hover_card = st.hover >= 0 && (st.hover as usize) < st.wins.len() && st.wins[st.hover as usize].placeholder;
     if hover_card && !st.closing && !st.comp_anim {
         let c = current(&st.wins[st.hover as usize]);
         br.SetColor(&ui::destaque_ou(col(0.04, 0.52, 1.0, 1.0)));
@@ -804,7 +989,8 @@ unsafe fn draw(dc: &ID2D1DeviceContext, k: f32) {
             let tww = (ttw + 24.0).min(d.right - d.left + 80.0);
             let cx = (d.left + d.right) / 2.0;
             let mut tr_ = rf(cx - tww / 2.0, d.bottom + 10.0, cx + tww / 2.0, d.bottom + 36.0);
-            if tr_.bottom > hd - if dock::posicao() == 0 { dock::reserved_height() as f32 } else { 0.0 } / k {
+            let dock_here = dock::has_on_monitor(MonitorFromRect(&st.mon, MONITOR_DEFAULTTONEAREST));
+            if tr_.bottom > hd - if dock_here && dock::posicao() == 0 { dock::reserved_height() as f32 } else { 0.0 } / k {
                 tr_.top = d.bottom - 34.0;
                 tr_.bottom = d.bottom - 8.0;
             }
@@ -879,6 +1065,28 @@ fn vis(cd: &IDCompositionDevice) -> Option<IDCompositionVisual> {
 }
 fn comp_init() -> bool {
     let st = s();
+    if st.generation != ui::gpu_generation() {
+        st.generation = ui::gpu_generation();
+        if let Some(live) = st.live.take() {
+            fotojanela::stop(live);
+        }
+        st.live_hs.clear();
+        st.ct = None;
+        st.cd = None;
+        st.croot = None;
+        st.cblack = None;
+        st.cwall = None;
+        st.cwins = None;
+        st.black_sc = None;
+        st.wall_fx = None;
+        st.bar_fx = None;
+        st.wall_surf = None;
+        st.wall_key.clear();
+        st.wall = None;
+        st.desk_wall = None;
+        st.wall_bmp_key.clear();
+        st.desk_key.clear();
+    }
     if st.ct.is_some() {
         return true;
     }
@@ -996,14 +1204,17 @@ fn snap_win(w: &mut Win) -> bool {
 fn snap_all() -> bool {
     let st = s();
     let t0 = anim::now();
-    // todas de uma vez pela placa de vídeo; a que falhar, pela CPU
+    // Large overviews can animate live DWM thumbnails without opening a capture per window.
+    if st.wins.len() > 8 || st.generation != ui::gpu_generation() {
+        return false;
+    }
     let hs: Vec<HWND> = st.wins.iter().map(|w| w.h).collect();
     let srcs: Vec<RECT> = st.wins.iter().map(|w| w.src).collect();
     if st.live.is_none() {
         st.live = fotojanela::start(&hs, &srcs);
         st.live_hs = hs.clone();
     }
-    let got = fotojanela::grab(st.live.as_ref(), 120);
+    let got = fotojanela::grab(st.live.as_ref(), 32);
     // na ordem de agora (a escolhida pode ter ido para cima)
     let mut gpu: Vec<Option<fotojanela::Gpu>> = (0..st.wins.len()).map(|_| None).collect();
     for (kk, g) in got.into_iter().enumerate() {
@@ -1022,7 +1233,7 @@ fn snap_all() -> bool {
                 continue;
             }
         }
-        if !snap_win(&mut st.wins[i]) {
+        if anim::now() - t0 >= 32.0 || !snap_win(&mut st.wins[i]) {
             log!("mission control: sem foto de \"{}\"; quadro a quadro", st.wins[i].title);
             return false;
         }
@@ -1099,6 +1310,12 @@ fn comp_reset(wall_op: f32) {
         }
         if let Some(f) = &st.wall_fx {
             let _ = f.SetOpacity2(wall_op);
+        }
+        if wall_op <= 0.0 {
+            if let Some(b) = &st.black_sc {
+                let _ = b.SetScaleX2(0.0);
+                let _ = b.SetScaleY2(0.0);
+            }
         }
         solta_efeito_barra();
         if let Some(cd) = &st.cd {
@@ -1200,8 +1417,9 @@ fn close(pick: HWND) {
     if !st.open || st.closing {
         return;
     }
+    finish_expose_slide(false);
     st.closing = true;
-    MC_OPEN.store(false, std::sync::atomic::Ordering::Release);
+    MC_MODE.store(MC_CLOSED, std::sync::atomic::Ordering::Release);
     st.pick = pick;
     st.hover = -1;
     for i in 0..st.wins.len() {
@@ -1254,6 +1472,7 @@ fn close(pick: HWND) {
 }
 fn finish() {
     let st = s();
+    finish_expose_slide(false);
     ui::frame_clock(st.wnd, WM_MC_FRAME, false);
     unsafe {
         let _ = KillTimer(st.wnd, T_COMP);
@@ -1263,13 +1482,16 @@ fn finish() {
             if app_expose() && DwmGetWindowAttribute(pick, DWMWA_CLOAKED, &mut cloak as *mut _ as *mut _, 4).is_ok() && cloak & DWM_CLOAKED_SHELL != 0 {
                 crate::mesas::switch_to_window(pick);
             }
+            apps::unhide(pick);
             let mut restored_by_genie = false;
-            if IsIconic(pick).as_bool() {
+            let minimized = IsIconic(pick).as_bool();
+            if minimized {
                 restored_by_genie = crate::genio::restore_auto(pick);
                 if !restored_by_genie {
                     let _ = ShowWindowAsync(pick, SW_RESTORE);
                 }
             }
+            if minimized && !restored_by_genie && apps::refresh() { dock::update(); }
             if !restored_by_genie && GetForegroundWindow() != pick {
                 shell::traz_pra_frente(pick);
                 let _ = SetForegroundWindow(pick);
@@ -1302,7 +1524,7 @@ fn finish() {
     st.dragging = false;
     st.drop_desk = -1;
     st.closing = false;
-    MC_OPEN.store(false, std::sync::atomic::Ordering::Release);
+    MC_MODE.store(MC_CLOSED, std::sync::atomic::Ordering::Release);
     st.scrub_active = false;
     st.scrub_settle_target = None;
     st.scrub_raw = 0.0;
@@ -1311,7 +1533,7 @@ fn finish() {
     st.x_for = HWND::default();
     st.x_hot = false;
     if st.cd.is_some() && st.cwins.is_some() {
-        comp_reset(1.0);
+        comp_reset(0.0);
     }
     crate::ilha::set_overview(false);
     crate::menubar::set_overview(HMONITOR::default());
@@ -1397,11 +1619,10 @@ fn place_x() {
         let _ = SetWindowPos(st.x_wnd, HWND_TOPMOST, x, y, n, n, SWP_NOACTIVATE | SWP_SHOWWINDOW);
     }
 }
-/// clicou no X: pede para a janela fechar e ela sai do Mission Control (as outras se rearrumam). Se ela não fechar
-/// (pergunta se quer salvar), o Mission Control fecha com ela na frente para responder.
-fn close_hovered() {
+/// clicou no X (ou botão do meio): pede para a janela fechar e ela sai do Mission Control (as outras se rearrumam).
+/// Se ela não fechar (pergunta se quer salvar), o Mission Control fecha com ela na frente para responder.
+fn close_win(t: HWND) {
     let st = s();
-    let t = st.x_for;
     if t.0.is_null() || st.closing {
         return;
     }
@@ -1430,6 +1651,9 @@ fn close_hovered() {
         SetTimer(st.wnd, T_XCHECK, 500, None);
     }
 }
+fn close_hovered() {
+    close_win(s().x_for);
+}
 unsafe extern "system" fn x_proc(h: HWND, m: u32, w_: WPARAM, l: LPARAM) -> LRESULT {
     let st = s();
     match m {
@@ -1451,6 +1675,12 @@ unsafe extern "system" fn x_proc(h: HWND, m: u32, w_: WPARAM, l: LPARAM) -> LRES
         WM_LBUTTONDOWN => LRESULT(0),
         WM_LBUTTONUP => {
             close_hovered();
+            LRESULT(0)
+        }
+        WM_MBUTTONUP => {
+            if middle_click_closes_windows() {
+                close_hovered();
+            }
             LRESULT(0)
         }
         WM_SETCURSOR => {
@@ -1495,6 +1725,22 @@ unsafe extern "system" fn proc_(h: HWND, m: u32, w_: WPARAM, l: LPARAM) -> LRESU
         }
         WM_MC_FRAME => {
             ui::frame_ack(h, WM_MC_FRAME);
+            if let Some(slide) = &mut st.expose_slide {
+                if let Some(target) = slide.settle {
+                    let now = anim::now();
+                    let dt = ((now - slide.last_ms) / 1000.0) as f32;
+                    slide.last_ms = now;
+                    (slide.offset, slide.vel) = espaco_slide::step_spring(slide.offset, slide.vel, target, dt, 27.0);
+                    if (slide.offset - target).abs() < 0.004 && slide.vel.abs() < 0.06 {
+                        finish_expose_slide(target != 0.0);
+                        ui::frame_clock(h, WM_MC_FRAME, false);
+                    }
+                } else if !std::mem::take(&mut slide.dirty) {
+                    return LRESULT(0);
+                }
+                paint();
+                return LRESULT(0);
+            }
             if let Some(target) = st.scrub_settle_target {
                 let now = anim::now();
                 let dt = ((now - st.scrub_last_ms) / 1000.0).clamp(0.001, 0.05) as f32;
@@ -1534,7 +1780,7 @@ unsafe extern "system" fn proc_(h: HWND, m: u32, w_: WPARAM, l: LPARAM) -> LRESU
             LRESULT(0)
         }
         WM_LBUTTONDOWN => {
-            if st.closing || st.comp_anim {
+            if st.closing || st.comp_anim || st.expose_slide.is_some() {
                 return LRESULT(0);
             }
             L_DOWN.store(true, std::sync::atomic::Ordering::Relaxed);
@@ -1551,7 +1797,7 @@ unsafe extern "system" fn proc_(h: HWND, m: u32, w_: WPARAM, l: LPARAM) -> LRESU
             LRESULT(0)
         }
         WM_MOUSEMOVE => {
-            if st.closing {
+            if st.closing || st.expose_slide.is_some() {
                 return LRESULT(0);
             }
             let p = px_of(l);
@@ -1744,6 +1990,15 @@ unsafe extern "system" fn proc_(h: HWND, m: u32, w_: WPARAM, l: LPARAM) -> LRESU
             close(HWND::default());
             LRESULT(0)
         }
+        WM_MBUTTONUP => {
+            if !st.closing && !st.comp_anim && st.expose_slide.is_none() && middle_click_closes_windows() {
+                let hit = hit_window(px_of(l));
+                if hit >= 0 {
+                    close_win(st.wins[hit as usize].h);
+                }
+            }
+            LRESULT(0)
+        }
         WM_KEYDOWN => {
             if w_.0 as u16 == VK_ESCAPE.0 {
                 close(HWND::default());
@@ -1763,6 +2018,9 @@ unsafe extern "system" fn proc_(h: HWND, m: u32, w_: WPARAM, l: LPARAM) -> LRESU
         _ => DefWindowProcW(h, m, w_, l),
     }
 }
+fn middle_click_closes_windows() -> bool {
+    shell::setting(comum::ajustes::MISSION_CONTROL_MIDDLE_CLOSE, "0") == "1"
+}
 /// o monitor de onde o Mission Control foi chamado (o do ponteiro, como no Mac), com o primário de reserva
 fn primary_mon() -> RECT {
     unsafe {
@@ -1775,6 +2033,75 @@ fn primary_mon() -> RECT {
         let mut mi = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
         let _ = GetMonitorInfoW(hm, &mut mi);
         mi.rcMonitor
+    }
+}
+fn mon_of_window(h: HWND) -> RECT {
+    unsafe {
+        let mut mi = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
+        let _ = GetMonitorInfoW(MonitorFromWindow(h, MONITOR_DEFAULTTONEAREST), &mut mi);
+        mi.rcMonitor
+    }
+}
+fn app_has_window_on_mon(expose_id: &str, mon: RECT) -> bool {
+    let target_hmon = unsafe { MonitorFromRect(&mon, MONITOR_DEFAULTTONEAREST) };
+    apps::list().iter().filter(|a| apps::expose_id_of(&a.id, &a.exe) == expose_id).any(|a| {
+        a.wins.iter().any(|w_| unsafe {
+            if !IsWindowVisible(w_.hwnd).as_bool() {
+                return false;
+            }
+            if IsIconic(w_.hwnd).as_bool() {
+                return minimized_window_rect(w_.hwnd).is_some_and(|rect| MonitorFromRect(&rect, MONITOR_DEFAULTTONEAREST) == target_hmon);
+            }
+            let r = efb(w_.hwnd).unwrap_or_else(|| {
+                let mut r = RECT::default();
+                let _ = GetWindowRect(w_.hwnd, &mut r);
+                r
+            });
+            let mut x = RECT::default();
+            IntersectRect(&mut x, &r, &mon).as_bool()
+        })
+    })
+}
+fn pick_expose_app(mon: RECT) -> Option<(String, String, RECT)> {
+    if apps::refresh() {
+        dock::update();
+    }
+    unsafe {
+        let fg = GetForegroundWindow();
+        let root = if fg.0.is_null() { HWND::default() } else { GetAncestor(fg, GA_ROOTOWNER) };
+        let fg_app = if !root.0.is_null() && !apps::is_shell_window(root) {
+            apps::of_window(root).map(|ap| (apps::expose_id_of(&ap.id, &ap.exe), ap.name.clone(), root))
+        } else {
+            None
+        };
+        if let Some((ref id, ref name, _)) = fg_app {
+            if app_has_window_on_mon(id, mon) {
+                return Some((id.clone(), name.clone(), mon));
+            }
+        }
+        // foreground app has no window on the cursor monitor: pick the topmost visible app on the cursor monitor
+        let mut h = GetTopWindow(None).unwrap_or_default();
+        while !h.0.is_null() {
+            if IsWindowVisible(h).as_bool() && !IsIconic(h).as_bool() && !apps::is_shell_window(h) {
+                let cls = class_of(h);
+                if !mesa::is_desk_class(&cls) && cls != "Shell_TrayWnd" {
+                    let r = efb(h).unwrap_or_else(|| {
+                        let mut r = RECT::default();
+                        let _ = GetWindowRect(h, &mut r);
+                        r
+                    });
+                    let mut x = RECT::default();
+                    if r.right - r.left >= 60 && r.bottom - r.top >= 40 && IntersectRect(&mut x, &r, &mon).as_bool() {
+                        if let Some(ap) = apps::of_window(h) {
+                            return Some((apps::expose_id_of(&ap.id, &ap.exe), ap.name.clone(), mon));
+                        }
+                    }
+                }
+            }
+            h = GetWindow(h, GW_HWNDNEXT).unwrap_or_default();
+        }
+        // cursor monitor has no app windows at all: fall back to foreground app on its own monitor
+        fg_app.map(|(id, name, h)| (id, name, mon_of_window(h)))
     }
 }
 /// antes da primeira abertura (o Shell já pronto e parado): o fundo do compositor (o papel de parede no tamanho da tela)
@@ -1856,24 +2183,194 @@ pub fn create(hi: HINSTANCE) -> bool {
     true
 }
 pub fn is_open() -> bool {
-    MC_OPEN.load(std::sync::atomic::Ordering::Acquire)
+    MC_MODE.load(std::sync::atomic::Ordering::Acquire) != MC_CLOSED
 }
-pub fn toggle_front_app() {
-    unsafe {
-        let fg = GetForegroundWindow();
-        let root = if fg.0.is_null() { HWND::default() } else { GetAncestor(fg, GA_ROOTOWNER) };
-        if apps::refresh() {
-            dock::update();
+pub fn is_app_expose_open() -> bool {
+    MC_MODE.load(std::sync::atomic::Ordering::Acquire) == MC_APP_EXPOSE
+}
+fn set_open_mode() {
+    let mode = if app_expose() { MC_APP_EXPOSE } else { MC_OVERVIEW };
+    MC_MODE.store(mode, std::sync::atomic::Ordering::Release);
+}
+fn expose_can_switch() -> bool {
+    let st = s();
+    is_app_expose_open() && !st.scrub_active && st.scrub_settle_target.is_none()
+        && !L_DOWN.load(std::sync::atomic::Ordering::Relaxed) && st.x_pending.0.is_null()
+}
+#[derive(Default)]
+struct ExposeGroups {
+    candidates: Vec<(String, String)>,
+    seen: std::collections::HashSet<String>,
+    windows: std::collections::HashMap<String, Vec<HWND>>,
+}
+impl ExposeGroups {
+    fn add(&mut self, h: HWND, window_id: String, candidate: Option<(String, String)>) {
+        self.windows.entry(window_id).or_default().push(h);
+        if let Some((id, name)) = candidate {
+            if !id.is_empty() && self.seen.insert(id.clone()) {
+                self.candidates.push((id, name));
+            }
         }
-        if !root.0.is_null() && !apps::is_shell_window(root) {
-            if let Some(ap) = apps::of_window(root) {
-                toggle_app(&apps::expose_id_of(&ap.id, &ap.exe), &ap.name.clone());
+    }
+
+    fn destination(mut self, current: Option<&str>, dir: i32) -> Option<(String, String, Vec<HWND>)> {
+        let pos = current.and_then(|key| self.candidates.iter().position(|(id, _)| id == key));
+        let next = match pos {
+            Some(i) => gestos::wrap_step(i, dir, self.candidates.len())?,
+            None => 0,
+        };
+        let (id, name) = self.candidates.into_iter().nth(next)?;
+        let windows = self.windows.remove(&id)?;
+        Some((id, name, windows))
+    }
+}
+fn expose_destination(dir: i32, mon: RECT) -> Option<(String, String, Vec<HWND>)> {
+    let mut groups = ExposeGroups::default();
+    visit_overview(&mon, true, |h, current| {
+        let candidate = if current {
+            apps::of_window(h).map(|app| (apps::expose_id_of(&app.id, &app.exe), app.name.clone()))
+        } else {
+            None
+        };
+        groups.add(h, apps::expose_id(h), candidate);
+    });
+    let st = s();
+    groups.destination((mon == st.mon).then_some(st.app_id.as_str()), dir)
+}
+fn move_expose(mon: RECT) -> bool {
+    let st = s();
+    if mon == st.mon {
+        return true;
+    }
+    unsafe {
+        if SetWindowPos(st.wnd, HWND_TOPMOST, mon.left, mon.top, mon.right - mon.left, mon.bottom - mon.top, SWP_NOACTIVATE).is_err() {
+            return false;
+        }
+        st.mon = mon;
+        crate::menubar::set_overview(MonitorFromRect(&mon, MONITOR_DEFAULTTONEAREST));
+    }
+    dock::raise();
+    true
+}
+fn finish_expose_slide(commit: bool) {
+    let st = s();
+    let Some(mut slide) = st.expose_slide.take() else { return };
+    if commit {
+        slide.wins.retain_mut(|w| {
+            if unsafe { IsWindow(w.h).as_bool() } {
+                return true;
+            }
+            unregister(w);
+            false
+        });
+    }
+    if commit && !slide.wins.is_empty() {
+        for w in &mut st.wins {
+            unregister(w);
+        }
+        st.wins = slide.wins;
+        st.app_id = slide.id;
+        st.app_name = slide.name;
+    } else {
+        for w in &mut slide.wins {
+            unregister(w);
+        }
+        if let Some(mon) = slide.origin {
+            if !move_expose(mon) {
+                layout(0.0);
+                for w in &mut st.wins {
+                    w.from = w.to;
+                }
             }
         }
     }
 }
+pub fn expose_begin(mon: RECT, dx: f32) {
+    if !expose_can_switch() {
+        return;
+    }
+    let st = s();
+    if let Some(slide) = &st.expose_slide {
+        finish_expose_slide(slide.settle.is_some_and(|target| target != 0.0));
+        paint();
+    }
+    let direction = dx.signum();
+    let Some((id, name, hs)) = expose_destination(-direction as i32, mon) else { return };
+    let origin = (mon != st.mon).then_some(st.mon);
+    if !move_expose(mon) {
+        return;
+    }
+    st.hover = -1;
+    place_x();
+    let mut wins = make_windows(&hs);
+    layout_windows(&mut wins, 0.0);
+    for w in &mut wins {
+        w.from = w.to;
+    }
+    st.expose_slide = Some(ExposeSlide {
+        id, name, wins, origin, direction, raw: 0.0, offset: 0.0, dirty: true,
+        settle: None, vel: 0.0, last_ms: 0.0,
+    });
+    expose_update(dx);
+    ui::frame_clock(st.wnd, WM_MC_FRAME, true);
+}
+pub fn expose_update(dx: f32) {
+    let st = s();
+    let Some(slide) = &mut st.expose_slide else { return };
+    if slide.settle.is_some() {
+        return;
+    }
+    slide.raw = (slide.raw + dx).clamp(-1.6, 1.6);
+    slide.offset = espaco_slide::apply_bounds(slide.raw, slide.direction > 0.0, slide.direction < 0.0);
+    slide.dirty = true;
+}
+pub fn expose_end(vel: f32) {
+    let st = s();
+    let Some(slide) = &mut st.expose_slide else { return };
+    if slide.settle.is_some() {
+        return;
+    }
+    let target = espaco_slide::slide_settle_target(slide.offset, vel, slide.direction > 0.0, slide.direction < 0.0);
+    slide.settle = Some(target as f32);
+    slide.vel = vel.clamp(-8.0, 8.0);
+    slide.last_ms = anim::now();
+    ui::frame_clock(st.wnd, WM_MC_FRAME, true);
+}
+pub fn expose_cancel() {
+    if s().expose_slide.is_some() {
+        finish_expose_slide(false);
+        paint();
+    }
+}
+pub fn cycle_app(dir: i32, mon: RECT) {
+    if !expose_can_switch() {
+        return;
+    }
+    expose_cancel();
+    let Some((id, name, hs)) = expose_destination(dir, mon) else { return };
+    if !move_expose(mon) {
+        return;
+    }
+    let st = s();
+    st.hover = -1;
+    place_x();
+    st.app_id = id;
+    st.app_name = name;
+    collect_windows(&hs);
+    layout(0.0);
+    for w in &mut st.wins {
+        w.from = w.to;
+    }
+    paint();
+}
+pub fn toggle_front_app() {
+    if let Some((id, name, mon)) = pick_expose_app(ui::cursor_monitor_rect()) {
+        toggle_app_on_monitor(&id, &name, mon);
+    }
+}
 pub fn scrub_begin(app_expose: bool) {
     let st = s();
+    expose_cancel();
     if st.open {
         if st.closing {
             finish();
@@ -1890,26 +2387,19 @@ pub fn scrub_begin(app_expose: bool) {
             return;
         }
     }
-    if app_expose {
-        unsafe {
-            let fg = GetForegroundWindow();
-            let root = if fg.0.is_null() { HWND::default() } else { GetAncestor(fg, GA_ROOTOWNER) };
-            if !root.0.is_null() && !apps::is_shell_window(root) {
-                if let Some(ap) = apps::of_window(root) {
-                    st.app_id = apps::expose_id_of(&ap.id, &ap.exe);
-                    st.app_name = ap.name.clone();
-                } else {
-                    return;
-                }
-            } else {
-                return;
-            }
-        }
+    let target_mon = if app_expose {
+        let Some((id, name, mon)) = pick_expose_app(ui::cursor_monitor_rect()) else {
+            return;
+        };
+        st.app_id = id;
+        st.app_name = name;
+        mon
     } else {
         st.app_id.clear();
-    }
+        ui::cursor_monitor_rect()
+    };
     st.app_next = false;
-    st.mon = primary_mon();
+    st.mon = target_mon;
     let path = wallpaper_path();
     ensure_wall_cached(st, &path);
     load_desk_wall(&path);
@@ -1926,11 +2416,13 @@ pub fn scrub_begin(app_expose: bool) {
     layout(0.0);
     st.comp = false;
     if st.cd.is_some() && st.cwins.is_some() {
-        comp_reset(1.0);
+        comp_reset(0.0);
     }
     st.open = true;
     st.closing = false;
-    MC_OPEN.store(true, std::sync::atomic::Ordering::Release);
+    crate::ilha::set_overview(true);
+    crate::menubar::set_overview(unsafe { MonitorFromRect(&st.mon, MONITOR_DEFAULTTONEAREST) });
+    set_open_mode();
     st.hover = -1;
     L_DOWN.store(false, std::sync::atomic::Ordering::Relaxed);
     st.pick = HWND::default();
@@ -1973,9 +2465,12 @@ pub fn scrub_end(vel_norm_per_sec: f32) {
     ui::frame_clock(st.wnd, WM_MC_FRAME, true);
 }
 pub fn toggle_app(app_id: &str, app_name: &str) {
+    toggle_app_on_monitor(app_id, app_name, ui::cursor_monitor_rect());
+}
+fn toggle_app_on_monitor(app_id: &str, app_name: &str, mon: RECT) {
     let st = s();
     if st.open && !st.closing {
-        let same = st.app_id == app_id;
+        let same = st.app_id == app_id && st.mon == mon;
         close(HWND::default());
         if same {
             return;
@@ -1985,12 +2480,18 @@ pub fn toggle_app(app_id: &str, app_name: &str) {
     st.app_id = app_id.to_string();
     st.app_name = app_name.to_string();
     st.app_next = true; // esta abertura é do app; a próxima (Win+Tab) volta a ser o Mission Control
-    toggle();
+    toggle_on_monitor(mon);
 }
 /// o botão esquerdo desceu nesta janela (um "subir" vindo de fora não é clique, issue #99)
 static L_DOWN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-static MC_OPEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+const MC_CLOSED: u8 = 0;
+const MC_OVERVIEW: u8 = 1;
+const MC_APP_EXPOSE: u8 = 2;
+static MC_MODE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(MC_CLOSED);
 pub fn toggle() {
+    toggle_on_monitor(ui::cursor_monitor_rect());
+}
+fn toggle_on_monitor(mon: RECT) {
     let _m = crate::desempenho::Abrir::new("missioncontrol");
     let st = s();
     if st.open {
@@ -2004,7 +2505,7 @@ pub fn toggle() {
         st.app_id.clear();
     }
     st.app_next = false;
-    st.mon = primary_mon();
+    st.mon = mon;
     // papel de parede (o Mission Control mostra a mesa vazia por trás das janelas)
     let path = wallpaper_path();
     load_desk_wall(&path);
@@ -2013,10 +2514,13 @@ pub fn toggle() {
         let _ = SetWindowPos(st.wnd, HWND_TOPMOST, st.mon.left, st.mon.top, ww() as i32, hh() as i32, SWP_NOACTIVATE);
     }
     collect();
-    // PR #355: com cartões (ou no Exposé do app) fica o desenho comum, sem o compositor
-    let tem_cartoes = st.wins.iter().any(|w| w.placeholder);
+    // PR #355: com cartões ou minimizadas (ou no Exposé do app) fica o desenho comum, sem o compositor
+    let tem_cartoes = st.wins.iter().any(|w| w.placeholder || w.minimized);
     st.comp = !tem_cartoes && !app_expose() && shell::setting("mc_motor", "composicao") == "composicao" && comp_init();
     if !st.comp {
+        if st.cd.is_some() && st.cwins.is_some() {
+            comp_reset(0.0);
+        }
         ensure_wall_cached(st, &path);
     }
     for i in 0..st.wins.len() {
@@ -2029,7 +2533,7 @@ pub fn toggle() {
     st.closing = false;
     crate::ilha::set_overview(true);
     crate::menubar::set_overview(unsafe { MonitorFromRect(&st.mon, MONITOR_DEFAULTTONEAREST) });
-    MC_OPEN.store(true, std::sync::atomic::Ordering::Release);
+    set_open_mode();
     st.hover = -1;
     L_DOWN.store(false, std::sync::atomic::Ordering::Relaxed);
     st.pick = HWND::default();
@@ -2047,14 +2551,7 @@ pub fn toggle() {
             for w in st.wins.iter_mut() {
                 free_snap(w);
             }
-            unsafe {
-                if let Some(f) = &st.wall_fx {
-                    let _ = f.SetOpacity2(1.0);
-                }
-                if let Some(cd) = &st.cd {
-                    let _ = cd.Commit();
-                }
-            }
+            comp_reset(0.0);
             ensure_wall_cached(st, &path);
         }
         log!("mission control: preparo do compositor {:.1} ms", anim::now() - t0);
@@ -2086,7 +2583,7 @@ pub fn foto(tela_w: f32, tela_h: f32, aberta: bool) {
     st.mon = RECT { left: 0, top: 0, right: (tela_w * k) as i32, bottom: (tela_h * k) as i32 };
     formats();
     load_desks();
-    st.wall = load_wall_bitmap(&wallpaper_path());
+    ensure_wall_cached(st, &crate::foto::papel().unwrap_or_else(wallpaper_path));
     st.desk_wall = st.wall.clone();
     st.comp = false;
     if st.cd.is_some() && st.cwins.is_some() {
@@ -2094,7 +2591,7 @@ pub fn foto(tela_w: f32, tela_h: f32, aberta: bool) {
     }
     st.open = true;
     st.closing = false;
-    MC_OPEN.store(true, std::sync::atomic::Ordering::Release);
+    MC_MODE.store(MC_OVERVIEW, std::sync::atomic::Ordering::Release);
     st.open_at = anim::now() - 2000.0;
     st.anim_at = st.open_at;
     st.dur_ms = 450.0;
@@ -2103,7 +2600,12 @@ pub fn foto(tela_w: f32, tela_h: f32, aberta: bool) {
     st.hover_desk = if aberta && st.desks.len() > 1 { 0 } else { -1 };
     st.s.foto_pos = (0.0, 0.0);
     paint();
+}
+// paint() exige open também nas repinturas de --medir.
+pub fn foto_fim() {
+    let st = s();
     st.open = false;
+    MC_MODE.store(MC_CLOSED, std::sync::atomic::Ordering::Release);
     st.wall = None;
     st.wall_bmp_key.clear();
     st.desk_wall = None;
@@ -2111,4 +2613,143 @@ pub fn foto(tela_w: f32, tela_h: f32, aberta: bool) {
 /// modo foto --medir: só repinta (o estado do foto() continua)
 pub fn foto_repinta() {
     paint();
+}
+
+#[cfg(test)]
+mod missioncontrol_tests {
+    use super::*;
+
+    #[test]
+    fn expose_groups_keep_other_desktops_in_z_order_without_nominating_them() {
+        let groups = || {
+            let mut groups = ExposeGroups::default();
+            for i in 1..=40 {
+                let id = ["a", "b", "c", "hidden"][i % 4];
+                groups.add(HWND(i as *mut _), id.into(),
+                    (i > 2 && id != "hidden").then(|| (id.into(), id.into())));
+            }
+            assert_eq!(groups.candidates.len(), 3);
+            groups
+        };
+        let (id, _, wins) = groups().destination(Some("a"), 1).unwrap();
+        assert_eq!(id, "b");
+        assert_eq!(wins.len(), 10);
+        assert_eq!(wins[0].0 as usize, 1);
+        assert_eq!(wins[9].0 as usize, 37);
+        assert_eq!(groups().destination(Some("a"), -1).unwrap().0, "c");
+        assert_eq!(groups().destination(Some("c"), 1).unwrap().0, "a");
+        assert_eq!(groups().destination(None, -1).unwrap().0, "a");
+        let frames = [RECT { left: 0, top: 0, right: 900, bottom: 600 }; 40];
+        let start = std::time::Instant::now();
+        for _ in 0..100 {
+            let targets = overview_targets(&frames, rf(0.0, 0.0, 1920.0, 1080.0), 34.0);
+            assert_eq!(targets.len(), 40);
+            assert!(targets.iter().all(|t| t.left >= -0.01 && t.right <= 1920.01 && t.top >= -0.01 && t.bottom <= 1080.01));
+        }
+        eprintln!("100 layouts with 40 cached frames: {:?}", start.elapsed());
+    }
+
+    #[test]
+    fn slide_thumbnail_clips_destination_and_source_together() {
+        let w = Win { src: RECT { left: 16, top: 8, right: 816, bottom: 408 }, ..Default::default() };
+        let left = slide_thumb(&w, rf(-50.0, 30.0, 150.0, 130.0), 300.0, true);
+        assert_eq!((left.rcDestination.left, left.rcSource.left), (0, 216));
+        let right = slide_thumb(&w, rf(250.0, 30.0, 450.0, 130.0), 300.0, true);
+        assert_eq!((right.rcDestination.right, right.rcSource.right), (300, 216));
+        let offscreen = slide_thumb(&w, rf(320.0, 30.0, 520.0, 130.0), 300.0, true);
+        assert!(!offscreen.fVisible.as_bool());
+    }
+
+    #[test]
+    fn overview_centers_six_wide_windows_with_a_single_row_gap() {
+        let frame = RECT { left: 0, top: 0, right: 1600, bottom: 900 };
+        let area = rf(20.0, 80.0, 1580.0, 976.0);
+        let windows = overview_targets(&[frame; 6], area, 34.0);
+        assert!((windows[3].top - windows[0].bottom - 34.0).abs() < 0.01);
+        let top_margin = windows[0].top - area.top;
+        let bottom_margin = area.bottom - windows[3].bottom;
+        assert!((top_margin - bottom_margin).abs() < 0.01);
+    }
+
+    #[test]
+    fn overview_keeps_window_proportions_inside_a_narrow_display() {
+        let frames = [
+            RECT { left: -940, top: 10, right: -540, bottom: 910 },
+            RECT { left: -525, top: 140, right: -45, bottom: 410 },
+            RECT { left: -365, top: 510, right: -45, bottom: 690 },
+            RECT { left: -650, top: 600, right: -370, bottom: 900 },
+        ];
+        let area = rf(20.0, 80.0, 400.0, 860.0);
+        let targets = overview_targets(&frames, area, 34.0);
+        let scale = (targets[0].right - targets[0].left) / 400.0;
+        for (i, (frame, target)) in frames.iter().zip(&targets).enumerate() {
+            assert!(target.left >= area.left - 0.01 && target.top >= area.top - 0.01);
+            assert!(target.right <= area.right + 0.01 && target.bottom <= area.bottom + 0.01);
+            let width = (frame.right - frame.left) as f32 * scale;
+            let height = (frame.bottom - frame.top) as f32 * scale;
+            assert!((target.right - target.left - width).abs() < 0.01);
+            assert!((target.bottom - target.top - height).abs() < 0.01);
+            for other in &targets[..i] {
+                assert!(target.right < other.left || target.left > other.right ||
+                    target.bottom < other.top || target.top > other.bottom);
+            }
+        }
+    }
+
+    #[test]
+    fn desk_thumb_rect_fits_landscape_portrait_and_many_spaces() {
+        // Landscape 1600x1000
+        let r_land = calc_desk_thumb_rect(0, 3, 1600.0, 1000.0);
+        assert!(r_land.bottom + 30.0 <= 190.0, "landscape thumb should fit in 190 DIP bar");
+        assert!((r_land.right - r_land.left) > (r_land.bottom - r_land.top));
+
+        // Portrait 900x1600 (previously overflowed to 346 DIP!)
+        let r_port = calc_desk_thumb_rect(0, 3, 900.0, 1600.0);
+        assert!(r_port.bottom + 30.0 <= 190.0, "portrait thumb must fit in 190 DIP bar, got bottom={}", r_port.bottom);
+        assert!((r_port.bottom - r_port.top) > (r_port.right - r_port.left));
+
+        // Many spaces on narrow portrait monitor
+        let first = calc_desk_thumb_rect(0, 8, 900.0, 1600.0);
+        let last = calc_desk_thumb_rect(7, 8, 900.0, 1600.0);
+        assert!(first.left >= 0.0 && last.right <= 900.0 - 50.0, "strip must stay inside narrow screen");
+    }
+
+    #[test]
+    fn minimized_screen_rect_handles_work_offset_and_maximized_restore() {
+        let mon = RECT { left: 0, top: 0, right: 1920, bottom: 1080 };
+        let work = RECT { left: 0, top: 32, right: 1920, bottom: 1080 };
+        let norm = RECT { left: 100, top: 100, right: 900, bottom: 700 };
+        assert_eq!(
+            minimized_screen_rect(norm, 0, mon, work),
+            RECT { left: 100, top: 132, right: 900, bottom: 732 }
+        );
+
+        let mon2 = RECT { left: 1920, top: 0, right: 3840, bottom: 1080 };
+        let work2 = RECT { left: 1920, top: 32, right: 3840, bottom: 1040 };
+        let norm2 = RECT { left: 2000, top: 50, right: 2800, bottom: 650 };
+        assert_eq!(
+            minimized_screen_rect(norm2, 0, mon2, work2),
+            RECT { left: 2000, top: 82, right: 2800, bottom: 682 }
+        );
+
+        assert_eq!(
+            minimized_screen_rect(norm2, WPF_RESTORETOMAXIMIZED.0, mon2, work2),
+            work2
+        );
+    }
+
+    #[test]
+    fn win_thumb_opacity_handles_non_minimized_open_and_close() {
+        assert_eq!(win_thumb_opacity(false, false, false, 0.0), 255);
+        assert_eq!(win_thumb_opacity(false, false, true, 0.9), 255);
+
+        assert_eq!(win_thumb_opacity(true, false, false, 0.0), 0);
+        assert_eq!(win_thumb_opacity(true, false, false, 0.5), 128);
+        assert_eq!(win_thumb_opacity(true, false, false, 1.0), 255);
+
+        assert_eq!(win_thumb_opacity(true, true, true, 0.8), 255);
+        assert_eq!(win_thumb_opacity(true, false, true, 0.0), 255);
+        assert_eq!(win_thumb_opacity(true, false, true, 0.5), 128);
+        assert_eq!(win_thumb_opacity(true, false, true, 1.0), 0);
+    }
 }

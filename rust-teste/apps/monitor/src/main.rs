@@ -213,6 +213,7 @@ enum Sheet {
 
 #[derive(Default)]
 struct Coleta {
+    account_names: HashMap<Vec<u8>, String>,
     procs: HashMap<u32, Proc>,
     buf: Vec<u8>,
     ntqsi: Option<NtQsi>,
@@ -360,8 +361,7 @@ fn napped(pid: u32) -> bool {
         r
     }
 }
-fn identify(p: &mut Proc) {
-    let co = co();
+fn identify(co: &mut Coleta, p: &mut Proc) {
     unsafe {
         if let Ok(h) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, p.pid) {
             let mut buf = [0u16; 520];
@@ -387,11 +387,19 @@ fn identify(p: &mut Proc) {
                 let mut tb = vec![0u8; sz as usize];
                 if sz > 0 && GetTokenInformation(tok, TokenUser, Some(tb.as_mut_ptr() as *mut c_void), sz, &mut sz).is_ok() {
                     let tu = &*(tb.as_ptr() as *const TOKEN_USER);
-                    let (mut nmb, mut dom) = ([0u16; 128], [0u16; 128]);
-                    let (mut nn, mut dn) = (128u32, 128u32);
-                    let mut usev = SID_NAME_USE::default();
-                    if LookupAccountSidW(PCWSTR::null(), tu.User.Sid, PWSTR(nmb.as_mut_ptr()), &mut nn, PWSTR(dom.as_mut_ptr()), &mut dn, &mut usev).is_ok() {
-                        p.user = from_w(&nmb[..nn as usize]);
+                    let sid = std::slice::from_raw_parts(tu.User.Sid.0.cast::<u8>(), GetLengthSid(tu.User.Sid) as usize);
+                    if let Some(name) = co.account_names.get(sid) {
+                        p.user = name.clone();
+                    } else {
+                        let (mut nmb, mut dom) = ([0u16; 128], [0u16; 128]);
+                        let (mut nn, mut dn) = (128u32, 128u32);
+                        let mut usev = SID_NAME_USE::default();
+                        if LookupAccountSidW(PCWSTR::null(), tu.User.Sid, PWSTR(nmb.as_mut_ptr()), &mut nn, PWSTR(dom.as_mut_ptr()), &mut dn, &mut usev).is_ok() {
+                            p.user = from_w(&nmb[..nn as usize]);
+                            if co.account_names.len() < 256 {
+                                co.account_names.insert(sid.to_vec(), p.user.clone());
+                            }
+                        }
                     }
                 }
                 let _ = CloseHandle(tok);
@@ -444,8 +452,8 @@ fn identify(p: &mut Proc) {
         p.name = format!("{}{})", tr("(pid "), p.pid);
     }
 }
-fn count_connections() {
-    let procs = &mut co().procs;
+fn count_connections(co: &mut Coleta) {
+    let procs = &mut co.procs;
     for p in procs.values_mut() {
         p.conns = 0;
     }
@@ -505,8 +513,7 @@ fn pid_of(inst: &str) -> u32 {
 fn engtype_of(inst: &str) -> String {
     inst.find("engtype_").map(|i| inst[i + 8..].to_string()).unwrap_or_default()
 }
-fn gpu_init() {
-    let co = co();
+fn gpu_init(co: &mut Coleta) {
     unsafe {
         let mut q = 0isize;
         if PdhOpenQueryW(PCWSTR::null(), 0, &mut q) != 0 {
@@ -559,8 +566,7 @@ fn pdh_array(c: isize, raw: bool) -> Vec<(String, f64, bool)> {
             .collect()
     }
 }
-fn gpu_sample() {
-    let co = co();
+fn gpu_sample(co: &mut Coleta) {
     for p in co.procs.values_mut() {
         p.gpu_pct = 0.0;
         p.gpu_time = 0;
@@ -610,8 +616,7 @@ fn gpu_sample() {
         co.gpu_used_mem = co.gpu_used_mem.max(v as u64);
     }
 }
-fn sample() {
-    let co = co();
+fn sample(co: &mut Coleta) {
     unsafe {
         let now = ft(&GetSystemTimeAsFileTime());
         let elapsed = if co.last > 0 { (now - co.last) as f64 } else { 0.0 }; // 100 ns
@@ -657,7 +662,7 @@ fn sample() {
                 let novo = !co.procs.contains_key(&pid);
                 if novo {
                     let mut p = Proc { pid, create: s.create as u64, exe: exe.clone(), session: s.session, ppid: s.ppid as u32, fresh: true, ..Default::default() };
-                    identify(&mut p);
+                    identify(co, &mut p);
                     co.procs.insert(pid, p);
                 }
                 let p = co.procs.get_mut(&pid).unwrap();
@@ -706,9 +711,8 @@ fn sample() {
             at += s.next as usize;
         }
         co.procs.retain(|_, p| p.seen);
-        count_connections();
-        gpu_sample();
-        let co = self::co();
+        count_connections(co);
+        gpu_sample(co);
         // CPU do sistema
         let (mut fi, mut fk, mut fu) = (FILETIME::default(), FILETIME::default(), FILETIME::default());
         if GetSystemTimes(Some(&mut fi), Some(&mut fk), Some(&mut fu)).is_ok() {
@@ -780,6 +784,106 @@ fn sample() {
         co.first = false;
         co.samples += 1;
     }
+}
+
+impl Coleta {
+    /// What the window draws. The sampling buffer, PDH query and account cache stay with the worker (A09).
+    fn snapshot(&self) -> Coleta {
+        Coleta {
+            procs: self.procs.clone(),
+            cpu_sys: self.cpu_sys,
+            cpu_user: self.cpu_user,
+            cpu_idle: self.cpu_idle,
+            threads_total: self.threads_total,
+            proc_count: self.proc_count,
+            ms: self.ms,
+            pi: self.pi,
+            app_mem: self.app_mem,
+            compressed: self.compressed,
+            rd_ops: self.rd_ops,
+            wr_ops: self.wr_ops,
+            rd_bytes: self.rd_bytes,
+            wr_bytes: self.wr_bytes,
+            rd_ops_sec: self.rd_ops_sec,
+            wr_ops_sec: self.wr_ops_sec,
+            rd_bytes_sec: self.rd_bytes_sec,
+            wr_bytes_sec: self.wr_bytes_sec,
+            net_in: self.net_in,
+            net_out: self.net_out,
+            pkt_in: self.pkt_in,
+            pkt_out: self.pkt_out,
+            net_in_sec: self.net_in_sec,
+            net_out_sec: self.net_out_sec,
+            pkt_in_sec: self.pkt_in_sec,
+            pkt_out_sec: self.pkt_out_sec,
+            energy_total: self.energy_total,
+            first: self.first,
+            press: self.press,
+            h_cpu_sys: self.h_cpu_sys.clone(),
+            h_cpu_user: self.h_cpu_user.clone(),
+            h_mem: self.h_mem.clone(),
+            h_energy: self.h_energy.clone(),
+            h_rd: self.h_rd.clone(),
+            h_wr: self.h_wr.clone(),
+            h_net_in: self.h_net_in.clone(),
+            h_net_out: self.h_net_out.clone(),
+            h_gpu: self.h_gpu.clone(),
+            samples: self.samples,
+            gpu_name: self.gpu_name.clone(),
+            gpu_total_mem: self.gpu_total_mem,
+            gpu_used_mem: self.gpu_used_mem,
+            gpu_total: self.gpu_total,
+            engines: self.engines.clone(),
+            win_dir: self.win_dir.clone(),
+            bin_dir: self.bin_dir.clone(),
+            pack_dir: self.pack_dir.clone(),
+            me: self.me.clone(),
+            ..Default::default()
+        }
+    }
+}
+
+// Sampling worker (A09). Process enumeration, identification, connection tables, PDH and the interface table run
+// off the UI thread. The window asks for a sample on its timer, at most one is in flight, and the result arrives as
+// a snapshot with WM_SAMPLE.
+const WM_SAMPLE: u32 = WM_APP + 1;
+static SAMPLER: std::sync::Mutex<Option<std::sync::mpsc::Sender<()>>> = std::sync::Mutex::new(None);
+static SAMPLED: std::sync::Mutex<Option<Coleta>> = std::sync::Mutex::new(None);
+static SAMPLING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+fn start_sampler(hwnd: HWND, mut col: Coleta) {
+    let (tx, rx) = std::sync::mpsc::channel::<()>();
+    let wnd = hwnd.0 as isize;
+    let spawned = std::thread::Builder::new().name("monitor-sample".into()).spawn(move || {
+        while rx.recv().is_ok() {
+            sample(&mut col);
+            if let Ok(mut slot) = SAMPLED.lock() {
+                *slot = Some(col.snapshot());
+            }
+            SAMPLING.store(false, std::sync::atomic::Ordering::Release);
+            unsafe {
+                let _ = PostMessageW(HWND(wnd as *mut c_void), WM_SAMPLE, WPARAM(0), LPARAM(0));
+            }
+        }
+    });
+    if spawned.is_ok() {
+        if let Ok(mut s) = SAMPLER.lock() {
+            *s = Some(tx);
+        }
+    }
+}
+/// Asks the worker for a sample unless one is already running.
+fn request_sample() {
+    if SAMPLING.swap(true, std::sync::atomic::Ordering::AcqRel) {
+        return;
+    }
+    let sent = SAMPLER.lock().ok().and_then(|s| s.as_ref().map(|tx| tx.send(()).is_ok())).unwrap_or(false);
+    if !sent {
+        SAMPLING.store(false, std::sync::atomic::Ordering::Release);
+    }
+}
+fn take_sample() -> Option<Coleta> {
+    SAMPLED.lock().ok().and_then(|mut s| s.take())
 }
 
 // ---------------------------------------------------------------------------
@@ -2224,6 +2328,13 @@ extern "system" fn wnd_proc(h: HWND, m: u32, w_: WPARAM, l: LPARAM) -> LRESULT {
                 // DefWindowProc dispatches WM_SIZE, which resizes the render target.
                 return DefWindowProcW(h, m, w_, l);
             }
+            WM_SAMPLE => {
+                if let Some(snap) = take_sample() {
+                    *co() = snap;
+                    build_rows();
+                    invalidate();
+                }
+            }
             WM_SETTINGCHANGE => {
                 a().tahoe = read_tahoe();
                 a().dark = app2d::dark();
@@ -2233,9 +2344,10 @@ extern "system" fn wnd_proc(h: HWND, m: u32, w_: WPARAM, l: LPARAM) -> LRESULT {
             WM_TIMER => match w_.0 {
                 T_SAMPLE => {
                     SetTimer(h, T_SAMPLE, SAMPLE_MS, None);
-                    sample();
-                    build_rows();
-                    invalidate();
+                    if IsIconic(h).as_bool() || !IsWindowVisible(h).as_bool() {
+                        return LRESULT(0);
+                    }
+                    request_sample();
                 }
                 2 if a().search_focus => invalidate(),
                 T_SEG => {
@@ -2254,7 +2366,7 @@ extern "system" fn wnd_proc(h: HWND, m: u32, w_: WPARAM, l: LPARAM) -> LRESULT {
                 7 => {
                     // --foto: depois de duas amostras
                     let _ = KillTimer(h, 7);
-                    sample();
+                    sample(co());
                     build_rows();
                     foto_salvar();
                     let _ = DestroyWindow(h);
@@ -2501,6 +2613,7 @@ fn main() {
     let exe = exe_dir();
     let win = std::env::var("WINDIR").unwrap_or("C:\\Windows".into());
     let co = Coleta {
+        account_names: HashMap::new(),
         first: true,
         h_cpu_sys: vec![0.0; HIST],
         h_cpu_user: vec![0.0; HIST],
@@ -2611,10 +2724,16 @@ fn main() {
         let _ = DwmExtendFrameIntoClientArea(h, &mg);
         apply_theme();
         let _ = SetWindowPos(h, None, 0, 0, 0, 0, SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER);
-        gpu_init();
-        sample();
+        gpu_init(&mut a().co);
+        sample(&mut a().co);
         std::thread::sleep(std::time::Duration::from_millis(250));
-        sample(); // segunda amostra: já com % de CPU
+        sample(&mut a().co); // segunda amostra: já com % de CPU
+        if foto.is_none() {
+            // the worker owns the collector from here on; the window keeps a snapshot
+            let col = std::mem::take(&mut a().co);
+            a().co = col.snapshot();
+            start_sampler(h, col);
+        }
         build_rows();
         if foto.is_some() {
             SetTimer(h, 7, 2000, None);
@@ -2628,5 +2747,27 @@ fn main() {
             let _ = TranslateMessage(&msg);
             DispatchMessageW(&msg);
         }
+    }
+}
+
+#[cfg(test)]
+mod sampler_tests {
+    use super::*;
+
+    #[test]
+    fn snapshot_keeps_visible_data_and_drops_worker_state() {
+        let mut col = Coleta { buf: vec![0; 64], q: 7, c_util: 3, cpu_user: 12.5, samples: 4, me: "u".into(), h_gpu: vec![0.5; 3], ..Default::default() };
+        col.account_names.insert(vec![1, 2], "x".into());
+        col.procs.insert(9, Proc { pid: 9, name: "n".into(), ..Default::default() });
+        let s = col.snapshot();
+        assert_eq!((s.cpu_user, s.samples, s.me.as_str(), s.h_gpu.len()), (12.5, 4, "u", 3));
+        assert_eq!(s.procs.get(&9).map(|p| p.name.as_str()), Some("n"));
+        assert!(s.buf.is_empty() && s.q == 0 && s.c_util == 0 && s.account_names.is_empty() && s.ntqsi.is_none());
+    }
+
+    #[test]
+    fn collector_can_move_to_the_worker() {
+        fn send<T: Send>() {}
+        send::<Coleta>();
     }
 }

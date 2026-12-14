@@ -24,7 +24,7 @@ use crate::desenho::*;
 use crate::estado::*;
 use crate::media;
 use crate::pasta::*;
-use crate::vistas::child_items;
+use crate::vistas::child_item_count;
 
 const QL_ANIM_MS: f32 = 240.0;
 const QL_CLOSE_MS: f32 = 190.0;
@@ -48,6 +48,7 @@ pub fn is_text_file(e: &Entry) -> bool {
 // WM_APP_QLTEXT chega. No modo foto (sem janela) continua direto.
 pub const WM_APP_QLTEXT: u32 = WM_APP + 32; // lParam: Box<(caminho, linhas)>
 /// caminho com leitura em andamento (mexido só na thread da janela)
+static QL_GENERATION: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 static QL_TEXT_LOADING: Global<String> = Global::new(String::new());
 pub fn load_ql_text(path: &str) {
     if path == s().ql_text_path {
@@ -65,19 +66,29 @@ pub fn load_ql_text(path: &str) {
     }
     *QL_TEXT_LOADING.get() = path.into();
     let (p, hw) = (path.to_string(), s().hwnd.0 as isize);
-    std::thread::spawn(move || {
-        let linhas = ler_texto(&p);
+    let generation = QL_GENERATION.fetch_add(1, std::sync::atomic::Ordering::Relaxed).wrapping_add(1);
+    if std::thread::Builder::new().name("finder-quicklook".into()).spawn(move || {
+        let current = || generation == QL_GENERATION.load(std::sync::atomic::Ordering::Relaxed);
+        let linhas = ler_texto_ativo(&p, current);
+        if !current() {
+            return;
+        }
         let r = Box::into_raw(Box::new((p, linhas)));
         unsafe {
-            if PostMessageW(HWND(hw as *mut _), WM_APP_QLTEXT, WPARAM(0), LPARAM(r as isize)).is_err() {
+            if PostMessageW(HWND(hw as *mut _), WM_APP_QLTEXT, WPARAM(generation), LPARAM(r as isize)).is_err() {
                 drop(Box::from_raw(r)); // a janela já fechou
             }
         }
-    });
+    }).is_err() {
+        QL_TEXT_LOADING.get().clear();
+    }
 }
 /// o texto lido pela thread (WM_APP_QLTEXT)
-pub unsafe fn ql_text_chegou(l: LPARAM) {
+pub unsafe fn ql_text_chegou(w: WPARAM, l: LPARAM) {
     let r = Box::from_raw(l.0 as *mut (String, Vec<String>));
+    if w.0 != QL_GENERATION.load(std::sync::atomic::Ordering::Relaxed) {
+        return;
+    }
     let (p, linhas) = *r;
     if *QL_TEXT_LOADING.get() == p {
         QL_TEXT_LOADING.get().clear();
@@ -92,9 +103,39 @@ pub unsafe fn ql_text_chegou(l: LPARAM) {
 }
 /// Primeiros 1 MB como texto (UTF-16 com BOM, UTF-8 ou a página de código do Windows), em linhas
 fn ler_texto(path: &str) -> Vec<String> {
+    ler_texto_ativo(path, || true)
+}
+
+fn read_preview(mut input: impl std::io::Read, current: impl Fn() -> bool) -> std::io::Result<Vec<u8>> {
+    let mut data = Vec::new();
+    let mut chunk = [0; 16384];
+    while data.len() < 1024 * 1024 && current() {
+        let limit = chunk.len().min(1024 * 1024 - data.len());
+        let n = input.read(&mut chunk[..limit])?;
+        if n == 0 {
+            break;
+        }
+        data.extend_from_slice(&chunk[..n]);
+    }
+    Ok(data)
+}
+
+#[test]
+fn preview_is_bounded_and_cancellable() {
+    assert_eq!(read_preview(std::io::repeat(1), || true).unwrap().len(), 1024 * 1024);
+    assert!(read_preview(std::io::repeat(1), || false).unwrap().is_empty());
+}
+
+fn ler_texto_ativo(path: &str, current: impl Fn() -> bool) -> Vec<String> {
     let mut out = Vec::new();
-    let Ok(mut b) = std::fs::read(path) else { return out };
-    b.truncate(1024 * 1024);
+    if !current() {
+        return out;
+    }
+    let Ok(file) = std::fs::File::open(path) else { return out };
+    let Ok(b) = read_preview(file, &current) else { return out };
+    if !current() {
+        return out;
+    }
     let text = if b.len() >= 2 && b[0] == 0xFF && b[1] == 0xFE {
         let u: Vec<u16> = b[2..].chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
         String::from_utf16_lossy(&u)
@@ -414,6 +455,11 @@ pub fn ql_close() {
     if !s().ql || s().ql_closing {
         return;
     }
+    QL_GENERATION.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    if !QL_TEXT_LOADING.get().is_empty() {
+        QL_TEXT_LOADING.get().clear();
+        s().ql_text_path.clear();
+    }
     s().ql_closing = true;
     s().ql_closed_at = unsafe { GetTickCount() };
     crate::set_timer(crate::T_QL, 15);
@@ -563,8 +609,11 @@ unsafe fn draw_quick_look_leopard(rt: &ID2D1RenderTarget, b: &ID2D1SolidColorBru
         let mut info = if audio { s().ql_media_artist.clone() } else { kind_name(e) };
         if !audio {
             if e.dir {
-                let n = child_items(&e.path).len();
-                info += &format!(" · {n}{}", tr(if n == 1 { " item" } else { " itens" }));
+                if let Some(n) = child_item_count(&e.path) {
+                    info += &format!(" · {n}{}", tr(if n == 1 { " item" } else { " itens" }));
+                } else {
+                    info += " · …";
+                }
             } else {
                 info += &format!(" · {}", size_text(e));
             }
@@ -777,8 +826,11 @@ pub unsafe fn draw_quick_look(rt: &ID2D1RenderTarget, pal: &Palette, b: &ID2D1So
         text(rt, &e.label, &pn, rf(body.left + 20.0, y, body.right - 20.0, y + 40.0), &bb);
         let mut info = kind_name(&e);
         if e.dir {
-            let n = child_items(&e.path).len();
-            info += &format!(" · {n}{}", tr(if n == 1 { " item" } else { " itens" }));
+            if let Some(n) = child_item_count(&e.path) {
+                info += &format!(" · {n}{}", tr(if n == 1 { " item" } else { " itens" }));
+            } else {
+                info += " · …";
+            }
         } else {
             info += &format!(" · {}", size_text(&e));
         }
@@ -902,7 +954,14 @@ pub fn ql_click(p: Ponto) -> bool {
         s().ql = false;
         crate::vistas::open(i);
     } else if i >= 0 && inr(&ql_share_rect(), p) {
-        crate::acoes::run_verb("windows.modernshare");
+        let r = ql_share_rect();
+        let pt = app2d::to_screen(s().hwnd, (r.left * s().scale) as i32, ((r.bottom + 4.0) * s().scale) as i32);
+        let path = s().items[i as usize].path.clone();
+        if path.is_empty() {
+            crate::acoes::run_verb("windows.modernshare");
+        } else {
+            crate::acoes::share_selection(pt, &[path]);
+        }
     }
     true
 }

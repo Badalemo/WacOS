@@ -143,18 +143,50 @@ pub fn status_text() -> String {
         }
         if s().search_busy {
             t += &tr(" \u{2014} buscando\u{2026}");
+        } else if s().search_limited {
+            t += " · ";
+            t += &tr("A análise com tempo limitado retornou resultados parciais.");
         } else if n >= 3000 {
             t += &tr(" (limite)");
         }
         return t;
     }
-    let mut fr = 0u64;
-    let fw = wz(&s().folder);
-    let free = unsafe {
-        if comum::windows::Win32::Storage::FileSystem::GetDiskFreeSpaceExW(pc(&fw), Some(&mut fr), None, None).is_ok() {
-            free_size(fr)
+    let free = if !crate::modo_foto() && s_pronto() && !s().hwnd.0.is_null() {
+        let now = unsafe { GetTickCount() };
+        if let Some((ref f_path, fb)) = s().folder_free {
+            if same_path(f_path, &s().folder) {
+                free_size(fb)
+            } else {
+                "?".into()
+            }
+        } else if let Some(root) = crate::listing::drive_prefix_root(&s().folder) {
+            if let Some(meta) = s().drive_cache.get(&root) {
+                if now.wrapping_sub(meta.probed_at_ms) > 15_000 {
+                    crate::listing::request_drive_probe(s().hwnd, &root, false);
+                }
+                if meta.exists && meta.total_bytes > 0 {
+                    free_size(meta.free_bytes)
+                } else {
+                    "?".into()
+                }
+            } else {
+                crate::listing::request_drive_probe(s().hwnd, &root, false);
+                if s().loading { "...".into() } else { "?".into() }
+            }
+        } else if s().loading {
+            "...".into()
         } else {
             "?".into()
+        }
+    } else {
+        let mut fr = 0u64;
+        let fw = wz(&s().folder);
+        unsafe {
+            if comum::windows::Win32::Storage::FileSystem::GetDiskFreeSpaceExW(pc(&fw), Some(&mut fr), None, None).is_ok() {
+                free_size(fr)
+            } else {
+                "?".into()
+            }
         }
     };
     let sc = sel_count();

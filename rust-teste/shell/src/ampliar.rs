@@ -226,7 +226,7 @@ fn cinza(bgra: &[u8]) -> u8 {
 fn signature(h: HWND, vis: RECT) -> Option<Vec<u8>> {
     let wr = win_rect(h);
     let src = RECT { left: vis.left - wr.left, top: vis.top - wr.top, right: vis.right - wr.left, bottom: vis.bottom - wr.top };
-    let (px, w, hh) = fotojanela::window(h, src, 0.0)?;
+    let (px, w, hh) = fotojanela::sample(h, src, (64, 32))?;
     if w == 0 || hh == 0 {
         return None;
     }

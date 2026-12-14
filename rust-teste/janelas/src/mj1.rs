@@ -30,6 +30,7 @@ pub struct Fab {
     pub d2d: ID2D1Factory,
     pub dw: IDWriteFactory,
     pub tf: Option<IDWriteTextFormat>,
+    pub tf_integrada: Option<IDWriteTextFormat>,
     /// Leopard: o título em Lucida 13 normal
     pub tf_leo: Option<IDWriteTextFormat>,
     /// título das janelas de plug-in (menor, normal)
@@ -94,6 +95,7 @@ pub struct Info {
     pub shadow: sombra::Sombra,
     // modo "barra própria" (Chrome, Discord, VS Code...): o app desenha a barra e os botões dele
     pub custom: bool,
+    pub integrada: bool,
     /// largura dos botões do app (pt); 0 = ainda não medida (PATCH_R)
     pub patch_r: f32,
     pub cor_canto_at: u32,
@@ -288,6 +290,7 @@ impl Info {
             last_start: RECT::default(),
             shadow: sombra::Sombra::default(),
             custom: false,
+            integrada: false,
             patch_r: 0.0,
             cor_canto_at: 0,
             capas: false,
@@ -972,6 +975,9 @@ pub fn win_app_inset(i: &Info) -> f32 {
 }
 /// posição dos três botões (pt): centro do 1º, passo entre centros e raio; o desenho e o clique usam esta
 pub fn lights_layout(i: &Info) -> (f32, f32, f32) {
+    if i.integrada {
+        return (16.0, 20.0, 6.0);
+    }
     let (mut lx0, mut lpitch, mut lr) = if i.tool { (14.0, 20.0, 6.0) } else { (19.0, 23.0, 7.0) };
     // Tahoe (guia, seção 9.1): só título = 14×14 com centro em 16, 23 entre eles; utilitário = 10×10, centro 13, 17
     if tema_tahoe() {
@@ -1005,7 +1011,7 @@ pub fn lights_right(i: &Info) -> bool {
     // (barra_mac_propria=1: Chrome, Discord, Zen...): os três botões vão para o canto direito, na ordem do Windows.
     // Com ele, a faixa pintada passa a ser a da direita (patch_left devolve 0) e o mj4 não leva mais grupos do app
     // para o lado dos botões: o que o app desenha à esquerda fica onde está
-    G_DIREITA.load(Ordering::SeqCst)
+    !i.integrada && G_DIREITA.load(Ordering::SeqCst)
 }
 /// semaforos_direita=1 (Ajustes > Experimental): o mj4 não move o que o app desenha na barra, os botões do Mac
 /// ocupam a faixa da direita
@@ -1643,7 +1649,8 @@ unsafe fn paint_conteudo(i: &mut Info, rt: &ID2D1RenderTarget, b: &ID2D1SolidCol
         rt.PopAxisAlignedClip();
     }
     // os três botões no tamanho padrão do projeto: 14 pt, 23 pt entre centros
-    let on = semaforo::pick([col(1.0, 0.373, 0.341, 1.0), col(0.996, 0.737, 0.18, 1.0), col(0.157, 0.784, 0.251, 1.0)], semaforo::Kind::Fill);
+    let cores = [col(1.0, 0.373, 0.341, 1.0), col(0.996, 0.737, 0.18, 1.0), col(0.157, 0.784, 0.251, 1.0)];
+    let on = if i.integrada { cores } else { semaforo::pick(cores, semaforo::Kind::Fill) };
     let st = i.style as u32;
     let can = [true, st & WS_MINIMIZEBOX.0 != 0, st & WS_MAXIMIZEBOX.0 != 0];
     let (_, _, lr) = lights_layout(i);
@@ -1659,11 +1666,13 @@ unsafe fn paint_conteudo(i: &mut Info, rt: &ID2D1RenderTarget, b: &ID2D1SolidCol
         });
         // Golden Gate: a imagem do botão já traz a borda; o disco liso por baixo e o aro escuro por cima apareciam na
         // borda semitransparente dela (contorno escuro, "anti-aliasing errado" no Chrome)
-        let gg = semaforo::aqua() && !leopard::on();
+        let gg = !i.integrada && semaforo::aqua() && !leopard::on();
         if !gg {
             rt.FillEllipse(&ell(c, lr, lr), b);
         }
-        semaforo::gloss(rt, c, lr, b);
+        if !i.integrada {
+            semaforo::gloss(rt, c, lr, b);
+        }
         if !gg {
             b.SetColor(&col(0.0, 0.0, 0.0, 0.12));
             rt.DrawEllipse(&ell(c, lr - 0.25, lr - 0.25), b, 0.5, None);
@@ -1677,7 +1686,7 @@ unsafe fn paint_conteudo(i: &mut Info, rt: &ID2D1RenderTarget, b: &ID2D1SolidCol
             comum::draw_strokes(rt, b, &[(pt(c.x - a, c.y - a), pt(c.x + a, c.y + a)), (pt(c.x - a, c.y + a), pt(c.x + a, c.y - a))], 1.2, None);
         } else if k == 1 {
             line(rt, b, c.x - 3.2, c.y, c.x + 3.2, c.y, 1.3);
-        } else if tema_tahoe() && !i.tool {
+        } else if i.integrada || (tema_tahoe() && !i.tool) {
             // Tahoe: setas diagonais da tela cheia (o "+" é a variante do ⌥)
             let (s, o) = (3.6f32, 0.6f32);
             if let Some(g) = geo(|sk| {
@@ -1699,7 +1708,17 @@ unsafe fn paint_conteudo(i: &mut Info, rt: &ID2D1RenderTarget, b: &ID2D1SolidCol
     // título centralizado
     let t = window_text(owner);
     let tw = w(&t);
-    if i.tool && !t.is_empty() {
+    if i.integrada {
+        let left = patch_l(i) + 4.0;
+        let right = ww - 12.0;
+        if !t.is_empty() && right > left {
+            if let Some(tf) = f.tf_integrada.as_ref().or(f.tf.as_ref()) {
+                let v = if i.dark { 1.0 } else { 0.0 };
+                b.SetColor(&col(v, v, v, if i.active { 0.88 } else { 0.52 }));
+                rt.DrawText(&tw, tf, &rf(left, 0.0, right, hh), b, D2D1_DRAW_TEXT_OPTIONS_CLIP, DWRITE_MEASURING_MODE_NATURAL);
+            }
+        }
+    } else if i.tool && !t.is_empty() {
         if let Some(tf) = &f.tf_tool {
             // plug-in: título cinza, menor, no meio
             b.SetColor(&col(1.0, 1.0, 1.0, if i.active { 0.62 } else { 0.38 }));
@@ -1965,6 +1984,11 @@ static TEMA_AT: AtomicU32 = AtomicU32::new(0);
 pub fn barra_propria() -> bool {
     tema_tahoe();
     G_PROPRIA.load(Ordering::SeqCst) || prova_abas()
+}
+/// semáforos integrados à esquerda nas barras padrão: sempre, salvo com semaforos_direita=1
+pub fn barra_integrada() -> bool {
+    tema_tahoe();
+    !G_DIREITA.load(Ordering::SeqCst)
 }
 pub fn tema_golden() -> bool {
     tema_tahoe() && G_GOLDEN.load(Ordering::SeqCst)

@@ -3,6 +3,8 @@
 #![allow(dead_code)]
 
 mod abrir;
+mod airdrop;
+mod airdrop_ui;
 mod previa; // prévia das janelas no Dock (issue #467)
 mod ampliar;
 mod bateria_barra; // o painel da Bateria na barra de menus
@@ -38,6 +40,7 @@ mod espacos;
 mod foto;
 mod fotojanela;
 mod genio;
+mod genio_gpu;
 mod gestos; // três dedos no touchpad (pedido do Discord), gesto_tres_dedos
 mod icns; // .icns do macOS como ícone próprio do Dock
 mod iconpicker;
@@ -63,6 +66,7 @@ mod migrar;
 mod missioncontrol;
 mod mouse_atalhos;
 mod notarapida;
+mod prateleira;
 mod notificacoes;
 mod palco;
 mod palco_gpu;

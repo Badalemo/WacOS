@@ -1,5 +1,9 @@
 # Third-party notices
 
+## Finder search design reference
+
+Finder's instant search work drew on the architecture of [RustyFiles](https://github.com/gelenmedya/rustyfiles). The optional Windows IPC client follows the [Voidtools Everything IPC documentation](https://www.voidtools.com/support/everything/sdk/ipc_c_example/) and the published [ES IPC header](https://github.com/voidtools/ES/blob/8a88033f72bff11c1eebd35e51d6ed5c3caf8c22/src/everything_ipc.h).
+
 ## Stage Manager for Windows
 
 The Stage Manager engine in `src/shell/palco.cpp` (parking windows off the desktop with a recovery journal, the stage and strip model, the window catalog rules and the foreground handling) is a C++ port of [stage-manager-for-windows](https://github.com/e1roy/stage-manager-for-windows) by e1roy, itself a fork of [renkai9418/stage-bar](https://github.com/renkai9418/stage-bar).

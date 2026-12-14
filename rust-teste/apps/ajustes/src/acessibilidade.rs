@@ -158,7 +158,7 @@ fn subpage(rows: Vec<Row>, fallback: &str) -> Page {
 }
 
 fn sublink(title: &'static str, f: fn() -> Page, icon: u16, color: u32) -> Row {
-    link(title, move || push_page(title, f), icon, color)
+    link_subpagina(title, title, f, icon, color)
 }
 
 pub fn page() -> Page {
