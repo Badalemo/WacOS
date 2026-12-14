@@ -624,8 +624,80 @@ fn gpu_finish(s: &mut GpuSurface, dirty: Option<RECT>) {
         gpu_error(s, code);
     } else {
         s.falhas = 0;
+        if s.swap.is_some() && s.ger == gpu_generation() {
+            OUTAGE.with_borrow_mut(GpuOutage::presented);
+        }
     }
 }
+// One streak across the shared UI device, including dirty presents. Recreating
+// the device is not proof that it can display a frame. Only a present is.
+#[derive(Default)]
+struct GpuOutage {
+    since: Option<std::time::Instant>,
+    failures: u32,
+    requested: bool,
+}
+
+impl GpuOutage {
+    fn failed(&mut self, now: std::time::Instant) -> bool {
+        let start = *self.since.get_or_insert(now);
+        self.failures = self.failures.saturating_add(1);
+        !self.requested && self.failures >= 30 && now.duration_since(start).as_secs() >= 2
+    }
+    fn presented(&mut self) {
+        if self.since.is_some() || self.requested {
+            *self = Self::default();
+        }
+    }
+}
+
+// Like GPU, this belongs to the interface thread. A replacement must present
+// at least once before it can request another handoff (avoid startup loops).
+thread_local! {
+    static OUTAGE: std::cell::RefCell<GpuOutage> = std::cell::RefCell::new(GpuOutage {
+        requested: std::env::args_os().any(|arg| arg == "--depois-de"),
+        ..Default::default()
+    });
+}
+
+fn track_device_loss(code: u32) {
+    // D2D may lose one target while the shared D3D device is still healthy.
+    if code == 0x8899_000C && !GPU.get().as_ref().is_some_and(|g| unsafe { g.d3d.GetDeviceRemovedReason().is_err() }) {
+        return;
+    }
+    OUTAGE.with_borrow_mut(|outage| {
+        if !outage.failed(std::time::Instant::now()) {
+            return;
+        }
+        let hwnd = shell::msg_wnd();
+        let msg = reg_msg("ShellReiniciar");
+        if !hwnd.0.is_null() && msg != 0 && unsafe { PostMessageW(hwnd, msg, WPARAM(0), LPARAM(0)) }.is_ok() {
+            outage.requested = true;
+            log!("GPU: {} falhas de dispositivo sem apresentar, reinício solicitado ({:08X})", outage.failures, code);
+        }
+    });
+}
+
+#[test]
+fn device_outage_requires_persistent_loss_and_rearms_after_present() {
+    use std::time::{Duration, Instant};
+    let start = Instant::now();
+    let later = start + Duration::from_secs(3);
+    let mut outage = GpuOutage::default();
+    for _ in 0..40 {
+        assert!(!outage.failed(start));
+    }
+    outage.presented();
+    for _ in 0..29 {
+        assert!(!outage.failed(start));
+    }
+    assert!(outage.failed(later));
+    outage.requested = true;
+    assert!(!outage.failed(later));
+    outage.presented();
+    assert!(!outage.requested && outage.since.is_none() && outage.failures == 0);
+}
+
 fn gpu_error(s: &mut GpuSurface, code: u32) {
     s.falhas = s.falhas.saturating_add(1);
     if s.falhas.is_power_of_two() {
@@ -641,7 +713,11 @@ fn gpu_error(s: &mut GpuSurface, code: u32) {
         }
         return;
     }
-    if s.ger == gpu_generation() && (s.falhas <= 3 || s.falhas.is_power_of_two()) && gpu_recria() {
+    if s.ger != gpu_generation() {
+        return;
+    }
+    track_device_loss(code);
+    if (s.falhas <= 3 || s.falhas.is_power_of_two()) && gpu_recria() {
         unsafe extern "system" fn icones_de_novo(_: HWND, _: u32, id: usize, _: u32) {
             let _ = KillTimer(None, id);
             crate::apps::reload_icons();

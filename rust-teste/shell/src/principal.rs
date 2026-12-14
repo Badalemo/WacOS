@@ -2101,6 +2101,18 @@ fn theme_now() -> i32 {
         liquid::on() as i32
     }
 }
+// ShellAjustesMudaram: zero reloads the theme. A side-only update carries
+// the new value so every open window can repaint without rereading the file.
+fn caption_update(theme_changed: bool, previous_right: bool, right: bool) -> Option<usize> {
+    if theme_changed { Some(0) } else if previous_right == right { None } else if right { Some(2) } else { Some(1) }
+}
+#[test]
+fn caption_updates_distinguish_side_changes_from_theme_reloads() {
+    assert_eq!(caption_update(false, false, true), Some(2));
+    assert_eq!(caption_update(false, true, false), Some(1));
+    assert_eq!(caption_update(false, true, true), None);
+    assert_eq!(caption_update(true, false, true), Some(0));
+}
 struct Ultimos {
     liquid: i32,
     theme: i32,
@@ -2111,6 +2123,7 @@ struct Ultimos {
     logo: String,
     lang: i32,
 }
+static CAPTION_RIGHT: AtomicBool = AtomicBool::new(false);
 static ULT: Global<Option<Ultimos>> = Global::new(None);
 fn sync_airdrop_hotkey(h: HWND) {
     if h.0.is_null() {
@@ -2329,20 +2342,24 @@ fn ajustes_mudaram() {
         seletor::icons_changed();
         log!("tema mudou: ícones do Dock e do seletor recarregados");
     }
-    if theme_now() != u.theme {
-        // as janelas com a barra do Mac (WacOSWindow.dll) redesenham já
-        u.theme = theme_now();
+    let right = shell::setting("semaforos_direita", "0") == "1";
+    let previous_right = CAPTION_RIGHT.swap(right, Ordering::Relaxed);
+    let theme = theme_now();
+    if let Some(update) = caption_update(theme != u.theme, previous_right, right) {
         unsafe extern "system" fn cb(w_: HWND, l: LPARAM) -> BOOL {
             if !GetPropW(w_, w!("MacJanela")).is_invalid() {
-                let _ = PostMessageW(w_, l.0 as u32, WPARAM(0), LPARAM(0));
+                let _ = PostMessageW(w_, reg_msg!("ShellAjustesMudaram"), WPARAM(l.0 as usize), LPARAM(0));
             }
             TRUE
         }
         unsafe {
-            let _ = EnumWindows(Some(cb), LPARAM(reg_msg!("ShellAjustesMudaram") as isize));
+            let _ = EnumWindows(Some(cb), LPARAM(update as isize));
         }
-        log!("tema: {} (janelas avisadas)", u.theme);
-        ponteiro::tema_leopard(u.theme == 3);
+        if theme != u.theme {
+            u.theme = theme;
+            log!("tema: {} (janelas avisadas)", u.theme);
+            ponteiro::tema_leopard(u.theme == 3);
+        }
     }
     if !shell::foto() {
         comum::cursor::sync();
@@ -3118,6 +3135,7 @@ pub fn rodar(args: &[String]) -> i32 {
             return 1;
         }
         shell::load_settings();
+        CAPTION_RIGHT.store(shell::setting("semaforos_direita", "0") == "1", Ordering::Relaxed);
         backdrop::reload();
         anim::REDUCE_MOTION.store(shell::setting("reduzir_movimento", "0") == "1", Ordering::Relaxed);
         migrar::registro();

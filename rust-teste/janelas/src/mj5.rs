@@ -126,7 +126,15 @@ pub unsafe extern "system" fn owner_proc(h: HWND, m: u32, w_: WPARAM, l: LPARAM,
         }
         let msg_settings = reg_static("ShellAjustesMudaram", &MSG_SETTINGS); // tema trocado (Leopard, Tahoe…): redesenha já
         if m == msg_settings && msg_settings != 0 {
-            semaforo::ler(true);
+            // Só o lado mudou: 1 = esquerda, 2 = direita. Cada janela repinta, mesmo quando
+            // outra janela do processo já atualizou o estado compartilhado.
+            if matches!(w_.0, 1 | 2) {
+                definir_lado(&G_DIREITA, w_.0 == 2);
+                i.hover_lights = false;
+                i.press = -1;
+                paint(i);
+                return LRESULT(0);
+            }
             tema_tahoe_f(true);
             apply_colors(i);
             if !i.custom {
@@ -717,7 +725,7 @@ pub fn attach(h: HWND, mode: i32) {
             return;
         }
         i.custom = mode == 2;
-        i.integrada = mode == 1 && !i.tool && !own_app() && unified_bar(h) == 0 && barra_integrada();
+        i.aceita_integrada = mode == 1 && !i.tool && !own_app() && unified_bar(h) == 0;
         if i.custom {
             // as cores lembradas deste programa: a faixa já abre na cor da barra dele, sem o cinza #202020 inicial
             for ativa in [false, true] {

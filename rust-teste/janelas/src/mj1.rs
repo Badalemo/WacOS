@@ -95,7 +95,8 @@ pub struct Info {
     pub shadow: sombra::Sombra,
     // modo "barra própria" (Chrome, Discord, VS Code...): o app desenha a barra e os botões dele
     pub custom: bool,
-    pub integrada: bool,
+    /// A janela aceita a barra integrada. O lado continua sendo um ajuste ao vivo.
+    pub aceita_integrada: bool,
     /// largura dos botões do app (pt); 0 = ainda não medida (PATCH_R)
     pub patch_r: f32,
     pub cor_canto_at: u32,
@@ -290,7 +291,7 @@ impl Info {
             last_start: RECT::default(),
             shadow: sombra::Sombra::default(),
             custom: false,
-            integrada: false,
+            aceita_integrada: false,
             patch_r: 0.0,
             cor_canto_at: 0,
             capas: false,
@@ -975,7 +976,7 @@ pub fn win_app_inset(i: &Info) -> f32 {
 }
 /// posição dos três botões (pt): centro do 1º, passo entre centros e raio; o desenho e o clique usam esta
 pub fn lights_layout(i: &Info) -> (f32, f32, f32) {
-    if i.integrada {
+    if barra_integrada(i) {
         return (16.0, 20.0, 6.0);
     }
     let (mut lx0, mut lpitch, mut lr) = if i.tool { (14.0, 20.0, 6.0) } else { (19.0, 23.0, 7.0) };
@@ -1005,18 +1006,18 @@ pub fn lights_layout(i: &Info) -> (f32, f32, f32) {
 /// semaforos_direita=1 os três ficam no canto direito na ordem do Windows (minimizar, ampliar, fechar: amarelo, verde,
 /// vermelho), o fechar na ponta como lá. Vale na barra padrão, na barra própria (Chrome, Discord...) e no Zen, que
 /// esconde os botões do Windows (sem_botoes_dir): nele a faixa da direita cobre o canto do topo
-pub fn lights_right(i: &Info) -> bool {
+pub fn lights_right(_i: &Info) -> bool {
     tema_tahoe();
     // o ajuste vale na barra padrão, na unificada do macOS 27 (os apps do WacOS) e nos apps com barra própria
     // (barra_mac_propria=1: Chrome, Discord, Zen...): os três botões vão para o canto direito, na ordem do Windows.
     // Com ele, a faixa pintada passa a ser a da direita (patch_left devolve 0) e o mj4 não leva mais grupos do app
     // para o lado dos botões: o que o app desenha à esquerda fica onde está
-    !i.integrada && G_DIREITA.load(Ordering::SeqCst)
+    semaforos_direita()
 }
 /// semaforos_direita=1 (Ajustes > Experimental): o mj4 não move o que o app desenha na barra, os botões do Mac
 /// ocupam a faixa da direita
 pub fn semaforos_direita() -> bool {
-    G_DIREITA.load(Ordering::SeqCst)
+    G_DIREITA.load(Ordering::SeqCst) & 1 != 0
 }
 /// centro (pt) do botão k (0 vermelho, 1 amarelo, 2 verde) numa barra de ww pt; o desenho e o clique usam esta
 pub fn light_x(i: &Info, k: usize, ww: f32) -> f32 {
@@ -1705,7 +1706,7 @@ unsafe fn paint_conteudo(i: &mut Info, rt: &ID2D1RenderTarget, b: &ID2D1SolidCol
     // título centralizado
     let t = window_text(owner);
     let tw = w(&t);
-    if i.integrada {
+    if barra_integrada(i) {
         let left = patch_l(i) + 4.0;
         let right = ww - 12.0;
         if !t.is_empty() && right > left {
@@ -1973,8 +1974,12 @@ static G_GOLDEN: AtomicBool = AtomicBool::new(false);
 /// experimental (22/11/2026): só com barra_mac_propria=1
 static G_PROPRIA: AtomicBool = AtomicBool::new(false);
 static G_TAHOE: AtomicBool = AtomicBool::new(false);
-/// semaforos_direita=1 (lights_right)
-static G_DIREITA: AtomicBool = AtomicBool::new(false);
+/// Bit 0: lado. A geração nos outros bits impede que uma leitura antiga da thread de fundo
+/// desfaça uma troca já recebida do Shell.
+static G_DIREITA: AtomicU32 = AtomicU32::new(0);
+fn definir_lado(estado: &AtomicU32, direita: bool) {
+    let _ = estado.try_update(Ordering::SeqCst, Ordering::SeqCst, |n| Some((n.wrapping_add(2) & !1) | direita as u32));
+}
 static LENDO_TEMA: AtomicBool = AtomicBool::new(false);
 static TEMA_AT: AtomicU32 = AtomicU32::new(0);
 /// o Chrome de teste conta como ligado: as provas continuam
@@ -1983,9 +1988,8 @@ pub fn barra_propria() -> bool {
     G_PROPRIA.load(Ordering::SeqCst) || prova_abas()
 }
 /// semáforos integrados à esquerda nas barras padrão: sempre, salvo com semaforos_direita=1
-pub fn barra_integrada() -> bool {
-    tema_tahoe();
-    !G_DIREITA.load(Ordering::SeqCst)
+fn barra_integrada(i: &Info) -> bool {
+    i.aceita_integrada && !lights_right(i)
 }
 pub fn tema_golden() -> bool {
     tema_tahoe() && G_GOLDEN.load(Ordering::SeqCst)
@@ -2006,21 +2010,71 @@ fn caminho_ajustes() -> Option<std::path::PathBuf> {
     }
     c.into_iter().find(|p| p.exists())
 }
+struct TemaBarra {
+    botoes: semaforo::Estado,
+    propria: bool,
+    direita: bool,
+}
+fn tema_da_barra(texto: &str) -> TemaBarra {
+    // Uma leitura completa também para os botões, inclusive em apps com APPDATA privado.
+    let ajustes = comum::ajustes::interpretar(texto);
+    let valor = |chave: &str| ajustes.get(chave).map(String::as_str).unwrap_or("");
+    let liquid = valor("liquid_glass") == "1";
+    TemaBarra {
+        botoes: semaforo::Estado {
+            liquid,
+            aqua: liquid && valor("golden_gate") == "1",
+            leopard: !liquid && valor("leopard") == "1",
+            grafite: valor("destaque") == "grafite",
+        },
+        propria: valor("barra_mac_propria") == "1",
+        direita: valor("semaforos_direita") == "1",
+    }
+}
 /// espera o disco
 fn ler_tema() {
+    let lado = G_DIREITA.load(Ordering::SeqCst);
     let Some(caminho) = caminho_ajustes() else { return };
     let Ok(buf) = std::fs::read(caminho) else { return };
     if buf.is_empty() {
         return; // o Shell está gravando (arquivo vazio por um instante): fica o que valia
     }
-    let n = buf.len().min(8191);
-    let s = String::from_utf8_lossy(&buf[..n]);
-    G_TAHOE.store(s.contains("liquid_glass=1"), Ordering::SeqCst);
-    G_GOLDEN.store(s.contains("golden_gate=1"), Ordering::SeqCst);
-    G_PROPRIA.store(s.contains("barra_mac_propria=1"), Ordering::SeqCst);
-    G_DIREITA.store(s.contains("semaforos_direita=1"), Ordering::SeqCst);
-    // o tema dos botões (semaforo.h com SEMAFORO_SEM_ESPERA): lido aqui, fora da thread da janela
-    semaforo::definir_externo(semaforo::ler_do_arquivo());
+    let tema = tema_da_barra(&String::from_utf8_lossy(&buf));
+    G_TAHOE.store(tema.botoes.liquid, Ordering::SeqCst);
+    G_GOLDEN.store(tema.botoes.aqua, Ordering::SeqCst);
+    G_PROPRIA.store(tema.propria, Ordering::SeqCst);
+    let _ = G_DIREITA.compare_exchange(lado, (lado & !1) | tema.direita as u32, Ordering::SeqCst, Ordering::SeqCst);
+    semaforo::definir_externo(tema.botoes);
+}
+
+#[cfg(test)]
+mod testes_tema_barra {
+    use super::*;
+
+    #[test]
+    fn tema_depois_dos_atalhos_longos() {
+        let texto = format!("\u{feff}atalhos_proprios={}\r\nliquid_glass=1\r\ngolden_gate=1\r\ndestaque=grafite\r\nbarra_mac_propria=1\r\nsemaforos_direita=1\r\n", "x".repeat(10_000));
+        let tema = tema_da_barra(&texto);
+        assert!(tema.botoes.liquid && tema.botoes.aqua && tema.botoes.grafite && tema.propria && tema.direita);
+    }
+
+    #[test]
+    fn so_chaves_e_valores_inteiros_com_ultima_ocorrencia() {
+        let tema = tema_da_barra("atalhos_proprios=liquid_glass=1\n#golden_gate=1\nbarra_mac_propria=10\nxsemaforos_direita=1\ndestaque=grafite2\nleopard=1");
+        assert!(tema.botoes.leopard && !tema.botoes.liquid && !tema.botoes.aqua && !tema.botoes.grafite);
+        assert!(!tema.propria && !tema.direita);
+        assert!(!tema_da_barra("semaforos_direita=1\nsemaforos_direita=0").direita);
+    }
+
+    #[test]
+    fn troca_de_lado_invalida_leitura_anterior_mesmo_na_volta() {
+        let estado = AtomicU32::new(0);
+        definir_lado(&estado, true);
+        assert_eq!(estado.load(Ordering::SeqCst) & 1, 1);
+        definir_lado(&estado, false);
+        assert_eq!(estado.load(Ordering::SeqCst) & 1, 0);
+        assert!(estado.compare_exchange(0, 1, Ordering::SeqCst, Ordering::SeqCst).is_err());
+    }
 }
 /// tema Tahoe (liquid_glass=1 no ajustes.txt do Shell), lido no máximo a cada 3 s fora da thread da janela
 pub fn tema_tahoe_f(force: bool) -> bool {
