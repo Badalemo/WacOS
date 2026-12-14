@@ -67,6 +67,15 @@ pub mod rg {
     fn janela_gap(economia: bool) -> f64 {
         if economia { 32.0 } else { 15.5 }
     }
+    fn capture_interval_ms(limitado: bool, recent_touch: bool, economia: bool) -> i32 {
+        if limitado {
+            100
+        } else if recent_touch {
+            if economia { 33 } else { 0 }
+        } else {
+            100
+        }
+    }
     // Os avisos compartilham a mesma montagem. Estima a carga no ritmo normal, não no ritmo já limitado.
     fn carga_janelas(pedidos: i32, segundos: f64, gap: f64, media_ms: f64) -> f64 {
         (pedidos as f64 / segundos).min(1000.0 / gap) * media_ms
@@ -90,6 +99,15 @@ pub mod rg {
         fn normalizes_delayed_samples_and_recovers_with_lighter_work() {
             assert_eq!(carga_janelas(80, 2.0, janela_gap(false), 1.0), 40.0);
             assert!(carga_janelas(580, 1.0, janela_gap(false), 0.74) < 60.0);
+        }
+
+        #[test]
+        fn capture_interval_respects_load_limit_and_economy() {
+            assert_eq!(capture_interval_ms(true, true, false), 100);
+            assert_eq!(capture_interval_ms(true, true, true), 100);
+            assert_eq!(capture_interval_ms(false, true, false), 0);
+            assert_eq!(capture_interval_ms(false, true, true), 33);
+            assert_eq!(capture_interval_ms(false, false, false), 100);
         }
     }
     /// a cada 1 s (thread da interface): liga ou desliga o ritmo sob carga
@@ -503,6 +521,7 @@ pub mod rg {
             return LRESULT(1);
         }
         if m == WM_DISPLAYCHANGE {
+            crate::desempenho::invalidar_periodo();
             conferir_tela();
         }
         if m == WM_RG_FRAME {
@@ -763,7 +782,11 @@ pub mod rg {
                     if touches {
                         c.toque_at.store(agora, Ordering::Relaxed);
                     }
-                    ritmo(if agora - c.toque_at.load(Ordering::Relaxed) < 1000 { if crate::leve::economia() { 33 } else { 0 } } else { 100 });
+                    ritmo(capture_interval_ms(
+                        LIMITADO.load(Ordering::Relaxed),
+                        agora - c.toque_at.load(Ordering::Relaxed) < 1000,
+                        crate::leve::economia(),
+                    ));
                     if !touches {
                         ST_SKIPPED.fetch_add(1, Ordering::Relaxed);
                         return Ok(()); // o quadro fica guardado (a próxima montagem já usa o mais novo)

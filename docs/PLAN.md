@@ -324,15 +324,15 @@ IDs refer to [the audit](C:/Projects/docs/WACOS-B69-AUDIT.md). These are source 
 
 | Findings | Changes | Remaining exposure |
 |---|---|---|
-| R01–03, R12 | Coalesced background updates, retained topology signals, paced capture and bounded caches | Window discovery, glass assembly and fallback rendering can still block. Need a live trace under motion. |
+| R01–03, R12 | Coalesced background updates, wired DWM capture rate limit to `MinUpdateInterval` (R02), retained topology signals, paced capture and bounded caches | Window discovery and fallback composition (R01) still run on UI thread. |
 | R04–08, R11 | Checked resize, draw and presentation failures, invalidated stale device resources, released clock and geometry ownership, handled failed waits and posts | Exercise real device removal, sleep, display changes and long uptime. |
-| R09–10, R21–22 | Elapsed-time pacing, overdue timer handling, finite animation settings, refresh diagnostics and corrected Mission Control photo benchmark | Check variable refresh, battery mode and timer starvation on hardware. |
-| R13–14, G01–04 | Reused Genie strip calculations and image storage, handled animation failures and stale workers, added GPU bounds, speed handling and recovery | Capture, compositor flush, restore delay, first shader use and uploads can still stall. Alternate GPU path was inactive in the audit. |
-| R15–17, R20 | Limited concurrent preview work, used fallback thumbnails, reduced repeated overview work and maximize sampling, coalesced slide frames and limited cache size | Slow window capture and slide preparation can exceed the frame budget. Verify thumbnail fidelity, interrupted swipes and rapid restores. |
+| R09–10, R21–22 | Slept throttled frame clocks before `DwmFlush` (R09), shared UI-thread timer-yield cooldown across clocks (R10), finite animation settings, refresh diagnostics, `WM_DISPLAYCHANGE` period invalidation and clamped stutter thresholds (R22) | Measure variable refresh and mixed-display transitions on hardware. |
+| R13–14, G01–04 | Reused Genie strip calculations, released level-0 buffer early in scale mode and aborted stale 4K media work inside row loops (R14), handled animation failures and stale workers, added GPU bounds, speed handling and recovery | Synchronous Genie capture/curve setup (R13) and opt-in alternate GPU init/VRAM sizing (G01–02) remain hardware-bound. |
+| R15–17, R20 | Limited concurrent preview work, used fallback thumbnails, reduced repeated overview work and maximize sampling, shared combined preview cache byte budget across spaces/apps on mixed-DPI displays (R20) | Slow window capture (R15) and maximize readiness polling (R17) remain hardware/DWM-bound. |
 | R18–19 | Reset Dock idle timing, reduced hover work and replaced blocking Stage restoration with timed retries and recovery state | Test interrupted shutdown and repeated enable/disable with real windows. |
 | S01–05 | Drained cancelled watches, validated index records, scheduled maintenance, coalesced queries, limited ranking and checked process identity | Exercise large indexes, drive removal and process churn. |
 | S06–10 | Synchronized hook state, guarded gesture suppression and restoration, handled wheel delivery failure, prepared clipboard data before clearing, built the restore image in place and checked date syntax | Device and large clipboard behavior need live checks. If Windows rejects every format after clearing, the clipboard stays empty. |
-| S11–16 | Handled async coalesced Settings writes with retry backoff, pending overlay and shutdown flush (S11), bounded 32-bit helper cooldown and 50 ms per-window undo caps (S14), removed the icon picker's wait, reduced redraw and cache churn, cached message IDs, moved bounds work off caller, removed menu sleeps and skipped some hidden title work | Whole-window enumeration/discovery and remaining synchronous cache/UI scans (S12, S16) can still delay under stress. |
+| S11–16 | Handled async coalesced Settings writes with retry backoff, pending overlay and shutdown flush (S11), bounded 32-bit helper cooldown and 50 ms per-window undo caps (S14), pruned >1,024 window handle cache outside lock and debounced periodic refresh (S12), skipped hidden/iconic title sampling and backed off steady/light-corner timers (S16), removed icon picker wait, reduced redraw churn, cached message IDs, moved bounds work off caller, and removed menu sleeps | All primary Shell/DLL audit items addressed in code; monitor live CPU under multi-window churn. |
 | S17–20 | Handled dialog failure and quit, checked setup deadlines, skipped hidden Settings work, repainted visible Settings only on change and separated Island timers and messages | A hung modal peer can still delay the caller. Visible Settings still rebuilds eligible pages every 2.5 s. Timed-out children may continue. |
 | D01–06 | Consumed supervisor flags, bounded pipe waits, narrowed locking, serialized history saves, propagated cancellation during compression and used elapsed radar time | Test actual transfers, unavailable peers and shutdown under load. |
 | F01–07 | Guarded navigation fallback, handled worker failures, off-thread single-sort streaming + O(n + k log k) sorted merges for watch patches and search batches (F03), repaired watcher retries and debounce, isolated shared watcher tests, rejected stale tags and bounded preview and thumbnail work | Stress large folders and network paths live. F08–09 concern stock only. |
@@ -344,11 +344,11 @@ IDs refer to [the audit](C:/Projects/docs/WACOS-B69-AUDIT.md). These are source 
 
 This is a conservative code review classification. Count each ID once. A code fix addresses the primary reported defect. Partial includes mitigations, unresolved parts of a finding or insufficient evidence to call the issue fixed. Neither classification certifies live performance.
 
-| Group | Fixed in code (56) | Partial (14) | Stock only (2) |
+| Group | Fixed in code (64) | Partial (6) | Stock only (2) |
 |---|---|---|---|
-| Rendering | R03–08, R11–12, R16, R18–19, R21 | R01–02, R09–10, R13–15, R17, R20, R22 | |
+| Rendering | R02–12, R14, R16, R18–22 | R01, R13, R15, R17 | |
 | Alternate GPU | G03–04 | G01–02 | |
-| Shell | S01–11, S13–15, S17–20 | S12, S16 | |
+| Shell | S01–20 | | |
 | Sharing | D01–06 | | |
 | Finder | F01–07 | | F08–09 |
 | Apps | A01–11 | | |
@@ -359,6 +359,11 @@ Closed S14 (`shell/src/janelas.rs`), S11 (`apps/ajustes/src/main.rs`), and F03 (
 
 * `cargo test --locked --no-fail-fast -p wacos-shell -p wacos-ajustes -p wacos-finder -p wacos-comum` (followed by `cargo test --locked -p wacos-ajustes` after adding early `st.shutdown` exit on retry error) exited 0: 331 passed (`wacos-shell`: 199, `wacos-ajustes`: 31 + 1 ignored, `wacos-finder`: 42 + 2 ignored, `wacos-comum`: 59 + 1 ignored), 0 failed.
 * `cargo test --locked -p wacos-finder benchmark_100k_entries_and_burst_patches -- --nocapture` exited 0: `F03 bench: 100k initial sort=750ms, 20x50 burst merge=1538ms (len=100000)`.
+* `cargo check --locked --workspace --exclude wacos-ferramentas` exited 0.
+
+Closed S12 (`shell/src/{apps,principal}.rs`), S16 (`janelas/src/{mj3,mj5}.rs`), R02 (`shell/src/backdrop_rg.rs`), R09/R10 (`shell/src/ui.rs`), R14 (`shell/src/genio.rs`), R20 (`shell/src/espaco_slide.rs`), and R22 (`shell/src/{desempenho,menubar,backdrop_rg}.rs`), bringing fixed code findings to **64/70** (`6` hardware-bound partials, `2` stock-only):
+
+* `cargo test --locked --no-fail-fast -p wacos-shell -p wacos-janelas -p wacos-comum` exited 0: 271 passed (`wacos-shell`: 207, `wacos-janelas`: 5, `wacos-comum`: 59 + 1 ignored), 0 failed.
 * `cargo check --locked --workspace --exclude wacos-ferramentas` exited 0.
 
 ### Verification

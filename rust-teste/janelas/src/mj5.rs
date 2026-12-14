@@ -1198,19 +1198,26 @@ pub unsafe extern "system" fn leve_proc(h: HWND, m: u32, w_: WPARAM, l: LPARAM, 
         }
         if m == WM_TIMER && w_.0 == 0x4D43 {
             if !visible(h) || iconic(h) {
+                let _ = SetTimer(h, 0x4D43, light_corner_timer_ms(2, economia()), None);
                 return LRESULT(0);
             }
             // tema claro/escuro mudou: a cor do contorno. A cor do app: só nas duas primeiras voltas com a janela à mostra
-            let vezes = GetPropW(h, w!("MacJanelaFundoN")).0 as isize;
+            let mut vezes = GetPropW(h, w!("MacJanelaFundoN")).0 as isize;
             if vezes < 2 {
-                let _ = SetPropW(h, w!("MacJanelaFundoN"), HANDLE((vezes + 1) as *mut _));
+                vezes += 1;
+                let _ = SetPropW(h, w!("MacJanelaFundoN"), HANDLE(vezes as *mut _));
                 let f = amostra_fundo(h);
                 if f != 0 {
                     let _ = SetPropW(h, PROP_FUNDO, HANDLE(f as isize as *mut _));
                 }
             }
             canto_leve(h);
+            let _ = SetTimer(h, 0x4D43, light_corner_timer_ms(vezes, economia()), None);
             return LRESULT(0);
+        }
+        if m == WM_SETTINGCHANGE || m == WM_THEMECHANGED || m == 0x02E0 || (m == WM_ACTIVATE && (w_.0 & 0xFFFF) as u32 != WA_INACTIVE) {
+            canto_leve(h);
+            let _ = SetTimer(h, 0x4D43, 2000, None);
         }
         // desfazer: solta e PASSA ADIANTE (na barra própria o modo leve fica por cima do owner_proc)
         if m == undo && undo != 0 {
@@ -1344,6 +1351,29 @@ pub fn attach_leve(h: HWND) {
                 agendar_cantos(h);
             }
         }
+    }
+}
+
+pub(crate) fn light_corner_timer_ms(vezes: isize, economia: bool) -> u32 {
+    if vezes < 2 {
+        2000
+    } else if economia {
+        15000
+    } else {
+        10000
+    }
+}
+
+#[cfg(test)]
+mod s16_light_corner_tests {
+    use super::*;
+
+    #[test]
+    fn light_corner_timer_backs_off_after_initial_samples() {
+        assert_eq!(light_corner_timer_ms(0, false), 2000);
+        assert_eq!(light_corner_timer_ms(1, true), 2000);
+        assert_eq!(light_corner_timer_ms(2, false), 10000);
+        assert_eq!(light_corner_timer_ms(2, true), 15000);
     }
 }
 /// janela ainda presa a uma versão antiga desta DLL (o Shell reiniciou): pede à antiga que solte e assume

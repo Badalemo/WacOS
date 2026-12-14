@@ -563,39 +563,54 @@ fn upload(px: &[u32], w_: i32, hh: i32) -> Option<IDCompositionSurface> {
     }
 }
 /// metade da largura: cada pixel é a média dos 2 vizinhos (cores pré-multiplicadas: vale para o alfa também)
-fn half(inp: &[u32], w_: i32, h: i32) -> (Vec<u32>, i32, i32) {
+fn half_checked(inp: &[u32], w_: i32, h: i32, keep_going: &dyn Fn() -> bool) -> Option<(Vec<u32>, i32, i32)> {
     let ow = ((w_ + 1) / 2).max(1);
     let mut out = vec![0u32; (ow * h) as usize];
     for y in 0..h as usize {
+        if (y & 63) == 0 && !keep_going() {
+            return None;
+        }
         let row = &inp[y * w_ as usize..];
         for x in 0..ow as usize {
             let (a, b) = (row[2 * x], row[(2 * x + 1).min(w_ as usize - 1)]);
             out[y * ow as usize + x] = (a | b) - (((a ^ b) & 0xFEFE_FEFE) >> 1); // média byte a byte
         }
     }
-    (out, ow, h)
+    Some((out, ow, h))
+}
+fn half(inp: &[u32], w_: i32, h: i32) -> (Vec<u32>, i32, i32) {
+    half_checked(inp, w_, h, &|| true).unwrap()
 }
 /// metade da altura: cada pixel é a média dos 2 de cima e de baixo (o efeito escala encolhe nas duas direções)
-fn half_v(inp: &[u32], w_: i32, h: i32) -> (Vec<u32>, i32) {
+fn half_v_checked(inp: &[u32], w_: i32, h: i32, keep_going: &dyn Fn() -> bool) -> Option<(Vec<u32>, i32)> {
     let (wu, hu) = (w_ as usize, h as usize);
     let oh = ((h + 1) / 2).max(1);
     let mut out = vec![0u32; wu * oh as usize];
     for y in 0..oh as usize {
+        if (y & 63) == 0 && !keep_going() {
+            return None;
+        }
         let (r0, r1) = (2 * y * wu, (2 * y + 1).min(hu - 1) * wu);
         for x in 0..wu {
             let (a, b) = (inp[r0 + x], inp[r1 + x]);
             out[y * wu + x] = (a | b) - (((a ^ b) & 0xFEFE_FEFE) >> 1); // média byte a byte
         }
     }
-    (out, oh)
+    Some((out, oh))
+}
+fn half_v(inp: &[u32], w_: i32, h: i32) -> (Vec<u32>, i32) {
+    half_v_checked(inp, w_, h, &|| true).unwrap()
 }
 /// cópia em que as linhas de cada uma das n faixas viram a média delas
-fn row_avg(inp: &[u32], w_: i32, h: i32, n: i32) -> Vec<u32> {
+fn row_avg_checked(inp: &[u32], w_: i32, h: i32, n: i32, keep_going: &dyn Fn() -> bool) -> Option<Vec<u32>> {
     let (w_, h) = (w_ as usize, h as usize);
     let mut out = vec![0u32; w_ * h];
     let mut acc = vec![0u32; w_ * 4];
     let mut y0 = 0usize;
     for i in 0..n {
+        if (i & 1) == 0 && !keep_going() {
+            return None;
+        }
         if y0 >= h {
             break;
         }
@@ -605,6 +620,9 @@ fn row_avg(inp: &[u32], w_: i32, h: i32, n: i32) -> Vec<u32> {
         }
         acc.iter_mut().for_each(|a| *a = 0);
         for y in y0..y1 {
+            if (y & 63) == 0 && !keep_going() {
+                return None;
+            }
             for x in 0..w_ {
                 let c_ = inp[y * w_ + x];
                 acc[x * 4] += c_ & 255;
@@ -629,7 +647,10 @@ fn row_avg(inp: &[u32], w_: i32, h: i32, n: i32) -> Vec<u32> {
         }
         y0 = y1;
     }
-    out
+    Some(out)
+}
+fn row_avg(inp: &[u32], w_: i32, h: i32, n: i32) -> Vec<u32> {
+    row_avg_checked(inp, w_, h, n, &|| true).unwrap()
 }
 /// a cor do contorno que o DWM desenha na janela (B, G, R), quando dá para saber: a que o app pôs (se o DWM a devolver)
 /// ou a do contorno do Mac que a DLL das janelas põe (mj5::canto_leve, marcada na propriedade MacJanelaCanto)
@@ -1413,10 +1434,18 @@ fn comp_start(h: HWND) -> bool {
     let _ = std::thread::Builder::new().spawn(move || {
         let mut job = md;
         let current = |generation| MEDIA_GENERATION.load(std::sync::atomic::Ordering::Relaxed) == generation;
+        let is_cur = || current(job.gen);
         for k in 1..job.n {
-            if !current(job.gen) { return; }
-            let (p, w_, h_) = half(&job.px[k - 1], job.w[k - 1], job.h[k - 1]);
-            let (p, h_) = if escala { half_v(&p, w_, h_) } else { (p, h_) };
+            let Some((p, w_, h_)) = half_checked(&job.px[k - 1], job.w[k - 1], job.h[k - 1], &is_cur) else { return };
+            let (p, h_) = if escala {
+                let Some((pv, hv)) = half_v_checked(&p, w_, h_, &is_cur) else { return };
+                (pv, hv)
+            } else {
+                (p, h_)
+            };
+            if escala && k == 1 {
+                job.px[0] = Vec::new(); // release level-0 buffer before computing lower levels
+            }
             job.px[k] = p;
             job.w[k] = w_;
             job.h[k] = h_;
@@ -1424,7 +1453,7 @@ fn comp_start(h: HWND) -> bool {
         if job.n > 1 {
             diag_grava("nivel1", &job.px[1], job.w[1], job.h[1]);
         }
-        if !current(job.gen) { return; }
+        if !is_cur() { return; }
         if escala {
             job.px[0] = Vec::new();
             post_medias(&media, wnd, 1, Box::new(job)); // sem as médias de linhas (não há faixas baixas)
@@ -1435,14 +1464,16 @@ fn comp_start(h: HWND) -> bool {
         px.push(Vec::new());
         px.extend(job.px[1..job.n].iter().cloned());
         let niveis = Box::new(Medias { gen: job.gen, n: job.n, px, w: job.w.clone(), h: job.h.clone(), strips: job.strips.clone() });
+        if !is_cur() { return; }
         post_medias(&media, wnd, 1, niveis);
         for k in 0..job.n {
-            if !current(job.gen) { return; }
-            job.px[k] = row_avg(&job.px[k], job.w[k], job.h[k], job.strips[k]);
+            let Some(avg) = row_avg_checked(&job.px[k], job.w[k], job.h[k], job.strips[k], &is_cur) else { return };
+            job.px[k] = avg;
             if k == 0 {
                 diag_grava("media0", &job.px[0], job.w[0], job.h[0]);
             }
         }
+        if !is_cur() { return; }
         post_medias(&media, wnd, 0, Box::new(job));
     });
     unsafe {
@@ -2130,5 +2161,41 @@ pub fn remembered_rect(h: HWND) -> Option<RECT> {
         } else {
             None
         }
+    }
+}
+
+#[cfg(test)]
+mod media_abort_tests {
+    use super::*;
+
+    #[test]
+    fn stale_media_generation_aborts_downscale_and_row_avg_early() {
+        let px = vec![0xFF204060u32; 128 * 128];
+        let calls = std::cell::Cell::new(0usize);
+        assert!(half_checked(&px, 128, 128, &|| {
+            calls.set(calls.get() + 1);
+            false
+        })
+        .is_none());
+        assert_eq!(calls.get(), 1);
+
+        let vcalls = std::cell::Cell::new(0usize);
+        assert!(half_v_checked(&px, 128, 128, &|| {
+            vcalls.set(vcalls.get() + 1);
+            false
+        })
+        .is_none());
+        assert_eq!(vcalls.get(), 1);
+
+        let rcalls = std::cell::Cell::new(0usize);
+        assert!(row_avg_checked(&px, 128, 128, 8, &|| {
+            rcalls.set(rcalls.get() + 1);
+            rcalls.get() < 2
+        })
+        .is_none());
+        assert_eq!(rcalls.get(), 2);
+
+        let (h, ow, oh) = half(&vec![0xFF204060u32; 8 * 8], 8, 8);
+        assert_eq!((ow, oh, h.len()), (4, 8, 32));
     }
 }

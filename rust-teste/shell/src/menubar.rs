@@ -3857,6 +3857,7 @@ unsafe extern "system" fn bar_proc(h: HWND, m: u32, w_: WPARAM, l: LPARAM) -> LR
             }
         }
         WM_DPICHANGED | WM_DISPLAYCHANGE => {
+            crate::desempenho::invalidar_periodo();
             // todas as barras recebem o aviso: só a principal refaz (depois, fora deste WndProc)
             let _ = PostMessageW(s().bar, WM_BARDISPLAYS, WPARAM(0), LPARAM(0));
             return LRESULT(0);

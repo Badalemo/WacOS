@@ -153,16 +153,45 @@ struct DaJanela {
     chrome_icon: String,
 }
 static JAN: Mutex<Option<HashMap<isize, DaJanela>>> = Mutex::new(None);
+fn prune_jan_cache(m: &mut HashMap<isize, DaJanela>, dead_keys: &[isize], max_entries: usize) {
+    for k in dead_keys {
+        m.remove(k);
+    }
+    if m.len() > max_entries {
+        let excess = m.len() - max_entries;
+        let mut by_age: Vec<(u64, isize)> = m.iter().map(|(&k, d)| (d.desde, k)).collect();
+        by_age.sort_unstable_by_key(|&(desde, _)| desde);
+        for (_, k) in by_age.into_iter().take(excess) {
+            m.remove(&k);
+        }
+    }
+}
 fn guardado(h: HWND) -> DaJanela {
     let mut pid = 0;
     let tid = unsafe { GetWindowThreadProcessId(h, Some(&mut pid)) };
-    let mut g = JAN.lock().unwrap();
-    let m = g.get_or_insert_with(HashMap::new);
     static LAST_SWEEP: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let now = unsafe { GetTickCount64() };
-    if m.len() > 1024 && now.wrapping_sub(LAST_SWEEP.load(std::sync::atomic::Ordering::Relaxed)) >= 5000 {
-        LAST_SWEEP.store(now, std::sync::atomic::Ordering::Relaxed);
-        m.retain(|k, _| unsafe { IsWindow(HWND(*k as *mut c_void)).as_bool() });
+    let candidate_keys: Option<Vec<isize>> = {
+        let mut g = JAN.lock().unwrap();
+        let m = g.get_or_insert_with(HashMap::new);
+        if m.len() > 1024 && now.wrapping_sub(LAST_SWEEP.load(std::sync::atomic::Ordering::Relaxed)) >= 5000 {
+            LAST_SWEEP.store(now, std::sync::atomic::Ordering::Relaxed);
+            Some(m.keys().copied().collect())
+        } else {
+            None
+        }
+    };
+    let dead_keys: Vec<isize> = candidate_keys
+        .map(|keys| {
+            keys.into_iter()
+                .filter(|&k| !unsafe { IsWindow(HWND(k as *mut c_void)).as_bool() })
+                .collect()
+        })
+        .unwrap_or_default();
+    let mut g = JAN.lock().unwrap();
+    let m = g.get_or_insert_with(HashMap::new);
+    if !dead_keys.is_empty() || m.len() > 1024 {
+        prune_jan_cache(m, &dead_keys, 1024);
     }
     let d = m.entry(h.0 as isize).or_default();
     if d.pid != pid || d.tid != tid {
@@ -2841,5 +2870,24 @@ mod dock_match_tests {
             r"c:\program files\google\chrome\application\chrome.exe",
             r"c:\program files\google\chrome\application\130.0.0.0\chrome.exe"
         ));
+    }
+
+    #[test]
+    fn guardado_cache_bounds_live_handles_without_holding_lock_on_probe() {
+        let mut cache = HashMap::new();
+        for i in 1..=1040isize {
+            cache.insert(i, DaJanela { pid: i as u32, tid: i as u32, desde: (i as u64) * 10, ..Default::default() });
+        }
+        let dead = vec![1035isize, 1036, 1037, 1038];
+        prune_jan_cache(&mut cache, &dead, 1024);
+        assert_eq!(cache.len(), 1024);
+        for d in &dead {
+            assert!(!cache.contains_key(d));
+        }
+        // Oldest entries (1..=12) were evicted while newest surviving entries stayed.
+        assert!(!cache.contains_key(&1));
+        assert!(!cache.contains_key(&12));
+        assert!(cache.contains_key(&1040));
+        assert!(cache.contains_key(&13));
     }
 }

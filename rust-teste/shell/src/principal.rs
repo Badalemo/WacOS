@@ -1956,7 +1956,9 @@ unsafe extern "system" fn on_win_event(_: HWINEVENTHOOK, ev: u32, h: HWND, obj: 
     }
     check_fullscreen();
 }
+static LAST_CHANGED_TICK: AtomicU32 = AtomicU32::new(0);
 fn changed() {
+    LAST_CHANGED_TICK.store(unsafe { GetTickCount() }, Ordering::Relaxed);
     apps::refresh();
     menubar::update();
 }
@@ -2808,7 +2810,9 @@ unsafe extern "system" fn msg_proc(h: HWND, m: u32, w_: WPARAM, l: LPARAM) -> LR
                         auto_appearance();
                         dynamic_wallpaper();
                     }
-                    changed();
+                    if unsafe { GetTickCount() }.wrapping_sub(LAST_CHANGED_TICK.load(Ordering::Relaxed)) >= 800 {
+                        changed();
+                    }
                     check_fullscreen();
                     hide_taskbars();
                     apply_work_area();

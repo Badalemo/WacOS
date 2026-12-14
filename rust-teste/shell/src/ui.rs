@@ -1136,6 +1136,13 @@ fn frame_due(now: f64, interval: f64, deadline: &mut f64) -> bool {
     }
     true
 }
+fn frame_clock_sleep_ms(now: f64, deadline: f64, interval: f64) -> u32 {
+    if interval > 0.0 && deadline > now + 4.0 {
+        ((deadline - now - 3.0).floor() as u32).min(interval.ceil() as u32)
+    } else {
+        0
+    }
+}
 #[test]
 fn light_clock_targets_sixty_without_rounding_refresh_divisors() {
     for hz in [60, 90, 120, 144, 165] {
@@ -1143,6 +1150,15 @@ fn light_clock_targets_sixty_without_rounding_refresh_divisors() {
         let frames = (0..hz).filter(|&i| frame_due(i as f64 * 1000.0 / hz as f64, 1000.0 / 60.0, &mut deadline)).count();
         assert_eq!(frames, 60);
     }
+}
+#[test]
+fn throttled_clock_sleeps_until_near_next_frame_deadline() {
+    assert_eq!(frame_clock_sleep_ms(100.0, 0.0, 1000.0 / 30.0), 0);
+    assert_eq!(frame_clock_sleep_ms(100.0, 103.5, 1000.0 / 30.0), 0);
+    assert_eq!(frame_clock_sleep_ms(100.0, 133.3, 1000.0 / 30.0), 30);
+    assert_eq!(frame_clock_sleep_ms(100.0, 116.6, 1000.0 / 60.0), 13);
+    assert_eq!(frame_clock_sleep_ms(100.0, 200.0, 1000.0 / 30.0), 34);
+    assert_eq!(frame_clock_sleep_ms(100.0, 130.0, 0.0), 0);
 }
 /// no começo do tratamento do quadro: o próximo só vem depois deste (sem fila)
 pub fn frame_ack(hwnd: HWND, msg: u32) {
@@ -1163,10 +1179,32 @@ pub fn frame_ack(hwnd: HWND, msg: u32) {
 // actually dequeued by this UI thread resets the observation for every clock.
 thread_local! {
     static TIMER_PENDING_SINCE: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
+    static LAST_TIMER_YIELD: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
 }
 
 fn overdue_timer(since: Option<u32>, now: u32, last_yield: u32) -> bool {
     since.is_some_and(|start| now.wrapping_sub(start) >= 32) && now.wrapping_sub(last_yield) >= 250
+}
+
+fn try_yield_timer(
+    queue_has_timer: bool,
+    now: u32,
+    since: &std::cell::Cell<Option<u32>>,
+    last_yield: &std::cell::Cell<u32>,
+) -> bool {
+    if !queue_has_timer {
+        since.set(None);
+        return false;
+    }
+    if since.get().is_none() {
+        since.set(Some(now));
+        return false;
+    }
+    if overdue_timer(since.get(), now, last_yield.get()) {
+        last_yield.set(now);
+        return true;
+    }
+    false
 }
 
 #[test]
@@ -1178,19 +1216,31 @@ fn only_starved_timers_cost_a_frame() {
     assert!(overdue_timer(Some(u32::MAX - 20), 20, u32::MAX - 500));
 }
 
+#[test]
+fn multi_clock_timer_yield_shares_ui_thread_cooldown() {
+    let since = std::cell::Cell::new(None);
+    let last_yield = std::cell::Cell::new(0);
+    assert!(!try_yield_timer(true, 1000, &since, &last_yield));
+    assert!(!try_yield_timer(true, 1016, &since, &last_yield));
+    // Clock A yields at 1040 ms
+    assert!(try_yield_timer(true, 1040, &since, &last_yield));
+    // Clock B on the same UI thread shares the 250 ms cooldown and does not also drop a frame
+    assert!(!try_yield_timer(true, 1048, &since, &last_yield));
+    assert!(!try_yield_timer(true, 1200, &since, &last_yield));
+    // Once 250 ms elapses without dequeueing, yielding re-arms
+    assert!(try_yield_timer(true, 1300, &since, &last_yield));
+}
+
 fn timer_vez(c: &Clock) {
-    TIMER_PENDING_SINCE.with(|since| unsafe {
-        if (GetQueueStatus(QS_TIMER) >> 16) & QS_TIMER.0 == 0 {
-            since.set(None);
-            return;
-        }
-        let now = GetTickCount();
-        if since.get().is_none() {
-            since.set(Some(now));
-        } else if overdue_timer(since.get(), now, c.yielded_at.load(Ordering::Relaxed)) {
-            c.yielded_at.store(now, Ordering::Relaxed);
-            c.yield_.store(true, Ordering::Relaxed);
-        }
+    TIMER_PENDING_SINCE.with(|since| {
+        LAST_TIMER_YIELD.with(|last_yield| unsafe {
+            let has_timer = (GetQueueStatus(QS_TIMER) >> 16) & QS_TIMER.0 != 0;
+            let now = GetTickCount();
+            if try_yield_timer(has_timer, now, since, last_yield) {
+                c.yielded_at.store(now, Ordering::Relaxed);
+                c.yield_.store(true, Ordering::Relaxed);
+            }
+        });
     });
 }
 unsafe extern "system" fn quadro_saiu(code: i32, w: WPARAM, l: LPARAM) -> LRESULT {
@@ -1277,6 +1327,21 @@ pub fn frame_clock(hwnd: HWND, msg: u32, on: bool) {
                     frames = 0;
                     deadline = 0.0;
                     continue;
+                }
+                let battery = crate::leve::economia() && GetTickCount().wrapping_sub(since) > 2000;
+                let interval = if battery { 1000.0 / 30.0 } else if crate::leve::ativo() { 1000.0 / 60.0 } else { 0.0 };
+                let wait_ms = frame_clock_sleep_ms(crate::anim::now(), deadline, interval);
+                if wait_ms > 0 {
+                    match WaitForSingleObject(HANDLE(c.wake as *mut c_void), wait_ms) {
+                        WAIT_OBJECT_0 | WAIT_TIMEOUT => {}
+                        _ => break,
+                    }
+                    if c.quit.load(Ordering::Acquire) || !IsWindow(h).as_bool() {
+                        break;
+                    }
+                    if !c.on.load(Ordering::Relaxed) {
+                        continue;
+                    }
                 }
                 if DwmFlush().is_err() {
                     std::thread::sleep(std::time::Duration::from_millis(16));

@@ -124,6 +124,7 @@ pub unsafe extern "system" fn overlay_proc(h: HWND, m: u32, w_: WPARAM, l: LPARA
                         let _ = PostMessageW(i.owner, undo, WPARAM(0), LPARAM(0));
                         return LRESULT(0);
                     }
+                    let vis = visible(i.owner) && !iconic(i.owner);
                     if i.custom {
                         // barra_mac_propria desligado com a janela já pega: solta (o modo leve volta na próxima varredura)
                         let undo = G_MSG_UNDO.load(Ordering::SeqCst);
@@ -132,70 +133,57 @@ pub unsafe extern "system" fn overlay_proc(h: HWND, m: u32, w_: WPARAM, l: LPARA
                             let _ = PostMessageW(i.owner, undo, WPARAM(0), LPARAM(0));
                             return LRESULT(0);
                         }
-                        // o fundo do vazio das abas (Edge) some com o botão apertado na barra (arrastando uma aba) e
-                        // volta ao soltar: repinta quando o estado muda
-                        if i.vazio_x1 > i.vazio_x0 {
-                            let oculto = !vazio_a_mostra(i);
-                            if oculto != i.vazio_oculto {
-                                paint(i);
+                        if vis {
+                            // o fundo do vazio das abas (Edge) some com o botão apertado na barra (arrastando uma aba) e
+                            // volta ao soltar: repinta quando o estado muda
+                            if i.vazio_x1 > i.vazio_x0 {
+                                let oculto = !vazio_a_mostra(i);
+                                if oculto != i.vazio_oculto {
+                                    paint(i);
+                                }
                             }
-                        }
-                        sample_bar(i);
-                        if !i.cromo && botoes_winui(i.owner, !i.recusa) {
-                            i.n_regiao += 1;
-                        }
-                        // a faixa filha no topo das filhas do app (o Chromium cria as dele depois e elas ficavam por cima)
-                        if i.filho && visible(i.overlay) && !faixa_no_topo(i) {
-                            i.n_topo += 1;
-                            let _ = SetWindowPos(i.overlay, HWND_TOP, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
-                        }
-                        // onde ficam os botões: logo ao pegar a janela, depois de mudar de tamanho/ativar, e a cada 8 s ativa
-                        // fora do Chromium a foto é da janela inteira (WinUI, UWP, Office): a barra deles quase não muda,
-                        // então a cada 30 s em vez de 8 s (a foto custava um engasgo no app)
-                        // recusada: confere de novo logo, mesmo sem foco (o Claude voltando ao tamanho grande ficava 18 s
-                        // sem os botões do Mac porque a 2ª medida pegou o app no meio do redesenho)
-                        let cada = match (i.recusa, i.cromo) {
-                            (true, true) => 3000,
-                            (true, false) => 10000,
-                            (false, true) => 8000,
-                            (false, false) => 30000,
-                        };
-                        // com o fundo do vazio das abas pintado (Edge), abrir/fechar aba muda o vazio: a foto
-                        // confere mais seguido para o fundo acompanhar
-                        let cada = if i.vazio_x1 > i.vazio_x0 { cada.min(1500) } else { cada };
-                        // fora do Chromium a foto é a janela inteira (PrintWindow com o conteúdo do DWM), e no WinUI ela faz
-                        // a janela piscar: lá só mede quando pedido (aparecer, mudar de tamanho) ou recusada, sem a volta
-                        // periódica
-                        let periodica = i.cromo || i.recusa;
-                        if i.layout_at == 0 || (periodica && (i.active || i.recusa) && tick().wrapping_sub(i.layout_at) > cada) {
-                            i.foto_motivo = if i.layout_at == 0 { "pedida" } else if i.recusa { "recusada" } else { "periódica" };
-                            medir_barra(i);
+                            sample_bar(i);
+                            if !i.cromo && botoes_winui(i.owner, !i.recusa) {
+                                i.n_regiao += 1;
+                            }
+                            // a faixa filha no topo das filhas do app (o Chromium cria as dele depois e elas ficavam por cima)
+                            if i.filho && visible(i.overlay) && !faixa_no_topo(i) {
+                                i.n_topo += 1;
+                                let _ = SetWindowPos(i.overlay, HWND_TOP, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+                            }
+                            // onde ficam os botões: logo ao pegar a janela, depois de mudar de tamanho/ativar, e a cada 8 s ativa
+                            // fora do Chromium a foto é da janela inteira (WinUI, UWP, Office): a barra deles quase não muda,
+                            // então a cada 30 s em vez de 8 s (a foto custava um engasgo no app)
+                            // recusada: confere de novo logo, mesmo sem foco (o Claude voltando ao tamanho grande ficava 18 s
+                            // sem os botões do Mac porque a 2ª medida pegou o app no meio do redesenho)
+                            let cada = match (i.recusa, i.cromo) {
+                                (true, true) => 3000,
+                                (true, false) => 10000,
+                                (false, true) => 8000,
+                                (false, false) => 30000,
+                            };
+                            // com o fundo do vazio das abas pintado (Edge), abrir/fechar aba muda o vazio: a foto
+                            // confere mais seguido para o fundo acompanhar
+                            let cada = if i.vazio_x1 > i.vazio_x0 { cada.min(1500) } else { cada };
+                            // fora do Chromium a foto é a janela inteira (PrintWindow com o conteúdo do DWM), e no WinUI ela faz
+                            // a janela piscar: lá só mede quando pedido (aparecer, mudar de tamanho) ou recusada, sem a volta
+                            // periódica
+                            let periodica = i.cromo || i.recusa;
+                            if i.layout_at == 0 || (periodica && (i.active || i.recusa) && tick().wrapping_sub(i.layout_at) > cada) {
+                                i.foto_motivo = if i.layout_at == 0 { "pedida" } else if i.recusa { "recusada" } else { "periódica" };
+                                medir_barra(i);
+                            }
                         }
                         diag_barra(i);
-                    } else {
+                    } else if vis {
                         sample_caption(i);
                     }
-                    update_shadow(i);
+                    if vis {
+                        update_shadow(i);
+                    }
                     // logo depois de aparecer ou ativar: relê a cada quadro até a cor firmar; depois, devagar
-                    let fast = tick() < i.fast_until && (i.custom || i.need_color);
-                    SetTimer(
-                        h,
-                        1,
-                        if fast {
-                            if i.custom {
-                                RELE_COR_MS
-                            } else {
-                                16
-                            }
-                        } else if i.active {
-                            if economia() { 3000 } else { 1500 }
-                        } else if economia() {
-                            8000
-                        } else {
-                            4000
-                        },
-                        None,
-                    );
+                    let fast = vis && tick() < i.fast_until && (i.custom || i.need_color);
+                    SetTimer(h, 1, steady_timer_ms(fast, i.custom, i.active, economia()), None);
                 }
                 LRESULT(0)
             }
@@ -1045,4 +1033,31 @@ pub fn shell_sumiu() -> bool {
     }
     let s = SEM_DESDE.load(Ordering::Relaxed);
     s != 0 && agora.wrapping_sub(s) > 20_000
+}
+
+pub(crate) fn steady_timer_ms(fast: bool, custom: bool, active: bool, economia: bool) -> u32 {
+    if fast {
+        if custom { RELE_COR_MS } else { 16 }
+    } else if active {
+        if economia { 3000 } else { 1500 }
+    } else if economia {
+        15000
+    } else {
+        8000
+    }
+}
+
+#[cfg(test)]
+mod s16_tests {
+    use super::*;
+
+    #[test]
+    fn steady_timer_and_light_corner_back_off_idle_windows() {
+        assert_eq!(steady_timer_ms(true, true, false, false), RELE_COR_MS);
+        assert_eq!(steady_timer_ms(true, false, false, true), 16);
+        assert_eq!(steady_timer_ms(false, true, true, false), 1500);
+        assert_eq!(steady_timer_ms(false, true, true, true), 3000);
+        assert_eq!(steady_timer_ms(false, true, false, false), 8000);
+        assert_eq!(steady_timer_ms(false, true, false, true), 15000);
+    }
 }
