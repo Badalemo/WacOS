@@ -1649,8 +1649,7 @@ unsafe fn paint_conteudo(i: &mut Info, rt: &ID2D1RenderTarget, b: &ID2D1SolidCol
         rt.PopAxisAlignedClip();
     }
     // os três botões no tamanho padrão do projeto: 14 pt, 23 pt entre centros
-    let cores = [col(1.0, 0.373, 0.341, 1.0), col(0.996, 0.737, 0.18, 1.0), col(0.157, 0.784, 0.251, 1.0)];
-    let on = if i.integrada { cores } else { semaforo::pick(cores, semaforo::Kind::Fill) };
+    let on = semaforo::pick([col(1.0, 0.373, 0.341, 1.0), col(0.996, 0.737, 0.18, 1.0), col(0.157, 0.784, 0.251, 1.0)], semaforo::Kind::Fill);
     let st = i.style as u32;
     let can = [true, st & WS_MINIMIZEBOX.0 != 0, st & WS_MAXIMIZEBOX.0 != 0];
     let (_, _, lr) = lights_layout(i);
@@ -1666,13 +1665,11 @@ unsafe fn paint_conteudo(i: &mut Info, rt: &ID2D1RenderTarget, b: &ID2D1SolidCol
         });
         // Golden Gate: a imagem do botão já traz a borda; o disco liso por baixo e o aro escuro por cima apareciam na
         // borda semitransparente dela (contorno escuro, "anti-aliasing errado" no Chrome)
-        let gg = !i.integrada && semaforo::aqua() && !leopard::on();
+        let gg = semaforo::aqua() && !leopard::on();
         if !gg {
             rt.FillEllipse(&ell(c, lr, lr), b);
         }
-        if !i.integrada {
-            semaforo::gloss(rt, c, lr, b);
-        }
+        semaforo::gloss(rt, c, lr, b);
         if !gg {
             b.SetColor(&col(0.0, 0.0, 0.0, 0.12));
             rt.DrawEllipse(&ell(c, lr - 0.25, lr - 0.25), b, 0.5, None);
@@ -1686,7 +1683,7 @@ unsafe fn paint_conteudo(i: &mut Info, rt: &ID2D1RenderTarget, b: &ID2D1SolidCol
             comum::draw_strokes(rt, b, &[(pt(c.x - a, c.y - a), pt(c.x + a, c.y + a)), (pt(c.x - a, c.y + a), pt(c.x + a, c.y - a))], 1.2, None);
         } else if k == 1 {
             line(rt, b, c.x - 3.2, c.y, c.x + 3.2, c.y, 1.3);
-        } else if i.integrada || (tema_tahoe() && !i.tool) {
+        } else if tema_tahoe() && !i.tool {
             // Tahoe: setas diagonais da tela cheia (o "+" é a variante do ⌥)
             let (s, o) = (3.6f32, 0.6f32);
             if let Some(g) = geo(|sk| {
