@@ -362,12 +362,293 @@ pub fn modo_foto() -> bool {
 static SETTINGS: Global<BTreeMap<String, String>> = Global::new(BTreeMap::new());
 static SETTINGS_PATH: Global<String> = Global::new(String::new());
 static SLIDE: Global<(bool, u32, String)> = Global::new((false, 0, String::new())); // arrastando, último envio, chave pendente
+
+#[derive(Default)]
+struct SettingsWriterState {
+    pending: BTreeMap<String, String>,
+    in_flight: BTreeMap<String, String>,
+    failed: BTreeMap<String, String>,
+    generation: u64,
+    flushed_generation: u64,
+    writing: bool,
+    flush_seq: u64,
+    shutdown: bool,
+}
+
+impl SettingsWriterState {
+    fn enqueue(&mut self, k: String, v: String) {
+        self.pending.insert(k, v);
+        self.generation += 1;
+    }
+
+    fn take_batch(&mut self) -> Option<(BTreeMap<String, String>, u64)> {
+        if self.failed.is_empty() && self.pending.is_empty() {
+            return None;
+        }
+        let mut batch = std::mem::take(&mut self.failed);
+        for (k, v) in std::mem::take(&mut self.pending) {
+            batch.insert(k, v);
+        }
+        self.in_flight = batch.clone();
+        self.writing = true;
+        Some((batch, self.generation))
+    }
+
+    fn finish_ok(&mut self, batch_gen: u64) {
+        self.in_flight.clear();
+        self.writing = false;
+        self.flushed_generation = self.flushed_generation.max(batch_gen);
+    }
+
+    fn finish_err(&mut self, batch: BTreeMap<String, String>) {
+        self.failed = batch;
+        self.in_flight.clear();
+        self.writing = false;
+    }
+
+    fn overlay(&self, map: &mut BTreeMap<String, String>) {
+        for (k, v) in &self.failed {
+            map.insert(k.clone(), v.clone());
+        }
+        for (k, v) in &self.in_flight {
+            map.insert(k.clone(), v.clone());
+        }
+        for (k, v) in &self.pending {
+            map.insert(k.clone(), v.clone());
+        }
+    }
+
+    fn is_idle(&self) -> bool {
+        !self.writing && self.pending.is_empty() && self.failed.is_empty()
+    }
+}
+
+struct SettingsSaverInner {
+    state: std::sync::Mutex<SettingsWriterState>,
+    cv: std::sync::Condvar,
+}
+
+struct SettingsSaver {
+    inner: std::sync::Arc<SettingsSaverInner>,
+    thread: std::sync::Mutex<Option<std::thread::JoinHandle<()>>>,
+}
+
+impl SettingsSaver {
+    fn with_hooks<W, N>(write_fn: W, notify_fn: N) -> Self
+    where
+        W: Fn(&BTreeMap<String, String>) -> std::io::Result<()> + Send + 'static,
+        N: Fn(&BTreeMap<String, String>) + Send + 'static,
+    {
+        let inner = std::sync::Arc::new(SettingsSaverInner {
+            state: std::sync::Mutex::new(SettingsWriterState::default()),
+            cv: std::sync::Condvar::new(),
+        });
+        let worker_inner = inner.clone();
+        let handle = std::thread::Builder::new()
+            .name("settings-saver".into())
+            .spawn(move || {
+                let mut backoff_ms = 250u64;
+                loop {
+                    let (batch, batch_gen) = {
+                        let mut st = worker_inner.state.lock().unwrap();
+                        loop {
+                            if let Some(next) = st.take_batch() {
+                                break next;
+                            }
+                            if st.shutdown {
+                                return;
+                            }
+                            st = worker_inner.cv.wait(st).unwrap();
+                        }
+                    };
+                    match write_fn(&batch) {
+                        Ok(()) => {
+                            backoff_ms = 250;
+                            {
+                                let mut st = worker_inner.state.lock().unwrap();
+                                st.finish_ok(batch_gen);
+                                worker_inner.cv.notify_all();
+                            }
+                            notify_fn(&batch);
+                        }
+                        Err(e) => {
+                            let w = wz(&format!("WacOS Ajustes: não foi possível gravar ajustes.txt ({e})\n"));
+                            unsafe { comum::windows::Win32::System::Diagnostics::Debug::OutputDebugStringW(pc(&w)) };
+                            let wait_dur = std::time::Duration::from_millis(backoff_ms);
+                            backoff_ms = (backoff_ms * 2).min(5000);
+                            let mut st = worker_inner.state.lock().unwrap();
+                            st.finish_err(batch);
+                            let seen_flush = st.flush_seq;
+                            worker_inner.cv.notify_all();
+                            if st.shutdown {
+                                return;
+                            }
+                            if !st.pending.is_empty() {
+                                continue;
+                            }
+                            let _ = worker_inner
+                                .cv
+                                .wait_timeout_while(st, wait_dur, |s| {
+                                    s.pending.is_empty() && s.flush_seq == seen_flush && !s.shutdown
+                                })
+                                .unwrap();
+                        }
+                    }
+                }
+            })
+            .ok();
+        Self {
+            inner,
+            thread: std::sync::Mutex::new(handle),
+        }
+    }
+
+    fn new(path: std::path::PathBuf) -> Self {
+        Self::with_hooks(
+            move |batch| {
+                ajustes::atualizar_lendo(&path, |m| {
+                    for (k, v) in batch {
+                        m.insert(k.clone(), v.clone());
+                    }
+                })
+                .map(|_| ())
+            },
+            notify_shell_batch,
+        )
+    }
+
+    fn enqueue(&self, k: String, v: String) {
+        let mut st = self.inner.state.lock().unwrap();
+        st.enqueue(k, v);
+        self.inner.cv.notify_all();
+    }
+
+    fn overlay(&self, map: &mut BTreeMap<String, String>) {
+        let st = self.inner.state.lock().unwrap();
+        st.overlay(map);
+    }
+
+    fn flush(&self, timeout: std::time::Duration) -> bool {
+        let deadline = std::time::Instant::now() + timeout;
+        let mut st = self.inner.state.lock().unwrap();
+        let target = st.generation;
+        st.flush_seq = st.flush_seq.wrapping_add(1);
+        self.inner.cv.notify_all();
+        while st.flushed_generation < target || !st.is_idle() {
+            let now = std::time::Instant::now();
+            if now >= deadline {
+                return false;
+            }
+            let (next_st, res) = self
+                .inner
+                .cv
+                .wait_timeout(st, deadline.saturating_duration_since(now))
+                .unwrap();
+            st = next_st;
+            if res.timed_out() && (st.flushed_generation < target || !st.is_idle()) {
+                return false;
+            }
+        }
+        true
+    }
+}
+
+impl Drop for SettingsSaver {
+    fn drop(&mut self) {
+        {
+            let mut st = self.inner.state.lock().unwrap();
+            st.shutdown = true;
+            self.inner.cv.notify_all();
+        }
+        if let Some(handle) = self.thread.lock().unwrap().take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+static SETTINGS_SAVER: std::sync::OnceLock<std::sync::Mutex<Option<(String, SettingsSaver)>>> =
+    std::sync::OnceLock::new();
+
+fn shell_mudaram_msg() -> u32 {
+    static MSG_ID: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *MSG_ID.get_or_init(|| unsafe { RegisterWindowMessageW(w!("ShellAjustesMudaram")) })
+}
+
+fn notify_shell_batch(batch: &BTreeMap<String, String>) {
+    let Some(sh) = paginas2::shell_msg_window() else { return };
+    let sender = HWND_ATOM.load(Ordering::Relaxed) as usize;
+    let mut fallback = false;
+    for (k, v) in batch {
+        let kv = wz(&format!("{k}={v}"));
+        let cd = COPYDATASTRUCT {
+            dwData: 0x534A5354,
+            cbData: (kv.len() * 2) as u32,
+            lpData: kv.as_ptr() as *mut c_void,
+        };
+        let mut r = 0usize;
+        let sent = unsafe {
+            SendMessageTimeoutW(
+                sh,
+                WM_COPYDATA,
+                WPARAM(sender),
+                LPARAM(&cd as *const _ as isize),
+                SMTO_ABORTIFHUNG,
+                500,
+                Some(&mut r),
+            )
+            .0 != 0
+        };
+        if !sent || r == 0 {
+            fallback = true;
+        }
+    }
+    if fallback {
+        unsafe {
+            let _ = PostMessageW(sh, shell_mudaram_msg(), WPARAM(0), LPARAM(0));
+        }
+    }
+}
+
+fn with_settings_saver<T>(f: impl FnOnce(&SettingsSaver) -> T) -> Option<T> {
+    let path = SETTINGS_PATH.get().clone();
+    if path.is_empty() {
+        return None;
+    }
+    let cell = SETTINGS_SAVER.get_or_init(|| std::sync::Mutex::new(None));
+    let mut guard = cell.lock().unwrap();
+    let recreate = guard.as_ref().is_none_or(|(p, _)| p != &path);
+    if recreate {
+        if let Some((_, old)) = guard.take() {
+            let _ = old.flush(std::time::Duration::from_secs(2));
+        }
+        *guard = Some((path.clone(), SettingsSaver::new(std::path::PathBuf::from(path))));
+    }
+    guard.as_ref().map(|(_, saver)| f(saver))
+}
+
+fn settings_saver_overlay(map: &mut BTreeMap<String, String>) {
+    let Some(cell) = SETTINGS_SAVER.get() else { return };
+    let guard = cell.lock().unwrap();
+    if let Some((_, saver)) = guard.as_ref() {
+        saver.overlay(map);
+    }
+}
+
+fn flush_settings_writes() {
+    let Some(cell) = SETTINGS_SAVER.get() else { return };
+    let guard = cell.lock().unwrap();
+    if let Some((_, saver)) = guard.as_ref() {
+        let _ = saver.flush(std::time::Duration::from_secs(2));
+    }
+}
+
 fn load_settings() -> bool {
     // sem conseguir abrir (arquivo trocado naquele instante), fica o que já estava lido
     if modo_foto() {
         return false;
     }
-    if let Ok(m) = ajustes::ler(std::path::Path::new(SETTINGS_PATH.get().as_str())) {
+    if let Ok(mut m) = ajustes::ler(std::path::Path::new(SETTINGS_PATH.get().as_str())) {
+        settings_saver_overlay(&mut m);
         let changed = *SETTINGS.get() != m;
         *SETTINGS.get() = m;
         return changed;
@@ -431,28 +712,18 @@ pub fn set_setting(k: &str, v: &str) {
         }
     }
     SETTINGS.get().insert(k.into(), v.into());
-    let caminho = std::path::Path::new(SETTINGS_PATH.get().as_str());
-    // One read under the lock: the written map also carries what the Shell saved meanwhile (S11).
-    match ajustes::atualizar_lendo(caminho, |m| {
-        m.insert(k.into(), v.into());
-    }) {
-        Ok(m) => {
-            *SETTINGS.get() = m;
-        }
-        Err(e) => {
-            // sem caixa de mensagem (a gravação vem de um clique, na thread da interface): só o registro
-            let w = wz(&format!("WacOS Ajustes: não foi possível gravar ajustes.txt ({e})\n"));
-            unsafe { comum::windows::Win32::System::Diagnostics::Debug::OutputDebugStringW(pc(&w)) };
-        }
-    }
-    // avisa o Shell; a mudança vai junto (este app pode estar num contêiner que desvia o %APPDATA%)
-    if let Some(sh) = paginas2::shell_msg_window() {
-        let kv = wz(&format!("{k}={v}"));
-        let cd = COPYDATASTRUCT { dwData: 0x534A5354, cbData: (kv.len() * 2) as u32, lpData: kv.as_ptr() as *mut c_void };
-        let mut r = 0usize;
-        unsafe {
-            if SendMessageTimeoutW(sh, WM_COPYDATA, WPARAM(a().hwnd.0 as usize), LPARAM(&cd as *const _ as isize), SMTO_ABORTIFHUNG, 500, Some(&mut r)).0 == 0 || r == 0 {
-                let _ = PostMessageW(sh, reg_msg("ShellAjustesMudaram"), WPARAM(0), LPARAM(0));
+    // Persist and notify Shell asynchronously on the dedicated SettingsSaver thread so clicks never block on disk/mutex/IPC (S11).
+    if with_settings_saver(|saver| saver.enqueue(k.into(), v.into())).is_none() {
+        let caminho = std::path::Path::new(SETTINGS_PATH.get().as_str());
+        match ajustes::atualizar_lendo(caminho, |m| {
+            m.insert(k.into(), v.into());
+        }) {
+            Ok(m) => {
+                *SETTINGS.get() = m;
+            }
+            Err(e) => {
+                let w = wz(&format!("WacOS Ajustes: não foi possível gravar ajustes.txt ({e})\n"));
+                unsafe { comum::windows::Win32::System::Diagnostics::Debug::OutputDebugStringW(pc(&w)) };
             }
         }
     }
@@ -4359,6 +4630,8 @@ extern "system" fn wnd_proc(h: HWND, m: u32, w_: WPARAM, l: LPARAM) -> LRESULT {
             WM_EXITSIZEMOVE => guarda_janela(h),
             WM_CLOSE => {
                 guarda_janela(h);
+                flush_slide();
+                flush_settings_writes();
                 let _ = DestroyWindow(h);
                 return LRESULT(0);
             }
@@ -4696,6 +4969,8 @@ fn main() {
             let _ = TranslateMessage(&msg);
             DispatchMessageW(&msg);
         }
+        flush_slide();
+        flush_settings_writes();
     }
 }
 
@@ -4800,5 +5075,140 @@ mod scroll_tests {
         assert!(!s.step_dt(0.016, 200.0, 1.0));
         assert_eq!(s.pos, 80.0);
         assert_eq!(s.vel, 0.0);
+    }
+}
+
+#[cfg(test)]
+mod settings_writer_tests {
+    use super::*;
+
+    #[test]
+    fn settings_writer_state_coalesces_and_recovers_failed_batches() {
+        let mut st = SettingsWriterState::default();
+        st.enqueue("tema".into(), "tahoe".into());
+        st.enqueue("tema".into(), "sequoia".into());
+        st.enqueue("destaque".into(), "azul".into());
+        assert_eq!(st.generation, 3);
+
+        let (batch1, gen1) = st.take_batch().unwrap();
+        assert_eq!(gen1, 3);
+        assert_eq!(batch1.get("tema").map(String::as_str), Some("sequoia"));
+        assert_eq!(batch1.get("destaque").map(String::as_str), Some("azul"));
+
+        // New change arrives while batch1 is in flight, then batch1 fails.
+        st.enqueue("tema".into(), "golden".into());
+        st.finish_err(batch1);
+
+        let mut loaded = BTreeMap::from([("other".into(), "1".into()), ("tema".into(), "old".into())]);
+        st.overlay(&mut loaded);
+        assert_eq!(loaded.get("other").map(String::as_str), Some("1"));
+        assert_eq!(loaded.get("destaque").map(String::as_str), Some("azul"));
+        assert_eq!(loaded.get("tema").map(String::as_str), Some("golden"));
+
+        // Retry merges failed batch with newer pending key overriding failed value.
+        let (batch2, gen2) = st.take_batch().unwrap();
+        assert_eq!(gen2, 4);
+        assert_eq!(batch2.get("tema").map(String::as_str), Some("golden"));
+        assert_eq!(batch2.get("destaque").map(String::as_str), Some("azul"));
+        st.finish_ok(gen2);
+        assert!(st.is_idle());
+        assert_eq!(st.flushed_generation, 4);
+    }
+
+    #[test]
+    fn async_settings_saver_does_not_block_while_lock_is_held_and_merges_external_writes() {
+        use std::sync::mpsc::channel;
+        use std::sync::{Arc, Mutex};
+        use std::time::{Duration, Instant};
+
+        let dir = std::env::temp_dir().join(format!(
+            "wacos-s11-test-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("ajustes.txt");
+        let lock_name = format!(
+            "Local\\WacOS_S11_Test_{}_{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        );
+
+        let notify_batches = Arc::new(Mutex::new(Vec::<BTreeMap<String, String>>::new()));
+        let notify_sink = notify_batches.clone();
+
+        let (locked_tx, locked_rx) = channel();
+        let (release_tx, release_rx) = channel();
+        let holder_path = path.clone();
+        let holder_lock = lock_name.clone();
+        let holder = std::thread::spawn(move || {
+            ajustes::com_trava_nomeada(&holder_lock, 2000, || {
+                locked_tx.send(()).unwrap();
+                let _ = release_rx.recv_timeout(Duration::from_secs(5));
+                // External Shell write while lock is held.
+                let external = BTreeMap::from([("shell_key".into(), "from_shell".into())]);
+                ajustes::gravar_texto_atomico_sem_trava(
+                    &holder_path,
+                    ajustes::serializar(&external).as_bytes(),
+                )
+                .unwrap();
+            })
+            .unwrap();
+        });
+        locked_rx.recv_timeout(Duration::from_secs(3)).unwrap();
+
+        let writer_path = path.clone();
+        let writer_lock = lock_name.clone();
+        let saver = SettingsSaver::with_hooks(
+            move |batch| {
+                ajustes::com_trava_nomeada(&writer_lock, 80, || {
+                    let mut m = match ajustes::ler(&writer_path) {
+                        Ok(existing) => existing,
+                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => BTreeMap::new(),
+                        Err(e) => return Err(e),
+                    };
+                    for (k, v) in batch {
+                        m.insert(k.clone(), v.clone());
+                    }
+                    ajustes::gravar_texto_atomico_sem_trava(
+                        &writer_path,
+                        ajustes::serializar(&m).as_bytes(),
+                    )
+                })?
+            },
+            move |batch| {
+                notify_sink.lock().unwrap().push(batch.clone());
+            },
+        );
+
+        let t0 = Instant::now();
+        saver.enqueue("tema".into(), "sequoia".into());
+        saver.enqueue("tema".into(), "tahoe".into());
+        saver.enqueue("dock_pos".into(), "bottom".into());
+        assert!(
+            t0.elapsed() < Duration::from_millis(50),
+            "enqueue should not block while lock is held (took {:?})",
+            t0.elapsed()
+        );
+
+        let mut overlay = BTreeMap::new();
+        saver.overlay(&mut overlay);
+        assert_eq!(overlay.get("tema").map(String::as_str), Some("tahoe"));
+        assert_eq!(overlay.get("dock_pos").map(String::as_str), Some("bottom"));
+
+        release_tx.send(()).unwrap();
+        holder.join().unwrap();
+
+        assert!(saver.flush(Duration::from_secs(3)), "saver should recover and flush once lock releases");
+
+        let disk = ajustes::ler(&path).unwrap();
+        assert_eq!(disk.get("shell_key").map(String::as_str), Some("from_shell"));
+        assert_eq!(disk.get("tema").map(String::as_str), Some("tahoe"));
+        assert_eq!(disk.get("dock_pos").map(String::as_str), Some("bottom"));
+        assert!(!notify_batches.lock().unwrap().is_empty());
+
+        drop(saver);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -912,7 +912,7 @@ pub fn on_list_result(res: crate::listing::ListResult) {
             }
             crate::invalidate();
         }
-        crate::listing::ListResult::Batch { gen, folder, mut entries, first, done, is_reload, silent: _, elapsed_ms, already_sorted, free_bytes } => {
+        crate::listing::ListResult::Batch { gen, folder, mut entries, first, done, replace, is_reload, silent: _, elapsed_ms, already_sorted, free_bytes } => {
             if gen != s().list_gen || !same_path(&folder, &s().folder) || s().tag_view >= 0 || s().searching {
                 return;
             }
@@ -935,8 +935,8 @@ pub fn on_list_result(res: crate::listing::ListResult) {
             } else {
                 (None, None)
             };
-            if first {
-                if is_reload {
+            if first || replace {
+                if first && is_reload {
                     if !s().pending_prev_tags.is_empty() {
                         for e in entries.iter_mut() {
                             if let Some(t) = s().pending_prev_tags.get(&e.path) {
@@ -960,11 +960,11 @@ pub fn on_list_result(res: crate::listing::ListResult) {
             }
             let sc_keep = if is_reload { Some(s().scroll) } else { None };
             reset_item_transient();
-            if already_sorted && first && done && s().search.is_empty() && !s().pick.on {
+            if already_sorted && (first || replace) && s().search.is_empty() && !s().pick.on {
                 s().items = s().all.clone();
                 s().rows_dirty = true;
                 crate::vistas::clear_child();
-                if is_reload {
+                if preserve {
                     for e in s().items.iter_mut() {
                         e.sel = sel.contains(&e.path);
                     }
@@ -1084,17 +1084,29 @@ pub fn on_watch_msg(msg: crate::watch::WatchMsg) {
                 discard_image(&key);
                 discard_image(&format!("{key}|G"));
             }
+            let mut added = Vec::new();
             for (_, entry) in updates {
-                if let Some(e) = entry {
+                if let Some(mut e) = entry {
                     need_tags.push(e.clone());
-                    s().all.push(e);
+                    s().all.push(e.clone());
+                    e.sel = sel.contains(&e.path);
+                    added.push(e);
                 }
             }
             let sc = s().scroll;
             reset_item_transient();
-            apply_filter();
-            for e in s().items.iter_mut() {
-                e.sel = sel.contains(&e.path);
+            if s().search.is_empty() && !s().pick.on {
+                s().items.retain(|e| !names.contains(&e.name.to_lowercase()));
+                if !added.is_empty() {
+                    s().items = merge_sorted_entries(std::mem::take(&mut s().items), added, group_by());
+                }
+                s().rows_dirty = true;
+                crate::vistas::clear_child();
+            } else {
+                apply_filter();
+                for e in s().items.iter_mut() {
+                    e.sel = sel.contains(&e.path);
+                }
             }
             let (focus, anchor) = restore_focus_anchor(&s().items, prev_focus.as_deref(), prev_anchor.as_deref());
             s().focus = focus;
@@ -1120,7 +1132,7 @@ pub fn on_watch_msg(msg: crate::watch::WatchMsg) {
         }
     }
 }
-fn restore_focus_anchor(items: &[Entry], prev_focus: Option<&str>, prev_anchor: Option<&str>) -> (i32, i32) {
+pub(crate) fn restore_focus_anchor(items: &[Entry], prev_focus: Option<&str>, prev_anchor: Option<&str>) -> (i32, i32) {
     let find = |p: Option<&str>| p.and_then(|p| items.iter().position(|e| e.path == p)).map(|k| k as i32);
     let first_sel = items.iter().position(|e| e.sel).map(|k| k as i32).unwrap_or(-1);
     let focus = find(prev_focus).unwrap_or(first_sel);

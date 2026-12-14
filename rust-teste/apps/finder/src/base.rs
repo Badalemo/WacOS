@@ -281,7 +281,7 @@ pub enum View {
     Columns,
     Gallery,
 }
-#[derive(Clone, Copy, PartialEq, Default)]
+#[derive(Clone, Copy, PartialEq, Default, Debug)]
 pub enum SortCol {
     #[default]
     Name,
@@ -292,7 +292,7 @@ pub enum SortCol {
     /// só em "Este Computador": as unidades de A a Z (PR #294)
     Letter,
 }
-#[derive(Clone, Copy, PartialEq, Default)]
+#[derive(Clone, Copy, PartialEq, Default, Debug)]
 pub enum GroupBy {
     #[default]
     None,
@@ -658,6 +658,85 @@ fn drive_kind_rank(path: &str) -> u8 {
     }
     4
 }
+type EntrySortKey = (i32, String, u8);
+
+#[inline]
+fn entry_sort_key(
+    e: &Entry,
+    gb: GroupBy,
+    col: SortCol,
+    computer_view: bool,
+    kind_map: &std::collections::HashMap<String, String>,
+) -> EntrySortKey {
+    (
+        if gb != GroupBy::None { group_order_by(e, gb) } else { 0 },
+        if col == SortCol::Kind && !computer_view { kind_name_cached(e, kind_map).to_lowercase() } else { String::new() },
+        if col == SortCol::Kind && computer_view { drive_kind_rank(&e.path) } else { 0 },
+    )
+}
+
+fn cmp_entry_with_keys(
+    a: &Entry,
+    ka: &EntrySortKey,
+    b: &Entry,
+    kb: &EntrySortKey,
+    gb: GroupBy,
+    col: SortCol,
+    asc: bool,
+    computer_view: bool,
+) -> std::cmp::Ordering {
+    use std::cmp::Ordering::*;
+    if gb != GroupBy::None && ka.0 != kb.0 {
+        return ka.0.cmp(&kb.0);
+    }
+    if !matches!(col, SortCol::Date | SortCol::Created) && matches!(gb, GroupBy::Date | GroupBy::Added) {
+        let t = |e: &Entry| if gb == GroupBy::Added && e.ctime != 0 { e.ctime } else { e.mtime };
+        return t(b).cmp(&t(a)).then_with(|| cmp_logical(&a.label, &b.label));
+    }
+    let mut c = match col {
+        SortCol::Letter if computer_view => {
+            let up = |p: &str| p.chars().next().map(|c| c.to_ascii_uppercase()).unwrap_or(' ');
+            up(&a.path).cmp(&up(&b.path))
+        }
+        SortCol::Name | SortCol::Letter => {
+            if a.dir != b.dir && gb == GroupBy::None {
+                return if a.dir { Less } else { Greater };
+            }
+            cmp_logical(&a.label, &b.label)
+        }
+        SortCol::Size => {
+            if a.dir != b.dir {
+                if a.dir { Less } else { Greater }
+            } else {
+                a.size.cmp(&b.size)
+            }
+        }
+        SortCol::Kind if computer_view => {
+            let up = |p: &str| {
+                let b = p.as_bytes();
+                if b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':' {
+                    (b[0] as char).to_ascii_uppercase()
+                } else {
+                    '\u{FFFF}'
+                }
+            };
+            ka.2.cmp(&kb.2).then_with(|| up(&a.path).cmp(&up(&b.path)))
+        }
+        SortCol::Kind => {
+            if a.dir != b.dir && gb == GroupBy::None {
+                return if a.dir { Less } else { Greater }; // pastas primeiro, como em Nome e Tamanho
+            }
+            ka.1.cmp(&kb.1)
+        }
+        SortCol::Date => a.mtime.cmp(&b.mtime),
+        SortCol::Created => a.ctime.cmp(&b.ctime),
+    };
+    if c == Equal {
+        c = cmp_logical(&a.label, &b.label);
+    }
+    if asc { c } else { c.reverse() }
+}
+
 /// Ordena uma lista de itens sem ler estado global (pode rodar em thread de fundo).
 pub fn sort_entries_with(
     mut items: Vec<Entry>,
@@ -667,70 +746,12 @@ pub fn sort_entries_with(
     computer_view: bool,
     kind_map: &std::collections::HashMap<String, String>,
 ) -> Vec<Entry> {
-    let keys: Vec<(i32, String, u8)> = items
+    let keys: Vec<EntrySortKey> = items
         .iter()
-        .map(|e| {
-            (
-                if gb != GroupBy::None { group_order_by(e, gb) } else { 0 },
-                if col == SortCol::Kind && !computer_view { kind_name_cached(e, kind_map).to_lowercase() } else { String::new() },
-                if col == SortCol::Kind && computer_view { drive_kind_rank(&e.path) } else { 0 },
-            )
-        })
+        .map(|e| entry_sort_key(e, gb, col, computer_view, kind_map))
         .collect();
     let mut idx: Vec<usize> = (0..items.len()).collect();
-    idx.sort_by(|&ia, &ib| {
-        let (a, b) = (&items[ia], &items[ib]);
-        if gb != GroupBy::None && keys[ia].0 != keys[ib].0 {
-            return keys[ia].0.cmp(&keys[ib].0);
-        }
-        use std::cmp::Ordering::*;
-        if !matches!(col, SortCol::Date | SortCol::Created) && matches!(gb, GroupBy::Date | GroupBy::Added) {
-            let t = |e: &Entry| if gb == GroupBy::Added && e.ctime != 0 { e.ctime } else { e.mtime };
-            return t(b).cmp(&t(a)).then_with(|| cmp_logical(&a.label, &b.label));
-        }
-        let mut c = match col {
-            SortCol::Letter if computer_view => {
-                let up = |p: &str| p.chars().next().map(|c| c.to_ascii_uppercase()).unwrap_or(' ');
-                up(&a.path).cmp(&up(&b.path))
-            }
-            SortCol::Name | SortCol::Letter => {
-                if a.dir != b.dir && gb == GroupBy::None {
-                    return if a.dir { Less } else { Greater };
-                }
-                cmp_logical(&a.label, &b.label)
-            }
-            SortCol::Size => {
-                if a.dir != b.dir {
-                    if a.dir { Less } else { Greater }
-                } else {
-                    a.size.cmp(&b.size)
-                }
-            }
-            SortCol::Kind if computer_view => {
-                let up = |p: &str| {
-                    let b = p.as_bytes();
-                    if b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':' {
-                        (b[0] as char).to_ascii_uppercase()
-                    } else {
-                        '\u{FFFF}'
-                    }
-                };
-                keys[ia].2.cmp(&keys[ib].2).then_with(|| up(&a.path).cmp(&up(&b.path)))
-            }
-            SortCol::Kind => {
-                if a.dir != b.dir && gb == GroupBy::None {
-                    return if a.dir { Less } else { Greater }; // pastas primeiro, como em Nome e Tamanho
-                }
-                keys[ia].1.cmp(&keys[ib].1)
-            }
-            SortCol::Date => a.mtime.cmp(&b.mtime),
-            SortCol::Created => a.ctime.cmp(&b.ctime),
-        };
-        if c == Equal {
-            c = cmp_logical(&a.label, &b.label);
-        }
-        if asc { c } else { c.reverse() }
-    });
+    idx.sort_by(|&ia, &ib| cmp_entry_with_keys(&items[ia], &keys[ia], &items[ib], &keys[ib], gb, col, asc, computer_view));
     let mut out = Vec::with_capacity(items.len());
     let mut taken: Vec<Option<Entry>> = items.drain(..).map(Some).collect();
     for i in idx {
@@ -738,6 +759,62 @@ pub fn sort_entries_with(
     }
     out
 }
+
+/// Insere `added` em `existing` (já ordenado conforme os mesmos critérios) em O(n + k log k)
+/// sem reordenar todo o vetor nem alocar chaves para além de um passe linear (F03).
+pub fn merge_sorted_entries_with(
+    mut existing: Vec<Entry>,
+    added: Vec<Entry>,
+    gb: GroupBy,
+    col: SortCol,
+    asc: bool,
+    computer_view: bool,
+    kind_map: &std::collections::HashMap<String, String>,
+) -> Vec<Entry> {
+    if added.is_empty() {
+        return existing;
+    }
+    let added_sorted = sort_entries_with(added, gb, col, asc, computer_view, kind_map);
+    if existing.is_empty() {
+        return added_sorted;
+    }
+    let existing_keys: Vec<EntrySortKey> = existing
+        .iter()
+        .map(|e| entry_sort_key(e, gb, col, computer_view, kind_map))
+        .collect();
+    let added_keys: Vec<EntrySortKey> = added_sorted
+        .iter()
+        .map(|e| entry_sort_key(e, gb, col, computer_view, kind_map))
+        .collect();
+    let mut merged = Vec::with_capacity(existing.len() + added_sorted.len());
+    let mut i = 0usize;
+    let mut j = 0usize;
+    let mut ex_it = existing.drain(..);
+    let mut ad_it = added_sorted.into_iter();
+    let mut cur_ex = ex_it.next();
+    let mut cur_ad = ad_it.next();
+    while let (Some(a), Some(b)) = (cur_ex.as_ref(), cur_ad.as_ref()) {
+        if cmp_entry_with_keys(a, &existing_keys[i], b, &added_keys[j], gb, col, asc, computer_view) != std::cmp::Ordering::Greater {
+            merged.push(cur_ex.take().unwrap());
+            i += 1;
+            cur_ex = ex_it.next();
+        } else {
+            merged.push(cur_ad.take().unwrap());
+            j += 1;
+            cur_ad = ad_it.next();
+        }
+    }
+    if let Some(a) = cur_ex {
+        merged.push(a);
+        merged.extend(ex_it);
+    }
+    if let Some(b) = cur_ad {
+        merged.push(b);
+        merged.extend(ad_it);
+    }
+    merged
+}
+
 /// Ordena items na ordem em que aparecem (grupo, depois a coluna escolhida).
 pub fn sort_items() {
     let items = std::mem::take(&mut s().items);
@@ -755,6 +832,19 @@ pub fn sort_entries(items: Vec<Entry>, gb: GroupBy) -> Vec<Entry> {
         }
     }
     sort_entries_with(items, gb, col, asc, computer, &s().kind_cache)
+}
+
+pub fn merge_sorted_entries(existing: Vec<Entry>, added: Vec<Entry>, gb: GroupBy) -> Vec<Entry> {
+    let (col, asc, computer) = (s().sort_col, s().sort_asc, s().tag_view == VIEW_COMPUTER);
+    if col == SortCol::Kind {
+        for e in &existing {
+            let _ = kind_name(e);
+        }
+        for e in &added {
+            let _ = kind_name(e);
+        }
+    }
+    merge_sorted_entries_with(existing, added, gb, col, asc, computer, &s().kind_cache)
 }
 /// Linhas da lista: cabeçalhos de grupo e itens, com a posição vertical de cada uma.
 #[derive(Clone)]
@@ -1387,5 +1477,116 @@ mod tests {
         assert_eq!(parent("\\\\192.168.208.131\\PublicShare\\Sub"), "\\\\192.168.208.131\\PublicShare");
         assert_eq!(parent("C:\\"), "");
         assert_eq!(parent("C:\\Users"), "C:\\");
+    }
+
+    #[test]
+    fn merge_sorted_entries_matches_full_sort_across_columns_and_groups() {
+        let now = now_ft();
+        let kind_map = std::collections::HashMap::from([
+            (".txt".into(), "Text Document".into()),
+            (".png".into(), "PNG Image".into()),
+            (".exe".into(), "Application".into()),
+        ]);
+        let make = |idx: usize, dir: bool| {
+            let ext = match idx % 3 {
+                0 => ".txt",
+                1 => ".png",
+                _ => ".exe",
+            };
+            let name = if dir { format!("dir_{idx}") } else { format!("file_{idx}{ext}") };
+            Entry {
+                path: format!("C:\\test\\{name}"),
+                label: name.clone(),
+                name,
+                dir,
+                size: (idx as u64) * 512_000,
+                mtime: now.saturating_sub((idx as u64) * 86_400_000_000),
+                ctime: now.saturating_sub(((idx + 2) as u64) * 86_400_000_000),
+                ..Default::default()
+            }
+        };
+        let existing_raw: Vec<Entry> = (0..16).map(|i| make(i * 2, i % 4 == 0)).collect();
+        let added_raw: Vec<Entry> = (0..10).map(|i| make(i * 2 + 1, i % 3 == 0)).collect();
+
+        for gb in [GroupBy::None, GroupBy::Kind, GroupBy::Date, GroupBy::Size, GroupBy::Added] {
+            for col in [SortCol::Name, SortCol::Size, SortCol::Date, SortCol::Created, SortCol::Kind, SortCol::Letter] {
+                for asc in [true, false] {
+                    let mut combined = existing_raw.clone();
+                    combined.extend(added_raw.clone());
+                    let expected = sort_entries_with(combined, gb, col, asc, false, &kind_map);
+
+                    let existing_sorted = sort_entries_with(existing_raw.clone(), gb, col, asc, false, &kind_map);
+                    let merged = merge_sorted_entries_with(existing_sorted, added_raw.clone(), gb, col, asc, false, &kind_map);
+
+                    let exp_paths: Vec<&str> = expected.iter().map(|e| e.path.as_str()).collect();
+                    let mer_paths: Vec<&str> = merged.iter().map(|e| e.path.as_str()).collect();
+                    assert_eq!(mer_paths, exp_paths, "mismatch for gb={gb:?}, col={col:?}, asc={asc}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn benchmark_100k_entries_and_burst_patches() {
+        let now = now_ft();
+        let kind_map = std::collections::HashMap::new();
+        let mut initial = Vec::with_capacity(100_000);
+        for i in 0..100_000usize {
+            let dir = i % 20 == 0;
+            let name = if dir { format!("folder_{i:06}") } else { format!("item_{i:06}.dat") };
+            initial.push(Entry {
+                path: format!("C:\\bench\\{name}"),
+                label: name.clone(),
+                name,
+                dir,
+                size: (i as u64) * 1024,
+                mtime: now.saturating_sub((i as u64) * 10_000_000),
+                ctime: now,
+                ..Default::default()
+            });
+        }
+
+        let t_sort = std::time::Instant::now();
+        let mut list = sort_entries_with(initial, GroupBy::None, SortCol::Name, true, false, &kind_map);
+        let sort_ms = t_sort.elapsed().as_millis();
+
+        let t_burst = std::time::Instant::now();
+        for round in 0..20usize {
+            let base = round * 50;
+            let remove_names: std::collections::HashSet<String> = (base..base + 50)
+                .map(|i| {
+                    let dir = i % 20 == 0;
+                    if dir { format!("folder_{i:06}") } else { format!("item_{i:06}.dat") }
+                })
+                .collect();
+            list.retain(|e| !remove_names.contains(&e.name));
+            let added: Vec<Entry> = (0..50usize)
+                .map(|k| {
+                    let id = 200_000 + base + k;
+                    let name = format!("patch_{id:06}.dat");
+                    Entry {
+                        path: format!("C:\\bench\\{name}"),
+                        label: name.clone(),
+                        name,
+                        dir: false,
+                        size: (id as u64) * 1024,
+                        mtime: now,
+                        ctime: now,
+                        ..Default::default()
+                    }
+                })
+                .collect();
+            list = merge_sorted_entries_with(list, added, GroupBy::None, SortCol::Name, true, false, &kind_map);
+        }
+        let burst_ms = t_burst.elapsed().as_millis();
+        println!("F03 bench: 100k initial sort={sort_ms}ms, 20x50 burst merge={burst_ms}ms (len={})", list.len());
+
+        assert_eq!(list.len(), 100_000);
+        let check = sort_entries_with(list.clone(), GroupBy::None, SortCol::Name, true, false, &kind_map);
+        assert_eq!(
+            list.iter().map(|e| e.path.as_str()).collect::<Vec<_>>(),
+            check.iter().map(|e| e.path.as_str()).collect::<Vec<_>>()
+        );
+        assert!(burst_ms < 4000, "20x50 burst merge on 100k items took {burst_ms}ms");
     }
 }

@@ -426,8 +426,25 @@ fn apply_batch(gen: i32, batch: SearchBatch) {
             s().search_limited = batch.limited;
         }
         if !batch.entries.is_empty() {
-            s().all.extend(batch.entries);
-            apply_filter();
+            if !s().pick.on {
+                let item_path = |i: i32| (i >= 0 && (i as usize) < s().items.len()).then(|| s().items[i as usize].path.clone());
+                let (prev_focus, prev_anchor) = (item_path(s().focus), item_path(s().anchor));
+                let sc = s().scroll;
+                let added = batch.entries.clone();
+                s().all.extend(batch.entries);
+                s().items = merge_sorted_entries(std::mem::take(&mut s().items), added, group_by());
+                s().rows_dirty = true;
+                crate::vistas::clear_child();
+                let (focus, anchor) = restore_focus_anchor(&s().items, prev_focus.as_deref(), prev_anchor.as_deref());
+                s().focus = focus;
+                s().anchor = anchor;
+                let m = sc.min(max_scroll());
+                s().scroll = m;
+                s().scroll_target = m;
+            } else {
+                s().all.extend(batch.entries);
+                apply_filter();
+            }
         }
         crate::invalidate();
     }

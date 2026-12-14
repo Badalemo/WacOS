@@ -332,10 +332,10 @@ IDs refer to [the audit](C:/Projects/docs/WACOS-B69-AUDIT.md). These are source 
 | R18–19 | Reset Dock idle timing, reduced hover work and replaced blocking Stage restoration with timed retries and recovery state | Test interrupted shutdown and repeated enable/disable with real windows. |
 | S01–05 | Drained cancelled watches, validated index records, scheduled maintenance, coalesced queries, limited ranking and checked process identity | Exercise large indexes, drive removal and process churn. |
 | S06–10 | Synchronized hook state, guarded gesture suppression and restoration, handled wheel delivery failure, prepared clipboard data before clearing, built the restore image in place and checked date syntax | Device and large clipboard behavior need live checks. If Windows rejects every format after clearing, the clipboard stays empty. |
-| S11–16 | Preserved pending settings, removed the icon picker's settings wait and the Settings app's extra reads, reduced redraw and cache churn, cached message IDs, moved bounds work off caller, removed menu sleeps and skipped some hidden title work | File I/O, window scans and 32-bit helper calls can still block. |
+| S11–16 | Handled async coalesced Settings writes with retry backoff, pending overlay and shutdown flush (S11), bounded 32-bit helper cooldown and 50 ms per-window undo caps (S14), removed the icon picker's wait, reduced redraw and cache churn, cached message IDs, moved bounds work off caller, removed menu sleeps and skipped some hidden title work | Whole-window enumeration/discovery and remaining synchronous cache/UI scans (S12, S16) can still delay under stress. |
 | S17–20 | Handled dialog failure and quit, checked setup deadlines, skipped hidden Settings work, repainted visible Settings only on change and separated Island timers and messages | A hung modal peer can still delay the caller. Visible Settings still rebuilds eligible pages every 2.5 s. Timed-out children may continue. |
 | D01–06 | Consumed supervisor flags, bounded pipe waits, narrowed locking, serialized history saves, propagated cancellation during compression and used elapsed radar time | Test actual transfers, unavailable peers and shutdown under load. |
-| F01–07 | Guarded navigation fallback, handled worker failures, batched listing updates, repaired watcher retries and debounce, isolated shared watcher tests, rejected stale tags and bounded preview and thumbnail work | Stress large folders and network paths. F08–09 concern stock only. |
+| F01–07 | Guarded navigation fallback, handled worker failures, off-thread single-sort streaming + O(n + k log k) sorted merges for watch patches and search batches (F03), repaired watcher retries and debounce, isolated shared watcher tests, rejected stale tags and bounded preview and thumbnail work | Stress large folders and network paths live. F08–09 concern stock only. |
 | A01–03 | Protected unsaved edits, merged concurrent store writers under a lock and reduced Notes activation work | Whole-store writes can still be expensive. |
 | A04–08 | Bounded Photos, Terminal and GIF work, added package worker deadlines and removed Safari background copies | Saturated Terminal input can be rejected with feedback. Check long sessions and large media. |
 | A09–11 | Cached account lookups, reduced hidden polling, Monitor and Force Quit listing on worker threads, cached Force Quit names, moved history and capture waits off the UI | Activity Monitor and Force Quit still build rows and paint on the UI thread. |
@@ -344,14 +344,22 @@ IDs refer to [the audit](C:/Projects/docs/WACOS-B69-AUDIT.md). These are source 
 
 This is a conservative code review classification. Count each ID once. A code fix addresses the primary reported defect. Partial includes mitigations, unresolved parts of a finding or insufficient evidence to call the issue fixed. Neither classification certifies live performance.
 
-| Group | Fixed in code (53) | Partial (17) | Stock only (2) |
+| Group | Fixed in code (56) | Partial (14) | Stock only (2) |
 |---|---|---|---|
 | Rendering | R03–08, R11–12, R16, R18–19, R21 | R01–02, R09–10, R13–15, R17, R20, R22 | |
 | Alternate GPU | G03–04 | G01–02 | |
-| Shell | S01–10, S13, S15, S17–20 | S11–12, S14, S16 | |
+| Shell | S01–11, S13–15, S17–20 | S12, S16 | |
 | Sharing | D01–06 | | |
-| Finder | F01–02, F04–07 | F03 | F08–09 |
+| Finder | F01–07 | | F08–09 |
 | Apps | A01–11 | | |
+
+### Stability closure follow-up (Build 70)
+
+Closed S14 (`shell/src/janelas.rs`), S11 (`apps/ajustes/src/main.rs`), and F03 (`apps/finder/src/{base,listing,pasta,busca}.rs`):
+
+* `cargo test --locked --no-fail-fast -p wacos-shell -p wacos-ajustes -p wacos-finder -p wacos-comum` (followed by `cargo test --locked -p wacos-ajustes` after adding early `st.shutdown` exit on retry error) exited 0: 331 passed (`wacos-shell`: 199, `wacos-ajustes`: 31 + 1 ignored, `wacos-finder`: 42 + 2 ignored, `wacos-comum`: 59 + 1 ignored), 0 failed.
+* `cargo test --locked -p wacos-finder benchmark_100k_entries_and_burst_patches -- --nocapture` exited 0: `F03 bench: 100k initial sort=750ms, 20x50 burst merge=1538ms (len=100000)`.
+* `cargo check --locked --workspace --exclude wacos-ferramentas` exited 0.
 
 ### Verification
 

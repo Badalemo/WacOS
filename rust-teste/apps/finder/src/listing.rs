@@ -68,6 +68,7 @@ pub enum ListResult {
         entries: Vec<Entry>,
         first: bool,
         done: bool,
+        replace: bool,
         is_reload: bool,
         silent: bool,
         elapsed_ms: i32,
@@ -538,6 +539,7 @@ fn run_job(job: ListJob) {
                     entries,
                     first: true,
                     done: true,
+                    replace: true,
                     is_reload: job.is_reload,
                     silent: job.silent,
                     elapsed_ms: t0.elapsed().as_millis() as i32,
@@ -550,9 +552,10 @@ fn run_job(job: ListJob) {
     }
 
     let first_limit = if job.is_reload { 0 } else { 1024 };
-    // Preserve fast first paint, then sort the accumulated rows only once.
+    // Preserve fast first paint, then sort the accumulated rows once off-thread when enumeration completes (F03).
     let next_limit = 0;
     let mut streamed = false;
+    let mut all_entries: Vec<Entry> = Vec::new();
     let res = enumerate_stream(
         &job.folder,
         job.show_hidden,
@@ -567,10 +570,20 @@ fn run_job(job: ListJob) {
             if !done {
                 streamed = true;
             }
-            let (entries, already_sorted) = if first && done && !streamed {
-                try_sort_off_thread(entries, &job)
+            let (entries, replace, already_sorted) = if first && done && !streamed {
+                let (sorted, already_sorted) = try_sort_off_thread(entries, &job);
+                (sorted, true, already_sorted)
+            } else if first && !done {
+                all_entries.extend(entries.iter().cloned());
+                let (head, already_sorted) = try_sort_off_thread(entries, &job);
+                (head, true, already_sorted)
+            } else if streamed && done {
+                all_entries.extend(entries);
+                let (sorted, already_sorted) = try_sort_off_thread(std::mem::take(&mut all_entries), &job);
+                (sorted, true, already_sorted)
             } else {
-                (entries, false)
+                all_entries.extend(entries.iter().cloned());
+                (entries, false, false)
             };
             post(
                 job.hwnd,
@@ -581,6 +594,7 @@ fn run_job(job: ListJob) {
                     entries,
                     first,
                     done,
+                    replace,
                     is_reload: job.is_reload,
                     silent: job.silent,
                     elapsed_ms: t0.elapsed().as_millis() as i32,
