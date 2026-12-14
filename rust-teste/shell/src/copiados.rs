@@ -164,13 +164,20 @@ fn com_na_thread() {
 }
 /// os campos vão separados por U+001F e os itens por U+001E (tirados do texto na hora de guardar)
 fn serializa(v: &[Item]) -> String {
-    let mut o = String::new();
+    use std::fmt::Write;
+    // Reserve the payload plus room for all numeric fields and separators so
+    // growth and per-record formatting do not leave extra plaintext copies.
+    let capacity = v.iter().map(|it| it.app.len() + 88 + match &it.tipo {
+        Tipo::Texto(t) => t.len(),
+        Tipo::Imagem { .. } => 0,
+    }).sum();
+    let mut o = String::with_capacity(capacity);
     for it in v {
-        let corpo = match &it.tipo {
-            Tipo::Texto(t) => format!("T\u{1F}{t}"),
-            Tipo::Imagem { w, h, hash } => format!("I\u{1F}{w}\u{1F}{h}\u{1F}{hash}"),
-        };
-        o += &format!("{}\u{1F}{}\u{1F}{}\u{1F}{}\u{1E}", it.id, it.quando, it.app, corpo);
+        write!(o, "{}\u{1F}{}\u{1F}{}\u{1F}", it.id, it.quando, it.app).unwrap();
+        match &it.tipo {
+            Tipo::Texto(t) => write!(o, "T\u{1F}{t}\u{1E}").unwrap(),
+            Tipo::Imagem { w, h, hash } => write!(o, "I\u{1F}{w}\u{1F}{h}\u{1F}{hash}\u{1E}").unwrap(),
+        }
     }
     o
 }
@@ -220,12 +227,32 @@ fn salva() {
     let _ = sender.try_send(());
 }
 
+// The writer owns this copy only until serialization. Wipe it off the UI
+// thread before encryption, including when serialization unwinds.
+struct SaveSnapshot<'a>(&'a mut [Item]);
+impl Drop for SaveSnapshot<'_> {
+    fn drop(&mut self) {
+        for item in self.0.iter_mut() {
+            unsafe {
+                limpar_temporario(item.app.as_mut_ptr(), item.app.len());
+                if let Tipo::Texto(text) = &mut item.tipo {
+                    limpar_temporario(text.as_mut_ptr(), text.len());
+                }
+            }
+        }
+    }
+}
+
 fn save_index() {
-    let (items, epoch) = {
+    let (mut items, epoch) = {
         let items = ITENS.lock().unwrap();
         (items.clone(), HISTORY_EPOCH.load(Ordering::Acquire))
     };
-    let mut texto = serializa(&items);
+    let mut texto = {
+        let snapshot = SaveSnapshot(&mut items);
+        serializa(snapshot.0)
+    };
+    drop(items);
     unsafe {
         let path = pasta().join("indice.bin");
         if texto.is_empty() {
@@ -744,6 +771,22 @@ fn poe_na_area(it: &Item, wnd: HWND, request: u32, sequence: u32) -> Option<u32>
 #[cfg(test)]
 mod clipboard_tests {
     use super::*;
+
+    #[test]
+    fn writer_wipes_text_and_app_names_after_serialization() {
+        let mut items = [
+            Item { id: 1, quando: 2, app: "Notas".into(), tipo: Tipo::Texto("café".into()) },
+            Item { id: 3, quando: 4, app: "Fotos".into(), tipo: Tipo::Imagem { w: 5, h: 6, hash: 7 } },
+        ];
+        let encoded = {
+            let snapshot = SaveSnapshot(&mut items);
+            serializa(snapshot.0)
+        };
+        assert_eq!(encoded, "1\x1f2\x1fNotas\x1fT\x1fcafé\x1e3\x1f4\x1fFotos\x1fI\x1f5\x1f6\x1f7\x1e");
+        assert!(items.iter().all(|it| it.app.as_bytes() == &[0; 5]));
+        let Tipo::Texto(text) = &items[0].tipo else { panic!() };
+        assert_eq!(text.as_bytes(), &[0; 5]);
+    }
 
     #[test]
     fn history_index_keeps_only_the_newest_items() {

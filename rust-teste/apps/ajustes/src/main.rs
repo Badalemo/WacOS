@@ -2494,11 +2494,7 @@ fn draw_sidebar(c0: &Ctx, pal: &Pal, hh: f32) {
         let ty = r.top + (altura_icone - icon_size) / 2.0;
         let icon_left = r.left + inset;
         let icon = rf(icon_left, ty, icon_left + icon_size, ty + icon_size);
-        if searching {
-            tile_clear(c, icon, it.glyph, &sym);
-        } else {
-            tile(c, icon, it.glyph, it.color, &sym, &it.id);
-        }
+        tile(c, icon, it.glyph, it.color, &sym, &it.id);
         a().tile_bare = false;
         let cor = if sel && !searching { pal.side_sel_text } else { pal.text };
         if let Some((resultado, medidas)) = resultado {

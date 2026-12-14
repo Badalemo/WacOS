@@ -21,7 +21,6 @@ use comum::*;
 use crate::{anim, apps, dock, genio, log, ui};
 
 const ROWS: usize = 64;
-const DURATION_S: f32 = 0.58;
 const T_GUARD: usize = 30;
 const T_RELEASE: usize = 31;
 const WM_GG_FRAME: u32 = WM_APP + 195;
@@ -233,7 +232,7 @@ fn gs() -> &'static mut GpuState {
     GS.get().get_or_insert_with(|| GpuState {
         hwnd: HWND::default(),
         generation: ui::gpu_generation(),
-        duration: DURATION_S,
+        duration: genio::DURATION,
         raised: false,
         ok: false,
         active: false,
@@ -645,7 +644,7 @@ fn render_at(p: f32) -> bool {
     });
     let consts = Consts {
         size: [g.ov_w as f32, g.ov_h as f32],
-        alpha: 1.0,
+        alpha: genio::genie_fade(p),
         radius: g.corner_r,
         win: [g.win_w, g.win_h],
         sigma: g.sigma,
@@ -716,7 +715,7 @@ fn render_at(p: f32) -> bool {
 }
 
 fn transition_duration(speed: f32) -> f32 {
-    DURATION_S * speed
+    genio::DURATION * speed
 }
 
 // Mark the crossing before restoring the window, which can dispatch messages.
@@ -734,8 +733,8 @@ fn tick_frame() {
     }
     let elapsed = ((anim::now() - g.t0) / 1000.0) as f32;
     let (u, raise) = advance(elapsed, g.duration, g.restore, &mut g.raised);
-    let e = anim::ease(u);
-    let p = if g.restore { 1.0 - e } else { e };
+    // strip_at already applies the two-phase Genie curve.
+    let p = if g.restore { 1.0 - u } else { u };
     if raise {
         genio::real_back();
         unsafe {
@@ -860,7 +859,7 @@ mod genio_gpu_tests {
     fn restore_raises_once_even_when_frames_skip_or_repeat() {
         for speed in [0.5, 1.0, 2.0] {
             let duration = transition_duration(speed);
-            assert!((duration - 0.58 * speed).abs() < 1e-6);
+            assert!((duration - 0.52 * speed).abs() < 1e-6);
             for restore in [true, false] {
                 let mut raised = false;
                 for t in [0.0, 0.44, 0.6, 0.6, 0.8, 1.2] {
@@ -872,6 +871,13 @@ mod genio_gpu_tests {
                 assert_eq!(raised, restore);
             }
         }
+    }
+
+    #[test]
+    fn window_fades_only_at_the_end_of_the_funnel() {
+        assert_eq!(genio::genie_fade(0.88), 1.0);
+        assert!((genio::genie_fade(0.94) - 0.5).abs() < 1e-5);
+        assert_eq!(genio::genie_fade(1.0), 0.0);
     }
 
     #[test]

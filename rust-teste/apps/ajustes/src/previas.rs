@@ -39,19 +39,51 @@ pub fn reproduzir() {
         a().previa = Some(Reproducao {
             inicio: Instant::now(),
             // Duração por sentido em shell/src/genio.rs, ajustada por anim_velocidade.
-            duracao: 0.58 * (numero("anim_velocidade", 100.0) / 100.0).clamp(0.5, 2.0),
+            duracao: 0.52 * (numero("anim_velocidade", 100.0) / 100.0).clamp(0.5, 2.0),
             visivel: false,
         });
         invalidate();
     }
 }
 
-fn progresso(tempo: f32) -> Option<f32> {
+// As duas curvas de shell::anim e shell::genio têm y2 = 1 e derivada de x positiva.
+// Newton encontra o parâmetro da curva no instante t.
+fn bezier(t: f32, x1: f32, y1: f32, x2: f32) -> f32 {
+    if t <= 0.0 || t >= 1.0 {
+        return t.clamp(0.0, 1.0);
+    }
+    let mut u = t;
+    for _ in 0..6 {
+        let v = 1.0 - u;
+        let erro = 3.0 * v * v * u * x1 + 3.0 * v * u * u * x2 + u * u * u - t;
+        if erro.abs() < 1e-4 {
+            break;
+        }
+        let dx = 3.0 * v * v * x1 + 6.0 * v * u * (x2 - x1) + 3.0 * u * u * (1.0 - x2);
+        u -= erro / dx;
+    }
+    let v = 1.0 - u;
+    3.0 * v * v * u * y1 + 3.0 * v * u * u + u * u * u
+}
+
+fn progresso(tempo: f32, escala: bool) -> Option<f32> {
     if tempo >= 2.24 {
         return None;
     }
-    let t = tempo.min(2.24 - tempo).clamp(0.0, 1.0);
-    Some(suave(t))
+    // A pausa é só da prévia. Na volta, o Shell inverte o valor já interpolado.
+    let volta = tempo > 1.24;
+    let t = if volta { tempo - 1.24 } else { tempo.min(1.0) };
+    let p = if escala {
+        bezier(t, 0.25, 0.1, 0.25)
+    } else {
+        t
+    };
+    Some(if volta { 1.0 - p } else { p })
+}
+
+fn opacidade(p: f32, escala: bool) -> f32 {
+    let inicio = if escala { 0.55 } else { 0.88 };
+    1.0 - suave((p - inicio) / (1.0 - inicio))
 }
 
 pub fn efeito() -> Row {
@@ -63,7 +95,7 @@ pub fn efeito() -> Row {
             if let Some(anim) = a().previa.as_mut() {
                 if permitido && r.bottom > a().m.tool_h && r.top < client_dip().1 {
                     if let Some(valor) =
-                        progresso(anim.inicio.elapsed().as_secs_f32() / anim.duracao)
+                        progresso(anim.inicio.elapsed().as_secs_f32() / anim.duracao, escala)
                     {
                         p = valor;
                         anim.visivel = true;
@@ -120,6 +152,9 @@ fn misturar(a: f32, b: f32, t: f32) -> f32 {
 // O mesmo funil de genio::strip_at, orientado para a borda selecionada.
 fn projetar(j: RectF, alvo: RectF, p: f32, escala: bool, u: f32, v: f32) -> Ponto {
     let y0 = misturar(j.top, j.bottom, v);
+    if p == 0.0 {
+        return pt(misturar(j.left, j.right, u), y0);
+    }
     let y1 = misturar(alvo.top, alvo.bottom, v);
     if escala {
         let fator = ((alvo.right - alvo.left) / (j.right - j.left))
@@ -132,9 +167,15 @@ fn projetar(j: RectF, alvo: RectF, p: f32, escala: bool, u: f32, v: f32) -> Pont
             misturar(y0, cy + (v - 0.5) * (j.bottom - j.top) * fator, p),
         );
     }
-    let atraso = 0.05 + (1.0 - v) * 0.35;
-    let y = misturar(y0, y1, suave((p - atraso) / (1.0 - atraso)));
-    let k = suave(p / 0.35) * suave((y - j.top) / (alvo.top - j.top).max(1.0));
+    // Duas fases de genio::strip_at: a base desce primeiro e o topo espera o funil.
+    let inicio = misturar(0.34, 0.06, v);
+    let fim = misturar(1.0, 0.80, v);
+    let t = (p - inicio) / (fim - inicio);
+    let y = misturar(y0, y1, bezier(t, 0.32, 0.0, 0.22));
+    let curva = |u: f32| 0.5 - 0.5 * (std::f32::consts::PI * u).cos();
+    let altura = (alvo.top - j.top).max(40.0);
+    let pos = ((y - j.top) / altura).clamp(0.0, 1.0);
+    let k = curva((p / 0.42).clamp(0.0, 1.0)) * curva(pos.powf(1.22));
     pt(
         misturar(
             misturar(j.left, j.right, u),
@@ -159,11 +200,7 @@ unsafe fn janela(c: &Ctx, j: RectF, alvo: RectF, p: f32, escala: bool, borda: &s
             _ => q,
         }
     };
-    let alpha = if escala {
-        1.0 - suave((p - 0.55) / 0.45)
-    } else {
-        1.0 - suave((p - 0.75) / 0.25)
-    };
+    let alpha = opacidade(p, escala);
     if alpha < 0.01 {
         return;
     }
@@ -559,10 +596,32 @@ mod testes {
 
     #[test]
     fn uma_reproducao_volta_ao_inicio_e_para() {
-        assert_eq!(progresso(0.0), Some(0.0));
-        assert_eq!(progresso(1.1), Some(1.0));
-        assert!((progresso(0.5).unwrap() - progresso(1.74).unwrap()).abs() < 0.001);
-        assert_eq!(progresso(2.24), None);
+        for escala in [false, true] {
+            assert_eq!(progresso(0.0, escala), Some(0.0));
+            assert_eq!(progresso(1.1, escala), Some(1.0));
+            assert_eq!(progresso(2.24, escala), None);
+        }
+        assert_eq!(progresso(0.25, false), Some(0.25));
+        assert!((progresso(1.49, false).unwrap() - 0.75).abs() < 0.001);
+        assert!((progresso(0.5, true).unwrap() - 0.8024).abs() < 0.001);
+        assert!((progresso(1.74, true).unwrap() - 0.1976).abs() < 0.001);
+    }
+
+    #[test]
+    fn genio_segue_as_duas_fases_e_desaparece_no_final() {
+        let j = rf(0.0, 0.0, 100.0, 60.0);
+        let alvo = rf(80.0, 80.0, 90.0, 90.0);
+        let borda = |p, v| projetar(j, alvo, p, false, 0.0, v);
+        assert_eq!(borda(0.06, 1.0).y, 60.0);
+        assert_eq!(borda(0.34, 0.0).y, 0.0);
+        assert!(borda(0.34, 1.0).y > 60.0);
+        assert_eq!(borda(0.80, 1.0).y, 90.0);
+        assert!(borda(0.80, 0.0).y < 80.0);
+        assert_eq!(opacidade(0.88, false), 1.0);
+        assert!((opacidade(0.94, false) - 0.5).abs() < 0.001);
+        assert_eq!(opacidade(1.0, false), 0.0);
+        assert_eq!(opacidade(0.55, true), 1.0);
+        assert_eq!(opacidade(1.0, true), 0.0);
     }
 
     #[test]

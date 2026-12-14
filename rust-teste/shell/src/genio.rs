@@ -31,7 +31,7 @@ use comum::*;
 use crate::{anim, apps, dock, liquid, log, mesa, revelar, shell, ui};
 
 const MAX_STRIPS: i32 = 120; // uma faixa a cada ~5 px de janela: a curva do funil sem degraus
-const DURATION: f32 = 0.52; // s, ritmo equilibrado do efeito Gênio no macOS
+pub(crate) const DURATION: f32 = 0.52; // s, ritmo equilibrado do efeito Gênio no macOS
 const WM_GN_FRAME: u32 = WM_APP + 90;
 const WM_GN_MEDIA: u32 = WM_APP + 91;
 const MAX_LEVELS: usize = 6;
@@ -200,8 +200,11 @@ fn fade_of(p: f32) -> f32 {
     if s().a.escala {
         1.0 - smooth(0.55, 1.0, p)
     } else {
-        1.0 - smooth(0.88, 1.0, p)
+        genie_fade(p)
     }
+}
+pub(crate) fn genie_fade(p: f32) -> f32 {
+    1.0 - smooth(0.88, 1.0, p)
 }
 /// Efeito escala: o retângulo da janela no instante p, do lugar dela até o lugar no Dock (no tamanho que cabe nele, sem
 /// distorcer), com o centro e o tamanho andando juntos
@@ -794,7 +797,7 @@ fn snap(h: HWND, show: bool) -> Option<(Vec<u32>, i32, i32)> {
         // Tirar a borda de novo deixava a foto menor, esticada até a área de trabalho, e no fim do gênio o conteúdo pulava
         // até 18 px. O recorte do window_area já é o certo para ela
         if let (false, Ok(sz)) = (st.a.maxed, DwmQueryThumbnailSourceSize(th)) {
-            if let Some(r) = fonte_da_miniatura(sz) {
+            if let Some(r) = fonte_da_miniatura(&st.a, sz) {
                 st.a.src = r;
             }
         }
@@ -988,9 +991,8 @@ pub(crate) fn capture_raw(h: HWND, show: bool) -> Option<(Vec<u32>, i32, i32, f3
         let th = DwmRegisterThumbnail(cap, h).ok()?;
         c().cap_th = th;
         if let Ok(sz) = DwmQueryThumbnailSourceSize(th) {
-            let ins = st.a.inset;
-            if sz.cx > 2 * ins && sz.cy > 2 * ins {
-                st.a.src = RECT { left: ins, top: if st.a.maxed { ins } else { 0 }, right: sz.cx - ins, bottom: sz.cy - ins };
+            if let Some(r) = fonte_da_miniatura(&st.a, sz) {
+                st.a.src = r;
             }
         }
         let (w_, hh) = (st.a.src.right.saturating_sub(st.a.src.left), st.a.src.bottom.saturating_sub(st.a.src.top));
@@ -1602,14 +1604,28 @@ fn window_area(h: HWND) -> Option<(RECT, RECT)> {
 /// origem da fonte continua no canto da janela inteira (com a borda). `sz - inset` cortava conteúdo à direita e embaixo e
 /// a foto saía esticada (pulava na troca janela -> foto -> funil, issue #414). Começo na borda e o tamanho visível vale
 /// nos dois casos (com ou sem a borda no tamanho informado)
-fn fonte_da_miniatura(sz: SIZE) -> Option<RECT> {
-    let st = s();
-    let ins = st.a.inset;
-    if st.a.maxed {
-        let (vw, vh) = (st.a.win.right - st.a.win.left, st.a.win.bottom - st.a.win.top);
+fn fonte_da_miniatura(a: &Anim, sz: SIZE) -> Option<RECT> {
+    let ins = a.inset;
+    if a.maxed {
+        let (vw, vh) = (a.win.right - a.win.left, a.win.bottom - a.win.top);
         return (vw > 0 && vh > 0).then(|| RECT { left: ins, top: ins, right: ins + vw, bottom: ins + vh });
     }
     (sz.cx > 2 * ins && sz.cy > 2 * ins).then(|| RECT { left: ins, top: 0, right: sz.cx - ins, bottom: sz.cy - ins })
+}
+#[test]
+fn maximized_thumbnail_uses_visible_extent_with_or_without_dwm_borders() {
+    let a = Anim {
+        win: RECT { left: -1920, top: 40, right: 0, bottom: 1080 },
+        inset: 9,
+        maxed: true,
+        ..Default::default()
+    };
+    for border in [0, 18] {
+        let sz = SIZE { cx: 1920 + border, cy: 1040 + border };
+        assert_eq!(fonte_da_miniatura(&a, sz), Some(RECT { left: 9, top: 9, right: 1929, bottom: 1049 }));
+    }
+    let normal = Anim { maxed: false, ..a };
+    assert_eq!(fonte_da_miniatura(&normal, SIZE { cx: 800, cy: 600 }), Some(RECT { left: 9, top: 0, right: 791, bottom: 591 }));
 }
 fn thumb_props(src: RECT, dst: RECT) -> DWM_THUMBNAIL_PROPERTIES {
     DWM_THUMBNAIL_PROPERTIES {
@@ -1757,7 +1773,7 @@ fn start(h: HWND, slot: RECT, restore: bool) {
         if let Some(&t0) = st.a.strips.first().filter(|t| **t != 0) {
             // o tamanho de verdade da miniatura manda no recorte
             if let (false, Ok(sz)) = (st.a.maxed, DwmQueryThumbnailSourceSize(t0)) {
-                if let Some(r) = fonte_da_miniatura(sz) {
+                if let Some(r) = fonte_da_miniatura(&st.a, sz) {
                     st.a.src = r;
                 }
             }
