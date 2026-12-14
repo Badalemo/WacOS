@@ -297,13 +297,19 @@ pub fn search_entry(p: &str, md: &std::fs::Metadata, emblems: &[(String, u16)], 
 
 fn entry_from_metadata(p: &str, md: &std::fs::Metadata, emblems: &[(String, u16)]) -> Entry {
     use std::os::windows::fs::MetadataExt;
+    let drive_type = if is_drive_root(p) {
+        unsafe { GetDriveTypeW(pc(&wz(p))) }
+    } else {
+        0
+    };
     let name = file_name(p);
-    let hidden = is_hidden_entry(md.file_attributes(), &name);
+    let hidden = drive_type == 0 && is_hidden_entry(md.file_attributes(), &name);
     let mut e = Entry {
         path: p.into(),
         name,
         dir: md.is_dir(),
         hidden,
+        drive_type,
         mtime: md.last_write_time(),
         size: md.file_size(),
         ctime: md.creation_time(),
@@ -893,6 +899,13 @@ pub fn start_tag_view(mut job: TagViewJob) -> u32 {
     gen
 }
 
+fn sidebar_drive_letters(mask: u32, hidden: impl Fn(char) -> bool) -> impl Iterator<Item = char> {
+    (0..26u8)
+        .filter(move |&d| mask & (1u32 << d) != 0)
+        .map(|d| (b'A' + d) as char)
+        .filter(move |&letter| !hidden(letter))
+}
+
 /// Atualiza nuvem, atalhos de rede e sondas por unidade para a barra lateral fora da thread da UI.
 pub fn start_sidebar_refresh(hwnd: HWND) -> u32 {
     let gen = cancel_sidebar();
@@ -900,11 +913,8 @@ pub fn start_sidebar_refresh(hwnd: HWND) -> u32 {
         return gen;
     }
     let mask = unsafe { GetLogicalDrives() };
-    for d in 0..26u8 {
-        if mask & (1 << d) == 0 {
-            continue;
-        }
-        let root = format!("{}:\\", (b'A' + d) as char);
+    for letter in sidebar_drive_letters(mask, is_drive_hidden) {
+        let root = format!("{letter}:\\");
         let rw = wz(&root);
         let t = unsafe { GetDriveTypeW(pc(&rw)) };
         if t == 2 || t == 3 || t == 4 {
@@ -1068,5 +1078,19 @@ mod tests {
     fn network_unc_for_handles_unc_and_local_paths() {
         assert_eq!(network_unc_for("\\\\192.168.208.131\\PublicShare"), Some("\\\\192.168.208.131\\PublicShare".to_string()));
         assert_eq!(network_unc_for("C:\\Windows"), None);
+    }
+
+    #[test]
+    fn sidebar_drive_letters_and_drive_root_metadata_respect_policy() {
+        let letters: String = sidebar_drive_letters((1 << 2) | (1 << 3) | (1 << 25), |c| c == 'D').collect();
+        assert_eq!(letters, "CZ");
+        if let Some(sys_drive) = std::env::var_os("SystemDrive") {
+            let root = format!("{}\\", sys_drive.to_string_lossy());
+            if let Ok(md) = std::fs::metadata(&root) {
+                let entry = entry_from_metadata(&root, &md, &[]);
+                assert_ne!(entry.drive_type, 0);
+                assert!(!entry.hidden);
+            }
+        }
     }
 }

@@ -293,17 +293,28 @@ pub fn in_scope(path: &str, folder_key: &str) -> bool {
             .is_some_and(|tail| tail.starts_with('\\'))
 }
 
+fn fixed_walk_roots(drives: u32, hidden: impl Fn(char) -> bool, drive_type: impl Fn(&str) -> u32) -> Vec<PathBuf> {
+    (0..26u8)
+        .filter_map(|i| {
+            if drives & (1u32 << i) == 0 {
+                return None;
+            }
+            let letter = (b'A' + i) as char;
+            if hidden(letter) {
+                return None;
+            }
+            let root = format!("{letter}:\\");
+            (drive_type(&root) == 3).then(|| PathBuf::from(root))
+        })
+        .collect()
+}
+
 pub fn walk_roots(folder: &str) -> Vec<PathBuf> {
     if !folder.is_empty() {
         return vec![PathBuf::from(folder)];
     }
     let drives = unsafe { GetLogicalDrives() };
-    (0..26u8)
-        .filter(|letter| drives & (1u32 << letter) != 0)
-        .map(|letter| format!("{}:\\", (b'A' + letter) as char))
-        .filter(|root| unsafe { GetDriveTypeW(pc(&wz(root))) } == 3) // DRIVE_FIXED
-        .map(PathBuf::from)
-        .collect()
+    fixed_walk_roots(drives, crate::base::is_drive_hidden, |root| unsafe { GetDriveTypeW(pc(&wz(root))) }) // DRIVE_FIXED
 }
 
 const WALK_WORKERS: usize = 4;
@@ -494,6 +505,17 @@ mod instant_tests {
         entry.mtime = next;
         assert!(Query::parse("modified:>2026-12-01").matches(&entry, false));
         assert!(!Query::parse("modified:2026-12-01").matches(&entry, false));
+    }
+
+    #[test]
+    fn fixed_walk_roots_skips_hidden_and_non_fixed_drives() {
+        let mask = (1 << 2) | (1 << 3) | (1 << 4); // C, D, E
+        let roots = fixed_walk_roots(
+            mask,
+            |letter| letter == 'D',
+            |root| if root == r"E:\" { 2 } else { 3 },
+        );
+        assert_eq!(roots, vec![PathBuf::from(r"C:\")]);
     }
 
     #[test]

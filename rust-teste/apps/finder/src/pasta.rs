@@ -646,11 +646,9 @@ pub fn reload() {
     // antes (ou ao 1º selecionado). Sem isso, o T_RELOAD que chega ~150 ms depois de um renomear deixava o foco em -1
     // com o arquivo ainda selecionado, e o Enter seguinte (start_rename(-1)) não fazia nada (Discord, build 69:
     // "Enter, nome, Enter, ↓, Enter..." parava de renomear)
-    let achar = |p: &Option<String>| p.as_ref().and_then(|p| s().items.iter().position(|e| &e.path == p)).map(|k| k as i32);
-    let primeiro = s().items.iter().position(|e| e.sel).map(|k| k as i32).unwrap_or(-1);
-    let f = achar(&foco).unwrap_or(primeiro);
-    s().focus = f;
-    s().anchor = achar(&ancora).unwrap_or(f);
+    let (focus, anchor) = restore_focus_anchor(&s().items, foco.as_deref(), ancora.as_deref());
+    s().focus = focus;
+    s().anchor = anchor;
     if !s().select_after_reload.is_empty() {
         let n = s().select_after_reload.clone();
         if let Some(i) = s().items.iter().position(|e| same_path(&e.name, &n)) {
@@ -925,10 +923,17 @@ pub fn on_list_result(res: crate::listing::ListResult) {
                 s().folder_free = Some((folder.clone(), fb));
             }
             s().prev_folder.clear();
-            let sel: HashSet<String> = if (first && is_reload) || !first {
+            let preserve = (first && is_reload) || !first;
+            let sel: HashSet<String> = if preserve {
                 s().items.iter().filter(|e| e.sel).map(|e| e.path.clone()).collect()
             } else {
                 HashSet::new()
+            };
+            let item_path = |i: i32| (i >= 0 && (i as usize) < s().items.len()).then(|| s().items[i as usize].path.clone());
+            let (prev_focus, prev_anchor) = if preserve {
+                (item_path(s().focus), item_path(s().anchor))
+            } else {
+                (None, None)
             };
             if first {
                 if is_reload {
@@ -964,15 +969,20 @@ pub fn on_list_result(res: crate::listing::ListResult) {
                         e.sel = sel.contains(&e.path);
                     }
                 }
-                let f = s().items.iter().position(|e| e.sel).map(|x| x as i32).unwrap_or(-1);
-                s().focus = f;
-                s().anchor = f;
+                let (focus, anchor) = restore_focus_anchor(&s().items, prev_focus.as_deref(), prev_anchor.as_deref());
+                s().focus = focus;
+                s().anchor = anchor;
             } else {
                 apply_filter();
                 if !sel.is_empty() {
                     for e in s().items.iter_mut() {
                         e.sel = sel.contains(&e.path);
                     }
+                }
+                if preserve {
+                    let (focus, anchor) = restore_focus_anchor(&s().items, prev_focus.as_deref(), prev_anchor.as_deref());
+                    s().focus = focus;
+                    s().anchor = anchor;
                 }
             }
             if is_reload {
@@ -1058,6 +1068,8 @@ pub fn on_watch_msg(msg: crate::watch::WatchMsg) {
                 return;
             }
             let sel: HashSet<String> = s().items.iter().filter(|e| e.sel).map(|e| e.path.clone()).collect();
+            let item_path = |i: i32| (i >= 0 && (i as usize) < s().items.len()).then(|| s().items[i as usize].path.clone());
+            let (prev_focus, prev_anchor) = (item_path(s().focus), item_path(s().anchor));
             let mut need_tags = Vec::new();
             let names: HashSet<_> = updates.iter().map(|(name, _)| name.to_lowercase()).collect();
             let mut removed = Vec::new();
@@ -1084,6 +1096,9 @@ pub fn on_watch_msg(msg: crate::watch::WatchMsg) {
             for e in s().items.iter_mut() {
                 e.sel = sel.contains(&e.path);
             }
+            let (focus, anchor) = restore_focus_anchor(&s().items, prev_focus.as_deref(), prev_anchor.as_deref());
+            s().focus = focus;
+            s().anchor = anchor;
             let m = sc.min(max_scroll());
             s().scroll = m;
             s().scroll_target = m;
@@ -1104,6 +1119,13 @@ pub fn on_watch_msg(msg: crate::watch::WatchMsg) {
             crate::invalidate();
         }
     }
+}
+fn restore_focus_anchor(items: &[Entry], prev_focus: Option<&str>, prev_anchor: Option<&str>) -> (i32, i32) {
+    let find = |p: Option<&str>| p.and_then(|p| items.iter().position(|e| e.path == p)).map(|k| k as i32);
+    let first_sel = items.iter().position(|e| e.sel).map(|k| k as i32).unwrap_or(-1);
+    let focus = find(prev_focus).unwrap_or(first_sel);
+    let anchor = find(prev_anchor).unwrap_or(focus);
+    (focus, anchor)
 }
 /// item de um caminho (etiquetas, buscas, Lixeira)
 pub fn entry_from_path(p: &str) -> Option<Entry> {
@@ -1280,4 +1302,27 @@ pub fn refresh_tag_view() {
 #[allow(unused)]
 fn _uso() {
     let _ = unsafe { GetTickCount() };
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn entry(path: &str, sel: bool) -> Entry {
+        Entry { path: path.into(), sel, ..Default::default() }
+    }
+
+    #[test]
+    fn restore_focus_anchor_preserves_distinct_paths_across_reorder() {
+        let items = vec![entry("c", true), entry("a", true), entry("b", false)];
+        assert_eq!(restore_focus_anchor(&items, Some("a"), Some("c")), (1, 0));
+    }
+
+    #[test]
+    fn restore_focus_anchor_falls_back_independently_on_missing_items() {
+        let items = vec![entry("x", false), entry("y", true), entry("z", true)];
+        assert_eq!(restore_focus_anchor(&items, Some("gone"), Some("z")), (1, 2));
+        assert_eq!(restore_focus_anchor(&items, Some("z"), Some("gone")), (2, 2));
+        assert_eq!(restore_focus_anchor(&[entry("x", false)], None, None), (-1, -1));
+    }
 }

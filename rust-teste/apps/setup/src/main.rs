@@ -1090,7 +1090,12 @@ fn do_install_impl(update: bool, defer_done: bool) -> bool {
     if !update && !excluded.is_empty() {
         let finder = format!("{dest}\\bin\\WacOSFinder.exe");
         if excluded.iter().any(|e| e == "wacosfinder.exe") && exists(&finder) {
-            run_wait(&finder, "--quieto --padrao off", 30000, true);
+            if !helper_finished(&finder, "--quieto --padrao off", 30000, true) {
+                if !defer_done {
+                    done(false);
+                }
+                return false;
+            }
         }
         for a_ in &ASSOC {
             if excluded.iter().any(|e| e.eq_ignore_ascii_case(a_.exe_name)) {

@@ -977,6 +977,56 @@ fn snap(h: HWND, show: bool) -> Option<(Vec<u32>, i32, i32)> {
         Some((px, w_, hh))
     }
 }
+fn capture_cloak(show: bool, iconic: bool) -> i32 {
+    if show && iconic { 0 } else { 1 }
+}
+
+fn capture_corner_pref(maxed: bool, round_maxed: bool) -> u32 {
+    if maxed && !round_maxed { 1 } else { 2 }
+}
+
+fn capture_corner_radius(
+    maxed: bool,
+    dpi: u32,
+    dwm_corners: bool,
+    round_maxed: bool,
+    dwm_radius: f32,
+    has_cap: bool,
+    liquid_on: bool,
+) -> f32 {
+    if dwm_corners {
+        if !maxed || round_maxed {
+            dwm_radius
+        } else {
+            0.0
+        }
+    } else if !maxed {
+        if has_cap {
+            (if liquid_on { 16.0 } else { 12.0 }) * dpi as f32 / 96.0
+        } else {
+            8.0 * dpi as f32 / 96.0
+        }
+    } else {
+        0.0
+    }
+}
+
+#[test]
+fn capture_policy_matches_snap_for_maximized_and_iconic_windows() {
+    assert_eq!(capture_cloak(true, true), 0);
+    assert_eq!(capture_cloak(true, false), 1);
+    assert_eq!(capture_cloak(false, true), 1);
+    assert_eq!(capture_corner_pref(true, false), 1);
+    assert_eq!(capture_corner_pref(true, true), 2);
+    assert_eq!(capture_corner_pref(false, false), 2);
+    assert_eq!(capture_corner_radius(true, 96, true, true, 16.0, false, true), 16.0);
+    assert_eq!(capture_corner_radius(true, 96, true, false, 16.0, false, true), 0.0);
+    assert_eq!(capture_corner_radius(true, 96, false, true, 16.0, true, true), 0.0);
+    assert_eq!(capture_corner_radius(false, 96, false, false, 0.0, true, true), 16.0);
+    assert_eq!(capture_corner_radius(false, 96, false, false, 0.0, true, false), 12.0);
+    assert_eq!(capture_corner_radius(false, 192, false, false, 0.0, false, true), 16.0);
+}
+
 /// Captures raw window pixels (opaque BGRA) + corner radius for SDF/shadow shader in genio_gpu.
 pub(crate) fn capture_raw(h: HWND, show: bool) -> Option<(Vec<u32>, i32, i32, f32)> {
     let st = s();
@@ -990,9 +1040,16 @@ pub(crate) fn capture_raw(h: HWND, show: bool) -> Option<(Vec<u32>, i32, i32, f3
     unsafe {
         let th = DwmRegisterThumbnail(cap, h).ok()?;
         c().cap_th = th;
-        if let Ok(sz) = DwmQueryThumbnailSourceSize(th) {
+        if let (false, Ok(sz)) = (st.a.maxed, DwmQueryThumbnailSourceSize(th)) {
             if let Some(r) = fonte_da_miniatura(&st.a, sz) {
                 st.a.src = r;
+            }
+        }
+        let antes = st.a.src;
+        let medir = !st.a.maxed && antes.left >= 0 && antes.top >= 0;
+        if medir {
+            if let Ok(sz) = DwmQueryThumbnailSourceSize(th) {
+                st.a.src = RECT { left: 0, top: 0, right: sz.cx, bottom: sz.cy };
             }
         }
         let (w_, hh) = (st.a.src.right.saturating_sub(st.a.src.left), st.a.src.bottom.saturating_sub(st.a.src.top));
@@ -1000,11 +1057,13 @@ pub(crate) fn capture_raw(h: HWND, show: bool) -> Option<(Vec<u32>, i32, i32, f3
             hide_cap();
             return None;
         }
-        let cloak: i32 = if show { 0 } else { 1 };
+        let cloak = capture_cloak(show, IsIconic(h).as_bool());
         let _ = DwmSetWindowAttribute(cap, DWMWA_CLOAK, &cloak as *const _ as *const _, 4);
-        let corner: u32 = if st.a.maxed { 1 } else { 2 };
+        let round_maxed = crate::ampliar::canto_na_maximizada();
+        let corner = capture_corner_pref(st.a.maxed, round_maxed);
         let _ = DwmSetWindowAttribute(cap, DWMWINDOWATTRIBUTE(33), &corner as *const _ as *const _, 4);
-        let positioned = SetWindowPos(cap, HWND_TOPMOST, st.a.win.left, st.a.win.top, w_, hh, SWP_NOACTIVATE | SWP_SHOWWINDOW);
+        let (dx, dy) = (antes.left - st.a.src.left, antes.top - st.a.src.top);
+        let positioned = SetWindowPos(cap, HWND_TOPMOST, st.a.win.left - dx, st.a.win.top - dy, w_, hh, SWP_NOACTIVATE | SWP_SHOWWINDOW);
         let tp = DWM_THUMBNAIL_PROPERTIES {
             dwFlags: DWM_TNP_RECTDESTINATION | DWM_TNP_RECTSOURCE | DWM_TNP_VISIBLE | DWM_TNP_OPACITY | DWM_TNP_SOURCECLIENTAREAONLY,
             rcSource: st.a.src,
@@ -1026,19 +1085,48 @@ pub(crate) fn capture_raw(h: HWND, show: bool) -> Option<(Vec<u32>, i32, i32, f3
             hide_cap();
             return None;
         };
+        let (mut w_, mut hh) = (w_, hh);
+        if medir {
+            let (l, tp, rt, bt) = medir_margens(&px, w_, hh, muldiv(16, GetDpiForWindow(h).max(96), 96));
+            if l + rt < w_ / 2 && tp + bt < hh / 2 {
+                let (nw, nh) = (w_ - l - rt, hh - tp - bt);
+                if (l, tp, rt, bt) != (0, 0, 0, 0) {
+                    let mut np = Vec::with_capacity((nw * nh) as usize);
+                    for y in tp..tp + nh {
+                        let o = (y * w_ + l) as usize;
+                        np.extend_from_slice(&px[o..o + nw as usize]);
+                    }
+                    px = np;
+                }
+                let (ox, oy) = (st.a.win.left - antes.left, st.a.win.top - antes.top);
+                st.a.win = RECT { left: ox + l, top: oy + tp, right: ox + w_ - rt, bottom: oy + hh - bt };
+                st.a.src = RECT { left: l, top: tp, right: w_ - rt, bottom: hh - bt };
+                (w_, hh) = (nw, nh);
+                log!("gênio: borda transparente medida {l},{tp},{rt},{bt} (palpite era {},{},{},{})", antes.left, antes.top, w_ + l + rt - antes.right, hh + tp + bt - antes.bottom);
+            } else {
+                st.a.src = antes;
+            }
+        }
         let mut dpi = GetDpiForWindow(h);
         if dpi == 0 {
             dpi = 96;
         }
-        let mut r = if st.a.maxed { 0.0 } else { 8.0 * dpi as f32 / 96.0 };
-        if !st.a.maxed {
+        let dwm_corners = cantos_dwm_ativos();
+        let dwm_radius = if dwm_corners && (!st.a.maxed || round_maxed) {
+            crate::ampliar::raio_janela(h)
+        } else {
+            0.0
+        };
+        let has_cap = if !dwm_corners && !st.a.maxed {
             let mut b = (h, false);
             let _ = EnumWindows(Some(canto_cb), LPARAM(&mut b as *mut _ as isize));
-            if b.1 {
-                r = (if liquid::on() { 16.0 } else { 12.0 }) * dpi as f32 / 96.0;
-            }
-        }
+            b.1
+        } else {
+            false
+        };
+        let r = capture_corner_radius(st.a.maxed, dpi, dwm_corners, round_maxed, dwm_radius, has_cap, liquid::on());
         px.iter_mut().for_each(|c_| *c_ |= 0xFF00_0000);
+        let (px, w_, hh) = if st.a.maxed { (px, w_, hh) } else { apara_borda_preta(px, w_, hh, r) };
         if !show {
             hide_cap();
         }
