@@ -11,7 +11,6 @@ use comum::windows::Win32::Foundation::*;
 use comum::windows::Win32::Graphics::Direct3D::*;
 use comum::windows::Win32::Graphics::Direct3D11::*;
 use comum::windows::Win32::Graphics::DirectComposition::*;
-use comum::windows::Win32::Graphics::Dwm::DwmFlush;
 use comum::windows::Win32::Graphics::Dxgi::Common::*;
 use comum::windows::Win32::Graphics::Dxgi::*;
 use comum::windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
@@ -21,8 +20,10 @@ use comum::*;
 use crate::{anim, apps, dock, genio, log, ui};
 
 const ROWS: usize = 64;
-const DURATION_S: f32 = 0.58;
+const T_GUARD: usize = 30;
+const T_RELEASE: usize = 31;
 const WM_GG_FRAME: u32 = WM_APP + 195;
+const WM_GG_HIDE_CAP: u32 = WM_APP + 196;
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -149,20 +150,20 @@ pub fn build_mesh_vertices(
     ov_left: f32,
     ov_top: f32,
     strip_fn: impl Fn(f32, f32, f32) -> (f32, f32, f32, f32),
-) -> Vec<Vertex> {
-    let mut verts = Vec::with_capacity((ROWS + 1) * 2);
+) -> [Vertex; (ROWS + 1) * 2] {
+    let mut verts = [Vertex { pos: [0.0; 2], uv: [0.0; 2] }; (ROWS + 1) * 2];
     let ww = win_w.max(1.0);
     let wh = win_h.max(1.0);
     let v_min = -margin / wh;
     let v_max = 1.0 + margin / wh;
+    let (_, _, y0, _) = strip_fn(p, 0.0, 0.0);
+    let (_, _, y1, _) = strip_fn(p, 1.0, 1.0);
+    let span_y = (y1 - y0).max(1.0);
     for r in 0..=ROWS {
         let frac = r as f32 / ROWS as f32;
         let v_uv = v_min + (v_max - v_min) * frac;
         let v_clamped = v_uv.clamp(0.0, 1.0);
         let (l, rr, y_base, _) = strip_fn(p, v_clamped, v_clamped);
-        let (_, _, y0, _) = strip_fn(p, 0.0, 0.0);
-        let (_, _, y1, _) = strip_fn(p, 1.0, 1.0);
-        let span_y = (y1 - y0).max(1.0);
         let y = if v_uv < 0.0 {
             y0 + v_uv * span_y
         } else if v_uv > 1.0 {
@@ -176,15 +177,18 @@ pub fn build_mesh_vertices(
         let xr = rr + m_x - ov_left;
         let yp = y - ov_top;
         let u_margin = margin / ww;
-        verts.push(Vertex { pos: [xl, yp], uv: [-u_margin, v_uv] });
-        verts.push(Vertex { pos: [xr, yp], uv: [1.0 + u_margin, v_uv] });
+        verts[2 * r] = Vertex { pos: [xl, yp], uv: [-u_margin, v_uv] };
+        verts[2 * r + 1] = Vertex { pos: [xr, yp], uv: [1.0 + u_margin, v_uv] };
     }
     verts
 }
 
 struct GpuState {
     hwnd: HWND,
-    tried: bool,
+    generation: u32,
+    hide_gen: u32,
+    duration: f32,
+    raised: bool,
     ok: bool,
     active: bool,
     restore: bool,
@@ -217,17 +221,58 @@ struct GpuState {
     blend: Option<ID3D11BlendState>,
     msaa_tex: Option<ID3D11Texture2D>,
     msaa_rtv: Option<ID3D11RenderTargetView>,
+    msaa_supported: bool,
     msaa_samples: u32,
     tex_srv: Option<ID3D11ShaderResourceView>,
 }
 
 static GS: Global<Option<GpuState>> = Global::new(None);
 static ACTIVE_FLAG: AtomicBool = AtomicBool::new(false);
+static PREWARM_STARTED: AtomicBool = AtomicBool::new(false);
+static SHADER_CACHE: std::sync::Mutex<Option<(Vec<u8>, Vec<u8>)>> = std::sync::Mutex::new(None);
+
+fn get_or_compile_shaders_with<F>(
+    cache: &std::sync::Mutex<Option<(Vec<u8>, Vec<u8>)>>,
+    compile: F,
+) -> std::result::Result<(Vec<u8>, Vec<u8>), String>
+where
+    F: FnOnce() -> std::result::Result<(Vec<u8>, Vec<u8>), String>,
+{
+    if let Some(hit) = cache.lock().unwrap().as_ref().cloned() {
+        return Ok(hit);
+    }
+    let compiled = compile()?;
+    let mut guard = cache.lock().unwrap();
+    if let Some(hit) = guard.as_ref().cloned() {
+        return Ok(hit);
+    }
+    *guard = Some(compiled.clone());
+    Ok(compiled)
+}
+
+fn compiled_shaders() -> std::result::Result<(Vec<u8>, Vec<u8>), String> {
+    get_or_compile_shaders_with(&SHADER_CACHE, || {
+        let vs = compile_hlsl(s!("vs\0"), s!("vs_4_0\0"))?;
+        let ps = compile_hlsl(s!("ps\0"), s!("ps_4_0\0"))?;
+        Ok((vs, ps))
+    })
+}
+
+pub fn prewarm_shaders() {
+    if !PREWARM_STARTED.swap(true, Ordering::Relaxed) {
+        let _ = std::thread::Builder::new().name("genio-gpu-prewarm".into()).spawn(|| {
+            let _ = compiled_shaders();
+        });
+    }
+}
 
 fn gs() -> &'static mut GpuState {
     GS.get().get_or_insert_with(|| GpuState {
         hwnd: HWND::default(),
-        tried: false,
+        generation: ui::gpu_generation(),
+        hide_gen: 0,
+        duration: genio::DURATION,
+        raised: false,
         ok: false,
         active: false,
         restore: false,
@@ -260,6 +305,7 @@ fn gs() -> &'static mut GpuState {
         blend: None,
         msaa_tex: None,
         msaa_rtv: None,
+        msaa_supported: false,
         msaa_samples: 1,
         tex_srv: None,
     })
@@ -269,21 +315,65 @@ unsafe extern "system" fn gpu_proc(h: HWND, m: u32, w_: WPARAM, l: LPARAM) -> LR
     match m {
         WM_NCHITTEST => LRESULT(HTTRANSPARENT as isize),
         WM_MOUSEACTIVATE => LRESULT(MA_NOACTIVATE as isize),
+        WM_TIMER if w_.0 == T_GUARD => {
+            watchdog();
+            LRESULT(0)
+        }
+        WM_TIMER if w_.0 == T_RELEASE => {
+            let _ = KillTimer(h, T_RELEASE);
+            if !gs().active {
+                release_targets();
+            }
+            LRESULT(0)
+        }
         WM_GG_FRAME => {
             ui::frame_ack(h, WM_GG_FRAME);
             tick_frame();
+            LRESULT(0)
+        }
+        WM_GG_HIDE_CAP => {
+            if should_hide_cap_for_msg(gs().active, gs().hide_gen, w_.0) {
+                genio::hide_cap();
+            }
             LRESULT(0)
         }
         _ => DefWindowProcW(h, m, w_, l),
     }
 }
 
-fn ensure_init(hi: HINSTANCE) -> bool {
-    let g = gs();
-    if g.tried {
-        return g.ok;
+fn reset() {
+    let h = gs().hwnd;
+    *GS.get() = None;
+    if !h.0.is_null() {
+        ui::release_clocks(h);
+        apps::ours().retain(|&v| v != h);
+        unsafe { let _ = DestroyWindow(h); }
     }
-    g.tried = true;
+}
+fn release_targets() {
+    let g = gs();
+    g.msaa_rtv = None;
+    g.msaa_tex = None;
+    if let Some(swap) = &g.swap {
+        unsafe { let _ = swap.ResizeBuffers(2, 8, 8, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SWAP_CHAIN_FLAG(0)); }
+    }
+}
+fn ensure_init(hi: HINSTANCE) -> bool {
+    if gs().generation != ui::gpu_generation() {
+        reset();
+    }
+    if gs().ok {
+        return true;
+    }
+    if initialize(hi) {
+        true
+    } else {
+        reset();
+        false
+    }
+}
+fn initialize(hi: HINSTANCE) -> bool {
+    let g = gs();
     let Some(d3d) = ui::d3d() else { return false };
     unsafe {
         let Ok(ctx) = d3d.GetImmediateContext() else { return false };
@@ -315,6 +405,7 @@ fn ensure_init(hi: HINSTANCE) -> bool {
         if hwnd.0.is_null() {
             return false;
         }
+        g.hwnd = hwnd;
         apps::ours().push(hwnd);
 
         let desc = DXGI_SWAP_CHAIN_DESC1 {
@@ -337,17 +428,10 @@ fn ensure_init(hi: HINSTANCE) -> bool {
             return false;
         }
 
-        let vsb = match compile_hlsl(s!("vs\0"), s!("vs_4_0\0")) {
-            Ok(b) => b,
+        let (vsb, psb) = match compiled_shaders() {
+            Ok(pair) => pair,
             Err(e) => {
-                log!("gênio_gpu: vs compile erro: {e}");
-                return false;
-            }
-        };
-        let psb = match compile_hlsl(s!("ps\0"), s!("ps_4_0\0")) {
-            Ok(b) => b,
-            Err(e) => {
-                log!("gênio_gpu: ps compile erro: {e}");
+                log!("gênio_gpu: shader compile erro: {e}");
                 return false;
             }
         };
@@ -448,8 +532,12 @@ fn ensure_init(hi: HINSTANCE) -> bool {
         let _ = d3d.CreateBlendState(&blend_desc, Some(&mut blend));
 
         let q4 = d3d.CheckMultisampleQualityLevels(DXGI_FORMAT_B8G8R8A8_UNORM, 4).unwrap_or(0);
-        g.msaa_samples = if q4 > 0 { 4 } else { 1 };
-        g.hwnd = hwnd;
+        g.msaa_supported = q4 > 0;
+        if vs.is_none() || ps.is_none() || layout.is_none() || vbuf.is_none() || cbuf.is_none()
+            || sampler.is_none() || raster.is_none() || blend.is_none()
+        {
+            return false;
+        }
         g.dev = Some(d3d);
         g.ctx = Some(ctx);
         g.swap = Some(swap);
@@ -466,13 +554,30 @@ fn ensure_init(hi: HINSTANCE) -> bool {
         g.blend = blend;
         g.ok = true;
     }
-    log!("gênio_gpu: pronto ({}x MSAA)", gs().msaa_samples);
+    log!("gênio_gpu: pronto (suporte a 4x MSAA: {})", gs().msaa_supported);
     true
 }
 
-fn ensure_targets(w: u32, h: u32) -> bool {
+// Two swap-chain buffers plus the offscreen target. Fall back to the
+// compositor if even single sampling would exceed the overlay budget.
+fn target_samples(w: u32, h: u32, supports_msaa: bool) -> Option<u32> {
+    const BUDGET: u64 = 256 * 1024 * 1024;
+    if !(8..=16384).contains(&w) || !(8..=16384).contains(&h) {
+        return None;
+    }
+    let bytes = u64::from(w) * u64::from(h) * 4;
+    if supports_msaa && bytes * 6 <= BUDGET {
+        Some(4)
+    } else if bytes * 3 <= BUDGET {
+        Some(1)
+    } else {
+        None
+    }
+}
+
+fn ensure_targets(w: u32, h: u32, samples: u32) -> bool {
     let g = gs();
-    if g.ov_w == w && g.ov_h == h && g.msaa_rtv.is_some() {
+    if g.ov_w == w && g.ov_h == h && g.msaa_samples == samples && g.msaa_rtv.is_some() {
         return true;
     }
     let (Some(dev), Some(swap)) = (&g.dev, &g.swap) else { return false };
@@ -491,7 +596,7 @@ fn ensure_targets(w: u32, h: u32) -> bool {
                     MipLevels: 1,
                     ArraySize: 1,
                     Format: DXGI_FORMAT_B8G8R8A8_UNORM,
-                    SampleDesc: DXGI_SAMPLE_DESC { Count: g.msaa_samples, Quality: 0 },
+                    SampleDesc: DXGI_SAMPLE_DESC { Count: samples, Quality: 0 },
                     Usage: D3D11_USAGE_DEFAULT,
                     BindFlags: D3D11_BIND_RENDER_TARGET.0 as u32,
                     ..Default::default()
@@ -503,17 +608,19 @@ fn ensure_targets(w: u32, h: u32) -> bool {
         {
             return false;
         }
-        let tex = tex.unwrap();
+        let Some(tex) = tex else { return false };
         let mut rtv = None;
         if dev.CreateRenderTargetView(&tex, None, Some(&mut rtv)).is_err() {
             return false;
         }
+        if rtv.is_none() { return false }
+        g.msaa_samples = samples;
         g.msaa_tex = Some(tex);
         g.msaa_rtv = rtv;
         g.ov_w = w;
         g.ov_h = h;
         if let Some(dc) = &g.dcomp {
-            let _ = dc.Commit();
+            if dc.Commit().is_err() { return false }
         }
     }
     true
@@ -521,6 +628,9 @@ fn ensure_targets(w: u32, h: u32) -> bool {
 
 fn upload_texture(w: u32, h: u32, px_bgra: &[u32]) -> bool {
     let g = gs();
+    if crate::fotojanela::pixel_count(w as i32, h as i32) != Some(px_bgra.len()) {
+        return false;
+    }
     let Some(dev) = &g.dev else { return false };
     g.tex_srv = None;
     unsafe {
@@ -550,7 +660,7 @@ fn upload_texture(w: u32, h: u32, px_bgra: &[u32]) -> bool {
         {
             return false;
         }
-        let tex = tex.unwrap();
+        let Some(tex) = tex else { return false };
         let mut srv = None;
         if dev.CreateShaderResourceView(&tex, None, Some(&mut srv)).is_err() {
             return false;
@@ -560,19 +670,19 @@ fn upload_texture(w: u32, h: u32, px_bgra: &[u32]) -> bool {
     g.tex_srv.is_some()
 }
 
-fn render_at(p: f32) {
+fn render_at(p: f32) -> bool {
     let g = gs();
     let (Some(ctx), Some(swap), Some(rtv), Some(msaa_tex), Some(srv)) =
         (&g.ctx, &g.swap, &g.msaa_rtv, &g.msaa_tex, &g.tex_srv)
     else {
-        return;
+        return false;
     };
     let verts = build_mesh_vertices(p, g.win_w, g.win_h, g.margin, g.ov_left, g.ov_top, |pp, v0, v1| {
         genio::strip_at(pp, v0, v1)
     });
     let consts = Consts {
         size: [g.ov_w as f32, g.ov_h as f32],
-        alpha: 1.0,
+        alpha: genio::genie_fade(p),
         radius: g.corner_r,
         win: [g.win_w, g.win_h],
         sigma: g.sigma,
@@ -587,15 +697,15 @@ fn render_at(p: f32) {
             if ctx.Map(vbuf, 0, D3D11_MAP_WRITE_DISCARD, 0, Some(&mut m)).is_ok() {
                 std::ptr::copy_nonoverlapping(verts.as_ptr(), m.pData as *mut Vertex, verts.len());
                 ctx.Unmap(vbuf, 0);
-            }
-        }
+            } else { return false; }
+        } else { return false; }
         if let Some(cbuf) = &g.cbuf {
             let mut m = D3D11_MAPPED_SUBRESOURCE::default();
             if ctx.Map(cbuf, 0, D3D11_MAP_WRITE_DISCARD, 0, Some(&mut m)).is_ok() {
                 *(m.pData as *mut Consts) = consts;
                 ctx.Unmap(cbuf, 0);
-            }
-        }
+            } else { return false; }
+        } else { return false; }
         let clear = [0.0f32; 4];
         ctx.ClearRenderTargetView(rtv, &clear);
         ctx.OMSetRenderTargets(Some(&[Some(rtv.clone())]), None);
@@ -626,6 +736,8 @@ fn render_at(p: f32) {
         ctx.PSSetShaderResources(0, Some(&[Some(srv.clone())]));
         ctx.PSSetSamplers(0, Some(&[g.sampler.clone()]));
         ctx.Draw(verts.len() as u32, 0);
+        ctx.PSSetShaderResources(0, Some(&[None]));
+        ctx.OMSetRenderTargets(None, None);
 
         if let Ok(back) = swap.GetBuffer::<ID3D11Texture2D>(0) {
             if g.msaa_samples > 1 {
@@ -633,9 +745,23 @@ fn render_at(p: f32) {
             } else {
                 ctx.CopyResource(&back, msaa_tex);
             }
+        } else {
+            return false;
         }
-        let _ = swap.Present(0, DXGI_PRESENT(0));
+        swap.Present(0, DXGI_PRESENT(0)).is_ok()
     }
+}
+
+fn transition_duration(speed: f32) -> f32 {
+    genio::DURATION * speed
+}
+
+// Mark the crossing before restoring the window, which can dispatch messages.
+fn advance(elapsed: f32, duration: f32, restore: bool, raised: &mut bool) -> (f32, bool) {
+    let u = (elapsed / duration).clamp(0.0, 1.0);
+    let raise = restore && !*raised && u >= 0.45;
+    *raised |= raise;
+    (u, raise)
 }
 
 fn tick_frame() {
@@ -644,18 +770,20 @@ fn tick_frame() {
         return;
     }
     let elapsed = ((anim::now() - g.t0) / 1000.0) as f32;
-    let u = (elapsed / DURATION_S).clamp(0.0, 1.0);
-    let e = anim::ease(u);
-    let p = if g.restore { 1.0 - e } else { e };
-    if g.restore && u >= 0.45 {
+    let (u, raise) = advance(elapsed, g.duration, g.restore, &mut g.raised);
+    // strip_at already applies the two-phase Genie curve.
+    let p = if g.restore { 1.0 - u } else { u };
+    if raise {
         genio::real_back();
         unsafe {
             let _ = SetWindowPos(g.hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
         }
         dock::raise();
     }
-    render_at(p);
-    if u >= 1.0 {
+    if !render_at(p) {
+        finish();
+        reset();
+    } else if u >= 1.0 {
         finish();
     }
 }
@@ -676,41 +804,66 @@ pub fn is_active() -> bool {
     ACTIVE_FLAG.load(Ordering::Relaxed)
 }
 
+pub fn watchdog() {
+    let g = gs();
+    if g.active && anim::now() - g.t0 > f64::from(g.duration) * 1000.0 + 500.0 {
+        finish();
+    }
+}
 pub fn finish() {
     let g = gs();
     if !g.active {
         return;
     }
     g.active = false;
+    g.hide_gen = g.hide_gen.wrapping_add(1);
     ACTIVE_FLAG.store(false, Ordering::Relaxed);
     ui::frame_clock(g.hwnd, WM_GG_FRAME, false);
-    unsafe {
+    let release_now = unsafe {
+        let _ = KillTimer(g.hwnd, T_GUARD);
         let _ = ShowWindow(g.hwnd, SW_HIDE);
-    }
+        SetTimer(g.hwnd, T_RELEASE, 2000, None) == 0
+    };
     g.tex_srv = None;
+    if release_now { release_targets(); }
     genio::hide_cap();
     genio::end_common();
 }
 
-pub fn start(hi: HINSTANCE, target_h: HWND, ov_rect: RECT, restore: bool) -> bool {
+fn should_hide_cap_for_msg(active: bool, current_gen: u32, msg_gen: usize) -> bool {
+    active && msg_gen == current_gen as usize
+}
+
+pub fn prepare_for_capture(hi: HINSTANCE, ov_rect: RECT) -> bool {
     if ACTIVE_FLAG.load(Ordering::Relaxed) {
         finish();
     }
     if !ensure_init(hi) {
         return false;
     }
-    let Some((px, w, h, radius)) = genio::capture_raw(target_h, !restore) else {
+    let ov_w = ov_rect.right.saturating_sub(ov_rect.left) as u32;
+    let ov_h = ov_rect.bottom.saturating_sub(ov_rect.top) as u32;
+    target_samples(ov_w, ov_h, gs().msaa_supported).is_some()
+}
+
+pub fn start_with_capture(hi: HINSTANCE, target_h: HWND, ov_rect: RECT, restore: bool, px: Vec<u32>, w: i32, h: i32, radius: f32) -> bool {
+    if ACTIVE_FLAG.load(Ordering::Relaxed) {
+        finish();
+    }
+    if !ensure_init(hi) {
         return false;
-    };
-    let ov_w = (ov_rect.right - ov_rect.left).max(8) as u32;
-    let ov_h = (ov_rect.bottom - ov_rect.top).max(8) as u32;
-    if !ensure_targets(ov_w, ov_h) || !upload_texture(w as u32, h as u32, &px) {
+    }
+    let ov_w = ov_rect.right.saturating_sub(ov_rect.left) as u32;
+    let ov_h = ov_rect.bottom.saturating_sub(ov_rect.top) as u32;
+    let Some(samples) = target_samples(ov_w, ov_h, gs().msaa_supported) else { return false };
+    if !ensure_targets(ov_w, ov_h, samples) || !upload_texture(w as u32, h as u32, &px) {
         genio::hide_cap();
+        reset();
         return false;
     }
     let g = gs();
-    g.active = true;
-    ACTIVE_FLAG.store(true, Ordering::Relaxed);
+    g.raised = false;
+    g.duration = transition_duration(anim::velocidade());
     g.restore = restore;
     g.target_hwnd = target_h;
     g.ov_left = ov_rect.left as f32;
@@ -719,26 +872,82 @@ pub fn start(hi: HINSTANCE, target_h: HWND, ov_rect: RECT, restore: bool) -> boo
     g.win_h = h as f32;
     g.corner_r = radius;
     g.shadow = if radius > 0.0 { 0.34 } else { 0.0 };
+    if !render_at(if restore { 1.0 } else { 0.0 }) {
+        genio::hide_cap();
+        reset();
+        return false;
+    }
+    let g = gs();
     g.t0 = anim::now();
     unsafe {
-        let _ = SetWindowPos(g.hwnd, HWND_TOPMOST, ov_rect.left, ov_rect.top, ov_w as i32, ov_h as i32, SWP_NOACTIVATE | SWP_SHOWWINDOW);
+        let _ = KillTimer(g.hwnd, T_RELEASE);
+        if SetTimer(g.hwnd, T_GUARD, 250, None) == 0
+            || SetWindowPos(g.hwnd, HWND_TOPMOST, ov_rect.left, ov_rect.top, ov_w as i32, ov_h as i32, SWP_NOACTIVATE | SWP_SHOWWINDOW).is_err()
+        {
+            genio::hide_cap();
+            reset();
+            return false;
+        }
     }
-    render_at(if restore { 1.0 } else { 0.0 });
+    g.active = true;
+    ACTIVE_FLAG.store(true, Ordering::Relaxed);
     dock::raise();
     if !restore {
-        unsafe {
-            let _ = DwmFlush();
-        }
-        genio::hide_cap();
+        g.hide_gen = g.hide_gen.wrapping_add(1);
+        genio::schedule_async_flush_post(g.hwnd, WM_GG_HIDE_CAP, g.hide_gen);
     }
     ui::frame_clock(g.hwnd, WM_GG_FRAME, true);
     dock::update();
     true
 }
 
+pub fn start(hi: HINSTANCE, target_h: HWND, ov_rect: RECT, restore: bool) -> bool {
+    if !prepare_for_capture(hi, ov_rect) {
+        return false;
+    }
+    let Some((px, w, h, radius)) = genio::capture_raw(target_h, !restore) else {
+        return false;
+    };
+    start_with_capture(hi, target_h, ov_rect, restore, px, w, h, radius)
+}
+
 #[cfg(test)]
 mod genio_gpu_tests {
     use super::*;
+
+    #[test]
+    fn restore_raises_once_even_when_frames_skip_or_repeat() {
+        for speed in [0.5, 1.0, 2.0] {
+            let duration = transition_duration(speed);
+            assert!((duration - 0.52 * speed).abs() < 1e-6);
+            for restore in [true, false] {
+                let mut raised = false;
+                for t in [0.0, 0.44, 0.6, 0.6, 0.8, 1.2] {
+                    let prior = raised;
+                    let (u, raise) = advance(t * duration, duration, restore, &mut raised);
+                    assert_eq!(raise, restore && !prior && t >= 0.45);
+                    assert!((u - t.min(1.0)).abs() < 1e-6);
+                }
+                assert_eq!(raised, restore);
+            }
+        }
+    }
+
+    #[test]
+    fn window_fades_only_at_the_end_of_the_funnel() {
+        assert_eq!(genio::genie_fade(0.88), 1.0);
+        assert!((genio::genie_fade(0.94) - 0.5).abs() < 1e-5);
+        assert_eq!(genio::genie_fade(1.0), 0.0);
+    }
+
+    #[test]
+    fn overlay_budget_includes_both_swap_buffers_and_render_target() {
+        assert_eq!(target_samples(3840, 2160, true), Some(4));
+        assert_eq!(target_samples(3840, 2160, false), Some(1));
+        assert_eq!(target_samples(7680, 2160, true), Some(1));
+        assert_eq!(target_samples(7680, 4320, true), None);
+        assert_eq!(target_samples(u32::MAX, u32::MAX, false), None);
+    }
 
     #[test]
     fn d3dcompiler_compiles_vs_and_ps_cleanly() {
@@ -770,5 +979,40 @@ mod genio_gpu_tests {
         assert!((shadow_strength(0.65, 0.34) - 0.34).abs() < 1e-6);
         assert!(shadow_strength(0.85, 0.34) < 0.20);
         assert!(shadow_strength(1.0, 0.34).abs() < 1e-6);
+    }
+
+    #[test]
+    fn stale_hide_cap_generation_is_ignored() {
+        assert!(should_hide_cap_for_msg(true, 7, 7));
+        assert!(!should_hide_cap_for_msg(false, 7, 7));
+        assert!(!should_hide_cap_for_msg(true, 7, 6));
+    }
+
+    #[test]
+    fn compiled_shaders_are_cached_and_reused() {
+        let cache = std::sync::Mutex::new(None);
+        let calls = std::cell::Cell::new(0usize);
+        let first = get_or_compile_shaders_with(&cache, || {
+            calls.set(calls.get() + 1);
+            Ok((vec![1, 2, 3], vec![4, 5, 6]))
+        })
+        .unwrap();
+        let second = get_or_compile_shaders_with(&cache, || {
+            calls.set(calls.get() + 1);
+            Ok((vec![9], vec![9]))
+        })
+        .unwrap();
+        assert_eq!(calls.get(), 1);
+        assert_eq!(first, second);
+    }
+
+    #[test]
+    fn transient_shader_failure_is_not_latched() {
+        let cache = std::sync::Mutex::new(None);
+        let err = get_or_compile_shaders_with(&cache, || Err("transient".to_string()));
+        assert!(err.is_err());
+        assert!(cache.lock().unwrap().is_none());
+        let ok = get_or_compile_shaders_with(&cache, || Ok((vec![7], vec![8]))).unwrap();
+        assert_eq!(ok, (vec![7], vec![8]));
     }
 }

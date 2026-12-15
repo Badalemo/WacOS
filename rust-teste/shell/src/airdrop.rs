@@ -182,10 +182,25 @@ struct State {
     incoming_queue: VecDeque<IncomingRequest>,
     last_notice: Option<(String, Option<String>)>,
     temp_zips: HashMap<String, Vec<PathBuf>>,
+    preparing: std::collections::HashSet<String>,
     history: Vec<HistoryEntry>,
 }
 
 impl State {
+    fn cancel_preparation(&mut self, id: &str) -> bool {
+        if !self.preparing.remove(id) {
+            return false;
+        }
+        if let Some(transfer) = self.outgoing.get_mut(id) {
+            transfer.state = "cancelled".into();
+        }
+        true
+    }
+
+    fn claim_prepared(&mut self, id: &str) -> bool {
+        self.preparing.remove(id) && self.outgoing.get(id).is_some_and(|t| t.state == "asking")
+    }
+
     fn update_service(&mut self, status: Status) {
         if status.service_connected {
             match status.radio {
@@ -510,6 +525,23 @@ fn ensure_history_loaded() {
     }
 }
 
+// Only one writer may use the temporary file. A pending request always
+// snapshots the latest state, even if an older transfer notifies us after a clear.
+fn queue_history_save() {
+    static SAVE: OnceLock<std::sync::mpsc::SyncSender<()>> = OnceLock::new();
+    let sender = SAVE.get_or_init(|| {
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        std::thread::spawn(move || {
+            while rx.recv().is_ok() {
+                let entries = st().lock().unwrap().history.clone();
+                persist_history(&entries);
+            }
+        });
+        tx
+    });
+    let _ = sender.try_send(());
+}
+
 fn persist_history(entries: &[HistoryEntry]) {
     if shell::foto() {
         return;
@@ -546,11 +578,10 @@ fn persist_history(entries: &[HistoryEntry]) {
     }
 }
 
-fn record_history_locked(g: &mut State, entry: HistoryEntry) -> Vec<HistoryEntry> {
+fn record_history_locked(g: &mut State, entry: HistoryEntry) {
     g.history.retain(|h| !(h.id == entry.id && h.direction == entry.direction));
     g.history.insert(0, entry);
     g.history.truncate(MAX_HISTORY);
-    g.history.clone()
 }
 
 fn is_trusted_sender(sender: &str) -> bool {
@@ -965,7 +996,7 @@ fn on_engine_event(ev: EngineEvent, lan_kind: Option<lan::Kind>) {
     let mut copy_url: Option<String> = None;
     let mut heic_convert: Option<(String, Vec<String>)> = None;
     let mut cleanup_zips: Vec<PathBuf> = Vec::new();
-    let mut hist_snapshot: Option<Vec<HistoryEntry>> = None;
+    let mut history_changed = false;
 
     {
         let mut g = st().lock().unwrap();
@@ -1186,7 +1217,8 @@ fn on_engine_event(ev: EngineEvent, lan_kind: Option<lan::Kind>) {
                     });
                 }
                 if let Some(entry) = entry_opt {
-                    hist_snapshot = Some(record_history_locked(&mut g, entry));
+                    record_history_locked(&mut g, entry);
+                    history_changed = true;
                 }
                 if let Some(u) = urls_found.first() {
                     if shell::setting("airdrop_copiar_link", "1") == "1" {
@@ -1223,7 +1255,8 @@ fn on_engine_event(ev: EngineEvent, lan_kind: Option<lan::Kind>) {
                     });
                 }
                 if let Some(entry) = entry_opt {
-                    hist_snapshot = Some(record_history_locked(&mut g, entry));
+                    record_history_locked(&mut g, entry);
+                    history_changed = true;
                 }
             }
             EngineEvent::Send {
@@ -1291,7 +1324,8 @@ fn on_engine_event(ev: EngineEvent, lan_kind: Option<lan::Kind>) {
                     g.last_notice = Some(n);
                 }
                 if let Some(entry) = entry_opt {
-                    hist_snapshot = Some(record_history_locked(&mut g, entry));
+                    record_history_locked(&mut g, entry);
+                    history_changed = true;
                 }
                 if terminal {
                     if let Some(z) = g.temp_zips.remove(&id) {
@@ -1358,8 +1392,8 @@ fn on_engine_event(ev: EngineEvent, lan_kind: Option<lan::Kind>) {
     if !cleanup_zips.is_empty() {
         cleanup_temp_zips(cleanup_zips);
     }
-    if let Some(hist) = hist_snapshot {
-        std::thread::spawn(move || persist_history(&hist));
+    if history_changed {
+        queue_history_save();
     }
     if let Some(s) = sound_name {
         shell::sound(s);
@@ -1552,7 +1586,7 @@ fn stop_engine_only() {
     bump_gen();
 }
 
-fn stop_host_with(fast: bool) {
+fn stop_host_with(deadline: Option<std::time::Instant>) {
     let (ble, eng, pipe) = {
         let mut h = host().lock().unwrap();
         h.engine_key = None;
@@ -1560,13 +1594,15 @@ fn stop_host_with(fast: bool) {
     };
     drop(ble);
     if let Some(mut eng) = eng {
-        if fast {
-            eng.stop_fast();
+        if let Some(until) = deadline {
+            eng.stop_until(until);
         } else {
             eng.stop();
         }
     }
-    drop(pipe);
+    if let (Some(until), Some(mut service)) = (deadline, pipe) {
+        service.stop_until(until);
+    }
     {
         let mut g = st().lock().unwrap();
         g.engine_running = false;
@@ -1578,7 +1614,7 @@ fn stop_host_with(fast: bool) {
 }
 
 fn stop_host() {
-    stop_host_with(false);
+    stop_host_with(None);
 }
 
 fn supervisor_loop() {
@@ -1586,6 +1622,9 @@ fn supervisor_loop() {
         let _ = RoInitialize(RO_INIT_MULTITHREADED);
     }
     while !STOP_ALL.load(Ordering::Relaxed) {
+        // Consume even when no engine can run. A later request stays pending.
+        let reload = RELOAD_REQ.swap(false, Ordering::AcqRel);
+        let restart = RESTART_REQ.swap(false, Ordering::AcqRel);
         let rt = nekodrop::find_runtime_dir();
         let ui_running = nekodrop::is_nekodrop_ui_running();
         let (enabled, vis, cfg, radar_open, cfg_changed) = sync_settings_into_state();
@@ -1593,6 +1632,8 @@ fn supervisor_loop() {
         let want_lan = enabled && radar_open && vis == "todos" && !ui_running
             && shell::setting("airdrop_lan", "0") == "1";
         let mut changed = cfg_changed;
+        // Never perform named pipe I/O under the lock used by the radar UI.
+        let service = if ui_running && rt.is_some() { Some(nekodrop::query_status()) } else { None };
         let (svc_copy, can_wake) = {
             let mut g = st().lock().unwrap();
             if g.runtime_dir != rt || g.nekodrop_ui_running != ui_running {
@@ -1606,11 +1647,7 @@ fn supervisor_loop() {
                 changed = true;
             }
             if ui_running || rt.is_none() {
-                let new_svc = if rt.is_some() {
-                    nekodrop::query_status()
-                } else {
-                    Status::default()
-                };
+                let new_svc = service.unwrap_or_default();
                 if new_svc.service_connected != g.service.service_connected
                     || new_svc.radio != g.service.radio
                     || new_svc.mode != g.service.mode
@@ -1627,7 +1664,13 @@ fn supervisor_loop() {
         } else {
             None
         };
-        lan_runtime().lock().unwrap().sync(lan_profile, unsafe { GetTickCount64() });
+        {
+            let mut lan = lan_runtime().lock().unwrap();
+            if STOP_ALL.load(Ordering::Acquire) {
+                break;
+            }
+            lan.sync(lan_profile, unsafe { GetTickCount64() });
+        }
         if changed {
             bump_gen();
         }
@@ -1642,15 +1685,14 @@ fn supervisor_loop() {
             }
         } else if let Some(ref runtime) = rt {
             let desired_key = (cfg.receive, cfg.ble_standby, cfg.media_original);
-            let need_restart = RESTART_REQ.swap(false, Ordering::Relaxed) || {
+            let need_restart = restart || {
                 let h = host().lock().unwrap();
                 h.engine.is_some() && h.engine_key != Some(desired_key)
             };
             if need_restart {
                 stop_engine_only();
-                RELOAD_REQ.store(false, Ordering::Relaxed);
                 changed = true;
-            } else if RELOAD_REQ.swap(false, Ordering::Relaxed) {
+            } else if reload {
                 let h = host().lock().unwrap();
                 if let Some(ref eng) = h.engine {
                     let _ = eng.apply_settings(&cfg.device_name, &cfg.save_folder, cfg.ask);
@@ -1675,17 +1717,15 @@ fn supervisor_loop() {
             airdrop_ui::notify_update();
         }
         for _ in 0..25 {
-            if STOP_ALL.load(Ordering::Relaxed)
-                || RELOAD_REQ.load(Ordering::Relaxed)
-                || RESTART_REQ.load(Ordering::Relaxed)
-            {
+            if STOP_ALL.load(Ordering::Relaxed) {
                 break;
             }
             std::thread::sleep(std::time::Duration::from_millis(120));
+            if RELOAD_REQ.load(Ordering::Acquire) || RESTART_REQ.load(Ordering::Acquire) {
+                break;
+            }
         }
     }
-    lan_runtime().lock().unwrap().stop_fast();
-    stop_host_with(true);
     unsafe {
         RoUninitialize();
     }
@@ -1763,14 +1803,55 @@ pub fn restart_engine() {
 
 pub fn shutdown() {
     STOP_ALL.store(true, Ordering::SeqCst);
-    lan_runtime().lock().unwrap().stop_fast();
-    stop_host_with(true);
+    let _ = shutdown_with(std::time::Duration::from_millis(150), shutdown_workers);
+}
+
+// Include worker creation and lock contention in the same UI budget.
+fn shutdown_with(budget: std::time::Duration, stop: impl FnOnce(std::time::Instant) + Send + 'static) -> bool {
+    let deadline = std::time::Instant::now() + budget;
+    let (done, wait) = std::sync::mpsc::channel();
+    if std::thread::Builder::new().name("airdrop-stop".into()).spawn(move || {
+        stop(deadline);
+        let _ = done.send(());
+    }).is_err() {
+        return false;
+    }
+    wait.recv_timeout(deadline.saturating_duration_since(std::time::Instant::now())).is_ok()
+}
+
+#[test]
+fn shutdown_returns_while_cleanup_is_stalled() {
+    use std::time::Duration;
+    let (release, wait) = std::sync::mpsc::channel::<()>();
+    let (done, result) = std::sync::mpsc::channel();
+    let budget = Duration::from_millis(30);
+    let before = std::time::Instant::now();
+    assert!(!shutdown_with(budget, move |deadline| {
+        let _ = wait.recv_timeout(Duration::from_secs(5));
+        let _ = done.send(deadline);
+    }));
+    let returned = std::time::Instant::now();
+    release.send(()).unwrap();
+    let deadline = result.recv_timeout(Duration::from_secs(2)).unwrap();
+    assert!(deadline >= before + budget && returned >= deadline);
+    assert!(returned.duration_since(before) < Duration::from_secs(2));
+}
+
+fn shutdown_workers(deadline: std::time::Instant) {
+    let initialized = unsafe { RoInitialize(RO_INIT_MULTITHREADED) }.is_ok();
+    // Release the runtime lock before waiting on callbacks that may use it.
+    let mut lan = std::mem::take(&mut *lan_runtime().lock().unwrap());
+    lan.stop_until(deadline);
+    stop_host_with(Some(deadline));
     let zips: Vec<PathBuf> = {
         let mut g = st().lock().unwrap();
         g.temp_zips.drain().flat_map(|(_, v)| v).collect()
     };
     for p in zips {
         let _ = std::fs::remove_file(p);
+    }
+    if initialized {
+        unsafe { RoUninitialize() };
     }
 }
 
@@ -1912,7 +1993,7 @@ pub fn clear_files() {
 pub fn clear_history() {
     st().lock().unwrap().history.clear();
     bump_gen();
-    std::thread::spawn(|| persist_history(&[]));
+    queue_history_save();
     airdrop_ui::notify_update();
 }
 
@@ -2002,6 +2083,7 @@ pub fn send_to_peer(peer_id: &str, files: Vec<String>) {
         g.outgoing.retain(|_, v| {
             matches!(v.state.as_str(), "asking" | "sending" | "finishing") || v.peer_id != peer_id
         });
+        g.preparing.insert(id.clone());
         g.outgoing.insert(
             id.clone(),
             OutgoingTransfer {
@@ -2027,6 +2109,10 @@ pub fn send_to_peer(peer_id: &str, files: Vec<String>) {
         let mut resolved = Vec::with_capacity(files.len());
         let mut zips = Vec::new();
         for f in files {
+            if !st().lock().unwrap().preparing.contains(&id) || STOP_ALL.load(Ordering::Acquire) {
+                cleanup_temp_zips(zips);
+                return;
+            }
             let p = Path::new(&f);
             if p.is_dir() {
                 match nekodrop::zip_folder_to_temp(p) {
@@ -2036,10 +2122,15 @@ pub fn send_to_peer(peer_id: &str, files: Vec<String>) {
                     }
                     Err(e) => {
                         cleanup_temp_zips(zips);
-                        if let Some(tr_) = st().lock().unwrap().outgoing.get_mut(&id) {
+                        let mut g = st().lock().unwrap();
+                        if !g.preparing.remove(&id) {
+                            return;
+                        }
+                        if let Some(tr_) = g.outgoing.get_mut(&id) {
                             tr_.state = "failed".into();
                             tr_.reason = e;
                         }
+                        drop(g);
                         bump_gen();
                         airdrop_ui::notify_update();
                         return;
@@ -2049,21 +2140,31 @@ pub fn send_to_peer(peer_id: &str, files: Vec<String>) {
                 resolved.push(f);
             }
         }
-        if !zips.is_empty() {
-            st().lock().unwrap().temp_zips.insert(id.clone(), zips);
-        }
-        if !is_lan_peer(&pid) {
+        if !is_lan_peer(&pid) && st().lock().unwrap().preparing.contains(&id) {
             let _ = nekodrop::wake();
         }
-        let sent = with_engine(&pid, |engine, wire_peer| engine.send_files(&id, wire_peer, &resolved));
+        let sent = with_engine(&pid, |engine, wire_peer| {
+            // After we claim the transfer, cancellation is serialized behind
+            // send_files by the same engine lock. Never hold state during I/O.
+            let mut g = st().lock().unwrap();
+            if !g.claim_prepared(&id) || STOP_ALL.load(Ordering::Acquire) {
+                return false;
+            }
+            if !zips.is_empty() {
+                g.temp_zips.insert(id.clone(), std::mem::take(&mut zips));
+            }
+            drop(g);
+            engine.send_files(&id, wire_peer, &resolved)
+        });
         if !sent {
             let clean = {
                 let mut g = st().lock().unwrap();
-                if let Some(tr_) = g.outgoing.get_mut(&id) {
+                g.preparing.remove(&id);
+                if let Some(tr_) = g.outgoing.get_mut(&id).filter(|t| t.state == "asking") {
                     tr_.state = "failed".into();
                     tr_.reason = "engine_offline".into();
                 }
-                g.temp_zips.remove(&id).unwrap_or_default()
+                g.temp_zips.remove(&id).unwrap_or(zips)
             };
             cleanup_temp_zips(clean);
             bump_gen();
@@ -2074,7 +2175,15 @@ pub fn send_to_peer(peer_id: &str, files: Vec<String>) {
 
 pub fn cancel_transfer(id: &str) {
     let id = id.to_string();
-    let peer = st().lock().unwrap().outgoing.get(&id).map(|transfer| transfer.peer_id.clone());
+    let mut g = st().lock().unwrap();
+    if g.cancel_preparation(&id) {
+        drop(g);
+        bump_gen();
+        airdrop_ui::notify_update();
+        return;
+    }
+    let peer = g.outgoing.get(&id).map(|transfer| transfer.peer_id.clone());
+    drop(g);
     std::thread::spawn(move || {
         if let Some(peer) = peer {
             let _ = with_engine(&peer, |engine, _| engine.cancel(&id));
@@ -2182,8 +2291,7 @@ pub fn take_over_from_nekodrop() {
 
 pub fn handle_copydata(payload: &str) {
     if payload == "__RELOAD__" {
-        shell::load_settings();
-        on_settings_changed();
+        crate::principal::request_reload(false);
         return;
     }
     let files: Vec<String> = payload
@@ -2198,6 +2306,26 @@ pub fn handle_copydata(payload: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cancel_while_archiving_prevents_late_submission() {
+        let mut state = State::default();
+        for id in ["early", "late"] {
+            state.preparing.insert(id.into());
+            state.outgoing.insert(id.into(), OutgoingTransfer {
+                id: id.into(), peer_id: "test".into(), peer_name: String::new(),
+                files: vec![], urls: vec![], state: "asking".into(), done: 0,
+                total: 0, started_ms: 0, speed_bps: 0.0, reason: String::new(),
+                pairing_code: String::new(),
+            });
+        }
+        assert!(state.cancel_preparation("early"));
+        assert!(!state.claim_prepared("early"));
+        assert_eq!(state.outgoing["early"].state, "cancelled");
+        assert!(state.claim_prepared("late"));
+        assert!(!state.cancel_preparation("late")); // forward to the engine
+        assert!(!state.claim_prepared("late"));
+    }
 
     fn on_demand(radio: RadioState) -> Status {
         Status {

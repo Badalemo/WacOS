@@ -38,6 +38,15 @@ const WM_PV_PAGE: u32 = WM_APP + 2;
 const WM_PV_ASK: u32 = WM_APP + 3;
 const WM_PV_TEXTO: u32 = WM_APP + 9;
 const TOOLH: f32 = 52.0;
+/// semaforos_direita=1: os três botões da janela ficam no canto direito da barra (a WacOSWindow.dll os desenha a 26,
+/// 49 e 72 pt da borda). O que a barra tem encostado à direita recua esta faixa, para não ficar debaixo deles.
+fn recuo_dir() -> f32 {
+    if comum::semaforo::direita() {
+        84.0
+    } else {
+        0.0
+    }
+}
 const MB: f32 = 42.0;
 const GAP: f32 = 18.0;
 const MARGIN: f32 = 24.0;
@@ -247,10 +256,25 @@ fn decode_stream(wic: &IWICImagingFactory, st: &IStream) -> Option<(u32, u32, Ve
 struct Gif {
     w: u32,
     h: u32,
-    quadros: Vec<(Vec<u8>, u32)>,
-    i: usize,
+    decoder: IWICBitmapDecoder,
+    canvas: Vec<u8>,
+    next: u32,
+    count: u32,
 }
-static GIF: std::sync::Mutex<Option<Gif>> = std::sync::Mutex::new(None);
+// WIC decoder and its stream stay on the UI apartment.
+static GIF: Global<Option<Gif>> = Global::new(None);
+fn gif_bytes(w: u32, h: u32) -> Option<usize> {
+    let bytes = (w as usize).checked_mul(h as usize)?.checked_mul(4)?;
+    (bytes > 0 && bytes <= 64 * 1024 * 1024).then_some(bytes)
+}
+
+#[test]
+fn gif_frame_budget() {
+    assert_eq!(gif_bytes(1920, 1080), Some(8294400));
+    assert_eq!(gif_bytes(u32::MAX, u32::MAX), None);
+    assert_eq!(gif_bytes(8192, 8192), None);
+}
+
 const T_GIF: usize = 8;
 fn meta_u32(q: &IWICMetadataQueryReader, k: &str) -> Option<u32> {
     let kw = wz(k);
@@ -275,66 +299,72 @@ fn decode_gif(wic: &IWICImagingFactory, st: &IStream) -> Option<Gif> {
             let fr = dec.GetFrame(0).ok()?;
             fr.GetSize(&mut w_, &mut h).ok()?;
         }
-        if w_ as u64 * h as u64 * n as u64 * 4 > 600 * 1024 * 1024 {
-            return None; // grande demais para guardar todos os quadros: fica o primeiro, como antes
-        }
-        let mut tela = vec![0u8; (w_ * h * 4) as usize];
-        let mut quadros = Vec::with_capacity(n as usize);
-        for k in 0..n {
-            let fr = dec.GetFrame(k).ok()?;
-            let q = fr.GetMetadataQueryReader().ok();
-            let m = |key: &str| q.as_ref().and_then(|q| meta_u32(q, key)).unwrap_or(0);
-            let (fx, fy, desc, atraso) = (m("/imgdesc/Left"), m("/imgdesc/Top"), m("/grctlext/Disposal"), m("/grctlext/Delay"));
-            let cv = wic.CreateFormatConverter().ok()?;
-            cv.Initialize(&fr, &GUID_WICPixelFormat32bppPBGRA, WICBitmapDitherTypeNone, None, 0.0, WICBitmapPaletteTypeCustom).ok()?;
-            let (mut fw, mut fh) = (0, 0);
-            cv.GetSize(&mut fw, &mut fh).ok()?;
-            let mut px = vec![0u8; (fw * fh * 4) as usize];
-            cv.CopyPixels(std::ptr::null(), fw * 4, &mut px).ok()?;
-            let antes = if desc == 3 { Some(tela.clone()) } else { None };
-            for y in 0..fh {
-                let ty = fy + y;
-                if ty >= h {
+        Some(Gif { w: w_, h, decoder: dec, canvas: vec![0; gif_bytes(w_, h)?], next: 0, count: n })
+    }
+}
+
+fn next_gif_frame(wic: &IWICImagingFactory, gif: &mut Gif) -> Option<(Vec<u8>, u32)> {
+    let (w_, h, k) = (gif.w, gif.h, gif.next);
+    let dec = &gif.decoder;
+    let tela = &mut gif.canvas;
+    if k == 0 {
+        tela.fill(0);
+    }
+    unsafe {
+        let fr = dec.GetFrame(k).ok()?;
+        let q = fr.GetMetadataQueryReader().ok();
+        let m = |key: &str| q.as_ref().and_then(|q| meta_u32(q, key)).unwrap_or(0);
+        let (fx, fy, desc, atraso) = (m("/imgdesc/Left"), m("/imgdesc/Top"), m("/grctlext/Disposal"), m("/grctlext/Delay"));
+        let cv = wic.CreateFormatConverter().ok()?;
+        cv.Initialize(&fr, &GUID_WICPixelFormat32bppPBGRA, WICBitmapDitherTypeNone, None, 0.0, WICBitmapPaletteTypeCustom).ok()?;
+        let (mut fw, mut fh) = (0, 0);
+        cv.GetSize(&mut fw, &mut fh).ok()?;
+        let mut px = vec![0u8; gif_bytes(fw, fh)?];
+        cv.CopyPixels(std::ptr::null(), fw * 4, &mut px).ok()?;
+        let antes = if desc == 3 { Some(tela.clone()) } else { None };
+        for y in 0..fh {
+            let ty = fy + y;
+            if ty >= h {
+                break;
+            }
+            for x in 0..fw {
+                let tx = fx + x;
+                if tx >= w_ {
                     break;
                 }
-                for x in 0..fw {
-                    let tx = fx + x;
-                    if tx >= w_ {
-                        break;
-                    }
-                    let s_ = ((y * fw + x) * 4) as usize;
-                    if px[s_ + 3] == 0 {
-                        continue; // transparente: fica o que já estava
-                    }
-                    let d = ((ty * w_ + tx) * 4) as usize;
-                    tela[d..d + 4].copy_from_slice(&px[s_..s_ + 4]);
+                let s_ = ((y * fw + x) * 4) as usize;
+                if px[s_ + 3] == 0 {
+                    continue; // transparente: fica o que já estava
                 }
-            }
-            // atraso em centésimos; 0 ou 1 os navegadores tratam como 100 ms
-            let ms = if atraso <= 1 { 100 } else { atraso * 10 };
-            quadros.push((tela.clone(), ms));
-            match desc {
-                2 => {
-                    for y in fy..(fy + fh).min(h) {
-                        for x in fx..(fx + fw).min(w_) {
-                            let d = ((y * w_ + x) * 4) as usize;
-                            tela[d..d + 4].fill(0);
-                        }
-                    }
-                }
-                3 => {
-                    if let Some(a_) = antes {
-                        tela = a_;
-                    }
-                }
-                _ => {}
+                let d = ((ty * w_ + tx) * 4) as usize;
+                tela[d..d + 4].copy_from_slice(&px[s_..s_ + 4]);
             }
         }
-        Some(Gif { w: w_, h, quadros, i: 0 })
+        // atraso em centésimos; 0 ou 1 os navegadores tratam como 100 ms
+        let ms = if atraso <= 1 { 100 } else { atraso * 10 };
+        let displayed = tela.clone();
+        match desc {
+            2 => {
+                for y in fy..(fy + fh).min(h) {
+                    for x in fx..(fx + fw).min(w_) {
+                        let d = ((y * w_ + x) * 4) as usize;
+                        tela[d..d + 4].fill(0);
+                    }
+                }
+            }
+            3 => {
+                if let Some(a_) = antes {
+                    *tela = a_;
+                }
+            }
+            _ => {}
+        }
+        gif.next = (k + 1) % gif.count;
+        Some((displayed, ms))
     }
 }
 fn gif_para() {
-    *GIF.lock().unwrap() = None;
+    *GIF.get() = None;
     unsafe {
         let _ = KillTimer(a().hwnd, T_GIF);
     }
@@ -349,15 +379,12 @@ fn gif_tick() {
         return;
     }
     let Some(rt) = a.rt.clone() else { return };
-    let mut g = GIF.lock().unwrap();
-    let Some(gf) = g.as_mut() else { return };
-    gf.i = (gf.i + 1) % gf.quadros.len();
-    let (px, ms) = (&gf.quadros[gf.i].0, gf.quadros[gf.i].1);
-    a.pages[0].bmp = make_bitmap(&rt, gf.w, gf.h, px);
+    let Some(gf) = GIF.get().as_mut() else { return };
+    let Some((px, ms)) = next_gif_frame(&a.wic, gf) else { return };
+    a.pages[0].bmp = make_bitmap(&rt, gf.w, gf.h, &px);
     unsafe {
         SetTimer(a.hwnd, T_GIF, ms.max(20), None);
     }
-    drop(g);
     invalidate();
 }
 
@@ -505,13 +532,12 @@ fn open(path: &str) {
                 a.img_h = h;
                 if ext_of(path) == "gif" {
                     let p2 = wz(path);
-                    if let Some(g) = unsafe { SHCreateStreamOnFileEx(pc(&p2), (STGM_READ | STGM_SHARE_DENY_NONE).0, 0, FALSE, None) }.ok().and_then(|st| decode_gif(&a.wic, &st)) {
-                        let ms = g.quadros[0].1;
-                        if g.w == w_ && g.h == h {
+                    if let Some(mut g) = unsafe { SHCreateStreamOnFileEx(pc(&p2), (STGM_READ | STGM_SHARE_DENY_NONE).0, 0, FALSE, None) }.ok().and_then(|st| decode_gif(&a.wic, &st)) {
+                        if let Some((frame, ms)) = next_gif_frame(&a.wic, &mut g).filter(|_| g.w == w_ && g.h == h) {
                             // o primeiro quadro montado (com a posição certa) vale também para a imagem editável
-                            a.img_px = g.quadros[0].0.clone();
+                            a.img_px = frame;
                             a.pages[0].bmp = make_bitmap(&rt, w_, h, &a.img_px);
-                            *GIF.lock().unwrap() = Some(g);
+                            *GIF.get() = Some(g);
                             if a.foto.is_none() {
                                 unsafe {
                                     SetTimer(a.hwnd, T_GIF, ms.max(20), None);
@@ -1282,12 +1308,13 @@ fn paint() {
         let empty = a().pages.is_empty();
         let pdf = a().pdf;
         a().btns = [(0xE70F, B_MARK), (0xE78C, B_EXPORT), (0xE7AD, B_ROT), (0xE71F, B_OUT), (0xE8A3, B_IN), (0xE9A6, B_FIT), (0xE749, B_PRINT)].iter().map(|&(g, id)| Btn { glyph: g, id, r: rf(0.0, 0.0, 0.0, 0.0) }).collect();
-        let mut bx = wd - 14.0;
+        let rd = recuo_dir();
+        let mut bx = wd - 14.0 - rd;
         let markup = a().markup;
         let hover = a().hover_btn;
         if a().unified {
             // macOS 27: da direita para a esquerda imprimir, exportar, girar, marcar (redondos) e a cápsula −/ajustar/+
-            bx = wd - 8.0;
+            bx = wd - 8.0 - rd;
             for k in [6usize, 1, 2, 0] {
                 let r = rf(bx - 36.0, 8.0, bx, 44.0);
                 a().btns[k].r = r;
@@ -1301,7 +1328,7 @@ fn paint() {
             a().btns[4].r = rf(cap.left + 72.0, 8.0, cap.left + 106.0, 44.0);
             bx = cap.left - 8.0;
             if pdf && a().pages.len() > 1 {
-                let sx = if xs > 0.0 { xs - 58.0 } else { 84.0 };
+                let sx = if xs > 0.0 { xs - 58.0 } else { comum::semaforo::faixa_esq() + 5.0 };
                 let r = rf(sx, 8.0, sx + 50.0, 44.0);
                 a().btns.push(Btn { glyph: 0xE8A0, id: B_SIDE, r });
                 glass(&rt, &br, dark, r);
@@ -1343,9 +1370,10 @@ fn paint() {
             if xs > 0.0 {
                 xs + 12.0
             } else if pdf && a().pages.len() > 1 {
-                146.0
+                // a faixa dos três botões (79) e, se houver, o botão da barra lateral (50) e as margens
+                comum::semaforo::faixa_esq() + 67.0
             } else {
-                96.0
+                comum::semaforo::faixa_esq() + 17.0
             }
         } else {
             16.0
@@ -1356,7 +1384,7 @@ fn paint() {
         if a().unified && a().foto.is_some() {
             // no --foto não há a WacOSWindow.dll: os três botões vão desenhados aqui, onde ela os poria
             for (k, c) in semaforo::pick([col(1.0, 0.373, 0.345, 1.0), col(0.996, 0.737, 0.180, 1.0), col(0.157, 0.784, 0.251, 1.0)], semaforo::Kind::Fill).iter().enumerate() {
-                let ce = pt(26.0 + 23.0 * k as f32, 26.0);
+                let ce = pt(semaforo::luz_x(k as i32, wd, 26.0, 23.0), 26.0);
                 br.SetColor(c);
                 rt.FillEllipse(&ell(ce, 7.0, 7.0), &br);
             }
@@ -1605,7 +1633,7 @@ extern "system" fn wnd_proc(h: HWND, m: u32, w_: WPARAM, l: LPARAM) -> LRESULT {
             if !IsZoomed(h).as_bool() && p.y < (5.0 * s) as i32 {
                 return LRESULT(HTTOP as isize);
             }
-            if y >= TOOLH || x < 84.0 || a().btns.iter().any(|b| hit(&b.r, x, y)) {
+            if y >= TOOLH || x < comum::semaforo::faixa_esq() || a().btns.iter().any(|b| hit(&b.r, x, y)) {
                 return LRESULT(HTCLIENT as isize);
             }
             return LRESULT(HTCAPTION as isize);

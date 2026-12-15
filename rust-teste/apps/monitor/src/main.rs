@@ -96,7 +96,7 @@ struct Coluna {
 const fn c(key: K, title: &'static str, w: f32) -> Coluna {
     Coluna { key, title, w }
 }
-const TAB_NAMES: [&str; N_TABS] = ["CPU", "Memória", "Energia", "Disco", "Rede", "GPU"];
+const TAB_NAMES: [&str; N_TABS] = ["CPU", "Memória", "Energia (Monitor)", "Disco", "Rede", "GPU"];
 static COLS: [&[Coluna]; N_TABS] = [
     &[c(K::Name, "Nome do Processo", 0.0), c(K::Cpu, "% CPU", 80.0), c(K::CpuTime, "Tempo de CPU", 114.0), c(K::Threads, "Threads", 76.0), c(K::Ctx, "Trocas de Contexto", 146.0), c(K::Kind, "Tipo", 70.0), c(K::Gpu, "% GPU", 66.0), c(K::GpuTime, "Tempo de GPU", 114.0), c(K::Pid, "PID", 66.0), c(K::User, "Usuário", 90.0)],
     &[c(K::Name, "Nome do Processo", 0.0), c(K::Mem, "Memória", 100.0), c(K::Commit, "Mem. Comprometida", 162.0), c(K::GpuMem, "Memória da GPU", 142.0), c(K::Threads, "Threads", 77.0), c(K::Handles, "Identificadores", 128.0), c(K::Pid, "PID", 70.0), c(K::User, "Usuário", 110.0)],
@@ -213,6 +213,7 @@ enum Sheet {
 
 #[derive(Default)]
 struct Coleta {
+    account_names: HashMap<Vec<u8>, String>,
     procs: HashMap<u32, Proc>,
     buf: Vec<u8>,
     ntqsi: Option<NtQsi>,
@@ -360,8 +361,7 @@ fn napped(pid: u32) -> bool {
         r
     }
 }
-fn identify(p: &mut Proc) {
-    let co = co();
+fn identify(co: &mut Coleta, p: &mut Proc) {
     unsafe {
         if let Ok(h) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, p.pid) {
             let mut buf = [0u16; 520];
@@ -387,11 +387,19 @@ fn identify(p: &mut Proc) {
                 let mut tb = vec![0u8; sz as usize];
                 if sz > 0 && GetTokenInformation(tok, TokenUser, Some(tb.as_mut_ptr() as *mut c_void), sz, &mut sz).is_ok() {
                     let tu = &*(tb.as_ptr() as *const TOKEN_USER);
-                    let (mut nmb, mut dom) = ([0u16; 128], [0u16; 128]);
-                    let (mut nn, mut dn) = (128u32, 128u32);
-                    let mut usev = SID_NAME_USE::default();
-                    if LookupAccountSidW(PCWSTR::null(), tu.User.Sid, PWSTR(nmb.as_mut_ptr()), &mut nn, PWSTR(dom.as_mut_ptr()), &mut dn, &mut usev).is_ok() {
-                        p.user = from_w(&nmb[..nn as usize]);
+                    let sid = std::slice::from_raw_parts(tu.User.Sid.0.cast::<u8>(), GetLengthSid(tu.User.Sid) as usize);
+                    if let Some(name) = co.account_names.get(sid) {
+                        p.user = name.clone();
+                    } else {
+                        let (mut nmb, mut dom) = ([0u16; 128], [0u16; 128]);
+                        let (mut nn, mut dn) = (128u32, 128u32);
+                        let mut usev = SID_NAME_USE::default();
+                        if LookupAccountSidW(PCWSTR::null(), tu.User.Sid, PWSTR(nmb.as_mut_ptr()), &mut nn, PWSTR(dom.as_mut_ptr()), &mut dn, &mut usev).is_ok() {
+                            p.user = from_w(&nmb[..nn as usize]);
+                            if co.account_names.len() < 256 {
+                                co.account_names.insert(sid.to_vec(), p.user.clone());
+                            }
+                        }
                     }
                 }
                 let _ = CloseHandle(tok);
@@ -444,8 +452,8 @@ fn identify(p: &mut Proc) {
         p.name = format!("{}{})", tr("(pid "), p.pid);
     }
 }
-fn count_connections() {
-    let procs = &mut co().procs;
+fn count_connections(co: &mut Coleta) {
+    let procs = &mut co.procs;
     for p in procs.values_mut() {
         p.conns = 0;
     }
@@ -505,8 +513,7 @@ fn pid_of(inst: &str) -> u32 {
 fn engtype_of(inst: &str) -> String {
     inst.find("engtype_").map(|i| inst[i + 8..].to_string()).unwrap_or_default()
 }
-fn gpu_init() {
-    let co = co();
+fn gpu_init(co: &mut Coleta) {
     unsafe {
         let mut q = 0isize;
         if PdhOpenQueryW(PCWSTR::null(), 0, &mut q) != 0 {
@@ -559,8 +566,7 @@ fn pdh_array(c: isize, raw: bool) -> Vec<(String, f64, bool)> {
             .collect()
     }
 }
-fn gpu_sample() {
-    let co = co();
+fn gpu_sample(co: &mut Coleta) {
     for p in co.procs.values_mut() {
         p.gpu_pct = 0.0;
         p.gpu_time = 0;
@@ -610,8 +616,7 @@ fn gpu_sample() {
         co.gpu_used_mem = co.gpu_used_mem.max(v as u64);
     }
 }
-fn sample() {
-    let co = co();
+fn sample(co: &mut Coleta) {
     unsafe {
         let now = ft(&GetSystemTimeAsFileTime());
         let elapsed = if co.last > 0 { (now - co.last) as f64 } else { 0.0 }; // 100 ns
@@ -657,7 +662,7 @@ fn sample() {
                 let novo = !co.procs.contains_key(&pid);
                 if novo {
                     let mut p = Proc { pid, create: s.create as u64, exe: exe.clone(), session: s.session, ppid: s.ppid as u32, fresh: true, ..Default::default() };
-                    identify(&mut p);
+                    identify(co, &mut p);
                     co.procs.insert(pid, p);
                 }
                 let p = co.procs.get_mut(&pid).unwrap();
@@ -706,9 +711,8 @@ fn sample() {
             at += s.next as usize;
         }
         co.procs.retain(|_, p| p.seen);
-        count_connections();
-        gpu_sample();
-        let co = self::co();
+        count_connections(co);
+        gpu_sample(co);
         // CPU do sistema
         let (mut fi, mut fk, mut fu) = (FILETIME::default(), FILETIME::default(), FILETIME::default());
         if GetSystemTimes(Some(&mut fi), Some(&mut fk), Some(&mut fu)).is_ok() {
@@ -780,6 +784,106 @@ fn sample() {
         co.first = false;
         co.samples += 1;
     }
+}
+
+impl Coleta {
+    /// What the window draws. The sampling buffer, PDH query and account cache stay with the worker (A09).
+    fn snapshot(&self) -> Coleta {
+        Coleta {
+            procs: self.procs.clone(),
+            cpu_sys: self.cpu_sys,
+            cpu_user: self.cpu_user,
+            cpu_idle: self.cpu_idle,
+            threads_total: self.threads_total,
+            proc_count: self.proc_count,
+            ms: self.ms,
+            pi: self.pi,
+            app_mem: self.app_mem,
+            compressed: self.compressed,
+            rd_ops: self.rd_ops,
+            wr_ops: self.wr_ops,
+            rd_bytes: self.rd_bytes,
+            wr_bytes: self.wr_bytes,
+            rd_ops_sec: self.rd_ops_sec,
+            wr_ops_sec: self.wr_ops_sec,
+            rd_bytes_sec: self.rd_bytes_sec,
+            wr_bytes_sec: self.wr_bytes_sec,
+            net_in: self.net_in,
+            net_out: self.net_out,
+            pkt_in: self.pkt_in,
+            pkt_out: self.pkt_out,
+            net_in_sec: self.net_in_sec,
+            net_out_sec: self.net_out_sec,
+            pkt_in_sec: self.pkt_in_sec,
+            pkt_out_sec: self.pkt_out_sec,
+            energy_total: self.energy_total,
+            first: self.first,
+            press: self.press,
+            h_cpu_sys: self.h_cpu_sys.clone(),
+            h_cpu_user: self.h_cpu_user.clone(),
+            h_mem: self.h_mem.clone(),
+            h_energy: self.h_energy.clone(),
+            h_rd: self.h_rd.clone(),
+            h_wr: self.h_wr.clone(),
+            h_net_in: self.h_net_in.clone(),
+            h_net_out: self.h_net_out.clone(),
+            h_gpu: self.h_gpu.clone(),
+            samples: self.samples,
+            gpu_name: self.gpu_name.clone(),
+            gpu_total_mem: self.gpu_total_mem,
+            gpu_used_mem: self.gpu_used_mem,
+            gpu_total: self.gpu_total,
+            engines: self.engines.clone(),
+            win_dir: self.win_dir.clone(),
+            bin_dir: self.bin_dir.clone(),
+            pack_dir: self.pack_dir.clone(),
+            me: self.me.clone(),
+            ..Default::default()
+        }
+    }
+}
+
+// Sampling worker (A09). Process enumeration, identification, connection tables, PDH and the interface table run
+// off the UI thread. The window asks for a sample on its timer, at most one is in flight, and the result arrives as
+// a snapshot with WM_SAMPLE.
+const WM_SAMPLE: u32 = WM_APP + 1;
+static SAMPLER: std::sync::Mutex<Option<std::sync::mpsc::Sender<()>>> = std::sync::Mutex::new(None);
+static SAMPLED: std::sync::Mutex<Option<Coleta>> = std::sync::Mutex::new(None);
+static SAMPLING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+fn start_sampler(hwnd: HWND, mut col: Coleta) {
+    let (tx, rx) = std::sync::mpsc::channel::<()>();
+    let wnd = hwnd.0 as isize;
+    let spawned = std::thread::Builder::new().name("monitor-sample".into()).spawn(move || {
+        while rx.recv().is_ok() {
+            sample(&mut col);
+            if let Ok(mut slot) = SAMPLED.lock() {
+                *slot = Some(col.snapshot());
+            }
+            SAMPLING.store(false, std::sync::atomic::Ordering::Release);
+            unsafe {
+                let _ = PostMessageW(HWND(wnd as *mut c_void), WM_SAMPLE, WPARAM(0), LPARAM(0));
+            }
+        }
+    });
+    if spawned.is_ok() {
+        if let Ok(mut s) = SAMPLER.lock() {
+            *s = Some(tx);
+        }
+    }
+}
+/// Asks the worker for a sample unless one is already running.
+fn request_sample() {
+    if SAMPLING.swap(true, std::sync::atomic::Ordering::AcqRel) {
+        return;
+    }
+    let sent = SAMPLER.lock().ok().and_then(|s| s.as_ref().map(|tx| tx.send(()).is_ok())).unwrap_or(false);
+    if !sent {
+        SAMPLING.store(false, std::sync::atomic::Ordering::Release);
+    }
+}
+fn take_sample() -> Option<Coleta> {
+    SAMPLED.lock().ok().and_then(|mut s| s.take())
 }
 
 // ---------------------------------------------------------------------------
@@ -1102,8 +1206,20 @@ fn col_spans() -> Vec<(f32, f32)> {
         })
         .collect()
 }
-const PILL_A: RectF = RectF { left: 282.0, top: PILL_TOP, right: 350.0, bottom: PILL_TOP + PILL_H };
-const PILL_B: RectF = RectF { left: 362.0, top: PILL_TOP, right: 406.0, bottom: PILL_TOP + PILL_H };
+/// semaforos_direita=1: com os três botões no canto direito, a faixa deles (79 pt) à esquerda fica livre e o topo
+/// volta para a margem de sempre, sem deixar o espaço aberto. 0 no padrão (botões à esquerda), −79 com o ajuste.
+fn recuo_esq() -> f32 {
+    comum::semaforo::faixa_esq() - 79.0
+}
+/// as pílulas do topo, já com o recuo de semaforos_direita=1
+fn pill_a() -> RectF {
+    let d = recuo_esq();
+    rf(282.0 + d, PILL_TOP, 350.0 + d, PILL_TOP + PILL_H)
+}
+fn pill_b() -> RectF {
+    let d = recuo_esq();
+    rf(362.0 + d, PILL_TOP, 406.0 + d, PILL_TOP + PILL_H)
+}
 fn btn_rect(k: i32) -> RectF {
     if leo() {
         return match k {
@@ -1112,10 +1228,11 @@ fn btn_rect(k: i32) -> RectF {
             _ => rf(88.0, 26.0, 128.0, 48.0),
         };
     }
+    let d = recuo_esq();
     match k {
-        0 => rf(PILL_A.left, PILL_A.top, 317.0, PILL_A.bottom),
-        1 => rf(317.0, PILL_A.top, PILL_A.right, PILL_A.bottom),
-        _ => PILL_B,
+        0 => rf(282.0 + d, PILL_TOP, 317.0 + d, PILL_TOP + PILL_H),
+        1 => rf(317.0 + d, PILL_TOP, 350.0 + d, PILL_TOP + PILL_H),
+        _ => pill_b(),
     }
 }
 fn seg_rect(i: usize) -> RectF {
@@ -1124,21 +1241,30 @@ fn seg_rect(i: usize) -> RectF {
         let x0 = (client().0 / 2.0 - wd * N_TABS as f32 / 2.0).round();
         return rf(x0 + i as f32 * wd, 27.0, x0 + (i + 1) as f32 * wd, 47.0);
     }
-    rf(SEG_X + i as f32 * SEG_W, PILL_TOP, SEG_X + (i + 1) as f32 * SEG_W, PILL_TOP + PILL_H)
+    rf(SEG_X + recuo_esq() + i as f32 * SEG_W, PILL_TOP, SEG_X + recuo_esq() + (i + 1) as f32 * SEG_W, PILL_TOP + PILL_H)
 }
 fn search_rect() -> RectF {
     let cw = client().0;
-    if leo() {
-        return rf(cw - 142.0, 27.0, cw - 12.0, 47.0);
-    }
-    let r = cw - 8.0;
-    rf((SEG_X + SEG_W * N_TABS as f32 + 10.0).max(r - SEARCH_W), PILL_TOP, r, PILL_TOP + PILL_H)
-}
-fn light_center(k: i32) -> Ponto {
-    if leo() {
-        pt(14.5 + k as f32 * 21.0, 11.0)
+    // semaforos_direita=1: os botões da janela ficam no canto direito e a busca recua para não ficar por baixo deles
+    let recuo = if semaforo::direita() {
+        if leo() { semaforo::faixa_botoes(14.5, 21.0, 7.0) } else { semaforo::faixa_botoes(26.0, 23.0, 7.0) }
     } else {
-        pt(26.0 + k as f32 * 23.0, 25.0)
+        0.0
+    };
+    if leo() {
+        return rf(cw - 142.0 - recuo, 27.0, cw - 12.0 - recuo, 47.0);
+    }
+    let r = cw - 8.0 - recuo;
+    rf((seg_rect(N_TABS - 1).right + 10.0).max(r - SEARCH_W), PILL_TOP, r, PILL_TOP + PILL_H)
+}
+/// os três botões da janela: à esquerda ou, com semaforos_direita=1, no canto direito na ordem do Windows (minimizar,
+/// ampliar, fechar, o fechar na ponta). O desenho, o realce e o clique usam este ponto
+fn light_center(k: i32) -> Ponto {
+    let wd = client().0;
+    if leo() {
+        pt(semaforo::luz_x(k, wd, 14.5, 21.0), 11.0)
+    } else {
+        pt(semaforo::luz_x(k, wd, 26.0, 23.0), 25.0)
     }
 }
 fn seg_pos() -> f32 {
@@ -1317,12 +1443,13 @@ unsafe fn draw_toolbar(rt: &ID2D1RenderTarget, br: &ID2D1SolidColorBrush, pal: &
         ln(rt, br, 0.0, TOOLBAR_H - 0.5, cw, TOOLBAR_H - 0.5, 1.0);
     }
     draw_lights(rt, br);
-    text(rt, br, &tr("Monitor de Atividade"), &tf("14b"), rf(108.0, 8.0, PILL_A.left - 6.0, 28.0), pal.text);
-    text(rt, br, &tr("Todos os Processos"), &tf("12"), rf(108.0, 26.0, PILL_A.left - 6.0, 42.0), pal.text2);
-    pill(rt, br, pal, PILL_A);
-    pill(rt, br, pal, PILL_B);
+    let d = recuo_esq();
+    text(rt, br, &tr("Monitor de Atividade"), &tf("14b"), rf(108.0 + d, 8.0, pill_a().left - 6.0, 28.0), pal.text);
+    text(rt, br, &tr("Todos os Processos"), &tf("12"), rf(108.0 + d, 26.0, pill_a().left - 6.0, 42.0), pal.text2);
+    pill(rt, br, pal, pill_a());
+    pill(rt, br, pal, pill_b());
     let sel = selected().is_some();
-    let bx = [300.0f32, 334.0, 377.0];
+    let bx = [300.0 + d, 334.0 + d, 377.0 + d];
     for k in 0..3 {
         let r = btn_rect(k);
         let en = k == 2 || sel;
@@ -1353,7 +1480,7 @@ unsafe fn draw_toolbar(rt: &ID2D1RenderTarget, br: &ID2D1SolidColorBrush, pal: &
                 for i in -1..=1 {
                     rt.FillEllipse(&ell(pt(cx + i as f32 * 4.2, cy), 1.3, 1.3), br);
                 }
-                let ax = 394.0;
+                let ax = 394.0 + recuo_esq();
                 ln(rt, br, ax - 3.2, cy - 1.6, ax, cy + 1.6, 1.4);
                 ln(rt, br, ax, cy + 1.6, ax + 3.2, cy - 1.6, 1.4);
             }
@@ -2121,8 +2248,8 @@ fn hit_test_nc(h: HWND, l: LPARAM) -> LRESULT {
         }
         let q = pt(p.x as f32 / s, p.y as f32 / s);
         if q.y < TOOLBAR_H && a().sheet == Sheet::None {
-            let segs = if leo() { q.x >= seg_rect(0).left && q.x < seg_rect(N_TABS - 1).right && q.y >= 22.0 } else { q.x >= SEG_X && q.x < SEG_X + N_TABS as f32 * SEG_W };
-            let control = (q.x < 82.0 && (!leo() || q.y < 22.0)) || inr(&search_rect(), q) || (0..3).any(|k| inr(&btn_rect(k), q)) || segs;
+            let segs = q.x >= seg_rect(0).left && q.x < seg_rect(N_TABS - 1).right && (!leo() || q.y >= 22.0);
+            let control = ((!leo() || q.y < 22.0) && (0..3).any(|k| (q.x - light_center(k).x).abs() <= 10.0)) || inr(&search_rect(), q) || (0..3).any(|k| inr(&btn_rect(k), q)) || segs;
             if !control {
                 return LRESULT(HTCAPTION as isize);
             }
@@ -2201,6 +2328,13 @@ extern "system" fn wnd_proc(h: HWND, m: u32, w_: WPARAM, l: LPARAM) -> LRESULT {
                 // DefWindowProc dispatches WM_SIZE, which resizes the render target.
                 return DefWindowProcW(h, m, w_, l);
             }
+            WM_SAMPLE => {
+                if let Some(snap) = take_sample() {
+                    *co() = snap;
+                    build_rows();
+                    invalidate();
+                }
+            }
             WM_SETTINGCHANGE => {
                 a().tahoe = read_tahoe();
                 a().dark = app2d::dark();
@@ -2210,9 +2344,10 @@ extern "system" fn wnd_proc(h: HWND, m: u32, w_: WPARAM, l: LPARAM) -> LRESULT {
             WM_TIMER => match w_.0 {
                 T_SAMPLE => {
                     SetTimer(h, T_SAMPLE, SAMPLE_MS, None);
-                    sample();
-                    build_rows();
-                    invalidate();
+                    if IsIconic(h).as_bool() || !IsWindowVisible(h).as_bool() {
+                        return LRESULT(0);
+                    }
+                    request_sample();
                 }
                 2 if a().search_focus => invalidate(),
                 T_SEG => {
@@ -2231,7 +2366,7 @@ extern "system" fn wnd_proc(h: HWND, m: u32, w_: WPARAM, l: LPARAM) -> LRESULT {
                 7 => {
                     // --foto: depois de duas amostras
                     let _ = KillTimer(h, 7);
-                    sample();
+                    sample(co());
                     build_rows();
                     foto_salvar();
                     let _ = DestroyWindow(h);
@@ -2249,8 +2384,9 @@ extern "system" fn wnd_proc(h: HWND, m: u32, w_: WPARAM, l: LPARAM) -> LRESULT {
                 let mut t = TRACKMOUSEEVENT { cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32, dwFlags: TME_LEAVE, hwndTrack: h, dwHoverTime: 0 };
                 let _ = TrackMouseEvent(&mut t);
                 let hb = (0..3).rev().find(|&k| inr(&btn_rect(k), p)).unwrap_or(-1);
-                let hl = p.x < 82.0 && p.y < TOOLBAR_H;
-                ampliacao::verde(h, hl && (58.0..81.0).contains(&p.x));
+                let hl = p.y < TOOLBAR_H && (0..3).any(|k| (p.x - light_center(k).x).abs() <= 10.0);
+                let verde = light_center(2);
+                ampliacao::verde(h, hl && (p.x - verde.x).abs() <= 12.0);
                 if hb != a().hover_btn || hl != a().hover_lights {
                     a().hover_btn = hb;
                     a().hover_lights = hl;
@@ -2477,6 +2613,7 @@ fn main() {
     let exe = exe_dir();
     let win = std::env::var("WINDIR").unwrap_or("C:\\Windows".into());
     let co = Coleta {
+        account_names: HashMap::new(),
         first: true,
         h_cpu_sys: vec![0.0; HIST],
         h_cpu_user: vec![0.0; HIST],
@@ -2587,10 +2724,16 @@ fn main() {
         let _ = DwmExtendFrameIntoClientArea(h, &mg);
         apply_theme();
         let _ = SetWindowPos(h, None, 0, 0, 0, 0, SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER);
-        gpu_init();
-        sample();
+        gpu_init(&mut a().co);
+        sample(&mut a().co);
         std::thread::sleep(std::time::Duration::from_millis(250));
-        sample(); // segunda amostra: já com % de CPU
+        sample(&mut a().co); // segunda amostra: já com % de CPU
+        if foto.is_none() {
+            // the worker owns the collector from here on; the window keeps a snapshot
+            let col = std::mem::take(&mut a().co);
+            a().co = col.snapshot();
+            start_sampler(h, col);
+        }
         build_rows();
         if foto.is_some() {
             SetTimer(h, 7, 2000, None);
@@ -2604,5 +2747,27 @@ fn main() {
             let _ = TranslateMessage(&msg);
             DispatchMessageW(&msg);
         }
+    }
+}
+
+#[cfg(test)]
+mod sampler_tests {
+    use super::*;
+
+    #[test]
+    fn snapshot_keeps_visible_data_and_drops_worker_state() {
+        let mut col = Coleta { buf: vec![0; 64], q: 7, c_util: 3, cpu_user: 12.5, samples: 4, me: "u".into(), h_gpu: vec![0.5; 3], ..Default::default() };
+        col.account_names.insert(vec![1, 2], "x".into());
+        col.procs.insert(9, Proc { pid: 9, name: "n".into(), ..Default::default() });
+        let s = col.snapshot();
+        assert_eq!((s.cpu_user, s.samples, s.me.as_str(), s.h_gpu.len()), (12.5, 4, "u", 3));
+        assert_eq!(s.procs.get(&9).map(|p| p.name.as_str()), Some("n"));
+        assert!(s.buf.is_empty() && s.q == 0 && s.c_util == 0 && s.account_names.is_empty() && s.ntqsi.is_none());
+    }
+
+    #[test]
+    fn collector_can_move_to_the_worker() {
+        fn send<T: Send>() {}
+        send::<Coleta>();
     }
 }

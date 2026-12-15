@@ -35,6 +35,7 @@ pub const K_FILE: u8 = 2;
 /// texto em UTF-16 (o editor anda por unidades, como o C++)
 pub type WStr = Vec<u16>;
 
+#[cfg_attr(test, derive(Debug))]
 #[derive(Clone, Default, PartialEq)]
 pub struct Para {
     pub text: WStr,
@@ -249,14 +250,30 @@ fn write_file(path: &str, s: &str) -> bool {
     }
     std::fs::rename(&tmp, path).is_ok()
 }
+#[test]
+fn failed_write_does_not_replace_note() {
+    let dir = std::env::temp_dir().join(format!("wacos-notes-failure-{}", std::process::id()));
+    std::fs::create_dir(&dir).unwrap();
+    let path = dir.join("previous.nota");
+    std::fs::write(&path, "previous").unwrap();
+    let blocked = dir.join("previous.nota.tmp");
+    std::fs::create_dir(&blocked).unwrap();
+    assert!(!write_file(path.to_str().unwrap(), "new"));
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), "previous");
+    std::fs::remove_file(path).unwrap();
+    std::fs::remove_dir(blocked).unwrap();
+    std::fs::remove_dir(dir).unwrap();
+}
+
 fn mtime(path: &str) -> u64 {
-    std::fs::metadata(path).and_then(|m| m.modified()).ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map(|d| d.as_nanos() as u64 / 100 + 116444736000000000).unwrap_or(0)
+    use std::os::windows::fs::MetadataExt;
+    std::fs::metadata(path).map(|m| m.last_write_time()).unwrap_or(0)
 }
 /// lê um .nota (None se estiver estragado ou se já passou 30 dias em Apagadas Recentemente: aí apaga)
-fn read_note(path: &str, id: &str) -> Option<Box<Note>> {
+fn read_note(path: &str, id: &str, disk_time: u64, folders: &[NFolder]) -> Option<Box<Note>> {
     let txt = read_file(path)?;
     let sep = txt.find("\n---\n")?;
-    let mut n = Box::new(Note { id: id.to_string(), disk_time: mtime(path), ..Default::default() });
+    let mut n = Box::new(Note { id: id.to_string(), disk_time, ..Default::default() });
     for line in txt[..sep].lines() {
         let Some((k, v)) = line.trim_end_matches('\r').split_once('=') else { continue };
         match k {
@@ -270,7 +287,7 @@ fn read_note(path: &str, id: &str) -> Option<Box<Note>> {
         }
     }
     n.paras = deserialize(&txt[sep + 5..]);
-    if n.folder.is_empty() || (n.folder != "apagadas" && find_folder(&n.folder).is_none()) {
+    if n.folder.is_empty() || (n.folder != "apagadas" && !folders.iter().any(|f| f.id == n.folder)) {
         n.folder = "notas".into();
     }
     let (t, month) = (now(), 30u64 * 24 * 3600 * 10_000_000);
@@ -280,25 +297,43 @@ fn read_note(path: &str, id: &str) -> Option<Box<Note>> {
     }
     Some(n)
 }
-fn note_files() -> Vec<(String, String)> {
-    let dir = data_dir();
-    std::fs::read_dir(&dir)
-        .map(|rd| rd.flatten().map(|e| e.file_name().to_string_lossy().to_string()).filter(|n| n.to_lowercase().ends_with(".nota")).map(|n| (format!("{dir}\\{n}"), n[..n.len() - 5].to_string())).collect())
-        .unwrap_or_default()
+fn note_files(dir: &str) -> std::io::Result<Vec<(String, String, u64)>> {
+    use std::os::windows::fs::MetadataExt;
+    let mut files = Vec::new();
+    for entry in std::fs::read_dir(dir)? {
+        let entry = entry?;
+        let name = entry.file_name().into_string().map_err(|_| std::io::ErrorKind::InvalidData)?;
+        let Some((id, ext)) = name.rsplit_once('.') else { continue };
+        if !ext.eq_ignore_ascii_case("nota") { continue; }
+        // Windows supplies this metadata with directory enumeration.
+        let meta = entry.metadata()?;
+        if meta.is_file() {
+            files.push((format!("{dir}\\{name}"), id.to_owned(), meta.last_write_time()));
+        }
+    }
+    Ok(files)
 }
-/// outro processo (a Nota Rápida do canto da tela) gravou notas: traz as novas e as mudadas
+
 pub fn sync(keep: *const Note) -> bool {
+    let dir = data_dir();
+    sync_dir(store(), &dir, keep)
+}
+
+fn sync_dir(st: &mut Store, dir: &str, keep: *const Note) -> bool {
+    // Only a complete enumeration can establish that a file was deleted.
+    let Ok(files) = note_files(dir) else { return false };
     let mut changed = false;
-    let files = note_files();
-    for (path, id) in &files {
-        let st = store();
-        let idx = st.notes.iter().position(|n| &n.id == id);
+    let ids: std::collections::HashSet<_> = files.iter().map(|(_, id, _)| id.as_str()).collect();
+    let index: std::collections::HashMap<_, _> = st.notes.iter().enumerate()
+        .map(|(i, n)| (n.id.clone(), i)).collect();
+    for (path, id, timestamp) in &files {
+        let idx = index.get(id).copied();
         if let Some(i) = idx {
-            if st.notes[i].dirty || st.notes[i].disk_time >= mtime(path) {
+            if st.notes[i].dirty || std::ptr::eq(&*st.notes[i], keep) || st.notes[i].disk_time == *timestamp {
                 continue;
             }
         }
-        let Some(n) = read_note(path, id) else { continue };
+        let Some(n) = read_note(path, id, *timestamp, &st.folders) else { continue };
         match idx {
             None => {
                 st.notes.push(n);
@@ -322,11 +357,44 @@ pub fn sync(keep: *const Note) -> bool {
         }
     }
     // apagadas por fora (Nota Rápida vazia que sumiu ao fechar)
-    let st = store();
     let antes = st.notes.len();
-    st.notes.retain(|n| &**n as *const Note == keep || n.dirty || n.disk_time == 0 || files.iter().any(|f| f.1 == n.id));
+    st.notes.retain(|n| &**n as *const Note == keep || n.dirty || n.disk_time == 0 || ids.contains(n.id.as_str()));
     changed || st.notes.len() != antes
 }
+#[test]
+fn activation_preserves_notes_on_scan_failure_and_merges_large_folders() {
+    let root = std::env::temp_dir().join(format!("wacos-notes-{}-{}", std::process::id(), now()));
+    std::fs::create_dir(&root).unwrap();
+    let dir = root.to_str().unwrap();
+    let mut st = Store { notes: vec![], folders: vec![], dir: String::new(), dir_override: String::new() };
+    for i in 0..5000 {
+        std::fs::write(root.join(format!("{i}.nota")), "pasta=notas\n---\n").unwrap();
+    }
+    assert!(sync_dir(&mut st, dir, std::ptr::null()));
+    assert_eq!(st.notes.len(), 5000);
+    let start = std::time::Instant::now();
+    assert!(!sync_dir(&mut st, dir, std::ptr::null()));
+    eprintln!("5000 unchanged notes: {:?}", start.elapsed());
+    assert!(!sync_dir(&mut st, root.join("0.nota").to_str().unwrap(), std::ptr::null()));
+    assert_eq!(st.notes.len(), 5000);
+    let keep = &*st.notes[0] as *const Note;
+    st.notes[1].dirty = true;
+    for note in &st.notes[..3] {
+        std::fs::remove_file(root.join(format!("{}.nota", note.id))).unwrap();
+    }
+    st.notes[3].disk_time = u64::MAX;
+    st.notes[3].pinned = true;
+    assert!(sync_dir(&mut st, dir, keep));
+    assert_eq!(st.notes.len(), 4999);
+    assert!(std::ptr::eq(&*st.notes[0], keep));
+    assert!(st.notes[1].dirty);
+    assert!(!st.notes[2].pinned);
+    for entry in std::fs::read_dir(&root).unwrap() {
+        std::fs::remove_file(entry.unwrap().path()).unwrap();
+    }
+    std::fs::remove_dir(root).unwrap();
+}
+
 pub fn attach_dir() -> String {
     let d = format!("{}\\anexos", data_dir());
     let _ = std::fs::create_dir_all(&d);
@@ -397,10 +465,12 @@ pub fn remove_note(n: *const Note) {
     }
 }
 pub fn load() {
+    let dir = data_dir();
+    let files = note_files(&dir);
+    if files.is_err() && !store().notes.is_empty() { return; }
     let st = store();
     st.notes.clear();
     st.folders.clear();
-    let dir = data_dir();
     if let Some(s) = read_file(&format!("{dir}\\pastas.txt")) {
         for line in s.lines() {
             let f: Vec<&str> = line.split('\t').collect();
@@ -426,9 +496,10 @@ pub fn load() {
     ensure("math", "Notas Matemáticas", true);
     ensure("rapidas", "Notas Rápidas", false);
     ensure("mac", "Notas", false);
-    for (path, id) in note_files() {
-        if let Some(n) = read_note(&path, &id) {
-            store().notes.push(n);
+    let st = store();
+    for (path, id, timestamp) in files.unwrap_or_default() {
+        if let Some(n) = read_note(&path, &id, timestamp, &st.folders) {
+            st.notes.push(n);
         }
     }
 }

@@ -49,6 +49,8 @@ struct Rem {
     done_at: u64,
     repeat: i32,
     parent: i32,
+    /// dia do mês escolhido para a repetição mensal/anual (0 = ainda não guardado: usa o dia do vencimento)
+    dia: u16,
 }
 #[derive(Clone, Copy)]
 struct Hit {
@@ -111,6 +113,10 @@ fn list_color(i: i32) -> Cor {
     c[i.rem_euclid(10) as usize]
 }
 
+thread_local! {
+    static SAVE_FAILED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 fn save() {
     let a = a();
     let mut out = vec!["# Lembretes do WacOS (L = lista, R = lembrete)".to_string()];
@@ -118,15 +124,54 @@ fn save() {
         out.push(format!("L\t{}\t{}\t{}", l.id, esc(&l.name), l.color));
     }
     for r in &a.rems {
-        out.push(format!("R\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}", r.id, r.list, if r.done { 1 } else { 0 }, r.due, esc(&r.title), esc(&r.notes), if r.flag { 1 } else { 0 }, r.repeat, r.parent));
+        out.push(format!("R\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}", r.id, r.list, if r.done { 1 } else { 0 }, r.due, esc(&r.title), esc(&r.notes), if r.flag { 1 } else { 0 }, r.repeat, r.parent, r.dia));
     }
-    write_lines(&a.file, &out);
+    // Lists and reminders are both referenced by id (list, parent), so none are renumbered.
+    let written = write_store(&a.file, &out, &[]);
+    let failed = written == StoreWrite::Failed;
+    if written == StoreWrite::Merged {
+        post(wnd(), WM_STORE_RELOAD, 0, 0);
+    }
+    if !failed {
+        a.last_write = std::fs::metadata(&a.file).and_then(|m| m.modified()).ok();
+    }
+    SAVE_FAILED.with(|flag| flag.set(failed));
+    if failed {
+        message_box(&tr("Não foi possível salvar o documento."), &tr("Lembretes"), MB_OK | MB_ICONERROR);
+    }
 }
-fn load() {
+fn valid_record(line: &str) -> bool {
+    if line.trim().is_empty() || line.starts_with('#') {
+        return true;
+    }
+    let mut fields = line.split('\t');
+    let kind = fields.next().unwrap_or_default();
+    let required = match kind {
+        "L" => 4, "R" => 8,
+        _ => return false,
+    };
+    let Some(key) = fields.next() else { return false };
+    key.parse::<i32>().is_ok_and(|id| id < i32::MAX) && fields.count() >= required - 2
+}
+
+#[test]
+fn truncated_record_cannot_replace_live_data() {
+    assert!(valid_record("# metadata"));
+    assert!(!valid_record("L\t1"));
+    assert!(!valid_record("L\t2147483647\t\t\t\t\t\t\t\t\t\t"));
+}
+
+fn load(initial: bool) -> bool {
     let a = a();
+    let Ok(lines) = read_store(&a.file, initial) else { return false };
+    // Reject a truncated row before replacing any live records.
+    if !lines.iter().all(|line| valid_record(line)) {
+        return false;
+    }
+    store_loaded(&a.file, &lines);
     a.lists.clear();
     a.rems.clear();
-    for line in read_lines(&a.file) {
+    for line in lines {
         let f = split(&line);
         let ni = |i: usize| f[i].parse::<i32>().unwrap_or(0);
         if f.len() >= 4 && f[0] == "L" {
@@ -136,6 +181,9 @@ fn load() {
             if f.len() >= 10 {
                 r.repeat = ni(8);
                 r.parent = ni(9);
+            }
+            if f.len() >= 11 {
+                r.dia = f[10].parse().unwrap_or(0);
             }
             a.rems.push(r);
         }
@@ -152,6 +200,7 @@ fn load() {
     if a.sel >= 0 && !a.lists.iter().any(|l| l.id == a.sel) {
         a.sel = a.lists[0].id;
     }
+    true
 }
 fn find_list(id: i32) -> Option<&'static mut List> {
     a().lists.iter_mut().find(|l| l.id == id)
@@ -326,6 +375,15 @@ fn tile_name(t: &Tile) -> String {
     }
 }
 
+/// com os botões da janela à direita (semaforos_direita), a faixa da direita da barra unificada fica livre para eles
+fn recuo_dir() -> f32 {
+    if bar() > 0.0 && comum::semaforo::direita() {
+        84.0
+    } else {
+        0.0
+    }
+}
+
 fn paint_golden() {
     let dark = dark();
     let sz = size();
@@ -406,13 +464,16 @@ fn paint_golden() {
     }
     let w_ = sz.width;
     if a().hide_side {
-        let tg = rf(84.0, 8.0, 120.0, 44.0);
+        // a faixa dos três botões (79 pt) só existe com eles à esquerda: com semaforos_direita=1 o botão volta à margem
+        let lx = comum::semaforo::faixa_esq() + 5.0;
+        let tg = rf(lx, 8.0, lx + 36.0, 44.0);
         glass_button(tg, dark, false);
-        icon_sidebar(pt(102.0, 26.0), text_c);
+        icon_sidebar(pt(lx + 18.0, 26.0), text_c);
         hit(9, 0, tg);
         bar_button(tg);
     }
-    let srch = rf(w_ - 8.0 - 224.5, 8.0, w_ - 8.0, 44.0);
+    let d = recuo_dir();
+    let srch = rf(w_ - 8.0 - d - 224.5, 8.0, w_ - 8.0 - d, 44.0);
     let grp = rf(srch.left - 7.0 - 110.0, 8.0, srch.left - 7.0, 44.0);
     glass_button(grp, dark, false);
     glass_button(srch, dark, false);
@@ -688,7 +749,11 @@ fn set_due(id: i32, opt: i32) {
         }
         _ => r.due = 0,
     }
+    atualizar_dia_repeticao(r);
     save();
+}
+fn atualizar_dia_repeticao(r: &mut Rem) {
+    r.dia = if matches!(r.repeat, 4 | 5) && r.due != 0 { from_min(r.due).wDay } else { 0 };
 }
 fn repeat_days(due: i64, days: i64) -> i64 {
     let next = to_min(&local_days(due, days));
@@ -709,8 +774,19 @@ fn advance(r: &mut Rem) {
             3 => r.due = repeat_days(r.due, 7),
             4 | 5 => {
                 let mut s = from_min(r.due);
-                (s.wYear, s.wMonth, s.wDay) = repeat::add_months(s.wYear, s.wMonth, s.wDay, if r.repeat == 4 { 1 } else { 12 });
-                r.due = to_min(&s);
+                // ancora no dia escolhido: sem ele, 31/jan -> 28/fev -> 28/mar
+                if !(1..=31).contains(&r.dia) {
+                    r.dia = s.wDay;
+                }
+                if !(1..=31).contains(&r.dia) {
+                    return;
+                }
+                (s.wYear, s.wMonth, s.wDay) = repeat::add_months(s.wYear, s.wMonth, r.dia, if r.repeat == 4 { 1 } else { 12 });
+                let next = to_min(&s);
+                if next <= r.due {
+                    return;
+                }
+                r.due = next;
             }
             _ => return,
         }
@@ -733,6 +809,16 @@ mod repeat_tests {
         let expected = repeat::add_months(year, 1, 31, 1);
         assert_eq!((next.wYear, next.wMonth, next.wDay), expected);
         assert_eq!((next.wHour, next.wMinute), (12, 30));
+    }
+
+    #[test]
+    fn advance_monthly_keeps_the_original_day() {
+        let start = SYSTEMTIME { wYear: local_now().wYear + 1, wMonth: 1, wDay: 31, wHour: 12, ..Default::default() };
+        let mut r = Rem { due: to_min(&start), repeat: 4, ..Default::default() };
+        advance(&mut r); // 28/fev (fevereiro não tem 31)
+        advance(&mut r); // com o dia guardado volta para 31, não fica no 28
+        let s = from_min(r.due);
+        assert_eq!((s.wMonth, s.wDay), (3, 31));
     }
 
     #[test]
@@ -907,12 +993,20 @@ fn row_menu(id: i32, scr: POINT) {
             106 => {
                 let mut d = r.due;
                 if pick_date_time(&mut d) {
-                    find_rem(id).unwrap().due = d;
+                    let rem = find_rem(id).unwrap();
+                    if rem.due != d {
+                        rem.due = d;
+                        atualizar_dia_repeticao(rem);
+                    }
                     save();
                 }
             }
             400..=405 => {
-                find_rem(id).unwrap().repeat = c - 400;
+                let r = find_rem(id).unwrap();
+                if r.repeat != c - 400 {
+                    r.repeat = c - 400;
+                    atualizar_dia_repeticao(r);
+                }
                 if c > 400 && r.due == 0 {
                     set_due(id, 3);
                 }
@@ -1047,6 +1141,14 @@ extern "system" fn proc_(h: HWND, m: u32, w_: WPARAM, l: LPARAM) -> LRESULT {
                 }
                 return LRESULT(0);
             }
+            WM_STORE_RELOAD => {
+                // Another program added records that the last save kept: show them.
+                if app2d::s().field.h.0.is_null() && !SAVE_FAILED.with(|flag| flag.get()) {
+                    load(false);
+                }
+                invalidate();
+                return LRESULT(0);
+            }
             x if x == WM_APP + 10 => {
                 new_reminder(w_.0 as i32);
                 return LRESULT(0);
@@ -1054,10 +1156,9 @@ extern "system" fn proc_(h: HWND, m: u32, w_: WPARAM, l: LPARAM) -> LRESULT {
             WM_TIMER => {
                 if w_.0 == 1 {
                     let mt = std::fs::metadata(&a().file).and_then(|m| m.modified()).ok();
-                    if app2d::s().field.h.0.is_null() && mt.is_some() && mt != a().last_write {
-                        if a().last_write.is_some() {
-                            load();
-                        }
+                    if app2d::s().field.h.0.is_null() && !SAVE_FAILED.with(|flag| flag.get())
+                        && mt.is_some() && mt != a().last_write && load(false)
+                    {
                         a().last_write = mt;
                     }
                     invalidate();
@@ -1170,9 +1271,18 @@ extern "system" fn proc_(h: HWND, m: u32, w_: WPARAM, l: LPARAM) -> LRESULT {
                         new_reminder(0);
                     }
                 } else if ctrl && w_.0 == 'W' as usize {
-                    let _ = DestroyWindow(h);
+                    let _ = PostMessageW(h, WM_CLOSE, WPARAM(0), LPARAM(0));
                 }
                 return LRESULT(0);
+            }
+            WM_CLOSE => {
+                if SAVE_FAILED.with(|flag| flag.get()) {
+                    save();
+                    if SAVE_FAILED.with(|flag| flag.get()) {
+                        return LRESULT(0);
+                    }
+                }
+                return DefWindowProcW(h, m, w_, l);
             }
             WM_DESTROY => {
                 PostQuitMessage(0);
@@ -1192,7 +1302,10 @@ fn main() {
     if let Some(p) = arg_valor("--dados") {
         a().file = p.into();
     }
-    load();
+    if !load(true) {
+        message_box(&tr("Não foi possível abrir o arquivo."), &tr("Lembretes"), MB_OK | MB_ICONERROR);
+        return;
+    }
     a().sel = a().lists[0].id;
     if a().rems.iter().any(|r| !r.done && is_today(r)) {
         a().sel = S_TODAY;

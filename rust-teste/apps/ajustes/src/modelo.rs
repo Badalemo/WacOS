@@ -59,6 +59,13 @@ pub type FDot = Rc<dyn Fn(i32) -> Cor>;
 pub type Builder = Rc<dyn Fn() -> Page>;
 
 #[derive(Clone)]
+pub struct Subpagina {
+    pub titulo: String,
+    pub montar: fn() -> Page,
+    pub abrir: Option<fn()>,
+}
+
+#[derive(Clone)]
 pub struct Row {
     pub kind: Kind,
     pub label: String,
@@ -85,9 +92,12 @@ pub struct Row {
     pub min_glyph: String,
     pub max_glyph: String,
     /// Slider: valor padrão (marca "Padrão" embaixo e ímã ao arrastar)
+    pub padrao_bool: Option<bool>,
+    pub padrao_opcao: Option<i32>,
     pub has_def: bool,
     pub def: f32,
     pub click: Option<F0>,
+    pub subpagina: Option<Subpagina>,
     pub button: String,
     /// Custom: altura (pt); nas outras, > 0 fixa a altura
     pub height: f32,
@@ -126,9 +136,12 @@ impl Default for Row {
             slider_readout: None,
             min_glyph: String::new(),
             max_glyph: String::new(),
+            padrao_bool: None,
+            padrao_opcao: None,
             has_def: false,
             def: 0.0,
             click: None,
+            subpagina: None,
             button: String::new(),
             height: 0.0,
             height_for_width: None,
@@ -161,6 +174,72 @@ pub struct Page {
     /// When present, only rebuild on the existing refresh tick if state changed.
     pub refresh_when_idle: Option<FBool>,
 }
+impl Page {
+    pub fn settings_only() -> Self {
+        Self { refresh_when_idle: Some(Rc::new(|| false)), ..Self::default() }
+    }
+
+    pub fn needs_rebuild(&self, changed: bool, storage_page: bool) -> bool {
+        changed || (!storage_page && self.refresh_when_idle.as_ref().is_none_or(|refresh| refresh()))
+    }
+
+    /// Hash of everything a repaint would show: static text and the current
+    /// values of the row getters. None when a row paints itself, because a
+    /// custom draw cannot be compared.
+    pub fn fingerprint(&self) -> Option<u64> {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        self.title.hash(&mut h);
+        for g in &self.groups {
+            (&g.title, &g.subtitle, g.boxed, g.rows.len()).hash(&mut h);
+            for r in &g.rows {
+                if r.draw.is_some() || r.dot.is_some() || r.height_for_width.is_some() || r.kind == Kind::Custom {
+                    return None;
+                }
+                (r.kind as u8, &r.label, &r.detail, r.icon, r.icon_color, r.enabled, r.literal_value, &r.options).hash(&mut h);
+                (r.min.to_bits(), r.max.to_bits(), &r.min_glyph, &r.max_glyph, &r.button, r.height.to_bits()).hash(&mut h);
+                (r.no_line, r.gg, r.nota, r.has_def, r.def.to_bits(), r.padrao_bool, r.padrao_opcao, r.subpagina.is_some()).hash(&mut h);
+                r.value.as_ref().map(|f| f()).hash(&mut h);
+                r.get.as_ref().map(|f| f()).hash(&mut h);
+                r.get_idx.as_ref().map(|f| f()).hash(&mut h);
+                let v = r.get_f.as_ref().map(|f| f());
+                v.map(f32::to_bits).hash(&mut h);
+                r.slider_readout.as_ref().zip(v).map(|(f, v)| f(v)).hash(&mut h);
+            }
+        }
+        Some(h.finish())
+    }
+}
+
+#[test]
+fn fingerprint_follows_live_values_and_skips_custom_rows() {
+    use std::cell::Cell;
+    let n = Rc::new(Cell::new(1));
+    let page = |n: Rc<Cell<i32>>| Page {
+        title: "Battery".into(),
+        groups: vec![Group { rows: vec![Row { value: Some(Rc::new(move || format!("{}%", n.get()))), ..Row::default() }], ..Group::default() }],
+        refresh_when_idle: None,
+    };
+    let first = page(n.clone()).fingerprint();
+    assert!(first.is_some());
+    assert_eq!(page(n.clone()).fingerprint(), first);
+    n.set(2);
+    assert_ne!(page(n.clone()).fingerprint(), first);
+    let custom = Page { groups: vec![Group { rows: vec![Row { kind: Kind::Custom, ..Row::default() }], ..Group::default() }], ..Page::default() };
+    assert!(custom.fingerprint().is_none());
+}
+
+#[test]
+fn settings_only_pages_skip_idle_builds_and_keep_explicit_changes() {
+    let page = Page::settings_only();
+    let idle_builds = (0..24).filter(|_| page.needs_rebuild(false, false)).count();
+    assert_eq!(idle_builds, 0);
+    assert!(page.needs_rebuild(true, false));
+    assert!(Page::default().needs_rebuild(false, false));
+    assert!(!Page::default().needs_rebuild(false, true));
+    assert!(Page::default().needs_rebuild(true, true));
+}
+
 pub struct SideItem {
     pub name: String,
     pub glyph: u16,

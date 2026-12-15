@@ -10,8 +10,11 @@
 
 mod acessibilidade;
 mod accessibility_keyboard;
+mod busca;
 mod excluidas;
 mod modelo;
+mod navegacao;
+mod previas;
 mod paginas;
 mod paginas2;
 mod paginas3;
@@ -39,7 +42,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ffi::c_void;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
-use std::sync::Mutex;
+use std::sync::{Mutex, OnceLock};
 
 use comum::app2d::{self, d2d, dw};
 use comum::campo::TextField;
@@ -65,6 +68,7 @@ use comum::windows::Win32::UI::Shell::*;
 use comum::windows::Win32::UI::WindowsAndMessaging::*;
 use comum::*;
 
+use busca::{Alvo, Consulta, IndicePainel, Resultado};
 use modelo::*;
 use paginas::*;
 use paginas3::{open_update_page, sidebar_index_for, sidebar_items, symbol_for};
@@ -82,6 +86,8 @@ const T_REFRESH: usize = 1;
 const T_CARET: usize = 3;
 const T_FRENTE: usize = 4;
 const T_BARRA: usize = 5;
+const T_BUSCA: usize = 6;
+const T_HISTORICO: usize = 7;
 const T_SLIDE: usize = 0x534C;
 
 /// Mola criticamente amortecida para rolagem suave (conteúdo e barra lateral), independente da taxa de atualização
@@ -216,6 +222,8 @@ enum H {
     SheetCancel,
     SheetField,
     ShowAll,
+    Recente,
+    Ajuda,
 }
 #[derive(Clone, Copy)]
 struct Hit {
@@ -261,6 +269,7 @@ struct Pal {
 struct Fonts {
     body: IDWriteTextFormat,
     side: IDWriteTextFormat,
+    busca_titulo: IDWriteTextFormat,
     small: IDWriteTextFormat,
     bold: IDWriteTextFormat,
     title: IDWriteTextFormat,
@@ -276,6 +285,7 @@ struct Fonts {
     lf_b: IDWriteTextFormat,
     lf_s: IDWriteTextFormat,
     lf_sc: IDWriteTextFormat,
+    lf_busca_titulo: IDWriteTextFormat,
     lf_t: IDWriteTextFormat,
 }
 /// as medidas que mudam com o tema (ApplyWindowTheme)
@@ -288,6 +298,12 @@ struct M {
     search_y: f32,
     account_y: f32,
 }
+struct FocoBusca {
+    alvo: Alvo,
+    revelar: bool,
+    area: Option<RectF>,
+}
+
 struct App {
     hwnd: HWND,
     rt: Option<ID2D1RenderTarget>,
@@ -315,12 +331,22 @@ struct App {
     drag: (i32, i32, RectF),
     slider_preview: Option<f32>,
     toggle_anim: HashMap<String, (std::time::Instant, bool)>,
-    side_visible: Vec<usize>,
+    side_visible: ResultadosBusca,
+    side_desenhada: ResultadosBusca,
+    timer_busca: bool,
+    nav: navegacao::Navegacao,
+    previa: Option<previas::Reproducao>,
+    nav_ativa: bool,
+    search_query: String,
+    foco_busca: Option<FocoBusca>,
     barra_ate: u32,
     barra_hover: bool,
     barra_pega: f32,
     tile_bare: bool,
     foto: Option<(f32, f32)>,
+    /// Fingerprint of the page as last painted by an idle refresh; None after any other paint.
+    shown_fp: Option<u64>,
+    pending_fp: Option<u64>,
 }
 static A: Global<Option<App>> = Global::new(None);
 fn a() -> &'static mut App {
@@ -336,12 +362,293 @@ pub fn modo_foto() -> bool {
 static SETTINGS: Global<BTreeMap<String, String>> = Global::new(BTreeMap::new());
 static SETTINGS_PATH: Global<String> = Global::new(String::new());
 static SLIDE: Global<(bool, u32, String)> = Global::new((false, 0, String::new())); // arrastando, último envio, chave pendente
+
+#[derive(Default)]
+struct SettingsWriterState {
+    pending: BTreeMap<String, String>,
+    in_flight: BTreeMap<String, String>,
+    failed: BTreeMap<String, String>,
+    generation: u64,
+    flushed_generation: u64,
+    writing: bool,
+    flush_seq: u64,
+    shutdown: bool,
+}
+
+impl SettingsWriterState {
+    fn enqueue(&mut self, k: String, v: String) {
+        self.pending.insert(k, v);
+        self.generation += 1;
+    }
+
+    fn take_batch(&mut self) -> Option<(BTreeMap<String, String>, u64)> {
+        if self.failed.is_empty() && self.pending.is_empty() {
+            return None;
+        }
+        let mut batch = std::mem::take(&mut self.failed);
+        for (k, v) in std::mem::take(&mut self.pending) {
+            batch.insert(k, v);
+        }
+        self.in_flight = batch.clone();
+        self.writing = true;
+        Some((batch, self.generation))
+    }
+
+    fn finish_ok(&mut self, batch_gen: u64) {
+        self.in_flight.clear();
+        self.writing = false;
+        self.flushed_generation = self.flushed_generation.max(batch_gen);
+    }
+
+    fn finish_err(&mut self, batch: BTreeMap<String, String>) {
+        self.failed = batch;
+        self.in_flight.clear();
+        self.writing = false;
+    }
+
+    fn overlay(&self, map: &mut BTreeMap<String, String>) {
+        for (k, v) in &self.failed {
+            map.insert(k.clone(), v.clone());
+        }
+        for (k, v) in &self.in_flight {
+            map.insert(k.clone(), v.clone());
+        }
+        for (k, v) in &self.pending {
+            map.insert(k.clone(), v.clone());
+        }
+    }
+
+    fn is_idle(&self) -> bool {
+        !self.writing && self.pending.is_empty() && self.failed.is_empty()
+    }
+}
+
+struct SettingsSaverInner {
+    state: std::sync::Mutex<SettingsWriterState>,
+    cv: std::sync::Condvar,
+}
+
+struct SettingsSaver {
+    inner: std::sync::Arc<SettingsSaverInner>,
+    thread: std::sync::Mutex<Option<std::thread::JoinHandle<()>>>,
+}
+
+impl SettingsSaver {
+    fn with_hooks<W, N>(write_fn: W, notify_fn: N) -> Self
+    where
+        W: Fn(&BTreeMap<String, String>) -> std::io::Result<()> + Send + 'static,
+        N: Fn(&BTreeMap<String, String>) + Send + 'static,
+    {
+        let inner = std::sync::Arc::new(SettingsSaverInner {
+            state: std::sync::Mutex::new(SettingsWriterState::default()),
+            cv: std::sync::Condvar::new(),
+        });
+        let worker_inner = inner.clone();
+        let handle = std::thread::Builder::new()
+            .name("settings-saver".into())
+            .spawn(move || {
+                let mut backoff_ms = 250u64;
+                loop {
+                    let (batch, batch_gen) = {
+                        let mut st = worker_inner.state.lock().unwrap();
+                        loop {
+                            if let Some(next) = st.take_batch() {
+                                break next;
+                            }
+                            if st.shutdown {
+                                return;
+                            }
+                            st = worker_inner.cv.wait(st).unwrap();
+                        }
+                    };
+                    match write_fn(&batch) {
+                        Ok(()) => {
+                            backoff_ms = 250;
+                            {
+                                let mut st = worker_inner.state.lock().unwrap();
+                                st.finish_ok(batch_gen);
+                                worker_inner.cv.notify_all();
+                            }
+                            notify_fn(&batch);
+                        }
+                        Err(e) => {
+                            let w = wz(&format!("WacOS Ajustes: não foi possível gravar ajustes.txt ({e})\n"));
+                            unsafe { comum::windows::Win32::System::Diagnostics::Debug::OutputDebugStringW(pc(&w)) };
+                            let wait_dur = std::time::Duration::from_millis(backoff_ms);
+                            backoff_ms = (backoff_ms * 2).min(5000);
+                            let mut st = worker_inner.state.lock().unwrap();
+                            st.finish_err(batch);
+                            let seen_flush = st.flush_seq;
+                            worker_inner.cv.notify_all();
+                            if st.shutdown {
+                                return;
+                            }
+                            if !st.pending.is_empty() {
+                                continue;
+                            }
+                            let _ = worker_inner
+                                .cv
+                                .wait_timeout_while(st, wait_dur, |s| {
+                                    s.pending.is_empty() && s.flush_seq == seen_flush && !s.shutdown
+                                })
+                                .unwrap();
+                        }
+                    }
+                }
+            })
+            .ok();
+        Self {
+            inner,
+            thread: std::sync::Mutex::new(handle),
+        }
+    }
+
+    fn new(path: std::path::PathBuf) -> Self {
+        Self::with_hooks(
+            move |batch| {
+                ajustes::atualizar_lendo(&path, |m| {
+                    for (k, v) in batch {
+                        m.insert(k.clone(), v.clone());
+                    }
+                })
+                .map(|_| ())
+            },
+            notify_shell_batch,
+        )
+    }
+
+    fn enqueue(&self, k: String, v: String) {
+        let mut st = self.inner.state.lock().unwrap();
+        st.enqueue(k, v);
+        self.inner.cv.notify_all();
+    }
+
+    fn overlay(&self, map: &mut BTreeMap<String, String>) {
+        let st = self.inner.state.lock().unwrap();
+        st.overlay(map);
+    }
+
+    fn flush(&self, timeout: std::time::Duration) -> bool {
+        let deadline = std::time::Instant::now() + timeout;
+        let mut st = self.inner.state.lock().unwrap();
+        let target = st.generation;
+        st.flush_seq = st.flush_seq.wrapping_add(1);
+        self.inner.cv.notify_all();
+        while st.flushed_generation < target || !st.is_idle() {
+            let now = std::time::Instant::now();
+            if now >= deadline {
+                return false;
+            }
+            let (next_st, res) = self
+                .inner
+                .cv
+                .wait_timeout(st, deadline.saturating_duration_since(now))
+                .unwrap();
+            st = next_st;
+            if res.timed_out() && (st.flushed_generation < target || !st.is_idle()) {
+                return false;
+            }
+        }
+        true
+    }
+}
+
+impl Drop for SettingsSaver {
+    fn drop(&mut self) {
+        {
+            let mut st = self.inner.state.lock().unwrap();
+            st.shutdown = true;
+            self.inner.cv.notify_all();
+        }
+        if let Some(handle) = self.thread.lock().unwrap().take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+static SETTINGS_SAVER: std::sync::OnceLock<std::sync::Mutex<Option<(String, SettingsSaver)>>> =
+    std::sync::OnceLock::new();
+
+fn shell_mudaram_msg() -> u32 {
+    static MSG_ID: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *MSG_ID.get_or_init(|| unsafe { RegisterWindowMessageW(w!("ShellAjustesMudaram")) })
+}
+
+fn notify_shell_batch(batch: &BTreeMap<String, String>) {
+    let Some(sh) = paginas2::shell_msg_window() else { return };
+    let sender = HWND_ATOM.load(Ordering::Relaxed) as usize;
+    let mut fallback = false;
+    for (k, v) in batch {
+        let kv = wz(&format!("{k}={v}"));
+        let cd = COPYDATASTRUCT {
+            dwData: 0x534A5354,
+            cbData: (kv.len() * 2) as u32,
+            lpData: kv.as_ptr() as *mut c_void,
+        };
+        let mut r = 0usize;
+        let sent = unsafe {
+            SendMessageTimeoutW(
+                sh,
+                WM_COPYDATA,
+                WPARAM(sender),
+                LPARAM(&cd as *const _ as isize),
+                SMTO_ABORTIFHUNG,
+                500,
+                Some(&mut r),
+            )
+            .0 != 0
+        };
+        if !sent || r == 0 {
+            fallback = true;
+        }
+    }
+    if fallback {
+        unsafe {
+            let _ = PostMessageW(sh, shell_mudaram_msg(), WPARAM(0), LPARAM(0));
+        }
+    }
+}
+
+fn with_settings_saver<T>(f: impl FnOnce(&SettingsSaver) -> T) -> Option<T> {
+    let path = SETTINGS_PATH.get().clone();
+    if path.is_empty() {
+        return None;
+    }
+    let cell = SETTINGS_SAVER.get_or_init(|| std::sync::Mutex::new(None));
+    let mut guard = cell.lock().unwrap();
+    let recreate = guard.as_ref().is_none_or(|(p, _)| p != &path);
+    if recreate {
+        if let Some((_, old)) = guard.take() {
+            let _ = old.flush(std::time::Duration::from_secs(2));
+        }
+        *guard = Some((path.clone(), SettingsSaver::new(std::path::PathBuf::from(path))));
+    }
+    guard.as_ref().map(|(_, saver)| f(saver))
+}
+
+fn settings_saver_overlay(map: &mut BTreeMap<String, String>) {
+    let Some(cell) = SETTINGS_SAVER.get() else { return };
+    let guard = cell.lock().unwrap();
+    if let Some((_, saver)) = guard.as_ref() {
+        saver.overlay(map);
+    }
+}
+
+fn flush_settings_writes() {
+    let Some(cell) = SETTINGS_SAVER.get() else { return };
+    let guard = cell.lock().unwrap();
+    if let Some((_, saver)) = guard.as_ref() {
+        let _ = saver.flush(std::time::Duration::from_secs(2));
+    }
+}
+
 fn load_settings() -> bool {
     // sem conseguir abrir (arquivo trocado naquele instante), fica o que já estava lido
     if modo_foto() {
         return false;
     }
-    if let Ok(m) = ajustes::ler(std::path::Path::new(SETTINGS_PATH.get().as_str())) {
+    if let Ok(mut m) = ajustes::ler(std::path::Path::new(SETTINGS_PATH.get().as_str())) {
+        settings_saver_overlay(&mut m);
         let changed = *SETTINGS.get() != m;
         *SETTINGS.get() = m;
         return changed;
@@ -368,6 +675,14 @@ fn flush_slide() {
 }
 /// grava e avisa o Shell para recarregar. No modo foto, só na memória (a foto nunca muda os ajustes do usuário).
 pub fn set_setting(k: &str, v: &str) {
+    if k == navegacao::CHAVE && v != "1" && A.get().is_some() {
+        a().nav.recentes.clear();
+        a().nav.selecao = None;
+        a().nav.transicao = None;
+    }
+    if k != "ajustes_pagina" && !indexando_busca() && setting(k, "") != v {
+        *SIDE_TEXTO.get() = None;
+    }
     if modo_foto() {
         SETTINGS.get().insert(k.into(), v.into());
         if k == "tema" || k == "destaque" {
@@ -396,29 +711,19 @@ pub fn set_setting(k: &str, v: &str) {
             let _ = KillTimer(a().hwnd, T_SLIDE);
         }
     }
-    load_settings(); // o Shell também grava aqui: parte do arquivo atual
     SETTINGS.get().insert(k.into(), v.into());
-    let caminho = std::path::Path::new(SETTINGS_PATH.get().as_str());
-    match ajustes::atualizar(caminho, |m| {
-        m.insert(k.into(), v.into());
-    }) {
-        Ok(()) => {
-            load_settings();
-        }
-        Err(e) => {
-            // sem caixa de mensagem (a gravação vem de um clique, na thread da interface): só o registro
-            let w = wz(&format!("WacOS Ajustes: não foi possível gravar ajustes.txt ({e})\n"));
-            unsafe { comum::windows::Win32::System::Diagnostics::Debug::OutputDebugStringW(pc(&w)) };
-        }
-    }
-    // avisa o Shell; a mudança vai junto (este app pode estar num contêiner que desvia o %APPDATA%)
-    if let Some(sh) = paginas2::shell_msg_window() {
-        let kv = wz(&format!("{k}={v}"));
-        let cd = COPYDATASTRUCT { dwData: 0x534A5354, cbData: (kv.len() * 2) as u32, lpData: kv.as_ptr() as *mut c_void };
-        let mut r = 0usize;
-        unsafe {
-            if SendMessageTimeoutW(sh, WM_COPYDATA, WPARAM(a().hwnd.0 as usize), LPARAM(&cd as *const _ as isize), SMTO_ABORTIFHUNG, 500, Some(&mut r)).0 == 0 || r == 0 {
-                let _ = PostMessageW(sh, reg_msg("ShellAjustesMudaram"), WPARAM(0), LPARAM(0));
+    // Persist and notify Shell asynchronously on the dedicated SettingsSaver thread so clicks never block on disk/mutex/IPC (S11).
+    if with_settings_saver(|saver| saver.enqueue(k.into(), v.into())).is_none() {
+        let caminho = std::path::Path::new(SETTINGS_PATH.get().as_str());
+        match ajustes::atualizar_lendo(caminho, |m| {
+            m.insert(k.into(), v.into());
+        }) {
+            Ok(m) => {
+                *SETTINGS.get() = m;
+            }
+            Err(e) => {
+                let w = wz(&format!("WacOS Ajustes: não foi possível gravar ajustes.txt ({e})\n"));
+                unsafe { comum::windows::Win32::System::Diagnostics::Debug::OutputDebugStringW(pc(&w)) };
             }
         }
     }
@@ -525,16 +830,22 @@ pub fn open_uri(u: &str) {
     }
     shell_open(u, None);
 }
+fn registra_subpagina(title: &str, b: Builder) {
+    let at = a().hist_at as usize;
+    let mut e = a().hist[at].clone();
+    e.stack.push((title.into(), b));
+    a().hist.truncate(at + 1);
+    a().hist.push(e);
+    a().hist_at += 1;
+}
+
 pub fn push(title: &str, b: Builder) {
     if a().hist_at < 0 {
         return;
     }
-    let mut e = a().hist[a().hist_at as usize].clone();
-    e.stack.push((title.into(), b.clone()));
-    let at = a().hist_at as usize;
-    a().hist.truncate(at + 1);
-    a().hist.push(e);
-    a().hist_at += 1;
+    a().foco_busca = None;
+    registra_subpagina(title, b.clone());
+    navegacao::transicao(1.0);
     let mut p = b();
     p.title = title.into();
     a().page = Rc::new(p);
@@ -579,7 +890,7 @@ pub fn text_raw(c: &Ctx, s: &str, r: RectF, tf: &IDWriteTextFormat, cor: Cor) {
     }
 }
 static TEXT_W_CACHE: Global<Option<HashMap<(usize, usize, String), f32>>> = Global::new(None);
-static TEXT_H_CACHE: Global<Option<HashMap<(usize, usize, u32, String), f32>>> = Global::new(None);
+static TEXT_H_CACHE: Global<Option<HashMap<(usize, usize, u32, bool, String), f32>>> = Global::new(None);
 pub fn text_width(s: &str, tf: &IDWriteTextFormat) -> f32 {
     text_width_literal(&tr(s), tf)
 }
@@ -605,17 +916,24 @@ fn text_width_literal(s: &str, tf: &IDWriteTextFormat) -> f32 {
     v
 }
 fn text_height(s: &str, tf: &IDWriteTextFormat, width: f32) -> f32 {
+    text_height_impl(s, tf, width, false)
+}
+fn text_height_literal(s: &str, tf: &IDWriteTextFormat, width: f32) -> f32 {
+    text_height_impl(s, tf, width, true)
+}
+fn text_height_impl(s: &str, tf: &IDWriteTextFormat, width: f32, literal: bool) -> f32 {
     if s.is_empty() {
         return 0.0;
     }
     let w_clamped = width.max(10.0);
-    let key = (tf.as_raw() as usize, idioma::current() as usize, w_clamped.to_bits(), s.to_string());
+    let key = (tf.as_raw() as usize, idioma::current() as usize, w_clamped.to_bits(), literal, s.to_string());
     let cache = TEXT_H_CACHE.get().get_or_insert_with(HashMap::new);
     if let Some(&v) = cache.get(&key) {
         return v;
     }
     let v = unsafe {
-        let Ok(l) = dw().CreateTextLayout(&w(&tr(s)), tf, w_clamped, 4000.0) else { return 0.0 };
+        let texto = if literal { w(s) } else { w(&tr(s)) };
+        let Ok(l) = dw().CreateTextLayout(&texto, tf, w_clamped, 4000.0) else { return 0.0 };
         let _ = l.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_NEAR);
         let mut m = DWRITE_TEXT_METRICS::default();
         let _ = l.GetMetrics(&mut m);
@@ -649,8 +967,69 @@ fn half_disc(c: &Ctx, r: RectF, ink: Cor) {
 fn glass_rim(c: &Ctx, r: RectF, rad: f32, k: f32) {
     unsafe { comum::vidro::borda(&c.rt, r, rad, 1.0, c.dark, k, true, 1.0, -1.0, -1.0) }
 }
-/// quadradinho colorido com ícone branco (SF Symbol se houver)
-pub fn tile(c: &Ctx, r: RectF, glyph: u16, color: u32, symbol: &str) {
+fn settings_icons() -> &'static HashMap<String, String> {
+    static ICONS: OnceLock<HashMap<String, String>> = OnceLock::new();
+    ICONS.get_or_init(|| {
+        let dir = install_dir().join("icones").join("ajustes-mac");
+        std::fs::read_dir(dir).into_iter().flatten().filter_map(|entry| {
+            let path = entry.ok()?.path();
+            if !path.extension()?.eq_ignore_ascii_case("png") || !path.is_file() {
+                return None;
+            }
+            Some((path.file_stem()?.to_str()?.to_string(), path.to_str()?.to_string()))
+        }).collect()
+    })
+}
+
+fn personal_layout() -> bool {
+    golden() && !settings_icons().is_empty()
+}
+
+fn icon_path<'a>(icons: &'a HashMap<String, String>, id: &str, symbol: &str) -> Option<&'a str> {
+    icons.get(id).or_else(|| {
+        if symbol.is_empty() { None } else { icons.get(&format!("sym-{symbol}")) }
+    }).map(String::as_str)
+}
+
+fn draw_settings_icon(c: &Ctx, r: RectF, id: &str, symbol: &str) -> bool {
+    let Some(path) = icon_path(settings_icons(), id, symbol) else { return false };
+    let (mut dpi_x, mut dpi_y) = (0.0, 0.0);
+    unsafe { c.rt.GetDpi(&mut dpi_x, &mut dpi_y) };
+    let size = ((r.right - r.left) * dpi_x / 96.0).round().max(1.0) as u32;
+    let Some(bitmap) = bitmap_cached(format!("settings|{path}|{size}"), move || decode_pixels(path, size, true)) else {
+        return false;
+    };
+    unsafe { c.rt.DrawBitmap(&bitmap, Some(&r), 1.0, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, None) };
+    true
+}
+
+fn dark_symbol_color(color: u32) -> Cor {
+    gg_rgb(match color {
+        C_BLUE => 0x3E8DEF,
+        C_GREEN => 0x65C965,
+        C_GRAY => 0x9A9A9F,
+        C_RED => 0xE4504B,
+        C_PINK => 0xE34860,
+        C_INDIGO => 0x6C78EE,
+        C_CYAN | C_TEAL => 0x6CCFEF,
+        C_PURPLE => 0xB26FEA,
+        C_ORANGE => 0xEE9A3C,
+        _ => {
+            let k = gg_rgb(color);
+            if 0.2126 * k.r + 0.7152 * k.g + 0.0722 * k.b < 0.25 {
+                0xF1F1F1
+            } else {
+                return col(k.r * 0.85 + 0.08, k.g * 0.85 + 0.08, k.b * 0.85 + 0.08, 1.0);
+            }
+        }
+    })
+}
+
+unsafe fn intelligence_gradient(c: &Ctx, r: RectF) -> Option<ID2D1LinearGradientBrush> {
+    gradient(c, &[(0.0, col(1.0, 0.78, 0.25, 1.0)), (0.3, col(1.0, 0.5, 0.2, 1.0)), (0.55, col(1.0, 0.3, 0.5, 1.0)), (0.78, col(0.7, 0.38, 1.0, 1.0)), (1.0, col(0.22, 0.52, 1.0, 1.0))], pt(r.left, r.top), pt(r.right, r.bottom))
+}
+
+pub fn tile(c: &Ctx, r: RectF, glyph: u16, color: u32, symbol: &str, id: &str) {
     let w_ = r.right - r.left;
     let color = if golden() { comum::system_color_27(color, c.dark) } else { color };
     unsafe {
@@ -665,28 +1044,31 @@ pub fn tile(c: &Ctx, r: RectF, glyph: u16, color: u32, symbol: &str) {
             return;
         }
         if est == "escuro" || est == "tingido" {
-            let mut ink = col(1.0, 1.0, 1.0, 1.0);
-            if est == "escuro" {
-                fill_rr(c, r, w_ * 0.24, col(0.17, 0.17, 0.18, 1.0));
-                let k = gg_rgb(color);
-                ink = col((k.r * 1.15 + 0.08).min(1.0), (k.g * 1.15 + 0.08).min(1.0), (k.b * 1.15 + 0.08).min(1.0), 1.0);
+            let ink = if est == "escuro" {
+                if draw_settings_icon(c, r, id, symbol) {
+                    return;
+                }
+                let stops = [(0.0, gg_rgb(0x1F1F1E)), (1.0, gg_rgb(0x10100F))];
+                if let Some(bg) = gradient(c, &stops, pt(0.0, r.top), pt(0.0, r.bottom)) {
+                    c.rt.FillRoundedRectangle(&rr(r, w_ * 0.24, w_ * 0.24), &bg);
+                } else {
+                    fill_rr(c, r, w_ * 0.24, gg_rgb(0x171717));
+                }
+                dark_symbol_color(color)
             } else {
                 let acc = accent();
-                fill_rr(c, r, w_ * 0.24, if est == "tingido" {
-                    col(acc.r, acc.g, acc.b, if c.dark { 0.62 } else { 0.72 })
-                } else if c.dark {
-                    col(1.0, 1.0, 1.0, 0.14)
-                } else {
-                    col(1.0, 1.0, 1.0, 0.55)
-                });
+                fill_rr(c, r, w_ * 0.24, col(acc.r, acc.g, acc.b, if c.dark { 0.62 } else { 0.72 }));
                 glass_rim(c, r, w_ * 0.24, 1.0);
-                if est == "transparente" && !c.dark {
-                    ink = col(0.3, 0.3, 0.33, 1.0);
-                }
-            }
+                col(1.0, 1.0, 1.0, 1.0)
+            };
             let m = w_ * 0.19;
             c.br.SetColor(&ink);
-            if !symbol.is_empty() && simbolo::draw(&c.rt, symbol, rf(r.left + m, r.top + m, r.right - m, r.bottom - m), &brush(c)) {
+            let pen = if est == "escuro" && symbol == "apple.intelligence" {
+                intelligence_gradient(c, r).and_then(|g| g.cast().ok()).unwrap_or_else(|| brush(c))
+            } else {
+                brush(c)
+            };
+            if !symbol.is_empty() && simbolo::draw(&c.rt, symbol, rf(r.left + m, r.top + m, r.right - m, r.bottom - m), &pen) {
                 return;
             }
             if glyph == 1 {
@@ -698,17 +1080,12 @@ pub fn tile(c: &Ctx, r: RectF, glyph: u16, color: u32, symbol: &str) {
             }
             return;
         }
-        if a().tahoe && est == "transparente" {
-            tile_clear(c, r, glyph, symbol); // Tahoe, estilo transparente: o símbolo na cor do texto, sem o quadradinho
-            return;
-        }
         // quadradinho com gradiente leve (mais claro em cima), como os ícones do Ajustes do Mac
         let apple_ai = symbol == "apple.intelligence";
         let base = gg_rgb(color);
         let top = col((base.r * 1.08 + 0.05).min(1.0), (base.g * 1.08 + 0.05).min(1.0), (base.b * 1.08 + 0.05).min(1.0), 1.0);
         let lg = if apple_ai {
-            // o degradê do Apple Intelligence, na diagonal
-            gradient(c, &[(0.0, col(1.0, 0.78, 0.25, 1.0)), (0.3, col(1.0, 0.5, 0.2, 1.0)), (0.55, col(1.0, 0.3, 0.5, 1.0)), (0.78, col(0.7, 0.38, 1.0, 1.0)), (1.0, col(0.22, 0.52, 1.0, 1.0))], pt(r.left, r.top), pt(r.right, r.bottom))
+            intelligence_gradient(c, r)
         } else {
             gradient(c, &[(0.0, top), (1.0, base)], pt(0.0, r.top), pt(0.0, r.bottom))
         };
@@ -757,9 +1134,6 @@ fn tile_clear(c: &Ctx, r: RectF, glyph: u16, symbol: &str) {
         }
     }
 }
-fn tile_any(c: &Ctx, r: RectF, glyph: u16, color: u32, symbol: &str) {
-    tile(c, r, glyph, color, symbol);
-}
 
 // ================= imagens (miniaturas de fundo de tela, foto da conta, ícones do Leopard)
 struct BmpResult {
@@ -781,6 +1155,34 @@ fn load_pixels(path: &str, max_px: u32) -> Option<(u32, u32, Vec<u8>)> {
             }
         }
     }
+    decode_pixels(path, max_px, false)
+}
+
+fn icon_bounds(side: u32, pixels: &[u8]) -> Option<WICRect> {
+    if !(1..=1024).contains(&side) || pixels.len() != (side * side * 4) as usize {
+        return None;
+    }
+    let (mut left, mut top, mut right, mut bottom) = (side, side, 0, 0);
+    for (i, pixel) in pixels.chunks_exact(4).enumerate() {
+        if pixel[3] < 128 {
+            continue;
+        }
+        let (x, y) = (i as u32 % side, i as u32 / side);
+        left = left.min(x);
+        top = top.min(y);
+        right = right.max(x + 1);
+        bottom = bottom.max(y + 1);
+    }
+    if left >= right || top >= bottom {
+        return None;
+    }
+    let size = (right - left).max(bottom - top);
+    let x = (left + right).saturating_sub(size) / 2;
+    let y = (top + bottom).saturating_sub(size) / 2;
+    Some(WICRect { X: x.min(side - size) as i32, Y: y.min(side - size) as i32, Width: size as i32, Height: size as i32 })
+}
+
+fn decode_pixels(path: &str, max_px: u32, trim_icon: bool) -> Option<(u32, u32, Vec<u8>)> {
     unsafe {
         let f: IWICImagingFactory = CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER).ok()?;
         let p = wz(path);
@@ -788,10 +1190,27 @@ fn load_pixels(path: &str, max_px: u32) -> Option<(u32, u32, Vec<u8>)> {
         let fr = dec.GetFrame(0).ok()?;
         let (mut w0, mut h0) = (0, 0);
         fr.GetSize(&mut w0, &mut h0).ok()?;
+        let source: IWICBitmapSource = if trim_icon {
+            if w0 != h0 || !(1..=1024).contains(&w0) {
+                return None;
+            }
+            let rgba = f.CreateFormatConverter().ok()?;
+            rgba.Initialize(&fr, &GUID_WICPixelFormat32bppPBGRA, WICBitmapDitherTypeNone, None, 0.0, WICBitmapPaletteTypeCustom).ok()?;
+            let mut pixels = vec![0; (w0 * h0 * 4) as usize];
+            rgba.CopyPixels(std::ptr::null(), w0 * 4, &mut pixels).ok()?;
+            let bounds = icon_bounds(w0, &pixels)?;
+            let crop = f.CreateBitmapClipper().ok()?;
+            crop.Initialize(&rgba, &bounds).ok()?;
+            w0 = bounds.Width as u32;
+            h0 = bounds.Height as u32;
+            crop.cast().ok()?
+        } else {
+            fr.cast().ok()?
+        };
         let k = (max_px as f32 / w0.max(h0) as f32).min(1.0);
         let (w1, h1) = (((w0 as f32 * k) as u32).max(1), ((h0 as f32 * k) as u32).max(1));
         let sc = f.CreateBitmapScaler().ok()?;
-        sc.Initialize(&fr, w1, h1, WICBitmapInterpolationModeFant).ok()?;
+        sc.Initialize(&source, w1, h1, WICBitmapInterpolationModeFant).ok()?;
         let cv = f.CreateFormatConverter().ok()?;
         cv.Initialize(&sc, &GUID_WICPixelFormat32bppPBGRA, WICBitmapDitherTypeNone, None, 0.0, WICBitmapPaletteTypeCustom).ok()?;
         let mut px = vec![0u8; (w1 * h1 * 4) as usize];
@@ -955,6 +1374,7 @@ fn create_formats() -> Fonts {
     Fonts {
         body: format(&ui, 13.0, body, l, false),
         side: format(&ui, 13.0, body, l, false),
+        busca_titulo: format(&ui, 13.0, DWRITE_FONT_WEIGHT_SEMI_BOLD, l, true),
         small: format(&ui, 11.0, body, l, true),
         bold: format(&ui, 13.0, DWRITE_FONT_WEIGHT_SEMI_BOLD, l, false),
         title: format(&disp, 15.0, DWRITE_FONT_WEIGHT_BOLD, l, false),
@@ -969,6 +1389,7 @@ fn create_formats() -> Fonts {
         lf_b: leo(12.0, true, l, false),
         lf_s: leo(11.0, false, l, true),
         lf_sc: leo(11.0, false, c, true),
+        lf_busca_titulo: leo(12.0, true, c, true),
         lf_t: leo(13.0, false, c, false),
     }
 }
@@ -1002,7 +1423,11 @@ fn colors() -> Pal {
         p.group = if dark { col(1.0, 1.0, 1.0, 0.088) } else { col(0.0, 0.0, 0.0, 0.031) };
         p.divider = if dark { col(0.0, 0.0, 0.0, 0.5) } else { col(0.0, 0.0, 0.0, 0.06) };
         if a().win_active {
-            p.side_sel = accent();
+            p.side_sel = if dark && personal_layout() && setting("destaque", "azul") == "azul" {
+                gg_rgb(0x3478F6)
+            } else {
+                accent()
+            };
         }
         return p;
     }
@@ -1102,6 +1527,20 @@ fn side_rolo_px() -> f32 {
 }
 
 // ================= Navegação
+// Do not consume the change signal until the active editor can safely rebuild.
+fn idle_settings_read(busy: bool, read: impl FnOnce() -> bool) -> Option<bool> {
+    if busy { None } else { Some(read()) }
+}
+
+#[test]
+fn settings_edits_defer_external_changes_until_interaction_ends() {
+    let mut changed = true;
+    let mut read = || std::mem::take(&mut changed);
+    assert_eq!(idle_settings_read(true, &mut read), None);
+    assert_eq!(idle_settings_read(false, &mut read), Some(true));
+    assert_eq!(idle_settings_read(false, &mut read), Some(false));
+}
+
 fn show_page() {
     if a().hist_at < 0 {
         return;
@@ -1121,17 +1560,41 @@ fn show_page() {
     };
     let mut p = b();
     p.title = t;
+    if let Some(alvo) = a().foco_busca.as_ref().map(|f| f.alvo) {
+        if !mesmo_alvo_busca(alvo, &a().page, &p) {
+            a().foco_busca = None;
+        }
+    }
     a().page = Rc::new(p);
 }
+
+fn mesmo_alvo_busca(alvo: Alvo, anterior: &Page, novo: &Page) -> bool {
+    let Some((antes, depois)) = anterior.groups.get(alvo.grupo).zip(novo.groups.get(alvo.grupo)) else {
+        return false;
+    };
+    if antes.title != depois.title {
+        return false;
+    }
+    let Some(i) = alvo.linha else { return antes.subtitle == depois.subtitle; };
+    antes.rows.get(i).zip(depois.rows.get(i)).is_some_and(|(a, b)| {
+        a.kind == b.kind && a.label == b.label && a.button == b.button
+            && (!a.label.is_empty() || a.detail == b.detail)
+    })
+}
+
 fn select_side(i: usize) {
     if i >= sidebar_items().len() {
         return;
     }
-    if a().leo_all {
+    if a().foco_busca.take().is_some() {
+        invalidate();
+    }
+    if leo() && (a().leo_all || searching()) {
         // Leopard: abriu um painel
         a().leo_all = false;
         a().search.set_text("", false);
         a().search_focus = false;
+        update_side_visible();
         invalidate();
     }
     if a().hist_at >= 0 {
@@ -1159,68 +1622,361 @@ fn go(delta: i32) {
     if to < 0 || to as usize >= a().hist.len() {
         return;
     }
+    a().foco_busca = None;
+    if !a().hist[a().hist_at as usize].stack.is_empty() || !a().hist[to as usize].stack.is_empty() {
+        navegacao::transicao(delta.signum() as f32);
+    }
     a().hist_at = to;
     show_page();
     a().scroll_s.snap(0.0);
     invalidate();
 }
-// Issue #292: a busca só olhava o nome do painel e umas palavras-chave; "gênio" não achava a opção do efeito. Agora
-// cada painel é montado uma vez (na primeira busca) e entram no texto procurado os títulos dos grupos, os rótulos, as
-// descrições e as opções de cada linha, no português do código e na língua do WacOS.
-static SIDE_TEXTO: Global<Vec<Option<String>>> = Global::new(Vec::new());
-fn texto_do_painel(i: usize) -> String {
-    let items = sidebar_items();
-    let cache = SIDE_TEXTO.get();
-    if cache.len() != items.len() {
-        *cache = vec![None; items.len()];
+// Guarda os textos por campo para mostrar de onde veio o resultado (issue #292).
+struct PaginaIndexada {
+    rota: Rc<[String]>,
+    caminho: Rc<str>,
+    indice: IndicePainel,
+    atalhos: Vec<(Alvo, Rc<[String]>)>,
+}
+
+struct ResultadoPagina {
+    rota: Rc<[String]>,
+    caminho: Rc<str>,
+    texto: Resultado,
+}
+
+type ResultadosBusca = Rc<[(usize, Option<ResultadoPagina>)]>;
+
+struct PaginaPendente {
+    painel: usize,
+    rota: Vec<String>,
+    montar: Builder,
+}
+
+struct IndiceBusca {
+    idioma: usize,
+    paineis: Vec<Vec<PaginaIndexada>>,
+    pendentes: Vec<PaginaPendente>,
+}
+
+static SIDE_TEXTO: Global<Option<IndiceBusca>> = Global::new(None);
+
+thread_local! {
+    static INDEXANDO_BUSCA: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+pub fn indexando_busca() -> bool {
+    INDEXANDO_BUSCA.get()
+}
+
+fn montar_indice<T>(f: impl FnOnce() -> T) -> T {
+    let anterior = INDEXANDO_BUSCA.replace(true);
+    let resultado = f();
+    INDEXANDO_BUSCA.set(anterior);
+    resultado
+}
+
+fn contexto_busca(it: &SideItem, rota: &[String]) -> String {
+    std::iter::once(tr(&it.name)).chain(rota.iter().take(rota.len().saturating_sub(1)).map(|s| tr(s)))
+        .collect::<Vec<_>>().join(" ")
+}
+
+fn textos_do_painel(it: &SideItem, pg: &Page, rota: &[String]) -> IndicePainel {
+    let titulo = rota.last().unwrap_or(&it.name);
+    let mut indice = IndicePainel::new(tr(titulo));
+    if !rota.is_empty() {
+        indice = indice.com_contexto(contexto_busca(it, rota));
     }
-    if let Some(t) = &cache[i] {
-        return t.clone();
-    }
-    let mut t = String::new();
-    let mut add = |s: &str| {
-        if s.is_empty() {
-            return;
+    let add = |indice: &mut IndicePainel, s: &str, prioridade, alvo| {
+        let traducao = tr(s);
+        if traducao != s {
+            indice.adicionar(s.replace(['\r', '\n'], " "), prioridade - 12, alvo);
         }
-        t.push(' ');
-        t.push_str(s);
-        let tr_ = tr(s);
-        if tr_ != s {
-            t.push(' ');
-            t.push_str(&tr_);
-        }
+        indice.adicionar(traducao.replace(['\r', '\n'], " "), prioridade, alvo);
     };
-    let pg = (items[i].build)();
-    for g in &pg.groups {
-        add(&g.title);
-        add(&g.subtitle);
-        for r in &g.rows {
-            add(&r.label);
-            add(&r.detail);
-            add(&r.button);
+    for (grupo, g) in pg.groups.iter().enumerate() {
+        let cabecalho = Alvo { grupo, linha: None };
+        indice.rotular(cabecalho, tr(&g.title));
+        add(&mut indice, &g.title, 34, Some(cabecalho));
+        add(&mut indice, &g.subtitle, 12, Some(cabecalho));
+        for (linha, r) in g.rows.iter().enumerate() {
+            let linha = Alvo { grupo, linha: Some(linha) };
+            let rotulo = if r.nota { &g.title } else if r.label.is_empty() { &r.button } else { &r.label };
+            indice.rotular(linha, tr(rotulo).replace(['\r', '\n'], " "));
+            let alvo = Some(linha);
+            add(&mut indice, &r.label, 38, alvo);
+            add(&mut indice, &r.detail, 12, alvo);
+            add(&mut indice, &r.button, 38, alvo);
             for o in &r.options {
-                add(o);
+                add(&mut indice, o, 34, alvo);
+                let rotulo = tr(&r.label);
+                let opcao = tr(o);
+                if !rotulo.is_empty() {
+                    indice.adicionar(format!("{rotulo} · {opcao}"), 30, alvo);
+                }
             }
         }
     }
-    let t = t.to_lowercase();
-    SIDE_TEXTO.get()[i] = Some(t.clone());
-    t
+    indice.adicionar(titulo.clone(), 18, None);
+    if rota.is_empty() {
+        indice.adicionar(it.keywords.clone(), -16, None);
+        if navegacao::ativa() {
+            indice.adicionar(navegacao::sinonimos(&it.id).into(), -22, None);
+        }
+    }
+    indice
+}
+
+fn indexar_pagina(it: &SideItem, pg: &Page, rota: &[String]) -> PaginaIndexada {
+    let caminho = std::iter::once(tr(&it.name)).chain(rota.iter().map(|s| tr(s)))
+        .collect::<Vec<_>>().join(busca::SEPARADOR_CAMINHO);
+    let atalhos = pg.groups.iter().enumerate().flat_map(|(grupo, g)| {
+        g.rows.iter().enumerate().filter_map(move |(linha, r)| {
+            r.subpagina.as_ref().map(|sub| (Alvo { grupo, linha: Some(linha) }, sub))
+        })
+    }).map(|(alvo, sub)| {
+        let rota = rota.iter().cloned().chain(std::iter::once(sub.titulo.clone())).collect();
+        (alvo, rota)
+    }).collect();
+    PaginaIndexada {
+        rota: Rc::from(rota),
+        caminho: caminho.into(),
+        indice: textos_do_painel(it, pg, rota),
+        atalhos,
+    }
+}
+
+impl IndiceBusca {
+    fn novo(idioma: usize, items: &[SideItem]) -> Self {
+        let mut paineis = Vec::with_capacity(items.len());
+        let mut pendentes = Vec::new();
+        for (painel, it) in items.iter().enumerate() {
+            if it.id == "conta" {
+                paineis.push(Vec::new());
+                continue;
+            }
+            // Nomes e palavras-chave disponíveis antes de montar qualquer painel.
+            paineis.push(vec![indexar_pagina(it, &Page::default(), &[])]);
+            pendentes.push(PaginaPendente { painel, rota: Vec::new(), montar: Rc::clone(&it.build) });
+        }
+        pendentes.reverse();
+        Self { idioma, paineis, pendentes }
+    }
+
+    fn indexar_proxima(&mut self, items: &[SideItem]) -> bool {
+        let Some(PaginaPendente { painel, rota, montar }) = self.pendentes.pop() else {
+            return false;
+        };
+        let pg = montar_indice(|| montar());
+        let indexada = indexar_pagina(&items[painel], &pg, &rota);
+        for sub in pg.groups.iter().rev().flat_map(|g| g.rows.iter().rev()).filter_map(|r| r.subpagina.as_ref()) {
+            if !rota.contains(&sub.titulo) {
+                let mut rota = rota.clone();
+                rota.push(sub.titulo.clone());
+                self.pendentes.push(PaginaPendente { painel, rota, montar: builder(sub.montar) });
+            }
+        }
+        if rota.is_empty() {
+            self.paineis[painel][0] = indexada;
+        } else {
+            self.paineis[painel].push(indexada);
+        }
+        true
+    }
+
+    fn buscar(&self, consulta: &Consulta) -> ResultadosBusca {
+        let buscar = |corrigir| {
+            self.paineis.iter().enumerate().flat_map(|(i, paginas)| {
+                paginas.iter().filter_map(move |p| {
+                    let (pontos, texto) = p.indice.buscar(consulta, corrigir)?;
+                    let atalho = p.atalhos.iter().find(|(alvo, _)| Some(*alvo) == texto.alvo).map(|(_, rota)| rota.clone());
+                    Some((i, pontos, ResultadoPagina { rota: p.rota.clone(), caminho: p.caminho.clone(), texto }, atalho))
+                })
+            }).collect::<Vec<_>>()
+        };
+        let mut vis = buscar(false);
+        if vis.is_empty() && self.pendentes.is_empty() && consulta.aceita_correcao() {
+            vis = buscar(true);
+        }
+        // Se a subpágina já aparece como resultado, omite a linha que só leva a ela.
+        let paginas_diretas: HashSet<_> = vis.iter().filter(|(_, _, r, _)| r.texto.alvo.is_none())
+            .map(|(i, _, r, _)| (*i, r.rota.clone())).collect();
+        vis.retain(|(i, _, _, atalho)| atalho.as_ref().is_none_or(|rota| !paginas_diretas.contains(&(*i, rota.clone()))));
+        vis.sort_by_key(|(_, pontos, _, _)| std::cmp::Reverse(*pontos));
+        vis.into_iter().map(|(i, _, resultado, _)| (i, Some(resultado))).collect()
+    }
+}
+
+fn indice_desatualizado(indice: &Option<IndiceBusca>, items: &[SideItem]) -> bool {
+    indice.as_ref().is_none_or(|i| i.idioma != idioma::current() || i.paineis.len() != items.len())
+}
+
+fn searching() -> bool {
+    !a().search_query.is_empty()
 }
 fn update_side_visible() {
-    let q = a().search.string().to_lowercase();
-    let n = sidebar_items().len();
-    a().side_visible = (0..n)
-        .filter(|&i| sidebar_items()[i].id != "conta") // é o cabeçalho da conta, no topo
-        .filter(|&i| {
-            if q.is_empty() {
-                return true;
-            }
-            let it = &sidebar_items()[i];
-            let base = format!("{} {} {}", it.name, tr(&it.name), it.keywords).to_lowercase();
-            base.contains(&q) || texto_do_painel(i).contains(&q)
-        })
-        .collect();
+    let consulta = Consulta::new(&a().search.string());
+    a().nav.selecao = None;
+    if consulta.frase != a().search_query {
+        a().foco_busca = None;
+        a().side_s.snap(0.0);
+        if leo() {
+            a().scroll_s.snap(0.0);
+        }
+    }
+    let items = sidebar_items();
+    let cache = SIDE_TEXTO.get();
+    let desatualizado = indice_desatualizado(cache, items);
+    if consulta.frase == a().search_query && !desatualizado {
+        return;
+    }
+    a().side_visible = if consulta.frase.is_empty() {
+        items.iter().enumerate().filter(|(_, it)| it.id != "conta").map(|(i, _)| (i, None)).collect()
+    } else {
+        if desatualizado {
+            *cache = Some(IndiceBusca::novo(idioma::current(), items));
+        }
+        cache.as_ref().unwrap().buscar(&consulta)
+    };
+    a().search_query = consulta.frase;
+    if searching() {
+        agendar_indice_busca();
+    }
+}
+
+fn agendar_indice_busca() {
+    if a().timer_busca || a().hwnd.0.is_null() {
+        return;
+    }
+    let cache = SIDE_TEXTO.get();
+    if indice_desatualizado(cache, sidebar_items()) || cache.as_ref().is_some_and(|i| !i.pendentes.is_empty()) {
+        a().timer_busca = unsafe { SetTimer(a().hwnd, T_BUSCA, 10, None) } != 0;
+    }
+}
+
+fn avancar_indice_busca() -> bool {
+    if !searching() && !a().search_focus {
+        return false;
+    }
+    let items = sidebar_items();
+    let cache = SIDE_TEXTO.get();
+    if indice_desatualizado(cache, items) {
+        *cache = Some(IndiceBusca::novo(idioma::current(), items));
+    }
+    let indice = cache.as_mut().unwrap();
+    let inicio = std::time::Instant::now();
+    // WM_TIMER deixa entrada e pintura passarem entre lotes.
+    while indice.indexar_proxima(items) {
+        if inicio.elapsed() >= std::time::Duration::from_millis(5) {
+            break;
+        }
+    }
+    if searching() {
+        let nova = indice.buscar(&Consulta::new(&a().search_query));
+        if let Some(pos) = a().nav.selecao {
+            a().nav.selecao = a().side_visible.get(pos).and_then(|(i, r)| {
+                let rota = &r.as_ref()?.rota;
+                nova.iter().position(|(j, s)| i == j && s.as_ref().is_some_and(|s| &s.rota == rota))
+            });
+        }
+        a().side_visible = nova;
+        invalidate();
+    }
+    !indice.pendentes.is_empty()
+}
+
+fn estado_busca_vazia() -> String {
+    if a().timer_busca {
+        tr_pick("Buscando…", "Searching…")
+    } else {
+        tr_pick("Nenhum resultado.", "No results.")
+    }
+}
+
+fn resultado_selecionado(i: usize, resultado: Option<&ResultadoPagina>) -> bool {
+    let Some(e) = usize::try_from(a().hist_at).ok().and_then(|n| a().hist.get(n)) else { return false; };
+    e.side == i as i32 && resultado.is_none_or(|r| {
+        e.stack.len() == r.rota.len() && e.stack.iter().zip(r.rota.iter()).all(|((titulo, _), passo)| titulo == passo)
+    })
+}
+
+fn abrir_rota(i: usize, rota: &[String]) -> bool {
+    select_side(i);
+    let mut pagina = Rc::clone(&a().page);
+    let mut caminho = Vec::new();
+    for (n, passo) in rota.iter().enumerate() {
+        let sub = pagina.groups.iter().flat_map(|g| &g.rows)
+            .filter_map(|r| r.subpagina.as_ref()).find(|sub| sub.titulo == *passo).cloned();
+        let Some(sub) = sub else { return false; };
+        if n + 1 < rota.len() {
+            pagina = Rc::new(montar_indice(sub.montar));
+        }
+        caminho.push(sub);
+    }
+    if let Some((destino, ancestrais)) = caminho.split_last() {
+        // Registra os pais para Voltar sem ler dados de cada tela intermediária.
+        for sub in ancestrais {
+            registra_subpagina(&sub.titulo, builder(sub.montar));
+        }
+        if let Some(abrir) = destino.abrir {
+            abrir();
+        } else {
+            push_page(&destino.titulo, destino.montar);
+        }
+    }
+    true
+}
+
+fn abrir_resultado_busca(vis: ResultadosBusca, pos: usize) {
+    let Some((i, resultado)) = vis.get(pos) else { return; };
+    let i = *i;
+    let Some(resultado) = resultado else { select_side(i); return; };
+    navegacao::lembrar();
+    a().nav.selecao = None;
+    let consulta = Consulta::new(&a().search_query);
+    if (leo() || !resultado_selecionado(i, Some(resultado))) && !abrir_rota(i, &resultado.rota) {
+        return;
+    }
+    a().search_focus = false;
+    // O painel pode ter mudado desde que entrou no índice. Localiza a linha
+    // na página aberta, usando a consulta original (inclusive no Leopard).
+    let indice = textos_do_painel(&sidebar_items()[i], &a().page, &resultado.rota);
+    let encontrado = indice.buscar(&consulta, false)
+        .or_else(|| consulta.aceita_correcao().then(|| indice.buscar(&consulta, true)).flatten());
+    a().foco_busca = encontrado.and_then(|(_, r)| r.alvo)
+        .map(|alvo| FocoBusca { alvo, revelar: true, area: None });
+    invalidate();
+}
+
+fn desenhar_foco_busca(c: &Ctx, alvo: Alvo, area: RectF) {
+    let Some(foco) = a().foco_busca.as_mut().filter(|f| f.alvo == alvo) else {
+        return;
+    };
+    if foco.revelar {
+        foco.area = Some(area);
+    }
+    if area.bottom - area.top > 4.0 {
+        let r = inflate(area, -2.0);
+        let acc = c.accent;
+        unsafe {
+            fill_rr(c, r, 6.0, col(acc.r, acc.g, acc.b, 0.13));
+            stroke_rr(c, r, 6.0, acc, 1.5);
+        }
+    }
+}
+
+fn rolo_alvo_busca(atual: f32, area: RectF, topo: f32, fundo: f32, maximo: f32) -> f32 {
+    let topo = topo + 12.0;
+    let fundo = fundo - 12.0;
+    if area.top >= topo && area.bottom <= fundo {
+        return atual;
+    }
+    let delta = if area.bottom - area.top > fundo - topo {
+        area.top - topo
+    } else {
+        (area.top + area.bottom - topo - fundo) * 0.5
+    };
+    (atual + delta).clamp(0.0, maximo)
 }
 
 // ================= Layout do conteúdo
@@ -1581,11 +2337,13 @@ fn draw_row(c: &Ctx, r: &Row, rr_: RectF, gi: usize, ri: usize) {
     if r.icon != 0 {
         let cy = if r.detail.is_empty() { (rr_.top + rr_.bottom) / 2.0 } else { rr_.top + 21.0 };
         let sym = symbol_for(&r.label);
-        if a().tahoe && setting("estilo_icones", "padrao") == "transparente" {
-            tile_clear(c, rf(x, cy - 11.0, x + 22.0, cy + 11.0), r.icon, &sym);
-        } else {
-            tile_any(c, rf(x, cy - 11.0, x + 22.0, cy + 11.0), r.icon, r.icon_color, &sym);
-        }
+        let id = match r.label.as_str() {
+            "VPN" => "vpn",
+            "AirDrop e Continuidade" => "sym-airplay.audio",
+            "Time Machine" => "sym-clock.arrow.trianglehead.counterclockwise.rotate.90",
+            _ => "",
+        };
+        tile(c, rf(x, cy - 11.0, x + 22.0, cy + 11.0), r.icon, r.icon_color, &sym, id);
         x += 32.0;
     }
     // área à direita (controle), para o rótulo não passar por cima
@@ -1753,12 +2511,23 @@ fn leo_popup_box(c: &Ctx, b: RectF, cy: f32) {
 }
 
 // ================= Barra lateral
+/// semaforos_direita=1: a faixa dos três botões é a da direita, com a mesma largura espelhada
+fn faixa_x(p: Ponto, x0: f32, x1: f32) -> bool {
+    let (cw, _) = client_dip();
+    if semaforo::direita() {
+        p.x >= cw - x1 && p.x < cw - x0
+    } else {
+        p.x >= x0 && p.x < x1
+    }
+}
 fn draw_lights(c: &Ctx) {
     let on = semaforo::pick([col(1.0, 0.373, 0.341, 1.0), col(0.996, 0.737, 0.18, 1.0), col(0.157, 0.784, 0.251, 1.0)], semaforo::Kind::Fill);
     let lit = a().win_active || a().hover_lights;
     let dark = a().dark;
+    let (cw, _) = client_dip();
     for k in 0..3 {
-        let p = pt(23.0 + k as f32 * 23.0, 25.0); // padrão do projeto: 14 pt, 23 entre centros
+        // padrão do projeto: 14 pt, 23 entre centros; semaforos_direita=1 espelha para a direita
+        let p = pt(semaforo::luz_x(k as i32, cw, 23.0, 23.0), 25.0);
         unsafe {
             fill_ellipse(c, p, 7.0, if lit {
                 on[k]
@@ -1842,6 +2611,43 @@ fn sidebar_clip(m: M, hh: f32) -> RectF {
     rf(0.0, top, m.side_w, bottom.max(top))
 }
 
+struct AlturasResultado {
+    titulo: f32,
+    caminho: f32,
+    trecho: f32,
+}
+
+impl AlturasResultado {
+    fn total(&self) -> f32 {
+        self.titulo + self.caminho + self.trecho
+    }
+}
+
+fn medir_resultado(resultado: &ResultadoPagina, fontes: (&IDWriteTextFormat, &IDWriteTextFormat), largura: f32) -> AlturasResultado {
+    AlturasResultado {
+        titulo: text_height_literal(resultado.texto.titulo.texto(), fontes.0, largura).ceil() + 3.0,
+        caminho: text_height_literal(&resultado.caminho, fontes.1, largura).ceil() + 3.0,
+        trecho: if resultado.texto.trecho.is_some() { 18.0 } else { 0.0 },
+    }
+}
+
+fn desenhar_resultado(pos: usize, c: &Ctx, resultado: &ResultadoPagina, area: RectF, alturas: &AlturasResultado, fontes: (&IDWriteTextFormat, &IDWriteTextFormat), cores: (Cor, Cor)) {
+    let (x0, x1) = (area.left, area.right);
+    let fim_titulo = area.top + alturas.titulo;
+    busca::desenhar(c, &resultado.texto.titulo, rf(x0, area.top, x1, fim_titulo), fontes.0, cores.0);
+    let fim_caminho = fim_titulo + alturas.caminho;
+    let pais = Cor { a: (cores.1.a + 0.08).min(1.0), ..cores.1 };
+    let destino = Cor { a: cores.0.a * 0.9, ..cores.0 };
+    let area_caminho = rf(x0, fim_titulo, x1, fim_caminho);
+    if !resultado.rota.is_empty() && a().nav_ativa {
+        a().nav.caminhos.push((pos, area_caminho));
+    }
+    busca::desenhar_caminho(c, &resultado.caminho, area_caminho, fontes.1, pais, destino);
+    if let Some(trecho) = &resultado.texto.trecho {
+        busca::desenhar(c, trecho, rf(x0, fim_caminho, x1, fim_caminho + alturas.trecho), fontes.1, cores.1);
+    }
+}
+
 fn draw_sidebar(c0: &Ctx, pal: &Pal, hh: f32) {
     let m = a().m;
     let panel = if golden() { rf(0.0, 0.0, m.side_w - 0.5, hh) } else { panel_rect(hh) };
@@ -1863,44 +2669,71 @@ fn draw_sidebar(c0: &Ctx, pal: &Pal, hh: f32) {
     let side_scroll = side_rolo_px();
     let mut y = m.account_y - side_scroll;
     let items = sidebar_items();
+    let searching = searching();
+    let vis = Rc::clone(&a().side_visible);
+    a().side_desenhada = Rc::clone(&vis);
     // conta (no topo, como "Iniciar sessão com sua Conta Apple")
-    if a().search.is_empty() {
+    if !searching {
         let inf = sistema::about();
+        // mesma coluna dos ícones da lista (centro = ícone) e o nome começa onde começa o texto dos itens
+        let row_l = if tahoe && !golden() { 13.0 } else { 10.0 };
+        let icon_cx = row_l + 8.0 + 10.0;
+        let text_x = icon_cx + 10.0 + 8.0;
         let ar = rf(10.0, y, m.side_w - 10.0, y + ACCOUNT_H);
-        let mc = pt(30.0, y + ACCOUNT_H / 2.0);
+        let mc = pt(icon_cx, y + ACCOUNT_H / 2.0);
+        let ra = 11.0;
         unsafe {
             match account_picture() {
-                Some(pic) if push_ellipse(c, mc, 17.0) => {
-                    c.rt.DrawBitmap(&pic, Some(&rf(mc.x - 17.0, mc.y - 17.0, mc.x + 17.0, mc.y + 17.0)), 1.0, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, None);
+                Some(pic) if push_ellipse(c, mc, ra) => {
+                    c.rt.DrawBitmap(&pic, Some(&rf(mc.x - ra, mc.y - ra, mc.x + ra, mc.y + ra)), 1.0, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, None);
                     c.rt.PopLayer();
                 }
-                _ if modo_foto() => paginas::avatar_exemplo(c, mc, 17.0),
+                _ if modo_foto() => paginas::avatar_exemplo(c, mc, ra),
                 _ => {
-                    fill_ellipse(c, mc, 17.0, if dark { col(0.55, 0.55, 0.58, 1.0) } else { col(0.62, 0.62, 0.65, 1.0) });
-                    text(c, &g1(0xE77B), rf(mc.x - 17.0, mc.y - 17.0, mc.x + 17.0, mc.y + 17.0), &c.glyph, col(1.0, 1.0, 1.0, 1.0));
+                    fill_ellipse(c, mc, ra, if dark { col(0.55, 0.55, 0.58, 1.0) } else { col(0.62, 0.62, 0.65, 1.0) });
+                    text(c, &g1(0xE77B), rf(mc.x - ra, mc.y - ra, mc.x + ra, mc.y + ra), &c.glyph, col(1.0, 1.0, 1.0, 1.0));
                 }
             }
         }
-        text(c, &inf.full_name, rf(54.0, y + 8.0, m.side_w - 12.0, y + 26.0), &a().f.bold.clone(), pal.text);
+        text(c, &inf.full_name, rf(text_x, y + 8.0, m.side_w - 12.0, y + 26.0), &a().f.bold.clone(), pal.text);
         // como no Mac (pedido de 05/12/2026): "Conta Apple" embaixo do nome, sem falar em Windows
-        text(c, "Conta Apple", rf(54.0, y + 25.0, m.side_w - 12.0, y + 41.0), &a().f.body.clone(), pal.text2);
+        text(c, "Conta Apple", rf(text_x, y + 25.0, m.side_w - 12.0, y + 41.0), &a().f.body.clone(), pal.text2);
         a().hits.push(hit(H::Account, ar, -1, -1));
         y += ACCOUNT_H + 10.0;
     } else {
         y = m.search_y + SEARCH_H + 14.0 - side_scroll;
+        if vis.is_empty() {
+            text(c, &estado_busca_vazia(), rf(18.0, y, m.side_w - 10.0, y + m.side_row), &c.body, pal.text2);
+        }
     }
-    let cur = if a().hist_at >= 0 { a().hist[a().hist_at as usize].side } else { -1 };
     let mut last_group = -100;
     let side_f = a().f.side.clone();
-    let searching = !a().search.is_empty();
-    for &i in &a().side_visible.clone() {
+    let inset = if personal_layout() { 4.0 } else { 8.0 };
+    let busca_f = a().f.busca_titulo.clone();
+    for (pos, (i, resultado)) in vis.iter().enumerate() {
+        let i = *i;
         let it = &items[i];
         if !searching && last_group != -100 && it.group != last_group {
             y += SIDE_GAP;
         }
         last_group = it.group;
-        let r = if tahoe && !golden() { rf(13.0, y, m.side_w - 8.0, y + m.side_row) } else { rf(10.0, y, m.side_w - 10.0, y + m.side_row) };
-        let sel = i as i32 == cur;
+        let (left, right) = if tahoe && !golden() { (13.0, m.side_w - 8.0) } else { (10.0, m.side_w - 10.0) };
+        let icon_size = if searching { 18.0 } else { 20.0 };
+        let text_left = left + icon_size + inset + if searching { 7.0 } else { 8.0 };
+        let text_right = right - inset;
+        let fontes = (&busca_f, &c.note);
+        let resultado = resultado.as_ref().map(|r| (r, medir_resultado(r, fontes, text_right - text_left)));
+        let altura = resultado.as_ref().map_or(m.side_row, |(_, medidas)| medidas.total() + 14.0);
+        let r = rf(left, y, right, y + altura);
+        if r.bottom <= 0.0 || r.top >= hh {
+            if searching {
+                // Keyboard navigation uses offscreen result bounds to scroll into view.
+                a().hits.push(hit(H::Side, r, i as i32, pos as i32));
+            }
+            y += altura + if searching { 2.0 } else { 0.0 };
+            continue;
+        }
+        let sel = resultado_selecionado(i, resultado.as_ref().map(|(r, _)| *r));
         let sel_r = if golden() {
             8.0
         } else if tahoe {
@@ -1909,7 +2742,13 @@ fn draw_sidebar(c0: &Ctx, pal: &Pal, hh: f32) {
             6.0
         };
         unsafe {
-            if sel && leo() {
+            if searching && navegacao::selecionado(pos) {
+                fill_rr(c, r, sel_r, Cor { a: 0.22, ..c.accent });
+                stroke_rr(c, inflate(r, -0.5), sel_r, Cor { a: 0.55, ..c.accent }, 1.0);
+            } else if sel && searching {
+                fill_rr(c, r, sel_r, col(pal.text.r, pal.text.g, pal.text.b, 0.075));
+                stroke_rr(c, inflate(r, -0.5), sel_r - 0.5, col(pal.text.r, pal.text.g, pal.text.b, 0.12), 1.0);
+            } else if sel && leo() {
                 let full = rf(0.0, r.top, m.side_w, r.bottom);
                 let act = a().win_active;
                 leo_fill(c, full, 0.0, &[(0.0, if act { col(0.43, 0.6, 0.85, 1.0) } else { col(0.68, 0.68, 0.7, 1.0) }), (1.0, if act { col(0.24, 0.44, 0.76, 1.0) } else { col(0.53, 0.53, 0.55, 1.0) })]);
@@ -1922,20 +2761,20 @@ fn draw_sidebar(c0: &Ctx, pal: &Pal, hh: f32) {
         let sym = symbol_for(&it.name);
         a().tile_bare = true;
         // centrado na linha (28 no Sequoia, 32 no Tahoe: o ícone ficava 2 px acima do nome, issue #259)
-        let icon_size = 20.0;
-        let inset = 8.0;
-        let ty = (r.top + r.bottom - icon_size) / 2.0;
+        let altura_icone = resultado.as_ref().map_or(m.side_row, |(_, medidas)| medidas.titulo + 14.0);
+        let ty = r.top + (altura_icone - icon_size) / 2.0;
         let icon_left = r.left + inset;
         let icon = rf(icon_left, ty, icon_left + icon_size, ty + icon_size);
-        if tahoe && setting("estilo_icones", "padrao") == "transparente" {
-            tile_clear(c, icon, it.glyph, &sym);
-        } else {
-            tile(c, icon, it.glyph, it.color, &sym);
-        }
+        tile(c, icon, it.glyph, it.color, &sym, &it.id);
         a().tile_bare = false;
-        text(c, &it.name, rf(icon.right + inset, r.top, r.right - inset, r.bottom), &side_f, if sel { pal.side_sel_text } else { pal.text });
-        a().hits.push(hit(H::Side, r, i as i32, -1));
-        y += m.side_row;
+        let cor = if sel && !searching { pal.side_sel_text } else { pal.text };
+        if let Some((resultado, medidas)) = resultado {
+            desenhar_resultado(pos, c, resultado, rf(text_left, r.top + 7.0, text_right, r.bottom), &medidas, fontes, (cor, pal.text2));
+        } else {
+            text(c, &it.name, rf(text_left, r.top, text_right, r.bottom), &side_f, cor);
+        }
+        a().hits.push(hit(H::Side, r, i as i32, pos as i32));
+        y += altura + if searching { 2.0 } else { 0.0 };
     }
     a().side_h = y + side_scroll + 12.0 - m.account_y;
     unsafe {
@@ -2179,30 +3018,41 @@ fn leo_row(c: &Ctx, r: &Row, rr_: RectF, x0: f32, col_x: f32, gi: usize, ri: usi
 }
 fn leo_show_all(c: &Ctx, sw: f32, top: f32) {
     let items = sidebar_items();
-    let q = !a().search.is_empty();
+    let q = searching();
     let mut y = top - rolo_px();
     let lf_b = a().f.lf_b.clone();
     let lf_sc = a().f.lf_sc.clone();
-    for (band, (name, ids)) in LEO_CATS.iter().filter_map(|(n, ids)| {
-        let idx: Vec<usize> = ids.iter().filter_map(|id| {
-            let i = sidebar_index_for(id);
-            if i < 0 || (q && !a().side_visible.contains(&(i as usize))) {
-                None
-            } else {
-                Some(i as usize)
-            }
-        }).collect();
-        if idx.is_empty() {
-            None
+    let busca_f = a().f.lf_busca_titulo.clone();
+    let fontes = (&busca_f, &lf_sc);
+    let vis = Rc::clone(&a().side_visible);
+    a().side_desenhada = Rc::clone(&vis);
+    if q && vis.is_empty() {
+        text(c, &estado_busca_vazia(), rf(12.0, top + 12.0, sw - 12.0, top + 36.0), &lf_sc, c.text2);
+    }
+    let bands: Vec<(&str, Vec<usize>)> = if q {
+        vec![("", (0..vis.len()).collect())]
+    } else {
+        LEO_CATS.iter().map(|(name, ids)| {
+            let ids = ids.iter().filter_map(|id| {
+                let i = usize::try_from(sidebar_index_for(id)).ok()?;
+                vis.iter().position(|(painel, _)| *painel == i)
+            }).collect();
+            (*name, ids)
+        }).collect()
+    };
+    for (band, (name, ids)) in bands.into_iter().filter(|(_, ids)| !ids.is_empty()).enumerate() {
+        let pitch = if q { 152.0 } else { 84.0 };
+        let row_h = if q {
+            let texto_h = ids.iter().filter_map(|&pos| vis[pos].1.as_ref())
+                .map(|r| medir_resultado(r, fontes, pitch - 4.0).total()).fold(0.0f32, f32::max);
+            48.0 + texto_h
         } else {
-            Some((*n, idx))
-        }
-    }).enumerate() {
-        const PITCH: f32 = 84.0;
-        const ROWH: f32 = 82.0;
-        let per_row = (((sw - 24.0) / PITCH) as usize).max(1);
+            82.0
+        };
+        let band_top = if q { 14.0 } else { 24.0 };
+        let per_row = (((sw - 24.0) / pitch) as usize).max(1);
         let rows = ids.len().div_ceil(per_row);
-        let h = 24.0 + rows as f32 * ROWH + 6.0;
+        let h = band_top + rows as f32 * row_h + 6.0;
         unsafe {
             // faixas alternadas (cinza claro / cinza do 10.5) com a linha fina entre elas
             c.br.SetColor(&if band % 2 == 0 { col(0.93, 0.93, 0.93, 1.0) } else { col(0.87, 0.87, 0.87, 1.0) });
@@ -2210,31 +3060,46 @@ fn leo_show_all(c: &Ctx, sw: f32, top: f32) {
             c.br.SetColor(&col(0.0, 0.0, 0.0, 0.12));
             c.rt.FillRectangle(&rf(0.0, y + h - 1.0, sw, y + h), &c.br);
         }
-        leo_text(c, &tr(name), rf(12.0, y + 4.0, sw, y + 22.0), &lf_b, col(0.0, 0.0, 0.0, 0.75), true);
-        for (k, &i) in ids.iter().enumerate() {
-            let x = 14.0 + (k % per_row) as f32 * PITCH;
-            let iy = y + 24.0 + (k / per_row) as f32 * ROWH;
+        if !name.is_empty() {
+            leo_text(c, &tr(name), rf(12.0, y + 4.0, sw, y + 22.0), &lf_b, col(0.0, 0.0, 0.0, 0.75), true);
+        }
+        for (k, &pos) in ids.iter().enumerate() {
+            let (i, resultado) = &vis[pos];
+            let i = *i;
+            let resultado = resultado.as_ref();
+            let x = 14.0 + (k % per_row) as f32 * pitch;
+            let iy = y + band_top + (k / per_row) as f32 * row_h;
+            if q && navegacao::selecionado(pos) {
+                unsafe { fill_rr(c, rf(x, iy, x + pitch, iy + row_h), 7.0, Cor { a: 0.22, ..c.accent }); }
+            }
             if let Some(b) = bitmap_from_file(&leo_icon_path(&items[i].id), 64) {
                 unsafe {
-                    c.rt.DrawBitmap(&b, Some(&rf(x + PITCH / 2.0 - 20.0, iy, x + PITCH / 2.0 + 20.0, iy + 40.0)), 1.0, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, None);
+                    c.rt.DrawBitmap(&b, Some(&rf(x + pitch / 2.0 - 20.0, iy, x + pitch / 2.0 + 20.0, iy + 40.0)), 1.0, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, None);
                 }
             }
-            text(c, &tr(&items[i].name), rf(x + 2.0, iy + 42.0, x + PITCH - 2.0, iy + ROWH), &lf_sc, col(0.0, 0.0, 0.0, 0.85));
-            a().hits.push(hit(H::Side, rf(x, iy, x + PITCH, iy + ROWH), i as i32, -1));
+            let label = rf(x + 2.0, iy + 42.0, x + pitch - 2.0, iy + row_h);
+            if let Some(resultado) = resultado {
+                let alturas = medir_resultado(resultado, fontes, pitch - 4.0);
+                desenhar_resultado(pos, c, resultado, label, &alturas, fontes, (c.text, c.text2));
+            } else {
+                text(c, &items[i].name, label, &lf_sc, c.text);
+            }
+            a().hits.push(hit(H::Side, rf(x, iy, x + pitch, iy + row_h), i as i32, pos as i32));
         }
         y += h;
     }
     a().content_h = y + rolo_px() - top + 8.0;
 }
 fn leo_page(c: &Ctx, sw: f32, sh: f32, top: f32) {
-    let (x0, x1) = (20.0, sw - 20.0);
+    let dx = navegacao::deslocamento();
+    let (x0, x1) = (20.0 + dx, sw - 20.0 + dx);
     let wd = x1 - x0;
     let col_x = x0 + 170f32.max(wd * 0.38);
     let mut y = top + 18.0 - rolo_px();
     let page = Rc::clone(&a().page);
     let (lf_b, lf_s) = (a().f.lf_b.clone(), a().f.lf_s.clone());
     for (gi, g) in page.groups.iter().enumerate() {
-        if g.rows.is_empty() && g.title.is_empty() {
+        if g.rows.is_empty() && g.title.is_empty() && g.subtitle.is_empty() {
             continue;
         }
         if gi > 0 {
@@ -2248,20 +3113,29 @@ fn leo_page(c: &Ctx, sw: f32, sh: f32, top: f32) {
             }
             y += 12.0;
         }
+        let th = if g.subtitle.is_empty() { 0.0 } else { text_height(&g.subtitle, &lf_s, wd) };
+        let cabecalho = if g.title.is_empty() { 0.0 } else { 22.0 };
+        let altura = cabecalho + if th > 0.0 { th + 4.0 } else { 0.0 };
+        if altura > 0.0 {
+            desenhar_foco_busca(c, Alvo { grupo: gi, linha: None }, rf(x0, y - 2.0, x1, y + altura));
+        }
         if !g.title.is_empty() {
             leo_text(c, &tr(&g.title), rf(x0, y, x1, y + 18.0), &lf_b, col(0.0, 0.0, 0.0, 0.8), true);
             y += 22.0;
         }
         if !g.subtitle.is_empty() {
-            let th = text_height(&g.subtitle, &lf_s, wd);
             text(c, &g.subtitle, rf(x0, y, x1, y + th + 2.0), &lf_s, col(0.0, 0.0, 0.0, 0.55));
             y += th + 8.0;
         }
         for (ri, r) in g.rows.iter().enumerate() {
             let rh = r.height_for_width.as_ref().map_or_else(|| leo_row_h(r, x1 - col_x), |height| height(x1 - x0));
             let rr_ = rf(x0, y, x1, y + rh);
+            desenhar_foco_busca(c, Alvo { grupo: gi, linha: Some(ri) }, rr_);
             if rr_.bottom > top - 60.0 && rr_.top < sh + 60.0 {
                 leo_row(c, r, rr_, x0, col_x, gi, ri);
+                if a().nav_ativa && !r.nota && r.kind != Kind::Custom {
+                    a().nav.linhas.push(hit(H::Row, rr_, gi as i32, ri as i32));
+                }
             }
             y += rh;
         }
@@ -2282,7 +3156,7 @@ fn render_leopard(rt: &ID2D1RenderTarget) {
     let c = make_ctx(rt, &br, &pal);
     let tool_h = a().m.tool_h;
     a().hits.clear();
-    let all = a().leo_all || !a().search.is_empty();
+    let all = a().leo_all || searching();
     unsafe {
         rt.Clear(Some(&rgb(232, 232, 232, 1.0)));
         rt.PushAxisAlignedClip(&rf(0.0, tool_h, sw, sh), D2D1_ANTIALIAS_MODE_ALIASED);
@@ -2300,7 +3174,7 @@ fn render_leopard(rt: &ID2D1RenderTarget) {
     leo_text(&c, &title, rf(80.0, 0.0, sw - 80.0, 22.0), &lf_t, col(0.0, 0.0, 0.0, if a().win_active { 0.85 } else { 0.45 }), true);
     let on = semaforo::pick([col(1.0, 0.373, 0.341, 1.0), col(0.996, 0.737, 0.18, 1.0), col(0.157, 0.784, 0.251, 1.0)], semaforo::Kind::Fill);
     for k in 0..3 {
-        let p = pt(14.5 + k as f32 * 21.0, 11.0);
+        let p = pt(semaforo::luz_x(k as i32, sw, 14.5, 21.0), 11.0);
         unsafe {
             fill_ellipse(&c, p, 7.0, if a().win_active || a().hover_lights { on[k] } else { col(0.75, 0.75, 0.75, 1.0) });
             semaforo::gloss(rt, p, 7.0, &br);
@@ -2372,6 +3246,8 @@ fn render_leopard(rt: &ID2D1RenderTarget) {
         a().search = f;
     }
     a().hits.push(hit(H::Search, sr, -1, -1));
+    if !all { navegacao::botao_ajuda(&c, sr.left - 16.0, 41.0); }
+    navegacao::recentes(&c);
     if a().sheet.open {
         a().hits.clear();
         draw_sheet(&c, &pal);
@@ -2412,7 +3288,20 @@ fn prende_rolo() {
     }
 }
 fn render(rt: &ID2D1RenderTarget) {
+    a().nav_ativa = navegacao::ativa();
+    a().nav.linhas.clear();
+    a().nav.caminhos.clear();
     render_pagina(rt);
+    if let Some(foco) = a().foco_busca.as_mut().filter(|f| f.revelar) {
+        foco.revelar = false;
+        if let Some(area) = foco.area.take() {
+            let destino = rolo_alvo_busca(rolo_px(), area, a().m.tool_h, client_dip().1, max_scroll());
+            if (destino - rolo_px()).abs() > 0.5 {
+                a().scroll_s.snap(destino);
+                invalidate();
+            }
+        }
+    }
     prende_rolo();
 }
 fn render_pagina(rt: &ID2D1RenderTarget) {
@@ -2512,8 +3401,9 @@ fn render_pagina(rt: &ID2D1RenderTarget) {
             leopard::metal(rt, rf(0.0, 0.0, sw, m.tool_h), a().win_active, dark, true, 0.0);
         }
         // conteúdo — Golden Gate: caixas a 21 da barra lateral e 20,5 da direita, a primeira a 64,5 do alto
-        let x0 = m.side_w + if golden() { 21.0 } else { PAD };
-        let x1 = sw - if golden() { 20.5 } else { PAD };
+        let dx = navegacao::deslocamento();
+        let x0 = m.side_w + dx + if golden() { 21.0 } else { PAD };
+        let x1 = sw + dx - if golden() { 20.5 } else { PAD };
         let wd = x1 - x0;
         // Tahoe (com a Composição): o conteúdo rola por baixo de Voltar/Avançar e do título (borda de rolagem desfocada)
         let cdc = match (&main_dc, tahoe) {
@@ -2529,6 +3419,8 @@ fn render_pagina(rt: &ID2D1RenderTarget) {
         let (bold_f, small_f) = (a().f.bold.clone(), a().f.small.clone());
         for (gi, g) in page.groups.iter().enumerate() {
             if golden() && !g.title.is_empty() && g.subtitle.is_empty() {
+                let hy = if gi > 0 { y + 30.5 } else { y };
+                desenhar_foco_busca(&cc, Alvo { grupo: gi, linha: None }, rf(x0, hy - 2.0, x1, hy + 21.0));
                 // macOS 27: 57,5 entre as caixas, com o título em negrito centrado a 39,5 da caixa de cima
                 if gi > 0 {
                     text(&cc, &g.title, rf(x0 + 10.0, y + 30.5, x1 - 10.0, y + 48.5), &bold_f, pal.text);
@@ -2546,6 +3438,7 @@ fn render_pagina(rt: &ID2D1RenderTarget) {
                     if gi > 0 {
                         y += 10.0;
                     }
+                    desenhar_foco_busca(&cc, Alvo { grupo: gi, linha: None }, rf(x0, y - 2.0, x1, y + hh - 2.0));
                     let mut hy = y;
                     if !g.title.is_empty() {
                         text(&cc, &g.title, rf(x0 + 10.0, hy, x1 - 10.0, hy + 18.0), &bold_f, pal.text);
@@ -2576,12 +3469,16 @@ fn render_pagina(rt: &ID2D1RenderTarget) {
             for (ri, r) in g.rows.iter().enumerate() {
                 let rh = row_height(r, wd);
                 let rr_ = rf(x0, ry, x1, ry + rh);
+                desenhar_foco_busca(&cc, Alvo { grupo: gi, linha: Some(ri) }, rr_);
                 if rr_.bottom > clip_top - 50.0 && rr_.top < sh + 50.0 {
                     if ri > 0 && g.boxed && !r.no_line {
                         cc.br.SetColor(&pal.line);
                         rt_c.FillRectangle(&rf(x0 + 10.0, ry - 0.5, x1 - 10.0, ry + 0.5), &cc.br);
                     }
                     draw_row(&cc, r, rr_, gi, ri);
+                    if a().nav_ativa && !r.nota && r.kind != Kind::Custom {
+                        a().nav.linhas.push(hit(H::Row, rr_, gi as i32, ri as i32));
+                    }
                 }
                 ry += rh;
             }
@@ -2628,7 +3525,7 @@ fn render_pagina(rt: &ID2D1RenderTarget) {
         a().hits.push(hit(H::Fwd, rf(m.side_w + 50.0, 10.0, m.side_w + 80.0, 40.0), -1, -1));
         if !(golden() && a().page.title == "Geral") {
             // macOS 27: a Geral não tem título na barra (tem o cartão grande)
-            text(&c, &a().page.title.clone(), rf(m.side_w + if tahoe { 94.0 } else { 88.0 }, 0.0, sw - 20.0, 50.0), &a().f.title.clone(), pal.text);
+            text(&c, &a().page.title.clone(), rf(m.side_w + if tahoe { 94.0 } else { 88.0 }, 0.0, sw - if a().nav_ativa { 42.0 } else { 20.0 }, 50.0), &a().f.title.clone(), pal.text);
         }
         if tahoe && !golden() && main_dc.is_some() {
             comum::tahoe::panel(rt, &br, panel_rect(sh), panel_r(), dark);
@@ -2650,6 +3547,8 @@ fn render_pagina(rt: &ID2D1RenderTarget) {
         }
     }
     draw_sidebar(&c, &pal, sh);
+    navegacao::botao_ajuda(&c, sw - 25.0, 25.0);
+    navegacao::recentes(&c);
     if a().sheet.open {
         a().hits.clear();
         draw_sheet(&c, &pal);
@@ -2811,7 +3710,11 @@ fn open_popup(h: &Hit) {
     let id = ctxmenu::show_items(a().hwnd, p, &items);
     if id > 0 {
         if let Some(s) = &r.set_idx {
+            a().previa = None;
             s(id - 1);
+            if a().previa.is_some() {
+                previas::revelar_efeito(h.r);
+            }
             show_page();
         }
     }
@@ -2832,18 +3735,21 @@ fn sheet_ok() {
 }
 fn click(p: Ponto) {
     let Some(h) = hit_at(p) else {
+        a().nav.selecao = None;
         if a().search_focus {
             a().search_focus = false;
             invalidate();
         }
         return;
     };
+    a().nav.selecao = None;
     if h.kind != H::Search {
         a().search_focus = false;
     }
     if h.kind == H::ShowAll {
         // Leopard: "Mostrar Todos" (a grade de painéis)
         a().leo_all = true;
+        a().foco_busca = None;
         a().search.set_text("", false);
         update_side_visible();
         a().scroll_s.snap(0.0);
@@ -2852,6 +3758,7 @@ fn click(p: Ponto) {
     }
     if h.kind == H::Back && leo() && !a().leo_all && a().hist_at <= 0 {
         a().leo_all = true;
+        a().foco_busca = None;
         a().scroll_s.snap(0.0);
         invalidate();
         return;
@@ -2873,6 +3780,7 @@ fn click(p: Ponto) {
         H::Fwd => go(1),
         H::Search => {
             a().search_focus = true;
+            agendar_indice_busca();
             a().caret_at = unsafe { GetTickCount() };
             let tf = if leo() { a().f.lf.clone() } else { a().f.body.clone() };
             a().search.click(dw(), &tf, p, false);
@@ -2880,7 +3788,13 @@ fn click(p: Ponto) {
                 SetTimer(hw, T_CARET, 530, None);
             }
         }
-        H::Side => select_side(h.a as usize),
+        H::Recente => navegacao::usar_recente(h.a),
+        H::Ajuda => navegacao::ajuda_pagina(),
+        H::Side => {
+            if !navegacao::caminho(h.b as usize, p) {
+                abrir_resultado_busca(Rc::clone(&a().side_desenhada), h.b as usize);
+            }
+        }
         H::Account => select_side_id("conta"),
         H::Toggle => {
             let Some(r) = row_of(&h) else { return };
@@ -2954,14 +3868,14 @@ fn side_rola_para(y: f32, suave: bool) {
     invalidate();
 }
 fn ensure_side_visible(side_idx: usize) {
-    if leo() || !a().search.is_empty() {
+    if leo() || searching() {
         return;
     }
     let items = sidebar_items();
     let m = a().m;
     let mut y = m.account_y + ACCOUNT_H + 10.0;
     let mut last_group = -100;
-    for &i in &a().side_visible {
+    for &(i, _) in a().side_visible.iter() {
         let it = &items[i];
         if last_group != -100 && it.group != last_group {
             y += SIDE_GAP;
@@ -2996,12 +3910,15 @@ fn step_anims() -> bool {
     let duration = if a().tahoe { 0.45 } else { 0.15 };
     a().toggle_anim.retain(|_, (start, _)| now.duration_since(*start).as_secs_f32() < duration);
     more |= !a().toggle_anim.is_empty();
+    more |= navegacao::deslocamento() != 0.0;
     more
 }
 fn snap_anims() {
     a().scroll_s.snap(a().scroll_s.target.clamp(0.0, max_scroll()));
     a().side_s.snap(a().side_s.target.clamp(0.0, side_max_scroll()));
     a().toggle_anim.clear();
+    a().nav.transicao = None;
+    a().previa = None;
 }
 fn side_max_scroll() -> f32 {
     (a().side_h - (client_dip().1 - a().m.account_y)).max(0.0)
@@ -3042,7 +3959,10 @@ fn hit_test_nc(h: HWND, l: LPARAM) -> LRESULT {
             }
             return LRESULT(HTCAPTION as isize);
         }
-        let lights = d.x >= 10.0 && d.x < 76.0 && d.y < 40.0;
+        if a().nav_ativa && d.y < m.tool_h && a().hits.iter().any(|h| h.kind == H::Ajuda && inr(&h.r, d)) {
+            return LRESULT(HTCLIENT as isize);
+        }
+        let lights = faixa_x(d, 10.0, 76.0) && d.y < 40.0;
         let arrows = d.x >= m.side_w + 10.0 && d.x < m.side_w + 84.0 && d.y < m.tool_h;
         if !lights && !arrows && d.y < m.tool_h - 4.0 && (d.x >= m.side_w || d.y < m.search_y - 4.0) {
             return LRESULT(HTCAPTION as isize);
@@ -3310,15 +4230,23 @@ extern "system" fn wnd_proc(h: HWND, m: u32, w_: WPARAM, l: LPARAM) -> LRESULT {
             WM_PAINT => {
                 let mut ps = PAINTSTRUCT::default();
                 BeginPaint(h, &mut ps);
+                a().shown_fp = a().pending_fp.take();
                 let more = if IsIconic(h).as_bool() {
                     snap_anims();
                     false
                 } else {
                     step_anims()
                 };
+                if let Some(previa) = &mut a().previa {
+                    previa.visivel = false;
+                }
                 paint();
                 let _ = EndPaint(h, &ps);
-                if more {
+                // Só continua enquanto a miniatura foi realmente desenhada.
+                if a().previa.as_ref().is_some_and(|p| !p.visivel) {
+                    a().previa = None;
+                }
+                if more || a().previa.is_some() {
                     invalidate();
                 }
                 return LRESULT(0);
@@ -3351,8 +4279,8 @@ extern "system" fn wnd_proc(h: HWND, m: u32, w_: WPARAM, l: LPARAM) -> LRESULT {
                     a().barra_hover = nb;
                     invalidate();
                 }
-                let hl = p.x >= 10.0 && p.x < 84.0 && p.y < 40.0;
-                ampliacao::verde(h, hl && (58.0..81.0).contains(&p.x));
+                let hl = faixa_x(p, 10.0, 84.0) && p.y < 40.0;
+                ampliacao::verde(h, hl && faixa_x(p, 58.0, 81.0));
                 if hl != a().hover_lights {
                     a().hover_lights = hl;
                     invalidate();
@@ -3373,6 +4301,10 @@ extern "system" fn wnd_proc(h: HWND, m: u32, w_: WPARAM, l: LPARAM) -> LRESULT {
                 return LRESULT(0);
             }
             WM_SETCURSOR if loword(l.0 as usize) == HTCLIENT => return LRESULT(1),
+            WM_RBUTTONUP => {
+                navegacao::contexto(pcli());
+                return LRESULT(0);
+            }
             WM_LBUTTONDOWN => {
                 let _ = SetFocus(h);
                 let p = pcli();
@@ -3389,10 +4321,23 @@ extern "system" fn wnd_proc(h: HWND, m: u32, w_: WPARAM, l: LPARAM) -> LRESULT {
                     }
                     return LRESULT(0);
                 }
+                if let Some(voltar) = hit_at(p).filter(|v| v.kind == H::Back && a().hist_at > 0 && a().nav_ativa) {
+                    if SetTimer(h, T_HISTORICO, 410, None) != 0 {
+                        a().nav.voltar = Some(voltar);
+                        SetCapture(h);
+                        return LRESULT(0);
+                    }
+                }
                 click(p);
                 return LRESULT(0);
             }
             WM_LBUTTONUP => {
+                if let Some(voltar) = a().nav.voltar.take() {
+                    let _ = KillTimer(h, T_HISTORICO);
+                    let _ = ReleaseCapture();
+                    if inr(&voltar.r, pcli()) { click(pcli()); }
+                    return LRESULT(0);
+                }
                 if a().barra_pega >= 0.0 {
                     a().barra_pega = -1.0;
                     let _ = ReleaseCapture();
@@ -3407,6 +4352,11 @@ extern "system" fn wnd_proc(h: HWND, m: u32, w_: WPARAM, l: LPARAM) -> LRESULT {
                     finish_slider(true);
                     show_page();
                 }
+                return LRESULT(0);
+            }
+            WM_CAPTURECHANGED | WM_CANCELMODE if a().nav.voltar.is_some() => {
+                a().nav.voltar = None;
+                let _ = KillTimer(h, T_HISTORICO);
                 return LRESULT(0);
             }
             WM_CAPTURECHANGED | WM_CANCELMODE if a().drag.0 >= 0 => {
@@ -3450,6 +4400,19 @@ extern "system" fn wnd_proc(h: HWND, m: u32, w_: WPARAM, l: LPARAM) -> LRESULT {
             WM_TIMER => {
                 match w_.0 {
                     T_SLIDE => flush_slide(),
+                    T_HISTORICO => {
+                        let _ = KillTimer(h, T_HISTORICO);
+                        if let Some(voltar) = a().nav.voltar.take() {
+                            let _ = ReleaseCapture();
+                            navegacao::historico(voltar);
+                        }
+                    }
+                    T_BUSCA => {
+                        if !avancar_indice_busca() {
+                            let _ = KillTimer(h, T_BUSCA);
+                            a().timer_busca = false;
+                        }
+                    }
                     T_BARRA => {
                         let _ = KillTimer(h, T_BARRA);
                         invalidate(); // o indicador de rolagem some
@@ -3463,24 +4426,30 @@ extern "system" fn wnd_proc(h: HWND, m: u32, w_: WPARAM, l: LPARAM) -> LRESULT {
                         let _ = BringWindowToTop(h);
                     }
                     T_REFRESH => {
-                        let settings_changed = load_settings();
-                        let theme_changed = reload_theme();
-                        if theme_changed {
-                            invalidate();
+                        if IsIconic(h).as_bool() || !IsWindowVisible(h).as_bool() || modo_foto() {
+                            return LRESULT(0);
                         }
                         let scrolling = a().scroll_s.is_animating() || a().side_s.is_animating();
-                        if !scrolling && !a().sheet.open && a().drag.0 < 0 && !ctxmenu::is_open() {
+                        let busy = scrolling || a().sheet.open || a().drag.0 >= 0 || ctxmenu::is_open();
+                        if let Some(settings_changed) = idle_settings_read(busy, load_settings) {
+                            let theme_changed = reload_theme();
                             let d = read_dark();
                             let dark_changed = d != a().dark;
                             if dark_changed {
                                 a().dark = d;
                                 apply_window_theme();
                             }
-                            // Armazenamento (!41) e as páginas com refresh_when_idle (!44) não se refazem a cada tique
-                            let idle_refresh = !storage::is_page(&a().page.title) && a().page.refresh_when_idle.as_ref().is_none_or(|refresh| refresh());
-                            if settings_changed || theme_changed || dark_changed || idle_refresh {
+                            // No full Page clone on each tick: the check only needs the title and the idle callback.
+                            let storage_page = storage::is_page(&a().page.title);
+                            let changed = settings_changed || theme_changed || dark_changed;
+                            if a().page.needs_rebuild(changed, storage_page) {
                                 show_page();
-                                invalidate();
+                                // Repaint only when what the page shows has changed.
+                                let fp = a().page.fingerprint();
+                                if changed || fp.is_none() || fp != a().shown_fp {
+                                    invalidate();
+                                    a().pending_fp = fp;
+                                }
                             } else if storage::sense_changed(&a().page.title) {
                                 invalidate();
                             }
@@ -3513,6 +4482,7 @@ extern "system" fn wnd_proc(h: HWND, m: u32, w_: WPARAM, l: LPARAM) -> LRESULT {
                 }
                 if ctrl && k == 0x46 {
                     a().search_focus = true;
+                    agendar_indice_busca();
                     let n = a().search.text.len() as i32;
                     a().search.select(0, n);
                     SetTimer(h, T_CARET, 530, None);
@@ -3532,6 +4502,7 @@ extern "system" fn wnd_proc(h: HWND, m: u32, w_: WPARAM, l: LPARAM) -> LRESULT {
                     return LRESULT(0);
                 }
                 if a().search_focus {
+                    if navegacao::tecla(v) { return LRESULT(0); }
                     if v == VK_ESCAPE {
                         a().search.set_text("", false);
                         a().search_focus = false;
@@ -3540,10 +4511,15 @@ extern "system" fn wnd_proc(h: HWND, m: u32, w_: WPARAM, l: LPARAM) -> LRESULT {
                         return LRESULT(0);
                     }
                     if v == VK_RETURN {
-                        if let Some(&i) = a().side_visible.first() {
-                            select_side(i);
+                        if !a().side_visible.is_empty() {
+                            abrir_resultado_busca(Rc::clone(&a().side_visible), a().nav.selecao.unwrap_or(0));
                         }
                         return LRESULT(0);
+                    }
+                    if ctrl && k == 0x56 && navegacao::ativa() {
+                        if let Some(link) = clipboard_get_text(h) {
+                            if navegacao::abrir_link(link.trim()) { return LRESULT(0); }
+                        }
                     }
                     if a().search.on_key(k, shift, ctrl) {
                         a().caret_at = GetTickCount();
@@ -3567,15 +4543,14 @@ extern "system" fn wnd_proc(h: HWND, m: u32, w_: WPARAM, l: LPARAM) -> LRESULT {
                 }
                 if v == VK_UP || v == VK_DOWN {
                     // anda pela barra lateral
-                    let cur = if a().hist_at >= 0 { a().hist[a().hist_at as usize].side } else { -1 };
                     let vis = a().side_visible.clone();
-                    let pos = match vis.iter().position(|&x| x as i32 == cur) {
+                    let pos = match vis.iter().position(|(i, r)| resultado_selecionado(*i, r.as_ref())) {
                         None => 0,
                         Some(p) => p as i32 + if v == VK_DOWN { 1 } else { -1 },
                     };
                     if pos >= 0 && (pos as usize) < vis.len() {
-                        let target_side = vis[pos as usize];
-                        select_side(target_side);
+                        let target_side = vis[pos as usize].0;
+                        abrir_resultado_busca(vis, pos as usize);
                         ensure_side_visible(target_side);
                     }
                 }
@@ -3609,7 +4584,7 @@ extern "system" fn wnd_proc(h: HWND, m: u32, w_: WPARAM, l: LPARAM) -> LRESULT {
                 if cd.dwData == 0x414A5354 && cd.cbData > 0 {
                     let id = String::from_utf16_lossy(std::slice::from_raw_parts(cd.lpData as *const u16, cd.cbData as usize / 2));
                     let i = sidebar_index_for(&id);
-                    if pedido_renomear(&id) {
+                    if navegacao::abrir_link(&id) || pedido_renomear(&id) {
                     } else if w_mapa::abrir(&id) {
                     } else if id == "armazenamento" {
                         select_side_id("geral");
@@ -3631,6 +4606,9 @@ extern "system" fn wnd_proc(h: HWND, m: u32, w_: WPARAM, l: LPARAM) -> LRESULT {
             WM_APP_REBUILD => {
                 load_settings();
                 reload_theme(); // Tema trocado aqui mesmo
+                if searching() {
+                    update_side_visible();
+                }
                 if a().drag.0 < 0 && !ctxmenu::is_open() {
                     show_page();
                 }
@@ -3652,6 +4630,8 @@ extern "system" fn wnd_proc(h: HWND, m: u32, w_: WPARAM, l: LPARAM) -> LRESULT {
             WM_EXITSIZEMOVE => guarda_janela(h),
             WM_CLOSE => {
                 guarda_janela(h);
+                flush_slide();
+                flush_settings_writes();
                 let _ = DestroyWindow(h);
                 return LRESULT(0);
             }
@@ -3799,7 +4779,7 @@ fn main() {
     let foto_dir = args.iter().position(|x| x == "--foto").and_then(|i| args.get(i + 1).cloned());
     let new_window = args.iter().any(|arg| arg == "--nova-janela");
     FOTO.store(foto_dir.is_some(), Ordering::Relaxed);
-    let page = args.iter().skip(1).find_map(|a_| a_.strip_prefix("--pagina=").map(|s| s.to_string()).or_else(|| if a_.starts_with("ms-settings:") { Some(a_.clone()) } else { None })).unwrap_or_default();
+    let page = args.iter().skip(1).find_map(|a_| a_.strip_prefix("--pagina=").map(|s| s.to_string()).or_else(|| if a_.starts_with("ms-settings:") || a_.starts_with(navegacao::PREFIXO) { Some(a_.clone()) } else { None })).unwrap_or_default();
     unsafe {
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
         // uma janela só: se já está aberta, só leva para a página pedida
@@ -3876,12 +4856,21 @@ fn main() {
         drag: (-1, -1, rf(0.0, 0.0, 0.0, 0.0)),
         slider_preview: None,
         toggle_anim: HashMap::new(),
-        side_visible: Vec::new(),
+        side_visible: Rc::from([]),
+        side_desenhada: Rc::from([]),
+        timer_busca: false,
+        nav: Default::default(),
+        previa: None,
+        nav_ativa: false,
+        search_query: String::new(),
+        foco_busca: None,
         barra_ate: 0,
         barra_hover: false,
         barra_pega: -1.0,
         tile_bare: false,
         foto: foto_dir.as_ref().map(|_| foto_size),
+        shown_fp: None,
+        pending_fp: None,
     });
     a().dark = read_dark();
     if let Some(l) = SETTINGS.get().get("idioma").cloned() {
@@ -3963,6 +4952,7 @@ fn main() {
             storage::open();
         }
         app2d::s().wnd = h;
+        navegacao::abrir_link(&page);
         ampliacao::janela_com_cantos(h);
         a().scale = GetDpiForWindow(h) as f32 / 96.0;
         let mg = MARGINS { cxLeftWidth: -1, cxRightWidth: -1, cyTopHeight: -1, cyBottomHeight: -1 };
@@ -3979,11 +4969,62 @@ fn main() {
             let _ = TranslateMessage(&msg);
             DispatchMessageW(&msg);
         }
+        flush_slide();
+        flush_settings_writes();
+    }
+}
+
+#[cfg(test)]
+mod settings_icon_tests {
+    use super::*;
+
+    #[test]
+    fn matches_sidebar_ids_before_page_symbols() {
+        let icons = HashMap::from([
+            ("geral".into(), "general.png".into()),
+            ("sym-gearshape.fill".into(), "gear.png".into()),
+            ("sym-gear.badge".into(), "update.png".into()),
+        ]);
+        assert_eq!(icon_path(&icons, "geral", "gearshape.fill").unwrap(), "general.png");
+        assert_eq!(icon_path(&icons, "", &symbol_for("Atualização de Software")).unwrap(), "update.png");
+        assert!(icon_path(&icons, "ilha", "menubar.dock.rectangle").is_none());
+    }
+
+    #[test]
+    fn both_png_margins_fill_the_same_tile_without_the_shadow() {
+        for (x, y, width) in [(7, 8, 114), (12, 12, 104)] {
+            let mut pixels = vec![0; 128 * 128 * 4];
+            for row in y..y + width {
+                for col in x..x + width {
+                    pixels[(row * 128 + col) * 4 + 3] = 255;
+                }
+            }
+            pixels[3] = 27;
+            let crop = icon_bounds(128, &pixels).unwrap();
+            assert_eq!((crop.X, crop.Y, crop.Width, crop.Height), (x as i32, y as i32, width as i32, width as i32));
+        }
+    }
+
+    #[test]
+    fn empty_files_fall_back_to_visible_dark_symbols() {
+        assert!(icon_bounds(128, &[]).is_none());
+        assert!(icon_bounds(32, &[0; 32 * 32 * 4]).is_none());
+        let ink = dark_symbol_color(0x1C1C1E);
+        assert!(ink.r > 0.9 && ink.g > 0.9 && ink.b > 0.9);
     }
 }
 
 #[cfg(test)]
 mod scroll_tests {
+    #[test]
+    fn revela_resultado_sem_mover_uma_linha_ja_visivel() {
+        let rect = |top, bottom| super::rf(0.0, top, 100.0, bottom);
+        let destino = |atual, area| super::rolo_alvo_busca(atual, area, 50.0, 400.0, 600.0);
+        assert_eq!(destino(125.0, rect(100.0, 150.0)), 125.0);
+        assert_eq!(destino(0.0, rect(520.0, 560.0)), 315.0);
+        assert_eq!(destino(100.0, rect(900.0, 940.0)), 600.0);
+        assert_eq!(destino(0.0, rect(300.0, 730.0)), 238.0);
+    }
     use super::ScrollSpring;
 
     #[test]
@@ -4034,5 +5075,140 @@ mod scroll_tests {
         assert!(!s.step_dt(0.016, 200.0, 1.0));
         assert_eq!(s.pos, 80.0);
         assert_eq!(s.vel, 0.0);
+    }
+}
+
+#[cfg(test)]
+mod settings_writer_tests {
+    use super::*;
+
+    #[test]
+    fn settings_writer_state_coalesces_and_recovers_failed_batches() {
+        let mut st = SettingsWriterState::default();
+        st.enqueue("tema".into(), "tahoe".into());
+        st.enqueue("tema".into(), "sequoia".into());
+        st.enqueue("destaque".into(), "azul".into());
+        assert_eq!(st.generation, 3);
+
+        let (batch1, gen1) = st.take_batch().unwrap();
+        assert_eq!(gen1, 3);
+        assert_eq!(batch1.get("tema").map(String::as_str), Some("sequoia"));
+        assert_eq!(batch1.get("destaque").map(String::as_str), Some("azul"));
+
+        // New change arrives while batch1 is in flight, then batch1 fails.
+        st.enqueue("tema".into(), "golden".into());
+        st.finish_err(batch1);
+
+        let mut loaded = BTreeMap::from([("other".into(), "1".into()), ("tema".into(), "old".into())]);
+        st.overlay(&mut loaded);
+        assert_eq!(loaded.get("other").map(String::as_str), Some("1"));
+        assert_eq!(loaded.get("destaque").map(String::as_str), Some("azul"));
+        assert_eq!(loaded.get("tema").map(String::as_str), Some("golden"));
+
+        // Retry merges failed batch with newer pending key overriding failed value.
+        let (batch2, gen2) = st.take_batch().unwrap();
+        assert_eq!(gen2, 4);
+        assert_eq!(batch2.get("tema").map(String::as_str), Some("golden"));
+        assert_eq!(batch2.get("destaque").map(String::as_str), Some("azul"));
+        st.finish_ok(gen2);
+        assert!(st.is_idle());
+        assert_eq!(st.flushed_generation, 4);
+    }
+
+    #[test]
+    fn async_settings_saver_does_not_block_while_lock_is_held_and_merges_external_writes() {
+        use std::sync::mpsc::channel;
+        use std::sync::{Arc, Mutex};
+        use std::time::{Duration, Instant};
+
+        let dir = std::env::temp_dir().join(format!(
+            "wacos-s11-test-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("ajustes.txt");
+        let lock_name = format!(
+            "Local\\WacOS_S11_Test_{}_{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        );
+
+        let notify_batches = Arc::new(Mutex::new(Vec::<BTreeMap<String, String>>::new()));
+        let notify_sink = notify_batches.clone();
+
+        let (locked_tx, locked_rx) = channel();
+        let (release_tx, release_rx) = channel();
+        let holder_path = path.clone();
+        let holder_lock = lock_name.clone();
+        let holder = std::thread::spawn(move || {
+            ajustes::com_trava_nomeada(&holder_lock, 2000, || {
+                locked_tx.send(()).unwrap();
+                let _ = release_rx.recv_timeout(Duration::from_secs(5));
+                // External Shell write while lock is held.
+                let external = BTreeMap::from([("shell_key".into(), "from_shell".into())]);
+                ajustes::gravar_texto_atomico_sem_trava(
+                    &holder_path,
+                    ajustes::serializar(&external).as_bytes(),
+                )
+                .unwrap();
+            })
+            .unwrap();
+        });
+        locked_rx.recv_timeout(Duration::from_secs(3)).unwrap();
+
+        let writer_path = path.clone();
+        let writer_lock = lock_name.clone();
+        let saver = SettingsSaver::with_hooks(
+            move |batch| {
+                ajustes::com_trava_nomeada(&writer_lock, 80, || {
+                    let mut m = match ajustes::ler(&writer_path) {
+                        Ok(existing) => existing,
+                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => BTreeMap::new(),
+                        Err(e) => return Err(e),
+                    };
+                    for (k, v) in batch {
+                        m.insert(k.clone(), v.clone());
+                    }
+                    ajustes::gravar_texto_atomico_sem_trava(
+                        &writer_path,
+                        ajustes::serializar(&m).as_bytes(),
+                    )
+                })?
+            },
+            move |batch| {
+                notify_sink.lock().unwrap().push(batch.clone());
+            },
+        );
+
+        let t0 = Instant::now();
+        saver.enqueue("tema".into(), "sequoia".into());
+        saver.enqueue("tema".into(), "tahoe".into());
+        saver.enqueue("dock_pos".into(), "bottom".into());
+        assert!(
+            t0.elapsed() < Duration::from_millis(50),
+            "enqueue should not block while lock is held (took {:?})",
+            t0.elapsed()
+        );
+
+        let mut overlay = BTreeMap::new();
+        saver.overlay(&mut overlay);
+        assert_eq!(overlay.get("tema").map(String::as_str), Some("tahoe"));
+        assert_eq!(overlay.get("dock_pos").map(String::as_str), Some("bottom"));
+
+        release_tx.send(()).unwrap();
+        holder.join().unwrap();
+
+        assert!(saver.flush(Duration::from_secs(3)), "saver should recover and flush once lock releases");
+
+        let disk = ajustes::ler(&path).unwrap();
+        assert_eq!(disk.get("shell_key").map(String::as_str), Some("from_shell"));
+        assert_eq!(disk.get("tema").map(String::as_str), Some("tahoe"));
+        assert_eq!(disk.get("dock_pos").map(String::as_str), Some("bottom"));
+        assert!(!notify_batches.lock().unwrap().is_empty());
+
+        drop(saver);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

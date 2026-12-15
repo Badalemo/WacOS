@@ -150,12 +150,12 @@ fn cria() -> bool {
 }
 
 /// o Dock: o ponteiro está sobre um app com estas janelas (vazio = não está sobre um app aberto)
-pub fn quer(wins: Vec<(HWND, String)>, anchor: POINT, pos: i32, sc: f32) {
+pub fn quer(wins: &[crate::apps::AppWin], anchor: POINT, pos: i32, sc: f32) {
     let st = s();
     let agora = agora_ms();
     st.fechadas.retain(|f| agora.saturating_sub(f.1) < 2000);
-    let wins: Vec<(HWND, String)> = wins.into_iter().filter(|w| !st.fechadas.iter().any(|f| f.0 == w.0)).collect();
-    if wins.is_empty() || !ligado() {
+    let wins = wins.iter().filter(|w| !st.fechadas.iter().any(|f| f.0 == w.hwnd)).take(MAX_JANELAS);
+    if wins.clone().next().is_none() || !ligado() {
         solta();
         return;
     }
@@ -165,7 +165,7 @@ pub fn quer(wins: Vec<(HWND, String)>, anchor: POINT, pos: i32, sc: f32) {
     unsafe {
         let _ = KillTimer(st.wnd, T_FECHA);
     }
-    let mesmo = st.aberto && st.wins.iter().map(|w| w.0).eq(wins.iter().map(|w| w.0));
+    let mesmo = st.aberto && st.wins.iter().map(|w| w.0).eq(wins.clone().map(|w| w.hwnd));
     if mesmo {
         // a mesma prévia: só acompanha o ícone (a ampliação o move)
         if st.anchor != anchor || st.pos != pos {
@@ -176,12 +176,12 @@ pub fn quer(wins: Vec<(HWND, String)>, anchor: POINT, pos: i32, sc: f32) {
         return;
     }
     // esperando para abrir com as mesmas janelas: só atualiza onde (sem reiniciar a espera)
-    if !st.aberto && !st.quer.is_empty() && st.quer.iter().map(|w| w.0).eq(wins.iter().take(MAX_JANELAS).map(|w| w.0)) {
+    if !st.aberto && !st.quer.is_empty() && st.quer.iter().map(|w| w.0).eq(wins.clone().map(|w| w.hwnd)) {
         st.anchor = anchor;
         st.pos = pos;
         return;
     }
-    st.quer = wins.into_iter().take(MAX_JANELAS).collect();
+    st.quer = wins.map(|w| (w.hwnd, w.title.clone())).collect();
     st.anchor = anchor;
     st.pos = pos;
     st.sc = if sc > 0.0 { sc } else { 1.0 };

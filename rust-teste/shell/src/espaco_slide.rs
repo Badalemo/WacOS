@@ -240,6 +240,38 @@ fn capture_monitor(mon: RECT) -> Option<ID2D1Bitmap> {
     }
 }
 
+fn bitmap_bytes(bitmap: &ID2D1Bitmap) -> u64 {
+    let size = unsafe { bitmap.GetPixelSize() };
+    u64::from(size.width) * u64::from(size.height) * 4
+}
+fn combined_evict_counts(active_sizes: &[u64], other_sizes: &[u64], max_active: usize, budget: u64) -> (usize, usize) {
+    let mut a_drop = active_sizes.len().saturating_sub(max_active);
+    let mut o_drop = 0usize;
+    let mut total: u64 = active_sizes[a_drop..].iter().sum::<u64>() + other_sizes.iter().sum::<u64>();
+    while total > budget && o_drop < other_sizes.len() {
+        total -= other_sizes[o_drop];
+        o_drop += 1;
+    }
+    while total > budget && a_drop < active_sizes.len() {
+        total -= active_sizes[a_drop];
+        a_drop += 1;
+    }
+    (a_drop, o_drop)
+}
+const PREVIEW_BUDGET: u64 = 64 * 1024 * 1024; // combined across space_cache and app_cache (R20)
+fn enforce_preview_budget(st: &mut S, spaces_active: bool) {
+    let sp_sizes: Vec<u64> = st.space_cache.iter().map(|(_, _, b)| bitmap_bytes(b)).collect();
+    let ap_sizes: Vec<u64> = st.app_cache.iter().map(|(_, _, b)| bitmap_bytes(b)).collect();
+    if spaces_active {
+        let (sp_drop, ap_drop) = combined_evict_counts(&sp_sizes, &ap_sizes, 12, PREVIEW_BUDGET);
+        if ap_drop > 0 { st.app_cache.drain(..ap_drop); }
+        if sp_drop > 0 { st.space_cache.drain(..sp_drop); }
+    } else {
+        let (ap_drop, sp_drop) = combined_evict_counts(&ap_sizes, &sp_sizes, 14, PREVIEW_BUDGET);
+        if sp_drop > 0 { st.space_cache.drain(..sp_drop); }
+        if ap_drop > 0 { st.app_cache.drain(..ap_drop); }
+    }
+}
 fn cache_space_bmp(st: &mut S, guid: GUID, mk: MonKey, bmp: ID2D1Bitmap) {
     if guid == GUID::zeroed() {
         return;
@@ -248,9 +280,7 @@ fn cache_space_bmp(st: &mut S, guid: GUID, mk: MonKey, bmp: ID2D1Bitmap) {
         st.space_cache.remove(pos);
     }
     st.space_cache.push((guid, mk, bmp));
-    while st.space_cache.len() > 12 {
-        st.space_cache.remove(0);
-    }
+    enforce_preview_budget(st, true);
 }
 
 fn cache_app_bmp(st: &mut S, id: &str, mk: MonKey, bmp: ID2D1Bitmap) {
@@ -261,9 +291,7 @@ fn cache_app_bmp(st: &mut S, id: &str, mk: MonKey, bmp: ID2D1Bitmap) {
         st.app_cache.remove(pos);
     }
     st.app_cache.push((id.to_string(), mk, bmp));
-    while st.app_cache.len() > 14 {
-        st.app_cache.remove(0);
-    }
+    enforce_preview_budget(st, false);
 }
 
 fn reg_bin(name: PCWSTR, buf: &mut [u8]) -> usize {
@@ -785,7 +813,7 @@ pub fn scrub_update(delta_norm: f32) {
     } else if st.offset > 0.004 && st.can_prev && !st.prev_built {
         ensure_neighbor(st, -1);
     }
-    paint();
+    ui::frame_clock(st.wnd, WM_SLIDE_FRAME, true);
 }
 
 pub fn scrub_end(vel_norm_per_sec: f32) {
@@ -816,6 +844,11 @@ unsafe extern "system" fn proc_(h: HWND, m: u32, w_: WPARAM, l: LPARAM) -> LRESU
         }
         WM_SLIDE_FRAME => {
             ui::frame_ack(h, WM_SLIDE_FRAME);
+            if st.scrub_active {
+                ui::frame_clock(h, WM_SLIDE_FRAME, false);
+                paint();
+                return LRESULT(0);
+            }
             if let Some(target) = st.settle_target {
                 let now = anim::now();
                 let dt = ((now - st.last_ms) / 1000.0).clamp(0.001, 0.05) as f32;
@@ -957,5 +990,23 @@ mod espaco_slide_tests {
         }
         assert!((p + 1.0).abs() < 0.01);
         assert_eq!(step_spring(f32::NAN, 1.0, 0.0, 0.016, 22.0), (0.0, 0.0));
+    }
+
+    #[test]
+    fn combined_preview_cache_enforces_shared_byte_budget_across_mixed_dpi() {
+        // Mixed-DPI entries: 20 MiB + 20 MiB + 15 MiB active, 24 MiB in inactive cache (> 64 MiB combined)
+        let active = vec![20 * 1024 * 1024, 20 * 1024 * 1024, 15 * 1024 * 1024];
+        let other = vec![12 * 1024 * 1024, 12 * 1024 * 1024];
+        let (a_drop, o_drop) = combined_evict_counts(&active, &other, 12, PREVIEW_BUDGET);
+        // Should evict both inactive entries before trimming active, staying <= PREVIEW_BUDGET
+        assert_eq!((a_drop, o_drop), (0, 2));
+        let rem: u64 = active[a_drop..].iter().sum::<u64>() + other[o_drop..].iter().sum::<u64>();
+        assert!(rem <= PREVIEW_BUDGET);
+
+        // If active alone exceeds budget, evicts oldest active entries too
+        let huge = vec![30 * 1024 * 1024, 30 * 1024 * 1024, 20 * 1024 * 1024];
+        let (a2, o2) = combined_evict_counts(&huge, &[10 * 1024 * 1024], 12, PREVIEW_BUDGET);
+        assert_eq!((a2, o2), (1, 1));
+        assert!(huge[a2..].iter().sum::<u64>() <= PREVIEW_BUDGET);
     }
 }

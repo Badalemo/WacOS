@@ -46,8 +46,24 @@ pub fn wide_toolbar() -> bool {
     }
 }
 const Z: RectF = RectF { left: 0.0, top: 0.0, right: 0.0, bottom: 0.0 };
+/// semaforos_direita=1: largura (pt) que a barra deixa livre na ponta direita para os três botões da janela
+pub fn reserva_luzes() -> f32 {
+    if !semaforo::direita() {
+        return 0.0;
+    }
+    semaforo::faixa_botoes(x0_luzes(), 23.0, 7.0) + 4.0
+}
+/// centro do primeiro botão (pt, da borda esquerda): o mesmo do projeto, 26 no macOS 27
+fn x0_luzes() -> f32 {
+    if s().tahoe_lay {
+        26.0
+    } else {
+        23.0
+    }
+}
 pub fn tool_rect(k: usize) -> RectF {
     let (sw, _) = client_dip();
+    let sw = sw - reserva_luzes();
     let cy = s().lay.tool_cy;
     let h = lay::BTN / 2.0;
     let sbw = s().lay.sidebar_w;
@@ -204,12 +220,14 @@ pub fn slider_rect() -> RectF {
     let cy = sh - s().lay.status_h / 2.0;
     rf(sw - 14.0 - lay::SLIDER_W, cy - 8.0, sw - 14.0, cy + 8.0)
 }
-/// botões da janela: padrão do projeto 14 pt, 23 entre centros; Tahoe: centros 26, 49, 72
+/// botões da janela: padrão do projeto 14 pt, 23 entre centros; Tahoe: centros 26, 49, 72. Com
+/// semaforos_direita=1 ficam no canto direito, na ordem do Windows (minimizar, ampliar, fechar: o fechar na ponta)
 pub fn light_center(k: i32) -> Ponto {
+    let w = client_dip().0;
     if !s().tahoe_lay && crate::leopard_theme() {
-        return pt(14.5 + k as f32 * 21.0, 12.0); // Leopard: na linha do título (22 px), 21 entre centros
+        return pt(semaforo::luz_x(k, w, 14.5, 21.0), 12.0); // Leopard: na linha do título (22 px), 21 entre centros
     }
-    pt(if s().tahoe_lay { 26.0 } else { 23.0 } + k as f32 * 23.0, s().lay.tool_cy)
+    pt(semaforo::luz_x(k, w, x0_luzes(), 23.0), s().lay.tool_cy)
 }
 pub fn hit_light(p: Ponto) -> i32 {
     (0..3).find(|&k| {
@@ -218,7 +236,16 @@ pub fn hit_light(p: Ponto) -> i32 {
     }).unwrap_or(-1)
 }
 pub fn over_lights_area(p: Ponto) -> bool {
-    p.x >= 5.0 && p.x < light_center(2).x + 15.0 && (p.y - light_center(0).y).abs() <= 10.0
+    // as três bolinhas: com semaforos_direita=1 o minimizar é o mais afastado da ponta, a dois passos dela, e
+    // ficava fora da faixa (só o fechar e o ampliar entravam): a faixa vai do centro mais à esquerda ao mais à direita
+    let (mut esq, mut dir) = (f32::INFINITY, f32::NEG_INFINITY);
+    for k in 0..3 {
+        let x = light_center(k).x;
+        esq = esq.min(x);
+        dir = dir.max(x);
+    }
+    let esq = if semaforo::direita() { esq - 13.0 } else { 5.0 };
+    p.x >= esq && p.x < dir + 15.0 && (p.y - light_center(0).y).abs() <= 10.0
 }
 /// borda da barra lateral (abaixo da barra de cima): arrastar muda a largura
 pub fn over_side_edge(p: Ponto) -> bool {
@@ -322,7 +349,7 @@ pub fn release_images() {
     s().kinds.clear();
 }
 
-fn discard_image(key: &str) {
+pub(crate) fn discard_image(key: &str) {
     s().images.remove(key);
     s().img_born.remove(key);
     s().requested.remove(key);
@@ -373,21 +400,19 @@ pub fn pedir_etiquetas(list: &[Entry]) {
     }
     let paths: Vec<String> = list.iter().map(|e| e.path.clone()).collect();
     let h = s().hwnd.0 as isize;
-    std::thread::spawn(move || {
-        let out: Vec<(String, u32)> = paths.into_iter().filter_map(|p| {
-            let m = tags::read(&p);
-            if m != 0 {
-                Some((p, m))
-            } else {
-                None
+    let generation = crate::listing::current_gen();
+    let _ = std::thread::Builder::new().name("finder-tags".into()).spawn(move || {
+        let mut out = Vec::new();
+        for p in paths {
+            if generation != crate::listing::current_gen() {
+                return;
             }
-        }).collect();
-        if out.is_empty() {
-            return;
+            let mask = tags::read(&p);
+            out.push((p, mask));
         }
         let raw = Box::into_raw(Box::new(out));
         unsafe {
-            if PostMessageW(HWND(h as *mut c_void), crate::WM_APP_TAGS, WPARAM(0), LPARAM(raw as isize)).is_err() {
+            if PostMessageW(HWND(h as *mut c_void), crate::WM_APP_TAGS, WPARAM(generation as usize), LPARAM(raw as isize)).is_err() {
                 drop(Box::from_raw(raw));
             }
         }
@@ -474,6 +499,8 @@ impl Drop for WatchComGuard {
 }
 
 pub fn stop_watching() {
+    crate::kill_timer(crate::T_REWATCH);
+    s().watch_gen = 0;
     WATCH_PIDL_GEN.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     unsafe {
         if s().notify_id != 0 {
@@ -573,7 +600,16 @@ fn start_async_list(is_reload: bool, silent: bool) {
         sort_asc: s().sort_asc,
         group_by: group_by(),
     };
-    s().list_gen = crate::listing::start_list(job);
+    match crate::listing::start_list(job) {
+        Ok(gen) => s().list_gen = gen,
+        Err(_) => {
+            s().list_gen = crate::listing::current_gen();
+            s().loading = false;
+            s().pending_prev_tags.clear();
+            flash(&tr("Não foi possível abrir a pasta. Tente novamente."));
+            crate::invalidate();
+        }
+    }
 }
 pub fn reload_silent() {
     if s().rename_idx >= 0 || s().searching || s().tag_view >= 0 || s().hwnd.0.is_null() || crate::modo_foto() || s().folder.is_empty() {
@@ -597,6 +633,8 @@ pub fn reload() {
         return;
     }
     let sel: HashSet<String> = s().items.iter().filter(|e| e.sel).map(|e| e.path.clone()).collect();
+    let item_path = |i: i32| if i >= 0 && (i as usize) < s().items.len() { Some(s().items[i as usize].path.clone()) } else { None };
+    let (foco, ancora) = (item_path(s().focus), item_path(s().anchor));
     read_folder();
     retain_folder_images();
     s().items.clear();
@@ -604,6 +642,13 @@ pub fn reload() {
     for e in s().items.iter_mut() {
         e.sel = sel.contains(&e.path);
     }
+    // o apply_filter acima calcula o foco com a lista vazia (sempre -1): devolve o foco e a âncora ao mesmo item de
+    // antes (ou ao 1º selecionado). Sem isso, o T_RELOAD que chega ~150 ms depois de um renomear deixava o foco em -1
+    // com o arquivo ainda selecionado, e o Enter seguinte (start_rename(-1)) não fazia nada (Discord, build 69:
+    // "Enter, nome, Enter, ↓, Enter..." parava de renomear)
+    let (focus, anchor) = restore_focus_anchor(&s().items, foco.as_deref(), ancora.as_deref());
+    s().focus = focus;
+    s().anchor = anchor;
     if !s().select_after_reload.is_empty() {
         let n = s().select_after_reload.clone();
         if let Some(i) = s().items.iter().position(|e| same_path(&e.name, &n)) {
@@ -854,15 +899,20 @@ pub fn on_list_result(res: crate::listing::ListResult) {
                         crate::vistas::navigate_tag_ex(tv, false);
                     } else {
                         navigate(&prev, false, "", false);
+                        // The failed destination must never become the fallback for this retry.
+                        s().prev_folder.clear();
                     }
                     flash(&msg);
                     return;
                 }
+                crate::vistas::navigate_tag_ex(VIEW_COMPUTER, false);
                 flash(&msg);
+            } else if !silent {
+                flash(&tr("Não foi possível atualizar a pasta."));
             }
             crate::invalidate();
         }
-        crate::listing::ListResult::Batch { gen, folder, mut entries, first, done, is_reload, silent: _, elapsed_ms, already_sorted, free_bytes } => {
+        crate::listing::ListResult::Batch { gen, folder, mut entries, first, done, replace, is_reload, silent: _, elapsed_ms, already_sorted, free_bytes } => {
             if gen != s().list_gen || !same_path(&folder, &s().folder) || s().tag_view >= 0 || s().searching {
                 return;
             }
@@ -873,13 +923,20 @@ pub fn on_list_result(res: crate::listing::ListResult) {
                 s().folder_free = Some((folder.clone(), fb));
             }
             s().prev_folder.clear();
-            let sel: HashSet<String> = if (first && is_reload) || !first {
+            let preserve = (first && is_reload) || !first;
+            let sel: HashSet<String> = if preserve {
                 s().items.iter().filter(|e| e.sel).map(|e| e.path.clone()).collect()
             } else {
                 HashSet::new()
             };
-            if first {
-                if is_reload {
+            let item_path = |i: i32| (i >= 0 && (i as usize) < s().items.len()).then(|| s().items[i as usize].path.clone());
+            let (prev_focus, prev_anchor) = if preserve {
+                (item_path(s().focus), item_path(s().anchor))
+            } else {
+                (None, None)
+            };
+            if first || replace {
+                if first && is_reload {
                     if !s().pending_prev_tags.is_empty() {
                         for e in entries.iter_mut() {
                             if let Some(t) = s().pending_prev_tags.get(&e.path) {
@@ -903,24 +960,29 @@ pub fn on_list_result(res: crate::listing::ListResult) {
             }
             let sc_keep = if is_reload { Some(s().scroll) } else { None };
             reset_item_transient();
-            if already_sorted && first && done && s().search.is_empty() && !s().pick.on {
+            if already_sorted && (first || replace) && s().search.is_empty() && !s().pick.on {
                 s().items = s().all.clone();
                 s().rows_dirty = true;
                 crate::vistas::clear_child();
-                if is_reload {
+                if preserve {
                     for e in s().items.iter_mut() {
                         e.sel = sel.contains(&e.path);
                     }
                 }
-                let f = s().items.iter().position(|e| e.sel).map(|x| x as i32).unwrap_or(-1);
-                s().focus = f;
-                s().anchor = f;
+                let (focus, anchor) = restore_focus_anchor(&s().items, prev_focus.as_deref(), prev_anchor.as_deref());
+                s().focus = focus;
+                s().anchor = anchor;
             } else {
                 apply_filter();
                 if !sel.is_empty() {
                     for e in s().items.iter_mut() {
                         e.sel = sel.contains(&e.path);
                     }
+                }
+                if preserve {
+                    let (focus, anchor) = restore_focus_anchor(&s().items, prev_focus.as_deref(), prev_anchor.as_deref());
+                    s().focus = focus;
+                    s().anchor = anchor;
                 }
             }
             if is_reload {
@@ -981,6 +1043,12 @@ pub fn on_list_result(res: crate::listing::ListResult) {
 }
 pub fn on_watch_msg(msg: crate::watch::WatchMsg) {
     match msg {
+        crate::watch::WatchMsg::Failed { gen, folder } => {
+            if gen == s().watch_gen && !s().searching && s().tag_view < 0 && same_path(&folder, &s().folder) {
+                flash(&tr("Pasta desatualizada. Tentando reconectar…"));
+                crate::set_timer(crate::T_REWATCH, 3000);
+            }
+        }
         crate::watch::WatchMsg::Rescan { gen, folder } => {
             if gen != s().watch_gen || s().searching || s().tag_view >= 0 || !same_path(&folder, &s().folder) {
                 return;
@@ -1000,35 +1068,49 @@ pub fn on_watch_msg(msg: crate::watch::WatchMsg) {
                 return;
             }
             let sel: HashSet<String> = s().items.iter().filter(|e| e.sel).map(|e| e.path.clone()).collect();
-            let mut need_tags: Vec<Entry> = Vec::new();
-            for (name, opt) in updates {
-                let mut prev_tags = 0u32;
-                s().all.retain(|e| {
-                    if same_path(&e.name, &name) {
-                        prev_tags |= e.tags;
-                        let key = e.key();
-                        discard_image(&key);
-                        discard_image(&format!("{key}|G"));
-                        false
-                    } else {
-                        true
-                    }
-                });
-                if let Some(mut e) = opt {
-                    if prev_tags != 0 {
-                        e.tags = prev_tags;
-                    } else {
-                        need_tags.push(e.clone());
-                    }
-                    s().all.push(e);
+            let item_path = |i: i32| (i >= 0 && (i as usize) < s().items.len()).then(|| s().items[i as usize].path.clone());
+            let (prev_focus, prev_anchor) = (item_path(s().focus), item_path(s().anchor));
+            let mut need_tags = Vec::new();
+            let names: HashSet<_> = updates.iter().map(|(name, _)| name.to_lowercase()).collect();
+            let mut removed = Vec::new();
+            s().all.retain(|e| {
+                if !names.contains(&e.name.to_lowercase()) {
+                    return true;
+                }
+                removed.push(e.key());
+                false
+            });
+            for key in removed {
+                discard_image(&key);
+                discard_image(&format!("{key}|G"));
+            }
+            let mut added = Vec::new();
+            for (_, entry) in updates {
+                if let Some(mut e) = entry {
+                    need_tags.push(e.clone());
+                    s().all.push(e.clone());
+                    e.sel = sel.contains(&e.path);
+                    added.push(e);
                 }
             }
             let sc = s().scroll;
             reset_item_transient();
-            apply_filter();
-            for e in s().items.iter_mut() {
-                e.sel = sel.contains(&e.path);
+            if s().search.is_empty() && !s().pick.on {
+                s().items.retain(|e| !names.contains(&e.name.to_lowercase()));
+                if !added.is_empty() {
+                    s().items = merge_sorted_entries(std::mem::take(&mut s().items), added, group_by());
+                }
+                s().rows_dirty = true;
+                crate::vistas::clear_child();
+            } else {
+                apply_filter();
+                for e in s().items.iter_mut() {
+                    e.sel = sel.contains(&e.path);
+                }
             }
+            let (focus, anchor) = restore_focus_anchor(&s().items, prev_focus.as_deref(), prev_anchor.as_deref());
+            s().focus = focus;
+            s().anchor = anchor;
             let m = sc.min(max_scroll());
             s().scroll = m;
             s().scroll_target = m;
@@ -1050,13 +1132,29 @@ pub fn on_watch_msg(msg: crate::watch::WatchMsg) {
         }
     }
 }
+pub(crate) fn restore_focus_anchor(items: &[Entry], prev_focus: Option<&str>, prev_anchor: Option<&str>) -> (i32, i32) {
+    let find = |p: Option<&str>| p.and_then(|p| items.iter().position(|e| e.path == p)).map(|k| k as i32);
+    let first_sel = items.iter().position(|e| e.sel).map(|k| k as i32).unwrap_or(-1);
+    let focus = find(prev_focus).unwrap_or(first_sel);
+    let anchor = find(prev_anchor).unwrap_or(focus);
+    (focus, anchor)
+}
 /// item de um caminho (etiquetas, buscas, Lixeira)
 pub fn entry_from_path(p: &str) -> Option<Entry> {
+    let drive_type = if is_drive_root(p) {
+        unsafe { comum::windows::Win32::Storage::FileSystem::GetDriveTypeW(pc(&wz(p))) }
+    } else {
+        0
+    };
+    entry_with_drive_type(p, drive_type)
+}
+
+pub fn entry_with_drive_type(p: &str, drive_type: u32) -> Option<Entry> {
     let md = std::fs::metadata(p).ok()?;
     use std::os::windows::fs::MetadataExt;
     let name = file_name(p);
-    let hidden = is_hidden_entry(md.file_attributes(), &name);
-    let mut e = Entry { path: p.into(), name, dir: md.is_dir(), hidden, mtime: md.last_write_time(), size: md.file_size(), ctime: md.creation_time(), ..Default::default() };
+    let hidden = drive_type == 0 && is_hidden_entry(md.file_attributes(), &name);
+    let mut e = Entry { path: p.into(), name, dir: md.is_dir(), hidden, drive_type, mtime: md.last_write_time(), size: md.file_size(), ctime: md.creation_time(), ..Default::default() };
     e.label = e.name.clone();
     strip_lnk(&mut e);
     if e.dir {
@@ -1216,4 +1314,27 @@ pub fn refresh_tag_view() {
 #[allow(unused)]
 fn _uso() {
     let _ = unsafe { GetTickCount() };
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn entry(path: &str, sel: bool) -> Entry {
+        Entry { path: path.into(), sel, ..Default::default() }
+    }
+
+    #[test]
+    fn restore_focus_anchor_preserves_distinct_paths_across_reorder() {
+        let items = vec![entry("c", true), entry("a", true), entry("b", false)];
+        assert_eq!(restore_focus_anchor(&items, Some("a"), Some("c")), (1, 0));
+    }
+
+    #[test]
+    fn restore_focus_anchor_falls_back_independently_on_missing_items() {
+        let items = vec![entry("x", false), entry("y", true), entry("z", true)];
+        assert_eq!(restore_focus_anchor(&items, Some("gone"), Some("z")), (1, 2));
+        assert_eq!(restore_focus_anchor(&items, Some("z"), Some("gone")), (2, 2));
+        assert_eq!(restore_focus_anchor(&[entry("x", false)], None, None), (-1, -1));
+    }
 }

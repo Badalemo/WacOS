@@ -93,6 +93,14 @@ pub fn link(label: &str, click: impl Fn() + 'static, icon: u16, color: u32) -> R
 pub fn link_v(label: &str, click: impl Fn() + 'static, icon: u16, color: u32, v: impl Fn() -> String + 'static) -> Row {
     Row { value: Some(Rc::new(v)), ..link(label, click, icon, color) }
 }
+pub fn link_subpagina(label: &str, titulo: &str, f: fn() -> Page, icon: u16, color: u32) -> Row {
+    let titulo = titulo.to_owned();
+    let subpagina = Subpagina { titulo: titulo.clone(), montar: f, abrir: None };
+    Row { subpagina: Some(subpagina), ..link(label, move || push_page(&titulo, f), icon, color) }
+}
+pub fn link_subpagina_v(label: &str, titulo: &str, f: fn() -> Page, icon: u16, color: u32, v: impl Fn() -> String + 'static) -> Row {
+    Row { value: Some(Rc::new(v)), ..link_subpagina(label, titulo, f, icon, color) }
+}
 pub fn uri(label: &str, u: &str, icon: u16, color: u32) -> Row {
     let u = u.to_string();
     link(label, move || open_uri(&u), icon, color)
@@ -117,7 +125,7 @@ pub fn note(t: &str) -> Row {
     }
 }
 pub fn g(rows: Vec<Row>, title: &str, sub: &str) -> Group {
-    Group { rows, title: title.into(), subtitle: sub.into(), boxed: true }
+    Group { rows, title: title.into(), subtitle: tr(sub), boxed: true }
 }
 pub fn g0(rows: Vec<Row>) -> Group {
     g(rows, "", "")
@@ -164,13 +172,24 @@ pub fn f0(f: impl Fn() + 'static) -> F0 {
 }
 /// cabeçalho grande no topo de páginas como Wi-Fi e Bluetooth (ícone + título + descrição)
 pub fn hero(glyph: u16, color: u32, title: &str, txt: &str) -> Row {
+    let id = match title {
+        "Wi\u{2011}Fi" => "wifi",
+        "Bluetooth" => "bluetooth",
+        "Siri" | "Assistente e Fala" => "inteligencia",
+        "Windows Hello e Senha" => "senha",
+        "Foco" => "foco",
+        "Tempo de Uso" => "tempo",
+        "OneDrive" => "nuvem",
+        "Experimental" => "experimental",
+        _ => "",
+    };
     let (title, txt) = (title.to_string(), txt.to_string());
     Row {
         kind: Kind::Custom,
         height: 112.0,
         draw: Some(Rc::new(move |c: &Ctx, rr: RectF| unsafe {
             let cx = (rr.left + rr.right) / 2.0;
-            tile(c, rf(cx - 24.0, rr.top + 14.0, cx + 24.0, rr.top + 62.0), glyph, color, &symbol_for(&title));
+            tile(c, rf(cx - 24.0, rr.top + 14.0, cx + 24.0, rr.top + 62.0), glyph, color, &symbol_for(&title), id);
             if let Some(tf) = display_fmt(15.0, DWRITE_FONT_WEIGHT_BOLD) {
                 let _ = comum::cjk::alinhar(&tf, DWRITE_TEXT_ALIGNMENT_CENTER);
                 text(c, &title, rf(rr.left + 10.0, rr.top + 66.0, rr.right - 10.0, rr.top + 86.0), &tf, c.text);
@@ -571,9 +590,9 @@ pub fn energia() -> Page {
     ]));
     // Modo Jogo do Mac (shell\jogo.cpp): jogo na frente → o Shell desliga o que mais pesa até o jogo fechar
     let (a, b) = set_toggle("modo_jogo", "1");
-    p.groups.push(g0(vec![toggle("Modo Jogo", a, b, "Quando um jogo vem para a frente, o WacOS desliga o vidro real, os efeitos que acompanham o mouse e os Cantos Ativos e passa a usar menos processador, até o jogo fechar. Também libera a memória de vídeo do WacOS e pausa a escuta do nome do assistente. Jogos que não forem reconhecidos podem ser postos em jogos.txt, na pasta de ajustes.")]));
+    p.groups.push(g0(vec![toggle("Modo Jogo", a, b, "When a game starts up, WacOS disables the real glass, the mouse tracking effects, and Active Corners, and uses less processing power until the game closes. It also frees up WacOS video memory and pauses listening for the assistant's name. Games that are not recognized can be added to the games.txt file in the settings folder.")]));
     let (a, b) = set_toggle("aviso_modo_jogo", "1");
-    p.groups.push(g0(vec![toggle("Avisar quando o Modo Jogo ligar", a, b, "Mostra \"Modo Jogo ligado\" no alto da tela por alguns segundos quando um jogo é reconhecido.")]));
+    p.groups.push(g0(vec![toggle("Notify me when Game Mode is enabled.", a, b, "It displays \"Game Mode on\" at the top of the screen for a few seconds when a game is recognized.")]));
     p.groups.extend(crate::w_energia::grupos()); // tampa, botão de ligar, hibernar e Economia de Bateria
     p.groups.push(plain(buttons(vec![("Opções de Energia…", f0(|| open_uri("ms-settings:powersleep")))])));
     p
@@ -755,7 +774,7 @@ pub fn atualizacao() -> Page {
     let i = sys::about();
     let mut p = Page::default();
     let mut u = UPD.lock().unwrap().clone().unwrap_or_default();
-    if u.state == 0 {
+    if u.state == 0 && !crate::indexando_busca() {
         if crate::modo_foto() {
             u = Upd { state: 2, atual: "build-32".into(), novo: "build-32".into(), data: "23/11/2026".into(), ..Default::default() }; // a foto não sai para a rede
         } else {
@@ -828,7 +847,7 @@ pub fn atualizacao() -> Page {
 pub fn inicio() -> Page {
     let mut p = Page::default();
     let mut gr = g(vec![], "Abrir ao Iniciar Sessão", "Estes itens abrem automaticamente quando você inicia a sessão.");
-    for s in sys::startup_items() {
+    for s in (!crate::indexando_busca()).then(sys::startup_items).into_iter().flatten() {
         let (n1, n2) = (s.name.clone(), s.name.clone());
         gr.rows.push(toggle(&s.name, move || sys::startup_items().iter().find(|x| x.name == n1).map(|x| x.enabled).unwrap_or(false), move |on| sys::set_startup_enabled(&n2, on), ""));
     }
@@ -901,19 +920,29 @@ fn b64(bytes: &[u8]) -> String {
     }
     s
 }
+/// roda o PowerShell como administrador (um aviso do UAC) e espera acabar
+fn ps_admin(ps: &str) {
+    let enc = |t: &str| b64(&t.encode_utf16().flat_map(|c| c.to_le_bytes()).collect::<Vec<u8>>());
+    let fora = format!("Start-Process powershell.exe -Verb RunAs -Wait -WindowStyle Hidden -ArgumentList '-NoProfile','-ExecutionPolicy','Bypass','-EncodedCommand','{}'", enc(ps));
+    run_hidden(&format!("powershell.exe -NoProfile -ExecutionPolicy Bypass -EncodedCommand {}", enc(&fora)), 120000);
+}
 fn set_shell_auto_start(on: bool) {
     if !on {
         run_hidden("schtasks.exe /Delete /TN WacOS /F", 15000);
+        if shell_auto_start() {
+            ps_admin("Unregister-ScheduledTask -TaskName WacOS -Confirm:$false"); // a tarefa de administrador só some elevada
+        }
         return;
     }
     // texto entre aspas simples do PowerShell: a aspa simples dobra (pasta de um usuário como O'Brien)
     let lit = |s: &str| format!("'{}'", s.replace('\'', "''"));
     let exe = format!("{}\\WacOSShell.exe", bin_dir());
-    // ao fazer logon, só para este usuário, sem administrador
-    let ps = format!("$u = $env:USERDOMAIN + '\\' + $env:USERNAME; Register-ScheduledTask -TaskName WacOS -Force -Action (New-ScheduledTaskAction -Execute {} -WorkingDirectory {}) -Trigger (New-ScheduledTaskTrigger -AtLogOn -User $u) -Settings (New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit ([TimeSpan]::Zero) -Priority 4 -MultipleInstances IgnoreNew) -Principal (New-ScheduledTaskPrincipal -UserId $u -LogonType Interactive -RunLevel Limited) | Out-Null", lit(&exe), lit(&bin_dir()));
-    // codificado (-EncodedCommand: UTF-16 em base64), sem aspas na linha de comando (PR #17)
-    let bytes: Vec<u8> = ps.encode_utf16().flat_map(|c| c.to_le_bytes()).collect();
-    run_hidden(&format!("powershell.exe -NoProfile -ExecutionPolicy Bypass -EncodedCommand {}", b64(&bytes)), 30000);
+    let user = format!("{}\\{}",std::env::var("USERDOMAIN").unwrap_or_default(), std::env::var("USERNAME").unwrap_or_default());
+    // ao fazer logon, só para este usuário, com os privilégios mais altos: o gancho do teclado só recebe as teclas dos
+    // programas elevados (Alt+Tab do Mac com um programa de administrador na frente) se o Shell também for elevado (UIPI).
+    // Sem aviso do UAC no login: a tarefa é criada elevada uma vez, aqui
+    let ps = format!("$u = {}; Register-ScheduledTask -TaskName WacOS -Force -Action (New-ScheduledTaskAction -Execute {} -WorkingDirectory {}) -Trigger (New-ScheduledTaskTrigger -AtLogOn -User $u) -Settings (New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit ([TimeSpan]::Zero) -Priority 4 -MultipleInstances IgnoreNew) -Principal (New-ScheduledTaskPrincipal -UserId $u -LogonType Interactive -RunLevel Highest) | Out-Null", lit(&user), lit(&exe), lit(&bin_dir()));
+    ps_admin(&ps);
 }
 // "Abrir no lugar da área de trabalho do Windows" (issue #39): o WacOSShell vira o shell do Windows deste usuário
 const WINLOGON_K: &str = "Software\\Microsoft\\Windows NT\\CurrentVersion\\Winlogon";
@@ -1005,12 +1034,16 @@ fn abrir_novidades() {
     }
 }
 pub fn geral() -> Page {
+    general_page(crate::personal_layout())
+}
+
+fn general_page(personal: bool) -> Page {
     let mut p = Page::default();
     if setting("liquid_glass", "0") == "1" && setting("golden_gate", "0") == "1" {
         // macOS 27: cartão de 163,5 no alto com o ícone de 50 (centro a 50), "Geral" em negrito de 22 e a descrição
         let hero = custom(163.5, |c, rr| unsafe {
             let cx = (rr.left + rr.right) / 2.0;
-            tile(c, rf(cx - 25.0, rr.top + 25.0, cx + 25.0, rr.top + 75.0), 0xE713, C_GRAY, "gearshape.fill");
+            tile(c, rf(cx - 25.0, rr.top + 25.0, cx + 25.0, rr.top + 75.0), 0xE713, C_GRAY, "gearshape.fill", "geral");
             if let Some(tf) = display_fmt(22.0, DWRITE_FONT_WEIGHT_BOLD) {
                 let _ = comum::cjk::alinhar(&tf, DWRITE_TEXT_ALIGNMENT_CENTER);
                 text(c, "Geral", rf(rr.left, rr.top + 85.0, rr.right, rr.top + 113.0), &tf, c.text);
@@ -1022,16 +1055,26 @@ pub fn geral() -> Page {
         });
         p.groups.push(g0(vec![hero]));
     }
-    p.groups.push(g0(vec![link("Sobre", || push_page("Sobre", sobre), 0xE7F4, C_GRAY), link("Atualização de Software", || push_page("Atualização de Software", atualizacao), 0xE895, C_GRAY), link("Novidades desta versão", abrir_novidades, 0xE734, C_ORANGE)]));
-    p.groups.push(g0(vec![
-        link("Armazenamento", crate::storage::open, 0xEDA2, C_GRAY),
-        link("Aplicativos", || push_page("Aplicativos", crate::w_apps::pagina), 0xE71D, C_BLUE),
-        link("Windows Update", || push_page("Windows Update", crate::w_update::pagina), 0xE895, C_GRAY),
-    ]));
-    // como o Geral do macOS 26/27: AirDrop e Continuidade, Preenchimento Automático e Senhas (w_mac.rs)
+    let about = link_subpagina("Sobre", "Sobre", sobre, 0xE7F4, C_GRAY);
+    let update = link_subpagina("Atualização de Software", "Atualização de Software", atualizacao, 0xE895, C_GRAY);
+    let news = link("Novidades desta versão", abrir_novidades, 0xE734, C_ORANGE);
+    let storage = crate::storage::linha();
+    let apps = link_subpagina("Aplicativos", "Aplicativos", crate::w_apps::pagina, 0xE71D, C_BLUE);
+    let windows_update = link_subpagina("Windows Update", "Windows Update", crate::w_update::pagina, 0xE895, C_GRAY);
+    let login = link_subpagina("Itens de Início", "Itens de Início", inicio, 0xE8FD, C_GRAY);
     let mais = crate::w_mac::linhas_geral();
-    p.groups.push(g0(vec![mais[0].clone()]));
-    p.groups.push(g0(vec![mais[1].clone(), link("Itens de Início", || push_page("Itens de Início", inicio), 0xE8FD, C_GRAY)]));
+    let extra = if personal {
+        p.groups.push(g0(vec![about, update]));
+        p.groups.push(g0(vec![storage]));
+        p.groups.push(g0(vec![mais[0].clone(), login]));
+        Some(g0(vec![news, apps, windows_update, mais[1].clone()]))
+    } else {
+        p.groups.push(g0(vec![about, update, news]));
+        p.groups.push(g0(vec![storage, apps, windows_update]));
+        p.groups.push(g0(vec![mais[0].clone()]));
+        p.groups.push(g0(vec![mais[1].clone(), login]));
+        None
+    };
     // Idioma do WacOS (idioma=<código> no ajustes.txt): o Shell troca na hora; este app também; os outros ao abrir
     let langs: Vec<String> = idioma::MENU_ORDER.iter().map(|&l| idioma::INFO[l].native.to_string()).collect();
     let mut lang = popup_v("Idioma", langs, || {
@@ -1050,8 +1093,9 @@ pub fn geral() -> Page {
     lang.icon = 0xE774;
     lang.icon_color = C_BLUE;
     p.groups.push(g(vec![lang, note("O Shell muda na hora. Os apps abertos (Finder, Notas, Terminal…) mudam ao serem reabertos.")], "Idioma do WacOS", ""));
-    p.groups.push(g0(vec![link("Idioma e Região", || push_page("Idioma e Região", crate::w_hora::idioma_regiao), 0xE774, C_BLUE), link("Data e Hora", || push_page("Data e Hora", crate::w_hora::data_hora), 0xE787, C_BLUE)]));
+    p.groups.push(g0(vec![link_subpagina("Idioma e Região", "Idioma e Região", crate::w_hora::idioma_regiao, 0xE774, C_BLUE), link_subpagina("Data e Hora", "Data e Hora", crate::w_hora::data_hora, 0xE787, C_BLUE)]));
     p.groups.push(g0(vec![mais[2].clone(), mais[3].clone(), uri("Histórico de Arquivos", "control.exe /name Microsoft.FileHistory", 0xE81C, C_GREEN), uri("Transferir ou Redefinir", "ms-settings:recovery", 0xE777, C_GRAY)]));
+    p.groups.extend(extra);
     // Apps Padrão (GitHub #14): quais apps do WacOS ficam no lugar dos do Windows; desligado, o Windows abre o dele
     p.groups.push(g(vec![
         toggle("Abrir pastas no Finder", || setting("finder_padrao", "1") == "1", |on| {
@@ -1106,6 +1150,25 @@ pub fn geral() -> Page {
     ], "WacOS", "Só o Dock e a barra de menus: a área de trabalho, as pastas, o Alt+Tab, a tecla Windows, a captura de tela e as barras de título ficam com o Windows."));
     let _ = set_shell_do_windows;
     p
+}
+
+#[test]
+fn personal_general_restores_the_first_three_groups_without_losing_actions() {
+    let personal = general_page(true);
+    let groups: Vec<_> = personal.groups.iter().filter(|g| g.rows.first().is_some_and(|r| r.kind == Kind::Link)).take(3)
+        .map(|g| g.rows.iter().map(|r| r.label.as_str()).collect::<Vec<_>>()).collect();
+    assert_eq!(groups, [
+        vec!["Sobre", "Atualização de Software"],
+        vec!["Armazenamento"],
+        vec!["AirDrop e Continuidade", "Itens de Início"],
+    ]);
+    let actions = |page: Page| {
+        let mut labels: Vec<_> = page.groups.into_iter().flat_map(|g| g.rows)
+            .filter(|r| r.kind == Kind::Link && r.click.is_some()).map(|r| r.label).collect();
+        labels.sort();
+        labels
+    };
+    assert_eq!(actions(personal), actions(general_page(false)));
 }
 
 // ================= Acessibilidade
@@ -1575,7 +1638,7 @@ pub fn aparencia_golden() -> Page {
 
     // ---- Janelas (barras de rolagem), Transparência e Efeitos e o tema do WacOS
     p.groups.push(g(vec![barras_rolagem_row()], "Janelas", ""));
-    p.groups.push(g0(vec![link("Transparência e Efeitos", || push_page("Transparência e Efeitos", crate::paginas2::transparencia_efeitos), 0xE790, C_BLUE)]));
+    p.groups.push(g0(vec![link_subpagina("Transparência e Efeitos", "Transparência e Efeitos", crate::paginas2::transparencia_efeitos, 0xE790, C_BLUE)]));
     let mut tema = tema_row();
     tema.label = "Estilo do WacOS".into();
     if setting("leopard", "0") == "1" && setting("liquid_glass", "0") != "1" {

@@ -139,8 +139,104 @@ fn q(s: &str) -> String {
     r
 }
 
+// A responsive picker can stay open indefinitely. Never block recovery on another modal dialog.
+fn stalled_picker(since: &mut Option<u64>, now: u64, responsive: bool) -> bool {
+    if responsive {
+        *since = None;
+        return false;
+    }
+    now.saturating_sub(*since.get_or_insert(now)) >= 30_000
+}
+
+#[derive(Default)]
+struct PickerWindows {
+    visible: HWND,
+    responsive: bool,
+}
+
+unsafe extern "system" fn inspect_picker(h: HWND, ctx: LPARAM) -> BOOL {
+    let windows = &mut *(ctx.0 as *mut PickerWindows);
+    if IsWindowVisible(h).as_bool() {
+        windows.visible = h;
+        if !IsHungAppWindow(h).as_bool() {
+            windows.responsive = true;
+            return FALSE;
+        }
+    }
+    TRUE
+}
+
+unsafe fn picker_windows(thread: u32) -> PickerWindows {
+    let mut windows = PickerWindows::default();
+    let _ = EnumThreadWindows(thread, Some(inspect_picker), LPARAM(&mut windows as *mut _ as isize));
+    windows
+}
+
+struct PickerSession<'a> {
+    pi: PROCESS_INFORMATION,
+    root: HWND,
+    restore: bool,
+    state: &'a RefCell<Estado>,
+}
+
+impl Drop for PickerSession<'_> {
+    fn drop(&mut self) {
+        unsafe {
+            if !self.pi.hProcess.is_invalid() { let _ = CloseHandle(self.pi.hProcess); }
+            if !self.pi.hThread.is_invalid() { let _ = CloseHandle(self.pi.hThread); }
+            if self.restore && IsWindow(self.root).as_bool() {
+                let _ = EnableWindow(self.root, true);
+                if IsWindowVisible(self.root).as_bool() {
+                    let _ = SetForegroundWindow(self.root);
+                }
+            }
+        }
+        if let Ok(mut state) = self.state.try_borrow_mut() {
+            state.showing = false;
+        }
+    }
+}
+
+unsafe fn wait_picker(session: &PickerSession<'_>, clock: impl Fn() -> u64) -> bool {
+    let mut stalled_since = None;
+    let mut next_check = 0;
+    loop {
+        if session.state.borrow().close_request.is_some()
+            || (!session.root.0.is_null() && !IsWindow(session.root).as_bool()) {
+            return false;
+        }
+        let now = clock();
+        if now >= next_check {
+            next_check = now.saturating_add(1000);
+            let responsive = picker_windows(session.pi.dwThreadId).responsive;
+            if stalled_picker(&mut stalled_since, now, responsive) {
+                return WaitForSingleObject(session.pi.hProcess, 0) == WAIT_OBJECT_0;
+            }
+        }
+        let wait = MsgWaitForMultipleObjectsEx(Some(&[session.pi.hProcess]), 1000, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
+        if wait == WAIT_OBJECT_0 { return true; }
+        if wait == WAIT_TIMEOUT { continue; }
+        if wait.0 != WAIT_OBJECT_0.0 + 1 {
+            log("  falha ao esperar o Finder");
+            return false;
+        }
+        let mut m = MSG::default();
+        for _ in 0..64 {
+            if !PeekMessageW(&mut m, None, 0, 0, PM_REMOVE).as_bool() { break; }
+            if m.message == WM_QUIT {
+                PostQuitMessage(m.wParam.0 as i32);
+                return false;
+            }
+            let _ = TranslateMessage(&m);
+            DispatchMessageW(&m);
+        }
+    }
+}
+
 #[derive(Default)]
 struct Estado {
+    showing: bool,
+    close_request: Option<HRESULT>,
     // o que o programa configurou
     types: Vec<(String, String)>,
     type_index: u32,
@@ -201,6 +297,9 @@ impl IModalWindow_Impl for $t {
                     return self.inner.Show(owner); // escape: o original
                 }
                 let mut st = self.st.borrow_mut();
+                if st.showing {
+                    return Err(E_UNEXPECTED.into());
+                }
                 st.chosen = false;
                 st.results.clear();
                 let mut start = if !st.folder.is_empty() { st.folder.clone() } else { st.def_folder.clone() };
@@ -218,7 +317,9 @@ impl IModalWindow_Impl for $t {
                 } else {
                     "abrir"
                 };
-                let mut cmd = format!("{} {} --lista --escolher {modo}", q(&finder), q(&start));
+                // A reserve process can take over the picker and leave the launched
+                // process waiting without a window. Monitor the real dialog thread.
+                let mut cmd = format!("{} {} --new-instance --lista --escolher {modo}", q(&finder), q(&start));
                 // Discord (Ren!, 06/12): a pasta que o programa pede (SetFolder / SetSaveAsItem, ex.: a pasta do projeto no
                 // FL Studio) vale mais que a última pasta lembrada pelo Finder, como no diálogo do Windows. Só a pasta
                 // padrão (SetDefaultFolder) cede à lembrada
@@ -258,31 +359,26 @@ impl IModalWindow_Impl for $t {
                     log(&format!("  não abriu o Finder ({}): diálogo original", e.code().0 as u32));
                     return self.inner.Show(owner);
                 }
+                self.st.borrow_mut().showing = true;
                 let _ = AllowSetForegroundWindow(pi.dwProcessId);
-                if !root.0.is_null() {
-                    let _ = EnableWindow(root, false); // modal, como o original
-                }
-                loop {
-                    // espera o Finder fechar sem travar o programa (mensagens continuam)
-                    let w_ = MsgWaitForMultipleObjects(Some(&[pi.hProcess]), false, INFINITE, QS_ALLINPUT);
-                    if w_ == WAIT_OBJECT_0 {
-                        break;
-                    }
-                    let mut m = MSG::default();
-                    while PeekMessageW(&mut m, None, 0, 0, PM_REMOVE).as_bool() {
-                        let _ = TranslateMessage(&m);
-                        DispatchMessageW(&m);
-                    }
-                }
+                let mut session = PickerSession { pi, root, restore: false, state: &self.st };
+                session.restore = !root.0.is_null() && !EnableWindow(root, false).as_bool();
                 let mut code = 1u32;
-                let _ = GetExitCodeProcess(pi.hProcess, &mut code);
-                let _ = CloseHandle(pi.hProcess);
-                let _ = CloseHandle(pi.hThread);
-                if !root.0.is_null() {
-                    let _ = EnableWindow(root, true);
-                    let _ = SetForegroundWindow(root);
+                let completed = wait_picker(&session, GetTickCount64Safe)
+                    && GetExitCodeProcess(pi.hProcess, &mut code).is_ok();
+                if !completed && WaitForSingleObject(pi.hProcess, 0) == WAIT_TIMEOUT {
+                    let target = picker_windows(pi.dwThreadId).visible;
+                    let mut pid = 0;
+                    if !target.0.is_null() && GetWindowThreadProcessId(target, Some(&mut pid)) == pi.dwThreadId && pid == pi.dwProcessId {
+                        let _ = PostMessageW(target, WM_CLOSE, WPARAM(0), LPARAM(0));
+                    }
                 }
+                drop(session);
                 let mut st = self.st.borrow_mut();
+                if let Some(result) = st.close_request.take() {
+                    let _ = std::fs::remove_file(&res);
+                    return result.ok();
+                }
                 let tipo_antes = st.type_index;
                 if code == 0 {
                     if let Ok(t) = std::fs::read_to_string(&res) {
@@ -291,7 +387,7 @@ impl IModalWindow_Impl for $t {
                         for l in t.trim_start_matches('\u{feff}').lines() {
                             let l = l.trim_end_matches('\r');
                             if let Some(n) = l.strip_prefix("tipo=") {
-                                st.type_index = n.trim().parse::<u32>().unwrap_or(0) + 1;
+                                st.type_index = n.trim().parse::<u32>().ok().and_then(|i| i.checked_add(1)).unwrap_or(1);
                             } else if !l.is_empty() {
                                 st.results.push(l.to_string());
                             }
@@ -489,6 +585,13 @@ impl IFileDialog_Impl for $t {
     }
     fn Close(&self, h: HRESULT) -> Result<()> {
         crate::guarda_com(|| {
+            {
+                let mut st = self.st.borrow_mut();
+                if st.showing {
+                    st.close_request = Some(h);
+                    return Ok(());
+                }
+            }
             unsafe { self.inner.Close(h) }
         })
     }
@@ -929,7 +1032,87 @@ fn _usa(x: &[u16]) -> String {
 
 #[cfg(test)]
 mod testes {
-    use super::nomes_do_campo;
+    use super::*;
+    use comum::windows::Win32::UI::Input::KeyboardAndMouse::IsWindowEnabled;
+
+    #[test]
+    fn stalled_windowless_picker_releases_owner_and_preserves_disabled_state() {
+        unsafe {
+            let owner = CreateWindowExW(WINDOW_EX_STYLE(0), w!("STATIC"), w!(""), WS_OVERLAPPED,
+                0, 0, 1, 1, None, None, None, None).unwrap();
+            for enabled in [true, false] {
+                let _ = EnableWindow(owner, enabled);
+                let state = RefCell::new(Estado { showing: true, ..Default::default() });
+                let pi = PROCESS_INFORMATION {
+                    hProcess: CreateEventW(None, true, false, None).unwrap(),
+                    hThread: CreateEventW(None, true, false, None).unwrap(),
+                    dwThreadId: GetCurrentThreadId(),
+                    ..Default::default()
+                };
+                let session = PickerSession { pi, root: owner, restore: !EnableWindow(owner, false).as_bool(), state: &state };
+                assert!(!IsWindowEnabled(owner).as_bool());
+                PostMessageW(owner, WM_NULL, WPARAM(0), LPARAM(0)).unwrap();
+                let time = std::cell::Cell::new(0);
+                assert!(!wait_picker(&session, || time.replace(30_000)));
+                drop(session);
+                assert_eq!(IsWindowEnabled(owner).as_bool(), enabled);
+                assert!(!state.borrow().showing);
+            }
+            DestroyWindow(owner).unwrap();
+        }
+    }
+
+    #[test]
+    fn picker_wait_failure_and_destroyed_owner_return_control() {
+        unsafe {
+            let state = RefCell::new(Estado::default());
+            let pi = PROCESS_INFORMATION {
+                hThread: CreateEventW(None, true, false, None).unwrap(),
+                dwThreadId: GetCurrentThreadId(),
+                ..Default::default()
+            };
+            let mut session = PickerSession { pi, root: HWND::default(), restore: false, state: &state };
+            // A null wait handle produces WAIT_FAILED.
+            assert!(!wait_picker(&session, GetTickCount64Safe));
+            session.pi.hProcess = CreateEventW(None, true, false, None).unwrap();
+            session.root = CreateWindowExW(WINDOW_EX_STYLE(0), w!("STATIC"), w!(""), WS_OVERLAPPED,
+                0, 0, 1, 1, None, None, None, None).unwrap();
+            DestroyWindow(session.root).unwrap();
+            assert!(!wait_picker(&session, || panic!("must stop before waiting")));
+        }
+    }
+
+    #[test]
+    fn picker_reposts_quit_and_honors_close() {
+        unsafe {
+            let state = RefCell::new(Estado::default());
+            let pi = PROCESS_INFORMATION {
+                hProcess: CreateEventW(None, true, false, None).unwrap(),
+                hThread: CreateEventW(None, true, false, None).unwrap(),
+                dwThreadId: GetCurrentThreadId(),
+                ..Default::default()
+            };
+            let session = PickerSession { pi, root: HWND::default(), restore: false, state: &state };
+            PostQuitMessage(42);
+            assert!(!wait_picker(&session, GetTickCount64Safe));
+            let mut msg = MSG::default();
+            assert!(PeekMessageW(&mut msg, None, WM_QUIT, WM_QUIT, PM_REMOVE).as_bool());
+            assert_eq!(msg.wParam.0, 42);
+            state.borrow_mut().close_request = Some(E_ABORT);
+            assert!(!wait_picker(&session, GetTickCount64Safe));
+        }
+    }
+
+    #[test]
+    fn responsive_picker_never_times_out() {
+        let mut since = None;
+        assert!(!stalled_picker(&mut since, 0, false));
+        assert!(!stalled_picker(&mut since, 29_999, false));
+        assert!(!stalled_picker(&mut since, 30_000, true));
+        assert!(!stalled_picker(&mut since, 3_600_000, true));
+        assert!(!stalled_picker(&mut since, 3_600_001, false));
+        assert!(stalled_picker(&mut since, 3_630_001, false));
+    }
     #[test]
     fn um_nome_ou_varios_entre_aspas() {
         assert_eq!(nomes_do_campo(&[r"C:\a\x.png".into()]), "x.png");

@@ -441,11 +441,11 @@ fn draw_pill(
 ) {
     let bg = if accent {
         if pressed {
-            col(0.0, 0.42, 0.88, 1.0)
+            crate::ui::destaque_ou(col(0.0, 0.42, 0.88, 1.0))
         } else if hovered {
-            col(0.08, 0.52, 0.98, 1.0)
+            crate::ui::destaque_ou(col(0.08, 0.52, 0.98, 1.0))
         } else {
-            col(0.04, 0.48, 0.96, 0.95)
+            crate::ui::destaque_ou(col(0.04, 0.48, 0.96, 0.95))
         }
     } else if dark {
         col(1.0, 1.0, 1.0, if pressed { 0.28 } else if hovered { 0.20 } else { 0.13 })
@@ -1286,9 +1286,10 @@ pub fn show(name: &str, exe: &str) -> bool {
     p.gen = p.gen.wrapping_add(1);
     p.app_name = name.to_string();
     p.app_exe = exe.to_string();
-    shell::espera_ajustes();
-    p.online_enabled = icones_online::enabled();
-    let cur_url = icones_online::catalog_url();
+    // The shell's settings map already holds its own queued writes and the Settings app's
+    // changes, so this neither waits for the write queue nor reads ajustes.txt (S11).
+    p.online_enabled = shell::setting(icones_online::KEY_ONLINE, "0") == "1";
+    let cur_url = icones_online::catalog_url_from(&shell::setting(icones_online::KEY_CATALOG_URL, ""));
     if p.loaded_url != cur_url {
         p.catalog.clear();
         p.filtered.clear();

@@ -129,6 +129,9 @@ fn retoma() {
 pub fn historico() -> Page {
     let mut p = Page::default();
     let e = est();
+    if !e.lendo && !crate::modo_foto() && !crate::indexando_busca() {
+        le();
+    }
     let mut gr = g0(vec![]);
     for (data, res, titulo) in e.historico.iter() {
         let estado = match res {
@@ -154,7 +157,7 @@ pub fn historico() -> Page {
 pub fn pagina() -> Page {
     let mut p = Page::default();
     let e = est();
-    if e.historico.is_empty() && !e.lendo {
+    if e.historico.is_empty() && !e.lendo && !crate::indexando_busca() {
         if crate::modo_foto() {
             muda(|e| e.lendo = true);
             le_agora(); // a foto mostra o estado de verdade
@@ -209,7 +212,7 @@ pub fn pagina() -> Page {
     p.groups.push(g0(pausa_rows));
     let n = e.historico.len();
     p.groups.push(g0(vec![
-        link_v("Histórico de Atualizações", || crate::paginas::push_page("Histórico de Atualizações", historico), 0xE81C, C_GRAY, move || if n > 0 { n.to_string() } else { String::new() }),
+        link_subpagina_v("Histórico de Atualizações", "Histórico de Atualizações", historico, 0xE81C, C_GRAY, move || if n > 0 { n.to_string() } else { String::new() }),
         wc::so_windows("Opções Avançadas", "ms-settings:windowsupdate-options", "Horário ativo, atualizações opcionais, outros produtos da Microsoft e entrega"),
         wc::so_windows("Programa Windows Insider", "ms-settings:windowsinsider", ""),
     ]));

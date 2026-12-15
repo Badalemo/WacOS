@@ -68,6 +68,7 @@ pub enum ListResult {
         entries: Vec<Entry>,
         first: bool,
         done: bool,
+        replace: bool,
         is_reload: bool,
         silent: bool,
         elapsed_ms: i32,
@@ -297,13 +298,19 @@ pub fn search_entry(p: &str, md: &std::fs::Metadata, emblems: &[(String, u16)], 
 
 fn entry_from_metadata(p: &str, md: &std::fs::Metadata, emblems: &[(String, u16)]) -> Entry {
     use std::os::windows::fs::MetadataExt;
+    let drive_type = if is_drive_root(p) {
+        unsafe { GetDriveTypeW(pc(&wz(p))) }
+    } else {
+        0
+    };
     let name = file_name(p);
-    let hidden = is_hidden_entry(md.file_attributes(), &name);
+    let hidden = drive_type == 0 && is_hidden_entry(md.file_attributes(), &name);
     let mut e = Entry {
         path: p.into(),
         name,
         dir: md.is_dir(),
         hidden,
+        drive_type,
         mtime: md.last_write_time(),
         size: md.file_size(),
         ctime: md.creation_time(),
@@ -429,7 +436,11 @@ pub fn enumerate_stream(
                     }
                 }
             }
-            if FindNextFileW(f, &mut fd).is_err() {
+            if let Err(error) = FindNextFileW(f, &mut fd) {
+                if error.code() != comum::windows::core::HRESULT::from_win32(ERROR_NO_MORE_FILES.0) {
+                    let _ = FindClose(f);
+                    return Err(error.code().0 as u32);
+                }
                 break;
             }
         }
@@ -441,14 +452,13 @@ pub fn enumerate_stream(
 }
 
 /// Inicia a listagem assíncrona em thread de fundo e devolve a geração atribuída.
-pub fn start_list(mut job: ListJob) -> u32 {
+pub fn start_list(mut job: ListJob) -> std::io::Result<u32> {
     let gen = cancel();
     job.gen = gen;
     std::thread::Builder::new()
         .name("finder-list".into())
-        .spawn(move || run_job(job))
-        .ok();
-    gen
+        .spawn(move || run_job(job))?;
+    Ok(gen)
 }
 
 fn run_job(job: ListJob) {
@@ -529,6 +539,7 @@ fn run_job(job: ListJob) {
                     entries,
                     first: true,
                     done: true,
+                    replace: true,
                     is_reload: job.is_reload,
                     silent: job.silent,
                     elapsed_ms: t0.elapsed().as_millis() as i32,
@@ -541,8 +552,10 @@ fn run_job(job: ListJob) {
     }
 
     let first_limit = if job.is_reload { 0 } else { 1024 };
-    let next_limit = if job.is_reload { 0 } else { 4096 };
+    // Preserve fast first paint, then sort the accumulated rows once off-thread when enumeration completes (F03).
+    let next_limit = 0;
     let mut streamed = false;
+    let mut all_entries: Vec<Entry> = Vec::new();
     let res = enumerate_stream(
         &job.folder,
         job.show_hidden,
@@ -557,10 +570,20 @@ fn run_job(job: ListJob) {
             if !done {
                 streamed = true;
             }
-            let (entries, already_sorted) = if first && done && !streamed {
-                try_sort_off_thread(entries, &job)
+            let (entries, replace, already_sorted) = if first && done && !streamed {
+                let (sorted, already_sorted) = try_sort_off_thread(entries, &job);
+                (sorted, true, already_sorted)
+            } else if first && !done {
+                all_entries.extend(entries.iter().cloned());
+                let (head, already_sorted) = try_sort_off_thread(entries, &job);
+                (head, true, already_sorted)
+            } else if streamed && done {
+                all_entries.extend(entries);
+                let (sorted, already_sorted) = try_sort_off_thread(std::mem::take(&mut all_entries), &job);
+                (sorted, true, already_sorted)
             } else {
-                (entries, false)
+                all_entries.extend(entries.iter().cloned());
+                (entries, false, false)
             };
             post(
                 job.hwnd,
@@ -571,6 +594,7 @@ fn run_job(job: ListJob) {
                     entries,
                     first,
                     done,
+                    replace,
                     is_reload: job.is_reload,
                     silent: job.silent,
                     elapsed_ms: t0.elapsed().as_millis() as i32,
@@ -889,6 +913,13 @@ pub fn start_tag_view(mut job: TagViewJob) -> u32 {
     gen
 }
 
+fn sidebar_drive_letters(mask: u32, hidden: impl Fn(char) -> bool) -> impl Iterator<Item = char> {
+    (0..26u8)
+        .filter(move |&d| mask & (1u32 << d) != 0)
+        .map(|d| (b'A' + d) as char)
+        .filter(move |&letter| !hidden(letter))
+}
+
 /// Atualiza nuvem, atalhos de rede e sondas por unidade para a barra lateral fora da thread da UI.
 pub fn start_sidebar_refresh(hwnd: HWND) -> u32 {
     let gen = cancel_sidebar();
@@ -896,11 +927,8 @@ pub fn start_sidebar_refresh(hwnd: HWND) -> u32 {
         return gen;
     }
     let mask = unsafe { GetLogicalDrives() };
-    for d in 0..26u8 {
-        if mask & (1 << d) == 0 {
-            continue;
-        }
-        let root = format!("{}:\\", (b'A' + d) as char);
+    for letter in sidebar_drive_letters(mask, is_drive_hidden) {
+        let root = format!("{letter}:\\");
         let rw = wz(&root);
         let t = unsafe { GetDriveTypeW(pc(&rw)) };
         if t == 2 || t == 3 || t == 4 {
@@ -1064,5 +1092,19 @@ mod tests {
     fn network_unc_for_handles_unc_and_local_paths() {
         assert_eq!(network_unc_for("\\\\192.168.208.131\\PublicShare"), Some("\\\\192.168.208.131\\PublicShare".to_string()));
         assert_eq!(network_unc_for("C:\\Windows"), None);
+    }
+
+    #[test]
+    fn sidebar_drive_letters_and_drive_root_metadata_respect_policy() {
+        let letters: String = sidebar_drive_letters((1 << 2) | (1 << 3) | (1 << 25), |c| c == 'D').collect();
+        assert_eq!(letters, "CZ");
+        if let Some(sys_drive) = std::env::var_os("SystemDrive") {
+            let root = format!("{}\\", sys_drive.to_string_lossy());
+            if let Ok(md) = std::fs::metadata(&root) {
+                let entry = entry_from_metadata(&root, &md, &[]);
+                assert_ne!(entry.drive_type, 0);
+                assert!(!entry.hidden);
+            }
+        }
     }
 }

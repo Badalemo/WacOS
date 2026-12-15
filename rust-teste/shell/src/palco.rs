@@ -601,7 +601,7 @@ fn fugidas() -> Vec<HWND> {
     }
     fug
 }
-/// desligar, sair: tudo em casa (e espera até 1 s elas chegarem)
+/// Return parked windows, then verify asynchronously while the shell is running.
 fn traz_todas() {
     let st = s();
     let vs: Vec<(isize, Vaga)> = st.vagas.iter().map(|(k, v)| (*k, *v)).collect();
@@ -615,26 +615,50 @@ fn traz_todas() {
             }
         }
     }
-    st.vagas.clear();
-    grava();
-    let t0 = agora();
-    let mut reenviou = false;
-    while !st.voltando.is_empty() && agora().wrapping_sub(t0) < 1000 {
-        st.voltando.retain(|k, v| unsafe { IsWindow(hw(*k)).as_bool() } && !chegou(hw(*k), v.para));
-        if !reenviou && agora().wrapping_sub(t0) > 500 {
-            reenviou = true;
-            for (k, v) in st.voltando.iter() {
-                por(hw(*k), v.para, VOLTAR);
+    st.restore_start = agora();
+    if !st.voltando.is_empty() {
+        st.restore_timer = unsafe { SetTimer(None, 0, 40, Some(restore_tick)) };
+    }
+    verify_returns(st.restore_timer == 0);
+}
+
+unsafe extern "system" fn restore_tick(_: HWND, _: u32, id: usize, _: u32) {
+    if id != s().restore_timer || s().on {
+        return;
+    }
+    verify_returns(false);
+}
+
+fn verify_returns(finish: bool) {
+    let st = s();
+    let elapsed = agora().wrapping_sub(st.restore_start);
+    st.voltando.retain(|k, v| unsafe { IsWindow(hw(*k)).as_bool() } && !chegou(hw(*k), v.para));
+    if !finish && elapsed < 1000 && !st.voltando.is_empty() {
+        if elapsed >= 500 {
+            for (&key, pending) in &mut st.voltando {
+                if pending.tentativas == 0 {
+                    pending.tentativas = 1;
+                    por(hw(key), pending.para, VOLTAR);
+                }
             }
         }
-        std::thread::sleep(std::time::Duration::from_millis(20));
+        return;
     }
-    for k in st.voltando.keys().copied().collect::<Vec<_>>() {
-        let r = encaixa(onde(hw(k)));
-        por(hw(k), POINT { x: r.left, y: r.top }, VOLTAR);
+    if st.restore_timer != 0 {
+        unsafe { let _ = KillTimer(None, st.restore_timer); }
+        st.restore_timer = 0;
     }
+    for (&key, pending) in &st.voltando {
+        // Re-enabling or exiting can interrupt a pending asynchronous move.
+        // Preserve the requested position instead of guessing from stale bounds.
+        por(hw(key), pending.para, VOLTAR);
+    }
+    st.vagas.retain(|k, _| st.voltando.contains_key(k));
+    grava();
+    st.vagas.clear();
     st.voltando.clear();
 }
+
 // ---------------------------------------------------------------- o modelo do palco (stage.go, um monitor)
 type Grupo = Vec<String>;
 fn no_palco(a: &str) -> bool {
@@ -770,6 +794,8 @@ struct S {
     app_do_pid: HashMap<u32, String>,
     vagas: BTreeMap<isize, Vaga>,
     voltando: BTreeMap<isize, Volta>,
+    restore_timer: usize,
+    restore_start: u32,
     palco: Vec<String>,
     grupos: Vec<Grupo>,
     acima: String,
@@ -817,6 +843,8 @@ fn s() -> &'static mut S {
         app_do_pid: HashMap::new(),
         vagas: BTreeMap::new(),
         voltando: BTreeMap::new(),
+        restore_timer: 0,
+        restore_start: 0,
         palco: Vec::new(),
         grupos: Vec::new(),
         acima: String::new(),
@@ -2061,6 +2089,9 @@ unsafe extern "system" fn proc_(h: HWND, m: u32, w_: WPARAM, l: LPARAM) -> LRESU
     }
 }
 fn turn_on() {
+    if s().restore_timer != 0 {
+        verify_returns(true);
+    }
     let st = s();
     if st.on {
         return;
@@ -2144,6 +2175,7 @@ fn turn_off() {
     ui::gpu_free(&mut st.s);
     if !st.strip.0.is_null() {
         let sp = st.strip;
+        ui::release_clocks(sp);
         apps::ours().retain(|&h| h != sp);
         unsafe {
             let _ = DestroyWindow(sp);
@@ -2221,6 +2253,9 @@ pub fn toggle() {
 }
 pub fn stop() {
     turn_off();
+    if s().restore_timer != 0 {
+        verify_returns(true);
+    }
 }
 pub fn estacionada(h: HWND) -> bool {
     estacionada_(h)

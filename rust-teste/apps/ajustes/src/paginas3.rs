@@ -19,6 +19,7 @@ use comum::windows::Win32::UI::Shell::Common::COMDLG_FILTERSPEC;
 use comum::windows::Win32::UI::Shell::*;
 use comum::windows::Win32::UI::WindowsAndMessaging::*;
 use comum::*;
+use comum::atalhos_proprios as ap;
 
 use crate::modelo::*;
 use crate::paginas::*;
@@ -38,10 +39,14 @@ fn set_num(k: &'static str) -> impl Fn(f32) {
     move |v| set_setting(k, &(v.round() as i32).to_string())
 }
 fn flag(label: &str, k: &'static str, def: &'static str, detail: &str) -> Row {
-    toggle(label, move || setting(k, def) != "0", move |on| set_setting(k, if on { "1" } else { "0" }), detail)
+    let mut r = toggle(label, move || setting(k, def) != "0", move |on| set_setting(k, if on { "1" } else { "0" }), detail);
+    r.padrao_bool = Some(def != "0");
+    r
 }
 fn flag1(label: &str, k: &'static str, def: &'static str) -> Row {
-    toggle(label, move || setting(k, def) == "1", move |on| set_setting(k, if on { "1" } else { "0" }), "")
+    let mut r = toggle(label, move || setting(k, def) == "1", move |on| set_setting(k, if on { "1" } else { "0" }), "");
+    r.padrao_bool = Some(def == "1");
+    r
 }
 fn def(mut r: Row, d: f32) -> Row {
     r.has_def = true;
@@ -73,6 +78,9 @@ fn file_stem(f: &str) -> String {
 // ================= Personalizar o Dock / a Mesa (pedido de 20/11/2026, na linha do MyDockFinder)
 pub fn personalizar_dock() -> Page {
     let mut p = Page::default();
+    if crate::navegacao::ativa() && !crate::indexando_busca() {
+        p.groups.push(plain(custom(134.0, crate::previas::dock)));
+    }
     let tahoe = setting("liquid_glass", "0") == "1";
     let esp = def(slider("Espaço entre os ícones", 0.0, 32.0, || num_setting("dock_espaco", 0.0), set_num("dock_espaco"), "Juntos", "Separados"), 0.0);
     let marg = def(slider("Distância da borda da tela", 0.0, 40.0, || num_setting("dock_margem", 5.0), set_num("dock_margem"), "Encostado", "Longe"), 5.0);
@@ -118,8 +126,6 @@ pub fn personalizar_dock() -> Page {
         ind,
         // issue #444: o ponto do Mac é pequeno demais para alguns
         popup("Tamanho do indicador", &["Normal", "Grande"], || (setting("dock_indicador_tamanho", "normal") == "grande") as i32, |i| set_setting("dock_indicador_tamanho", if i == 1 { "grande" } else { "normal" })),
-        flag("Mostrar indicadores de aplicativos abertos", "indicadores", "1", ""),
-        flag("Animar aplicativos ao abrir", "animar_abertura", "1", ""),
         flag("Pular quando chega uma notificação", "pulo_notificacao", "1", ""),
         // opt-in: curva de ampliação suave (smoothstep com espaçamento pela integral exata) e saltos que terminam no chão
         flag("Física do Dock como no Mac", "dock_fisica", "0", "Ampliação mais suave e saltos que sempre terminam no chão."),
@@ -251,7 +257,7 @@ pub fn personalizar_dock() -> Page {
     p
 }
 pub fn personalizar_palco() -> Page {
-    let mut p = Page::default();
+    let mut p = Page::settings_only();
     p.groups.push(g(vec![
         flag(&tr_pick("Mostrar apps recentes", "Show Recent Applications"), "palco_recentes", "1", &tr_pick("Desligado: a faixa oculta automaticamente e desliza ao encostar na borda da tela.", "Off: auto-hides the strip and slides it in when your pointer hits the screen edge.")),
         flag(&tr_pick("Mostrar itens na Mesa", "Show Desktop Items"), "palco_mesa_icones", "1", &tr_pick("Desligado: oculta os ícones da mesa enquanto o Organizador Visual está ativo (reaparecem ao clicar no papel de parede).", "Off: hides desktop icons while Stage Manager is active (they reappear when clicking the wallpaper).")),
@@ -264,7 +270,10 @@ pub fn personalizar_palco() -> Page {
     p
 }
 pub fn personalizar_mesa() -> Page {
-    let mut p = Page::default();
+    let mut p = Page::settings_only();
+    if crate::navegacao::ativa() && !crate::indexando_busca() {
+        p.groups.push(plain(custom(120.0, crate::previas::mesa)));
+    }
     let tam = def(slider("Tamanho dos ícones", 16.0, 128.0, || num_setting("mesa_icone_tamanho", 64.0), set_num("mesa_icone_tamanho"), "Pequeno", "Grande"), 64.0);
     let esp = def(slider("Espaço da grade", -20.0, 80.0, || num_setting("mesa_espaco", 0.0), set_num("mesa_espaco"), "Junto", "Separado"), 0.0);
     let txt = def(slider("Tamanho do texto", 10.0, 16.0, || num_setting("mesa_texto", 12.0), set_num("mesa_texto"), "10", "16"), 12.0);
@@ -328,7 +337,7 @@ pub fn mesa_dock() -> Page {
     let mut mag_size = def(slider("Tamanho da ampliação", 16.0, 256.0, move || numf("ampliacao_tamanho", "128"), set_num("ampliacao_tamanho"), "Pequeno", "Grande"), 128.0);
     mag_size.enabled = setting("ampliacao", "0") == "1";
     // dock_posicao = baixo | esquerda | direita
-    let pos = popup("Posição na tela", &["Esquerda", "Embaixo", "Direita"], || match setting("dock_posicao", "baixo").as_str() {
+    let mut pos = popup("Posição na tela", &["Esquerda", "Embaixo", "Direita"], || match setting("dock_posicao", "baixo").as_str() {
         "esquerda" => 0,
         "direita" => 2,
         _ => 1,
@@ -337,6 +346,7 @@ pub fn mesa_dock() -> Page {
         2 => "direita",
         _ => "baixo",
     }));
+    pos.padrao_opcao = Some(1);
     // Monitor do Dock (dock_monitor = nome do monitor, ex. \\.\DISPLAY2; vazio = o principal)
     // PR #355: "todos" = um Dock em cada monitor
     let mut mons: Vec<(String, String)> = vec![(String::new(), "Tela principal".into()), ("todos".into(), "Todos os monitores".into())];
@@ -367,7 +377,7 @@ pub fn mesa_dock() -> Page {
         }
         rebuild();
     }, "Desligado, o Dock não aparece e não reserva espaço na tela (para usar outro, como o MyDockFinder).");
-    let hide = popup("Ocultar o Dock", &["Nunca", "Automaticamente", "Quando uma janela encostar nele"], || match setting("ocultar", "0").as_str() {
+    let mut hide = popup("Ocultar o Dock", &["Nunca", "Automaticamente", "Quando uma janela encostar nele"], || match setting("ocultar", "0").as_str() {
         "1" => 1,
         "inteligente" => 2,
         _ => 0,
@@ -376,13 +386,20 @@ pub fn mesa_dock() -> Page {
         2 => "inteligente",
         _ => "0",
     }));
+    hide.padrao_opcao = Some(0);
     // barrinha na borda onde o Dock oculto fica (sugestão do Discord)
     let mut barra = flag1("Mostrar barra quando o Dock estiver oculto", "dock_barra_oculto", "1");
     barra.enabled = matches!(setting("ocultar", "0").as_str(), "1" | "inteligente");
     // issue #8: a janela minimizada vai para o ícone do app
     let min_icon = flag1("Minimizar janelas no ícone do aplicativo", "dock_minimizar_no_icone", "0");
     // Discord (Mahdi): "Minimizar janelas usando" do Mac: o gênio ou a escala (a janela encolhe sem deformar)
-    let mut min_efeito = popup("Minimizar janelas usando", &["Efeito gênio", "Efeito escala"], || if setting("minimizar_efeito", "genio") == "escala" { 1 } else { 0 }, |i| set_setting("minimizar_efeito", if i == 1 { "escala" } else { "genio" }));
+    let mut min_efeito = popup("Minimizar janelas usando", &["Efeito gênio", "Efeito escala"],
+        || if setting("minimizar_efeito", "genio") == "escala" { 1 } else { 0 },
+        |i| {
+            set_setting("minimizar_efeito", if i == 1 { "escala" } else { "genio" });
+            crate::previas::reproduzir();
+        });
+    min_efeito.padrao_opcao = Some(0);
     min_efeito.enabled = setting("genio", "1") == "1";
     // como o macOS: o que o duplo clique na barra de título faz (titulo_duplo; o padrão é o zoom de sempre)
     let titulo_duplo = popup("Clicar duas vezes na barra de título de uma janela para", &["Preencher", "Zoom", "Minimizar", "Não Fazer Nada"], || match setting("titulo_duplo", "zoom").as_str() {
@@ -414,15 +431,23 @@ pub fn mesa_dock() -> Page {
     }, |i| set_setting("dock_previa_atraso", ["80", "250", "600"][i.min(2) as usize]));
     // issue #452: as janelas voltam para dentro ao soltar por cima da barra de menus ou do Dock (como no Mac)
     let limites = flag1("Manter as janelas entre a barra de menus e o Dock", "limitar_janelas", "1");
-    let pers = link("Personalizar o Dock…", || push_page("Personalizar o Dock", personalizar_dock), 0, 0);
+    let pers = link_subpagina("Personalizar o Dock…", "Personalizar o Dock", personalizar_dock, 0, 0);
+    let previas = dock_on && crate::navegacao::ativa() && !crate::indexando_busca();
+    if previas {
+        p.groups.push(plain(custom(134.0, crate::previas::dock)));
+    }
     let mut linhas = vec![dock];
     if dock_on {
-        linhas.extend([size, mag, mag_size, pos, mon_row, barra_win, hide, barra, min_efeito, titulo_duplo, min_icon, anim, velocidade, ind, previa, meio_fechar, previa_tam, previa_atraso, limites, dl, mesa_btn, pers]);
+        linhas.extend([size, mag, mag_size, pos, mon_row, barra_win, hide, barra, min_efeito]);
+        if previas {
+            linhas.push(crate::previas::efeito());
+        }
+        linhas.extend([titulo_duplo, min_icon, anim, velocidade, ind, previa, meio_fechar, previa_tam, previa_atraso, limites, dl, mesa_btn, pers]);
     }
     p.groups.push(g(linhas, "Dock", ""));
     // como no macOS 15/26 (Mesa e Dock > Área de Trabalho e Organizador Visual)
     let icons = toggle("Mostrar ícones na mesa", || setting("mesa_icones", "1") != "0", |v| set_setting("mesa_icones", if v { "1" } else { "0" }), "");
-    let pers_mesa = link("Personalizar a Mesa…", || push_page("Personalizar a Mesa", personalizar_mesa), 0, 0);
+    let pers_mesa = link_subpagina("Personalizar a Mesa…", "Personalizar a Mesa", personalizar_mesa, 0, 0);
     p.groups.push(g(vec![icons, pers_mesa, popup("Clicar no papel de parede para mostrar a mesa", &["Sempre", "Só no Organizador Visual", "Nunca"], || match setting("clique_mostra_mesa", "palco").as_str() {
         "1" => 0,
         "0" => 2,
@@ -473,7 +498,7 @@ pub fn mesa_dock() -> Page {
         }, ""),
         flag1("Manter os cantos arredondados ao maximizar", comum::ampliacao::CANTOS_AO_MAXIMIZAR, "0"),
         // issue #4: como no Mac, o Finder fica no Alt+Tab mesmo sem janela
-        flag("Mostrar o Finder no Alt+Tab mesmo sem janelas", "seletor_finder", "1", ""),
+        flag("Mostrar o Finder no Alt+Tab mesmo sem janelas", "seletor_finder", "0", ""),
         uri("Navegador padrão", "ms-settings:defaultapps", 0, 0),
     ], "Janelas", ""));
     p.groups.push(g(vec![flag(
@@ -485,15 +510,15 @@ pub fn mesa_dock() -> Page {
     // Organizador Visual (Stage Manager)
     p.groups.push(g(vec![
         flag1("Organizador Visual", "organizador", "0"),
-        link(&tr_pick("Personalizar Organizador Visual…", "Customize Stage Manager…"), || push_page(&tr_pick("Organizador Visual", "Stage Manager"), personalizar_palco), 0, 0),
+        link_subpagina(&tr_pick("Personalizar Organizador Visual…", "Customize Stage Manager…"), &tr_pick("Organizador Visual", "Stage Manager"), personalizar_palco, 0, 0),
     ], "Organizador Visual", "Os outros apps ficam numa faixa lateral; clique ou arraste uma miniatura para trazer ou agrupar apps."));
     // Cantos Ativos (como no Mac): uma ação por canto da tela; o Shell lê canto_se/sd/ie/id
-    const VALS: [&str; 11] = ["nada", "mission", "janelas", "mesa", "launchpad", "notificacoes", "central", "spotlight", "bloquear", "tela", "nota"];
-    const NAMES: [&str; 11] = ["Nada", "Mission Control", "Janelas do Aplicativo", "Mesa", "Launchpad", "Central de Notificações", "Central de Controle", "Spotlight", "Bloquear Tela", "Descansar a Tela", "Nota Rápida"];
+    const VALS: [&str; 12] = ["nada", "mission", "janelas", "mesa", "launchpad", "notificacoes", "central", "spotlight", "bloquear", "tela", "nota", "estante"];
+    const NAMES: [&str; 12] = ["Nada", "Mission Control", "Janelas do Aplicativo", "Mesa", "Launchpad", "Central de Notificações", "Central de Controle", "Spotlight", "Bloquear Tela", "Descansar a Tela", "Nota Rápida", "Estante"];
     let corner = |label: &str, k: &'static str, d: &'static str| popup(label, &NAMES, move || {
         let v = setting(k, d);
         VALS.iter().position(|x| *x == v).unwrap_or(0) as i32
-    }, move |i| set_setting(k, VALS[i.clamp(0, 10) as usize]));
+    }, move |i| set_setting(k, VALS[i.clamp(0, 11) as usize]));
     p.groups.push(g(vec![
         corner("Canto superior esquerdo", "canto_se", "nada"),
         corner("Canto superior direito", "canto_sd", "nada"),
@@ -501,6 +526,11 @@ pub fn mesa_dock() -> Page {
         corner("Canto inferior direito", "canto_id", "nada"), // issue #439
         note("Leve o ponteiro até um canto da tela para fazer a ação. Não funciona arrastando nem com um app em tela cheia."),
     ], "Cantos Ativos", ""));
+    // a Estante na borda (shell/src/prateleira.rs): desligada por padrão; a lista é a mesma da Estante da Ilha
+    p.groups.push(g(vec![
+        flag1("Estante na borda da tela", "estante_borda", "0"),
+        note("Uma aba fina na borda direita da tela principal. Solte arquivos nela para guardar; clique para ver a Estante (Ctrl+V cola, Enter abre, Del tira). Também abre pelo Canto Ativo e pelo atalho Estante."),
+    ], "Estante", ""));
     p
 }
 
@@ -739,7 +769,7 @@ pub fn protetor() -> Page {
 
 // ================= Spotlight
 pub fn spotlight() -> Page {
-    let mut p = Page::default();
+    let mut p = Page::settings_only();
     // issue #50: o atalho que abre o Spotlight
     let atalho = popup("Atalho do Spotlight", &["Win+Espaço", "Alt+Espaço", "Ctrl+Espaço"], || match setting("atalho_spotlight", "win").as_str() {
         "alt" => 1,
@@ -1422,6 +1452,8 @@ pub fn teclado() -> Page {
     p.groups.push(g(vec![
         flag1("Atalhos do Mac para apps", "atalhos_mac", "1"),
         flag("Alt+Tab: seletor de apps do Mac", "seletor_mac", "1", ""),
+        // pedido do usuário (11/12/2026): com mais de uma tela, o seletor pode ficar preso na tela principal
+        flag("Alt+Tab: seletor só na tela principal", "seletor_tela_principal", "0", "Ligado, o seletor abre sempre no meio da tela principal, mesmo com o ponteiro em outra tela. Desligado, abre na tela onde está o ponteiro, como sempre."),
         flag("Alt+Tab: seletor do Mac também em jogos", "seletor_jogo", "1", "Desligado, com um jogo na frente o Alt+Tab usa o seletor do Windows."),
         // GitLab #12: Alt+` passa pelas janelas do app da frente, como o Cmd+` do Mac
         flag("Alt+`: alternar entre as janelas do app", "alternar_janelas_app", "1", "Alt+Shift+` volta para a janela anterior. Janelas minimizadas ficam de fora."),
@@ -1472,6 +1504,8 @@ pub fn teclado() -> Page {
         rows.push(note("Clique num atalho e aperte as teclas novas (Esc cancela). O atalho escolhido vale antes dos atalhos fixos do WacOS e dos apps."));
         p.groups.push(g(rows, "Atalhos de Teclado", ""));
     }
+    // atalhos próprios (opcional): abrir, comando, trazer app, encaixar janela, modo escuro e mídia
+    p.groups.push(g(linhas_proprias(), &tr_pick("Atalhos Próprios", "Custom Shortcuts"), ""));
     // PR #339: mapeamento do teclado ao estilo Mac
     p.groups.push(g(vec![
         flag1("Trocar Alt e Ctrl esquerdos", "trocar_alt_ctrl_esquerdos", "0"),
@@ -1483,7 +1517,7 @@ pub fn teclado() -> Page {
     p
 }
 /// issue #568: as ações com atalho próprio (a mesma lista e ordem do shell/src/teclas.rs) e o atalho fixo de cada uma
-const ATALHOS: [(&str, &str, &str); 13] = [
+const ATALHOS: [(&str, &str, &str); 14] = [
     ("launchpad", "Launchpad", "Win"),
     ("spotlight", "Spotlight", "Win+Espaço"),
     ("mission", "Mission Control", "Win+Tab"),
@@ -1497,6 +1531,7 @@ const ATALHOS: [(&str, &str, &str); 13] = [
     ("captura", "Captura de Tela", "Win+Shift+5"),
     ("monitor", "Monitor de Atividade", "Ctrl+Shift+Esc"),
     ("bloquear", "Bloquear Tela", "Ctrl+Win+Q"),
+    ("estante", "Estante", "Nenhum"),
 ];
 /// "ctrl+win+75" → "Ctrl+Win+K" (o nome da tecla vem do Windows, no idioma do teclado)
 fn atalho_nome(s: &str) -> String {
@@ -1573,6 +1608,28 @@ unsafe extern "system" fn grava_hook(code: i32, w_: WPARAM, l: LPARAM) -> LRESUL
 }
 /// issue #568: grava o próximo atalho apertado para a ação (Esc cancela; 15 s sem nada, desiste)
 fn grava_atalho(id: &str) {
+    if let Some(s) = grava_teclas() {
+        tira_repetido(&s, None);
+        set_setting(&format!("atalho_{id}"), &s);
+    }
+    rebuild();
+}
+/// o mesmo atalho noutra ação (fixa ou própria) sai de lá; `fica` é o atalho próprio que está sendo gravado
+fn tira_repetido(s: &str, fica: Option<usize>) {
+    for (outro, _, _) in ATALHOS.iter() {
+        if setting(&format!("atalho_{outro}"), "") == s {
+            set_setting(&format!("atalho_{outro}"), "");
+        }
+    }
+    let l = proprios();
+    let n = l.len();
+    let l: Vec<ap::Atalho> = l.into_iter().enumerate().filter(|(i, a)| Some(*i) == fica || a.teclas != s).map(|(_, a)| a).collect();
+    if l.len() != n {
+        set_setting(ap::CHAVE, &ap::gravar(&l));
+    }
+}
+/// a próxima combinação apertada ("ctrl+win+75"); None se cancelou (Esc) ou passou 15 s
+fn grava_teclas() -> Option<String> {
     use std::sync::atomic::Ordering;
     unsafe {
         *GRAVADO.lock().unwrap_or_else(|e| e.into_inner()) = None;
@@ -1581,7 +1638,7 @@ fn grava_atalho(id: &str) {
         let hi = comum::windows::Win32::System::LibraryLoader::GetModuleHandleW(None).map(|m| HINSTANCE(m.0)).unwrap_or_default();
         let Ok(hk) = SetWindowsHookExW(WH_KEYBOARD_LL, Some(grava_hook), hi, 0) else {
             GRAVANDO.store(false, Ordering::Relaxed);
-            return;
+            return None;
         };
         // o aviso: uma janelinha centrada sobre os Ajustes
         let mut wr = RECT::default();
@@ -1604,20 +1661,130 @@ fn grava_atalho(id: &str) {
             let _ = DestroyWindow(aviso);
         }
     }
-    let novo = GRAVADO.lock().unwrap_or_else(|e| e.into_inner()).take();
-    if let Some(s) = novo {
-        // o mesmo atalho em outra ação sai de lá
-        for (outro, _, _) in ATALHOS.iter() {
-            if *outro != id && setting(&format!("atalho_{outro}"), "") == s {
-                set_setting(&format!("atalho_{outro}"), "");
-            }
-        }
-        set_setting(&format!("atalho_{id}"), &s);
-    }
+    GRAVADO.lock().unwrap_or_else(|e| e.into_inner()).take()
+}
+// ================= Atalhos próprios (comum::atalhos_proprios): opcionais, a lista começa vazia
+fn proprios() -> Vec<ap::Atalho> {
+    ap::ler(&setting(ap::CHAVE, ""))
+}
+fn grava_proprios(l: &[ap::Atalho]) {
+    set_setting(ap::CHAVE, &ap::gravar(l));
     rebuild();
 }
+/// pede o alvo (caminho, endereço ou comando) e chama `ok` com ele
+fn pede_alvo(tipo: ap::Tipo, atual: &str, ok: Rc<dyn Fn(String)>) {
+    let msg = match tipo {
+        ap::Tipo::Comando => tr_pick("O comando roda escondido no Prompt de Comando (cmd /c), na pasta do usuário.", "The command runs hidden in Command Prompt (cmd /c), in your user folder."),
+        ap::Tipo::Alternar => tr_pick("O caminho do .exe do app. Se ele já estiver aberto, a janela vem para a frente; senão, ele abre.", "The app's .exe path. If it is already open, its window comes to the front; otherwise it launches."),
+        _ => tr_pick("O caminho de um app, arquivo ou pasta, ou um endereço (https://...).", "The path of an app, file or folder, or a web address (https://...)."),
+    };
+    crate::ask_text(&tipo.nome(), &msg, &tr_pick("OK", "OK"), false, Rc::new(move |t: String| {
+        let t = t.trim().to_string();
+        if !t.is_empty() {
+            ok(t);
+        }
+    }), atual);
+}
+/// novo atalho próprio: grava as teclas e, se o tipo precisar, pede o alvo
+fn novo_proprio(tipo: ap::Tipo) {
+    if proprios().len() >= ap::MAX {
+        return;
+    }
+    let Some(k) = grava_teclas() else {
+        rebuild();
+        return;
+    };
+    let salva = move |alvo: String| {
+        tira_repetido(&k, None);
+        let mut l = proprios();
+        l.push(ap::Atalho { teclas: k.clone(), tipo, alvo });
+        grava_proprios(&l);
+    };
+    if tipo.usa_alvo() {
+        pede_alvo(tipo, "", Rc::new(salva));
+    } else {
+        salva(String::new());
+    }
+}
+fn linhas_proprias() -> Vec<Row> {
+    let nomes: Vec<String> = ap::TIPOS.iter().map(|t| t.nome()).collect();
+    let mut opts = nomes.clone();
+    opts.push(tr_pick("Trocar teclas\u{2026}", "Change keys\u{2026}"));
+    opts.push(tr_pick("Remover atalho", "Remove shortcut"));
+    let mut rows: Vec<Row> = proprios()
+        .into_iter()
+        .map(|at| {
+            let (kg, ks) = (at.teclas.clone(), at.teclas.clone());
+            let mut r = popup_v(
+                &atalho_nome(&at.teclas),
+                opts.clone(),
+                move || proprios().iter().find(|a| a.teclas == kg).and_then(|a| ap::TIPOS.iter().position(|t| *t == a.tipo)).map(|i| i as i32).unwrap_or(0),
+                move |i| {
+                    let l = proprios();
+                    let Some(pos) = l.iter().position(|a| a.teclas == ks) else { return };
+                    let i = i.max(0) as usize;
+                    match ap::TIPOS.get(i).copied() {
+                        Some(t) if t.usa_alvo() => {
+                            let atual = if l[pos].tipo.usa_alvo() { l[pos].alvo.clone() } else { String::new() };
+                            let k = ks.clone();
+                            pede_alvo(t, &atual, Rc::new(move |alvo: String| {
+                                let mut l = proprios();
+                                if let Some(a) = l.iter_mut().find(|a| a.teclas == k) {
+                                    a.tipo = t;
+                                    a.alvo = alvo;
+                                }
+                                grava_proprios(&l);
+                            }));
+                        }
+                        Some(t) => {
+                            let mut l = l;
+                            l[pos].tipo = t;
+                            l[pos].alvo.clear();
+                            grava_proprios(&l);
+                        }
+                        None if i == ap::TIPOS.len() => {
+                            if let Some(novo) = grava_teclas() {
+                                tira_repetido(&novo, Some(pos));
+                                let mut l = proprios();
+                                if let Some(a) = l.iter_mut().find(|a| a.teclas == ks) {
+                                    a.teclas = novo;
+                                }
+                                grava_proprios(&l);
+                            } else {
+                                rebuild();
+                            }
+                        }
+                        None => {
+                            let mut l = l;
+                            l.remove(pos);
+                            grava_proprios(&l);
+                        }
+                    }
+                },
+            );
+            if at.tipo.usa_alvo() {
+                r.detail = at.alvo.clone();
+            }
+            r
+        })
+        .collect();
+    let mut novos = vec![tr_pick("Escolher a ação\u{2026}", "Choose an action\u{2026}")];
+    novos.extend(nomes);
+    rows.push(popup_v(&tr_pick("Novo atalho", "New shortcut"), novos, || 0, |i| {
+        if i > 0 {
+            if let Some(t) = ap::TIPOS.get(i as usize - 1).copied() {
+                novo_proprio(t);
+            }
+        }
+    }));
+    rows.push(note(&tr_pick(
+        "Escolha a ação e aperte as teclas (Esc cancela). As ações de janela valem para a janela da frente. Um atalho fixo do WacOS com as mesmas teclas sai de lá.",
+        "Choose an action, then press the keys (Esc cancels). Window actions apply to the front window. A built-in WacOS shortcut with the same keys is cleared.",
+    )));
+    rows
+}
 pub fn trackpad() -> Page {
-    let mut p = Page::default();
+    let mut p = Page::settings_only();
     p.groups.push(g0(vec![uri("Toque e Gestos", "ms-settings:devices-touchpad", 0xEFA5, C_GRAY)]));
     // pedido do Discord: três dedos trocam de app direto, sem a tela do Alt+Tab (shell/src/gestos.rs); desligado por padrão
     let mut tres = flag1("Três dedos como no Mac", "gesto_tres_dedos", "0");
@@ -1628,6 +1795,15 @@ pub fn trackpad() -> Page {
     p.groups.push(g(vec![
         tres,
         slide,
+        toggle(
+            &tr_pick("Alternar apps no Exposé", "Swipe between apps in App Exposé"),
+            || setting("gestos_expose_apps", "0") == "1",
+            |on| set_setting("gestos_expose_apps", if on { "1" } else { "0" }),
+            &tr_pick(
+                "No Exposé, deslize três dedos para os lados para alternar entre apps no monitor sob o cursor. Requer gestos de três dedos do WacOS.",
+                "In App Exposé, swipe left or right with three fingers to cycle through apps on the display under the pointer. Requires WacOS three-finger gestures.",
+            ),
+        ),
         toggle(
             &tr_pick("Gestos 1:1 no trackpad para o Mission Control", "1:1 touchpad gestures for Mission Control"),
             || setting("gestos_trackpad", "0") == "1",
@@ -1681,6 +1857,9 @@ pub fn impressoras() -> Page {
 pub fn experimental() -> Page {
     let mut p = Page::default();
     p.groups.push(plain(hero(0xE945, C_ORANGE, "Experimental", "Recursos que ainda estão em teste. Podem mudar ou ter falhas: ligue para experimentar e conte o que achou no GitLab do WacOS.")));
+    let mut navegacao = flag1(&tr_pick("Navegação avançada nos Ajustes", "Enhanced Settings Navigation"), crate::navegacao::CHAVE, "1");
+    navegacao.detail = tr_pick("Buscas recentes nesta janela, atalhos, ajuda, links, prévias e transições. Clique com o botão direito em um ajuste para ver opções.", "Recent searches in this window, shortcuts, help, links, previews and transitions. Right-click a setting for options.");
+    p.groups.push(g0(vec![navegacao]));
     // a barra de título do Mac nos programas do Windows (WacOSWindow.dll): ligada por padrão; desligar reinicia o Shell
     let tit = toggle("Barra de título do Mac em todos os apps", || setting("janelas_mac", "1") != "0", |v| {
         set_setting("janelas_mac", if v { "1" } else { "0" });
@@ -1886,16 +2065,16 @@ pub fn sidebar_items() -> &'static mut Vec<SideItem> {
         it("Rede", 0xE774, C_BLUE, rede, 0, "ethernet internet ip firewall vpn proxy", "rede"),
         it(if battery { "Bateria" } else { "Energia" }, if battery { 0xE83F } else { 0xE945 }, C_GREEN, energia, 0, "energia bateria repouso suspender modo desempenho", "energia"),
         it("Geral", 0xE713, C_GRAY, geral, 1, "sobre atualização armazenamento data hora idioma início aplicativos apps instalados desinstalar windows update fuso horário região formato", "geral"),
-        it("Acessibilidade", 0xE776, C_BLUE, acessibilidade, 1, "narrador lupa legendas", "acessibilidade"),
+        it("Acessibilidade", 0xE776, C_BLUE, acessibilidade, 1, "narrador lupa legendas teclado de toque touch keyboard", "acessibilidade"),
         it("Aparência", 1, 0x1C1C1E, aparencia, 1, "tema escuro claro destaque cor", "aparencia"),
-        it("Apple Intelligence e Siri", 0xE720, C_PURPLE, inteligencia, 1, "copilot fala voz assistente", "inteligencia"),
-        it("Central de Controle", 0xE9E9, C_GRAY, central_controle, 1, "barra de menus relógio ícones microfone câmera", "central"),
-        it("Ilha Dinâmica", 0xE7F4, 0x1C1C1E, ilha_dinamica, 1, "notch ilha dinâmica música timer copiado estante", "ilha"),
         it("Mesa e Dock", 0xE7F4, 0x1C1C1E, mesa_dock, 1, "dock tamanho ampliação ocultar janelas", "dock"),
         it("Telas", 0xE706, C_BLUE, telas, 1, "monitor brilho resolução escala night shift luz noturna hdr rotação orientação display", "telas"),
-        it("Protetor de Tela", 0xE8B9, C_CYAN, protetor, 1, "proteção de tela", "protetor"),
+        it("Central de Controle", 0xE9E9, C_GRAY, central_controle, 1, "barra de menus relógio ícones microfone câmera teclado de toque touch keyboard", "central"),
+        it("Ilha Dinâmica", 0xE7F4, 0x1C1C1E, ilha_dinamica, 1, "notch ilha dinâmica música timer copiado estante", "ilha"),
+        it("Apple Intelligence e Siri", 0xE720, C_PURPLE, inteligencia, 1, "copilot fala voz assistente", "inteligencia"),
         it("Spotlight", 0xE721, C_GRAY, spotlight, 1, "pesquisa busca índice atalhos palavra-chave keyword shortcuts", "spotlight"),
         it("Imagem de Fundo", 0xE771, C_TEAL, fundo, 1, "papel de parede wallpaper", "fundo"),
+        it("Protetor de Tela", 0xE8B9, C_CYAN, protetor, 1, "proteção de tela", "protetor"),
         it("Notificações", 0xEA8F, C_RED, notificacoes, 2, "avisos alertas notificações dos apps tela bloqueada dicas", "notificacoes"),
         it("Som", 0xE767, C_PINK, som, 2, "volume saída entrada alto-falante microfone mixer volume por app passo teclas volume key step", "som"),
         it("Foco", 0xE708, C_INDIGO, foco, 2, "não incomodar", "foco"),
@@ -1904,10 +2083,10 @@ pub fn sidebar_items() -> &'static mut Vec<SideItem> {
         it("Privacidade e Segurança", 0xE8D7, C_BLUE, privacidade, 3, "localização câmera microfone permissões segurança contatos calendário fotos documentos anúncios publicidade diagnóstico", "privacidade"),
         it("Touch ID e Senha", 0xE928, C_PINK, senha, 3, "windows hello digital pin senha", "senha"),
         it("Usuários e Grupos", 0xE716, C_BLUE, usuarios, 3, "contas usuários", "usuarios"),
-        it("Contas de Internet", '@' as u16, C_BLUE, contas_internet, 4, "email e-mail contas", "contas"),
         it("Game Center", 0xE7FC, C_GREEN, jogos, 4, "jogos xbox", "jogos"),
         it("iCloud", 0xE753, C_CYAN, nuvem, 4, "onedrive nuvem backup", "nuvem"),
-        it("Teclado", 0xE765, C_GRAY, teclado, 5, "repetição teclas digitação fontes de entrada idioma do teclado layout correção ortográfica sugestões", "teclado"),
+        it("Contas de Internet", '@' as u16, C_BLUE, contas_internet, 4, "email e-mail contas", "contas"),
+        it("Teclado", 0xE765, C_GRAY, teclado, 5, "repetição teclas digitação fontes de entrada idioma do teclado layout correção ortográfica sugestões teclado de toque touch keyboard", "teclado"),
         it("Mouse", 0xE962, C_GRAY, crate::mouse::page, 5, "rastreamento clique rolagem", "mouse"),
         it("Trackpad", 0xEFA5, C_GRAY, trackpad, 5, "touchpad gestos", "trackpad"),
         it("Impressoras e Scanners", 0xE749, C_GRAY, impressoras, 5, "imprimir scanner", "impressoras"),
@@ -1952,7 +2131,7 @@ pub fn symbol_for(label: &str) -> String {
         ("Histórico de Atividades", "clock.arrow.trianglehead.counterclockwise.rotate.90"),
         ("Contas de Trabalho ou Escola", "briefcase.fill"), ("Barra de Jogo", "gamecontroller.fill"), ("Capturas", "record.circle.fill"),
         ("Modo de Jogo", "bolt.fill"), ("Fontes de Entrada", "keyboard.fill"), ("Ditado", "microphone.fill"), ("Digitação", "keyboard"),
-        ("Toque e Gestos", "rectangle.and.hand.point.up.left.fill"),
+        ("Toque e Gestos", "rectangle.and.hand.point.up.left.fill"), ("Teclado de Toque do Windows", "keyboard.fill"),
         // vindos do Configurações do Windows (w_*.rs)
         ("Aplicativos", "square.grid.2x2.fill"), ("Aplicativos Instalados", "square.grid.2x2.fill"), ("Windows Update", "gear.badge"),
         ("Histórico de Atualizações", "clock.arrow.trianglehead.counterclockwise.rotate.90"), ("Notificações", "bell.badge.fill"),

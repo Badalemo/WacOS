@@ -46,6 +46,7 @@ struct Thumb {
     bmp: Option<ID2D1Bitmap>,
     px: Option<(u32, u32, Vec<u8>)>, // chegou da thread; vira bitmap no próximo desenho
     asked: bool,
+    retry_after: u64,
     used: u64,
 }
 #[derive(Clone, Copy)]
@@ -440,9 +441,13 @@ fn draw_cell(r: RectF, idx: usize, golden: bool, dark: bool, now: u64) -> RectF 
     if t.bmp.is_none() {
         if let Some((tw, th, px)) = t.px.take() {
             t.bmp = unsafe { bitmap_bgra(app2d::rt(), tw, th, &px) };
+            if t.bmp.is_none() {
+                t.asked = false;
+                t.retry_after = now + 5000;
+            }
         }
     }
-    if t.bmp.is_none() && !t.asked {
+    if t.bmp.is_none() && !t.asked && now >= t.retry_after {
         t.asked = true;
         ask_thumb(&path);
     }
@@ -493,6 +498,15 @@ fn draw_cell(r: RectF, idx: usize, golden: bool, dark: bool, now: u64) -> RectF 
         text("♥", tf("badge"), badge, rgb(255, 255, 255, 1.0));
     }
     ir
+}
+
+/// com os botões da janela à direita (semaforos_direita), a faixa da direita da barra unificada fica livre para eles
+fn recuo_dir() -> f32 {
+    if bar() > 0.0 && comum::semaforo::direita() {
+        84.0
+    } else {
+        0.0
+    }
 }
 
 fn paint_golden(sz: D2D_SIZE_F, dark: bool) {
@@ -550,14 +564,15 @@ fn paint_golden(sz: D2D_SIZE_F, dark: bool) {
     pop_clip();
     fill(rf(x0, 0.0, sz.width, tb), if dark { rgb(30, 30, 30, 1.0) } else { rgb(255, 255, 255, 1.0) }, 0.0);
     fill(rf(x0, tb - 0.5, sz.width, tb), sep, 0.0);
-    let tx = x0 + if a().sb_hidden { 140.0 } else { 20.0 };
+    // semaforos_direita=1: sem a faixa dos três botões à esquerda (79 pt), o título sobe para perto da borda
+    let tx = x0 + if a().sb_hidden { comum::semaforo::faixa_esq() + 61.0 } else { 20.0 };
     text(&tr(NAMES[a().view as usize]), tf("titleg"), rf(tx, 10.0, tx + 300.0, 29.0), text_c);
     if let (Some(&f), Some(&l)) = (a().shown.first(), a().shown.last()) {
         let (t0, t1) = (a().all[f].time.min(a().all[l].time), a().all[f].time.max(a().all[l].time));
         let fmt = |t: u64| idioma::date(&st_local(t), idioma::D_SHORT);
         text(&format!("{} – {}", fmt(t0), fmt(t1)), tf("small"), rf(tx, 27.0, tx + 320.0, 42.0), gray);
     }
-    let r_ = std::cell::Cell::new(sz.width - 8.0);
+    let r_ = std::cell::Cell::new(sz.width - 8.0 - recuo_dir());
     let cy = 26.0;
     let group = |w_: f32| {
         let r = rf(r_.get() - w_, cy - 18.0, r_.get(), cy + 18.0);
@@ -647,9 +662,10 @@ fn paint_golden(sz: D2D_SIZE_F, dark: bool) {
             a().gh.push((1, v, r));
         }
     } else {
-        let tbtn = rf(90.0, cy - 18.0, 126.0, cy + 18.0);
+        let f = comum::semaforo::faixa_esq();
+        let tbtn = rf(f + 11.0, cy - 18.0, f + 47.0, cy + 18.0);
         glass_button(tbtn, dark, false);
-        icon_sidebar(pt(108.0, cy), text_c);
+        icon_sidebar(pt(f + 29.0, cy), text_c);
         a().gh.push((2, 0, tbtn));
         bar_button(tbtn);
     }
@@ -716,7 +732,9 @@ fn paint() {
     }
     end_paint();
     if a().thumbs.len() > 900 {
-        a().thumbs.retain(|_, t| t.bmp.is_none() || now - t.used <= 20000);
+        let mut ages: Vec<_> = a().thumbs.values().map(|t| t.used).collect();
+        let cutoff = *ages.select_nth_unstable_by(899, |a, b| b.cmp(a)).1;
+        a().thumbs.retain(|_, t| t.used >= cutoff && now.saturating_sub(t.used) <= 20000);
     }
 }
 
@@ -1263,8 +1281,14 @@ extern "system" fn proc_(h: HWND, m: u32, w_: WPARAM, l: LPARAM) -> LRESULT {
             }
             WM_THUMB => {
                 let d = *Box::from_raw(l.0 as *mut ThumbData);
-                if let (Some(img), Some(t)) = (d.img, a().thumbs.get_mut(&d.path)) {
-                    t.px = Some(img);
+                if let Some(t) = a().thumbs.get_mut(&d.path) {
+                    let now = GetTickCount64();
+                    if d.img.is_none() || now.saturating_sub(t.used) > 2000 {
+                        t.asked = false;
+                        t.retry_after = if d.img.is_none() { now + 5000 } else { 0 };
+                    } else {
+                        t.px = d.img;
+                    }
                     invalidate();
                 }
             }

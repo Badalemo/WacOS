@@ -44,17 +44,14 @@ pub fn load_tag_items() {
     if tv == VIEW_COMPUTER {
         // discos fixos, removíveis e de rede, na ordem das letras
         let drives = unsafe { comum::windows::Win32::Storage::FileSystem::GetLogicalDrives() };
-        for d in 0..26 {
-            if drives & (1 << d) == 0 {
-                continue;
-            }
-            let root = format!("{}:\\", (b'A' + d as u8) as char);
+        for letter in visible_drive_letters(drives, is_drive_hidden) {
+            let root = format!("{letter}:\\");
             let rw = wz(&root);
             let t = unsafe { comum::windows::Win32::Storage::FileSystem::GetDriveTypeW(pc(&rw)) };
             if ![2, 3, 4, 5].contains(&t) {
                 continue; // removível, fixo, rede, CD
             }
-            let Some(mut e) = entry_from_path(&root) else { continue };
+            let Some(mut e) = entry_with_drive_type(&root, t) else { continue };
             e.name = display_name(&root);
             e.label = e.name.clone();
             e.path = root;
@@ -122,6 +119,9 @@ fn start_async_tag_view(t: i32, is_refresh: bool) {
     };
     s().tag_view_gen = crate::listing::start_tag_view(job);
 }
+fn visible_drive_letters(drives: u32, hidden: impl Fn(char) -> bool) -> impl Iterator<Item = char> {
+    ('A'..='Z').filter(move |&letter| drives & (1 << (letter as u8 - b'A')) != 0 && !hidden(letter))
+}
 fn drive_entry_from_meta(root: &str, meta: &DriveMeta) -> Entry {
     let label = if meta.label.is_empty() { root.to_string() } else { meta.label.clone() };
     Entry {
@@ -129,6 +129,7 @@ fn drive_entry_from_meta(root: &str, meta: &DriveMeta) -> Entry {
         label,
         path: root.to_string(),
         dir: true,
+        drive_type: meta.drive_type,
         mtime: meta.mtime,
         ctime: meta.ctime,
         ..Default::default()
@@ -137,11 +138,8 @@ fn drive_entry_from_meta(root: &str, meta: &DriveMeta) -> Entry {
 fn instant_computer_entries() -> Vec<Entry> {
     let mut out = Vec::new();
     let drives = unsafe { comum::windows::Win32::Storage::FileSystem::GetLogicalDrives() };
-    for d in 0..26 {
-        if drives & (1 << d) == 0 {
-            continue;
-        }
-        let root = format!("{}:\\", (b'A' + d as u8) as char);
+    for letter in visible_drive_letters(drives, is_drive_hidden) {
+        let root = format!("{letter}:\\");
         let rw = wz(&root);
         let t = unsafe { comum::windows::Win32::Storage::FileSystem::GetDriveTypeW(pc(&rw)) };
         if ![2, 3, 4, 5].contains(&t) {
@@ -152,7 +150,7 @@ fn instant_computer_entries() -> Vec<Entry> {
                 out.push(drive_entry_from_meta(&root, &meta));
             }
         } else if t == 3 {
-            out.push(Entry { name: root.clone(), label: root.clone(), path: root.clone(), dir: true, ..Default::default() });
+            out.push(Entry { name: root.clone(), label: root.clone(), path: root.clone(), dir: true, drive_type: t, ..Default::default() });
         }
         crate::listing::request_drive_probe(s().hwnd, &root, true);
     }
@@ -179,11 +177,8 @@ pub fn refresh_tag_view() {
         let sc = s().scroll;
         let drives = unsafe { comum::windows::Win32::Storage::FileSystem::GetLogicalDrives() };
         let mut active: Vec<(String, u32)> = Vec::new();
-        for d in 0..26 {
-            if drives & (1 << d) == 0 {
-                continue;
-            }
-            let root = format!("{}:\\", (b'A' + d as u8) as char);
+        for letter in visible_drive_letters(drives, is_drive_hidden) {
+            let root = format!("{letter}:\\");
             let rw = wz(&root);
             let t = unsafe { comum::windows::Win32::Storage::FileSystem::GetDriveTypeW(pc(&rw)) };
             if [2, 3, 4, 5].contains(&t) {
@@ -200,7 +195,7 @@ pub fn refresh_tag_view() {
                         s().all.push(drive_entry_from_meta(&root, &meta));
                     }
                 } else if t == 3 {
-                    s().all.push(Entry { name: root.clone(), label: root.clone(), path: root.clone(), dir: true, ..Default::default() });
+                    s().all.push(Entry { name: root.clone(), label: root.clone(), path: root.clone(), dir: true, drive_type: t, ..Default::default() });
                 }
             }
             crate::listing::request_drive_probe(s().hwnd, &root, true);
@@ -395,6 +390,23 @@ pub fn on_tag_view_result(res: crate::listing::TagViewResult) {
         }
     }
 }
+fn apply_drive_probe(entries: &mut Vec<Entry>, root: &str, meta: &DriveMeta, hidden: bool) {
+    if meta.exists && !hidden {
+        let updated = drive_entry_from_meta(root, meta);
+        if let Some(e) = entries.iter_mut().find(|e| same_path(&e.path, root)) {
+            e.name = updated.name;
+            e.label = updated.label;
+            e.drive_type = updated.drive_type;
+            e.mtime = updated.mtime;
+            e.ctime = updated.ctime;
+            e.dir = true;
+        } else {
+            entries.push(updated);
+        }
+    } else {
+        entries.retain(|e| !same_path(&e.path, root));
+    }
+}
 pub fn on_drive_probe(res: crate::listing::DriveProbeResult) {
     let root_up = res.root.to_uppercase();
     s().drive_cache.insert(root_up.clone(), res.meta.clone());
@@ -428,20 +440,9 @@ pub fn on_drive_probe(res: crate::listing::DriveProbeResult) {
     if s().tag_view == VIEW_COMPUTER {
         let sel: HashSet<String> = s().items.iter().filter(|e| e.sel).map(|e| e.path.clone()).collect();
         let sc = s().scroll;
-        if res.meta.exists {
-            let updated = drive_entry_from_meta(&root_up, &res.meta);
-            if let Some(e) = s().all.iter_mut().find(|e| same_path(&e.path, &root_up)) {
-                e.name = updated.name;
-                e.label = updated.label;
-                e.mtime = updated.mtime;
-                e.ctime = updated.ctime;
-                e.dir = true;
-            } else {
-                s().all.push(updated);
-            }
-        } else {
-            s().all.retain(|e| !same_path(&e.path, &root_up));
-        }
+        // Uma sonda da barra lateral pode terminar depois de a política NoDrives mudar.
+        let hidden = is_drive_hidden(root_up.as_bytes()[0] as char);
+        apply_drive_probe(&mut s().all, &root_up, &res.meta, hidden);
         reset_item_transient();
         apply_filter();
         for e in s().items.iter_mut() {
@@ -748,6 +749,22 @@ pub fn open(i: i32) {
             return;
         }
     }
+    // programas e instaladores: pergunta antes (Abrir / Abrir como Administrador / Cancelar)
+    let alvo = if x == "lnk" { thumbs::link_target(&e.path) } else { String::new() };
+    let ext_exe = if alvo.is_empty() { x.clone() } else { thumbs::ext(&alvo) };
+    if ["exe", "msi", "bat", "cmd", "com", "ps1"].contains(&ext_exe.as_str()) {
+        match crate::conflito::pergunta_executavel(s().hwnd, &e.label) {
+            crate::conflito::Exec::Abrir => {}
+            crate::conflito::Exec::Admin => {
+                let (v, p, d) = (wz("runas"), wz(&e.path), wz(&s().folder));
+                unsafe {
+                    ShellExecuteW(s().hwnd, pc(&v), pc(&p), PCWSTR::null(), pc(&d), SW_SHOWNORMAL);
+                }
+                return;
+            }
+            crate::conflito::Exec::Cancelar => return,
+        }
+    }
     let (p, d) = (wz(&e.path), wz(&s().folder));
     unsafe {
         ShellExecuteW(s().hwnd, PCWSTR::null(), pc(&p), PCWSTR::null(), pc(&d), SW_SHOWNORMAL);
@@ -1002,4 +1019,33 @@ pub fn new_folder() {
 fn _uso() {
     let _ = unsafe { GetTickCount() };
     let _ = Ordering::Relaxed;
+}
+
+#[cfg(test)]
+mod computer_tests {
+    use super::*;
+
+    #[test]
+    fn hidden_drive_stays_out_after_late_probe() {
+        let drives = (1 << 2) | (1 << 3) | (1 << 25);
+        assert_eq!(visible_drive_letters(drives, |c| c == 'D').collect::<String>(), "CZ");
+        let meta = DriveMeta { drive_type: 3, exists: true, ..Default::default() };
+        let mut entries = vec![drive_entry_from_meta(r"D:\", &meta)];
+        apply_drive_probe(&mut entries, r"D:\", &meta, true);
+        assert!(entries.is_empty());
+        apply_drive_probe(&mut entries, r"D:\", &meta, true);
+        assert!(entries.is_empty());
+    }
+
+    #[test]
+    fn drive_icons_follow_cached_and_updated_types() {
+        let mut entries = Vec::new();
+        for drive_type in [2, 3, 4, 5] {
+            let meta = DriveMeta { drive_type, exists: true, ..Default::default() };
+            assert_eq!(drive_entry_from_meta(r"E:\", &meta).drive_type, drive_type);
+            apply_drive_probe(&mut entries, r"E:\", &meta, false);
+            assert_eq!(entries.len(), 1);
+            assert_eq!(entries[0].drive_type, drive_type);
+        }
+    }
 }

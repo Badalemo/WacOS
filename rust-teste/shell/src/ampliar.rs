@@ -9,6 +9,8 @@
 #![allow(dead_code)]
 
 use std::collections::HashMap;
+use std::sync::{Condvar, Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 use comum::windows::core::*;
 use comum::windows::Win32::Foundation::*;
@@ -25,9 +27,9 @@ use comum::*;
 use crate::{anim, dock, fotojanela, liquid, log, shell, ui};
 
 const T_CLEAN: usize = 1;
-const T_SHOW: usize = 2;
 const T_RETAKE: usize = 3;
 const T_FADE: usize = 4;
+const WM_AMPLIAR_SHOW: u32 = WM_APP + 197;
 /// a janela reaparece em ~0,31 s (timer da DLL); a foto fica parada por cima mais um pouco e some de uma vez
 const MOVE_S: f32 = 0.30;
 /// maximizar/restaurar (flags 4): mais rápido, como no Mac
@@ -71,6 +73,7 @@ struct Anim {
     fade_at: u32,
     /// flags 4: conferindo se a janela de verdade já está desenhada
     poll_start: u32,
+    next_poll: u32,
     /// a foto não some antes disto (fim do movimento)
     min_hold: u32,
     sig_first: Vec<u8>,
@@ -88,6 +91,7 @@ struct St {
     target: Option<IDCompositionTarget>,
     root: Option<IDCompositionVisual>,
     show_for: HWND,
+    show_gen: u32,
     anims: Vec<Anim>,
 }
 static ST: Global<Option<St>> = Global::new(None);
@@ -122,7 +126,14 @@ fn fade(an: &mut Anim) {
         let x = k as f32 / (F - 1) as f32;
         1.0 - x * x * (3.0 - 2.0 * x)
     }).collect();
-    let dur = if an.flags & 4 != 0 { 0.05 } else { 0.09 };
+    // barra própria: a foto esticada se mistura com o layout novo em vez de trocar de uma vez
+    let dur = if an.flags & 8 != 0 {
+        0.15
+    } else if an.flags & 4 != 0 {
+        0.05
+    } else {
+        0.09
+    };
     for l in [&an.a, &an.b] {
         if let (Some(fx), Some(c)) = (&l.fx, ui::comp_curve(&op, dur)) {
             unsafe {
@@ -209,22 +220,26 @@ fn retake() {
     }
 }
 
+/// a grade da assinatura da janela
+const GX: usize = 64;
+const GY: usize = 32;
+fn cinza(bgra: &[u8]) -> u8 {
+    ((bgra[0] as u32 * 114 + bgra[1] as u32 * 587 + bgra[2] as u32 * 299) / 1000) as u8
+}
 /// Assinatura pequena (tons de cinza numa grade) da janela de verdade, já visível
 fn signature(h: HWND, vis: RECT) -> Option<Vec<u8>> {
     let wr = win_rect(h);
     let src = RECT { left: vis.left - wr.left, top: vis.top - wr.top, right: vis.right - wr.left, bottom: vis.bottom - wr.top };
-    let (px, w, hh) = fotojanela::window(h, src, 0.0)?;
+    let (px, w, hh) = fotojanela::sample(h, src, (64, 32))?;
     if w == 0 || hh == 0 {
         return None;
     }
-    const GX: usize = 64;
-    const GY: usize = 32;
     let mut sig = vec![0u8; GX * GY];
     for y in 0..GY {
         for x in 0..GX {
             let i = (((y as f32 + 0.5) * hh as f32 / GY as f32) as usize * w as usize + ((x as f32 + 0.5) * w as f32 / GX as f32) as usize) * 4;
             if i + 2 < px.len() {
-                sig[y * GX + x] = ((px[i] as u32 * 114 + px[i + 1] as u32 * 587 + px[i + 2] as u32 * 299) / 1000) as u8;
+                sig[y * GX + x] = cinza(&px[i..]);
             }
         }
     }
@@ -238,16 +253,144 @@ fn sig_diff(a: &[u8], b: &[u8]) -> i32 {
     let n = a.iter().zip(b).filter(|(x, y)| (**x as i32 - **y as i32).abs() > 10).count();
     (n * 1000 / a.len()) as i32
 }
+/// Chrome/Electron (issue #352): ao mudar de tamanho mostram a imagem velha, sem esticar, no canto de cima à esquerda, até a
+/// página terminar o layout novo (0,35 s no Discord, 0,55 s no YouTube). Compara a janela com a foto de antes nessa posição.
+/// Medido nos dois: o layout velho muda até 194 por mil (botões e barra), o novo de 313 para cima
+/// limite conhecido: vídeo tocando na página muda sozinho e pode passar por layout novo antes da hora; se incomodar, ignorar a área dele
+fn layout_velho(an: &Anim, sig: &[u8]) -> bool {
+    let (w, hh) = ((an.to.right - an.to.left) as usize, (an.to.bottom - an.to.top) as usize);
+    let (wa, ha) = (an.wa as usize, an.ha as usize);
+    if an.px.len() < wa * ha * 4 {
+        return false;
+    }
+    let (mut n, mut mudou) = (0usize, 0usize);
+    // as 4 linhas de cima são as abas e a barra do app, que se ajeitam antes da página
+    for y in 4..GY {
+        for x in 0..GX {
+            let (px, py) = ((x * 2 + 1) * w / (GX * 2), (y * 2 + 1) * hh / (GY * 2));
+            if px + 4 >= wa || py + 4 >= ha {
+                continue;
+            }
+            let i = (py * wa + px) * 4;
+            n += 1;
+            mudou += ((cinza(&an.px[i..]) as i32 - sig[y * GX + x] as i32).abs() > 10) as usize;
+        }
+    }
+    n > 0 && mudou * 1000 / n <= 250
+}
+fn poll_interval_ms(elapsed_ms: u32, custom_chrome: bool) -> u32 {
+    if elapsed_ms < 200 {
+        45
+    } else if custom_chrome {
+        75
+    } else {
+        60
+    }
+}
+
+fn should_dispatch_show(current_gen: u32, msg_gen: usize) -> bool {
+    msg_gen == current_gen as usize
+}
+
+/// The window cloaks itself and only waits 1.5 s for this step. WM_TIMER is delivered only when the queue is otherwise
+/// empty, and the frame clocks (ui::frame_clock) keep it busy: a 1 ms timer was measured 531 ms late. A worker waits
+/// instead and posts WM_AMPLIAR_SHOW, which keeps its place in the queue.
+struct ShowJob {
+    wnd: isize,
+    gen: u32,
+    due: Instant,
+    /// wait for the composition that carries the photo before showing the window
+    flush: bool,
+}
+/// One job is enough: a newer generation makes the older one stale (should_dispatch_show).
+#[derive(Default)]
+struct ShowSlot {
+    job: Mutex<Option<ShowJob>>,
+    cv: Condvar,
+}
+impl ShowSlot {
+    fn put(&self, job: ShowJob) {
+        *self.job.lock().unwrap() = Some(job);
+        self.cv.notify_one();
+    }
+    fn take_due(&self) -> ShowJob {
+        let mut g = self.job.lock().unwrap();
+        loop {
+            let wait = g.as_ref().map(|j| j.due.saturating_duration_since(Instant::now()));
+            g = match wait {
+                None => self.cv.wait(g).unwrap(),
+                Some(Duration::ZERO) => return g.take().unwrap(),
+                Some(d) => self.cv.wait_timeout(g, d).unwrap().0,
+            };
+        }
+    }
+}
+fn post_show(job: &ShowJob) {
+    unsafe {
+        if job.flush {
+            let _ = DwmFlush();
+        }
+        let _ = PostMessageW(HWND(job.wnd as *mut _), WM_AMPLIAR_SHOW, WPARAM(job.gen as usize), LPARAM(0));
+    }
+}
+/// another window still waiting to reappear would lose its turn (show_for holds only one)
+fn displaced(waiting: HWND, next: HWND) -> bool {
+    !waiting.0.is_null() && waiting != next
+}
+/// shows the real window under the photo after `delay_ms`
+fn schedule_show(h: HWND, delay_ms: u32, flush: bool) {
+    static SLOT: OnceLock<Option<&'static ShowSlot>> = OnceLock::new();
+    let st = s();
+    if displaced(st.show_for, h) {
+        unsafe {
+            let _ = PostMessageW(st.show_for, reg_msg("MacJanelaMostrar"), WPARAM(0), LPARAM(0));
+        }
+    }
+    st.show_for = h;
+    st.show_gen = st.show_gen.wrapping_add(1);
+    let job = ShowJob { wnd: st.wnd.0 as isize, gen: st.show_gen, due: Instant::now() + Duration::from_millis(delay_ms as u64), flush };
+    let slot = SLOT.get_or_init(|| {
+        let slot: &'static ShowSlot = Box::leak(Box::default());
+        std::thread::Builder::new().name("ampliar-show".into()).spawn(move || loop { post_show(&slot.take_due()) }).ok().map(|_| slot)
+    });
+    match slot {
+        Some(slot) => slot.put(job),
+        None => post_show(&job), // no worker: early is better than hidden
+    }
+}
+
 /// A janela de verdade (que reapareceu por baixo da foto) já está desenhada? O Chrome/Electron mostram primeiro a imagem
-/// velha e só depois pintam o tamanho novo: espera mudar e parar; os nossos apps já aparecem prontos. Limite de 350 ms.
+/// velha e só depois pintam o tamanho novo (layout_velho, limite de 1,2 s); nos outros apps espera parar de mudar, com
+/// limite de 350 ms.
 fn check_ready(an: &mut Anim, now: u32) -> bool {
     if an.min_hold != 0 && (now.wrapping_sub(an.min_hold) as i32) < 0 {
         return false; // ainda se mexendo
     }
     let el = now.wrapping_sub(an.poll_start);
+    let custom_chrome = an.flags & 8 != 0;
+    if custom_chrome {
+        if el >= 1200 {
+            log!("ampliar: a página não mudou de layout em {el} ms, a foto sai assim mesmo");
+            return true;
+        }
+        if an.next_poll != 0 && (now.wrapping_sub(an.next_poll) as i32) < 0 {
+            return false;
+        }
+        an.next_poll = now.wrapping_add(poll_interval_ms(el, true));
+        let Some(sig) = signature(an.h, an.to) else { return el >= 350 };
+        let pronta = !layout_velho(an, &sig);
+        if pronta {
+            log!("ampliar: layout novo {el} ms depois de a janela aparecer");
+        }
+        return pronta;
+    }
     if el >= 350 {
         return true;
     }
+    if an.next_poll != 0 && (now.wrapping_sub(an.next_poll) as i32) < 0 {
+        return false;
+    }
+    an.next_poll = now.wrapping_add(poll_interval_ms(el, false));
     let Some(sig) = signature(an.h, an.to) else { return el >= 100 };
     if an.sig_first.is_empty() {
         an.sig_first = sig.clone();
@@ -259,8 +402,7 @@ fn check_ready(an: &mut Anim, now: u32) -> bool {
     }
     let stable = sig_diff(&sig, &an.sig_last) <= 3;
     an.sig_last = sig;
-    let leve = an.flags & 8 != 0;
-    stable && (an.changed || (!leve && el >= 45) || el >= 220)
+    stable && (an.changed || el >= 45)
 }
 
 unsafe extern "system" fn proc_(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT {
@@ -269,14 +411,6 @@ unsafe extern "system" fn proc_(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESUL
         WM_MOUSEACTIVATE => return LRESULT(MA_NOACTIVATE as isize),
         WM_TIMER => {
             match w.0 {
-                T_SHOW => {
-                    // a foto chegou: a janela de verdade aparece embaixo dela
-                    let _ = KillTimer(h, T_SHOW);
-                    if !s().show_for.0.is_null() {
-                        let _ = PostMessageW(s().show_for, reg_msg("MacJanelaMostrar"), WPARAM(0), LPARAM(0));
-                    }
-                    s().show_for = HWND::default();
-                }
                 T_RETAKE => retake(),
                 T_FADE => {
                     let now = tick();
@@ -284,6 +418,9 @@ unsafe extern "system" fn proc_(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESUL
                     for an in s().anims.iter_mut() {
                         if an.poll_start != 0 && !an.cut {
                             if check_ready(an, now) {
+                                if an.flags & 8 != 0 {
+                                    free(&mut an.b); // o fundo: daqui para a frente aparece a janela de verdade
+                                }
                                 fade(an);
                                 any = true;
                             } else {
@@ -330,6 +467,14 @@ unsafe extern "system" fn proc_(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESUL
                     }
                 }
                 _ => {}
+            }
+            return LRESULT(0);
+        }
+        WM_AMPLIAR_SHOW => {
+            // a foto chegou: a janela de verdade aparece embaixo dela
+            if should_dispatch_show(s().show_gen, w.0) && !s().show_for.0.is_null() {
+                let _ = PostMessageW(s().show_for, reg_msg("MacJanelaMostrar"), WPARAM(0), LPARAM(0));
+                s().show_for = HWND::default();
             }
             return LRESULT(0);
         }
@@ -528,11 +673,13 @@ fn make_layer(l: &mut Layer, h: HWND, vis: RECT, flags: i32, w: &mut u32, hh: &m
 fn animate(l: &Layer, an: &Anim, t0: f32, w: u32, hh: u32, fade_in: f32) {
     let (vx, vy) = virt();
     let rest = (move_s() - t0).max(0.02);
+    // barra própria: já anda no clique (a curva de sempre começa devagar)
+    let curva = if an.flags & 8 != 0 { ease_out_zoom } else { ease_in_out };
     const K: usize = 28;
     let (mut ox, mut oy, mut sx, mut sy) = (vec![0f32; K], vec![0f32; K], vec![0f32; K], vec![0f32; K]);
     for k in 0..K {
         let t = t0 + rest * k as f32 / (K - 1) as f32;
-        let r = at(an, ease_in_out((t / move_s()).min(1.0)));
+        let r = at(an, curva((t / move_s()).min(1.0)));
         ox[k] = r.left as f32 - vx;
         oy[k] = r.top as f32 - vy;
         sx[k] = (r.right - r.left) as f32 / w as f32;
@@ -564,6 +711,49 @@ fn animate(l: &Layer, an: &Anim, t0: f32, w: u32, hh: u32, fade_in: f32) {
         if let Some(c) = ui::comp_curve(&op, fade_in) {
             let _ = fx.SetOpacity(&c);
         }
+    }
+}
+/// A tela como está agora em `r`, numa camada opaca e parada. Vai por baixo da foto que cresce: a janela de verdade já pode
+/// aparecer atrás dela (escondida, o Chrome/Electron não faz o layout novo) sem ninguém ver antes da hora
+fn fundo_da_tela(r: RECT) -> Option<Layer> {
+    let (w, hh) = (r.right - r.left, r.bottom - r.top);
+    if !(4..=16384).contains(&w) || !(4..=16384).contains(&hh) {
+        return None;
+    }
+    let dev = ui::comp()?;
+    unsafe {
+        let bi = BITMAPINFO { bmiHeader: BITMAPINFOHEADER { biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32, biWidth: w, biHeight: -hh, biPlanes: 1, biBitCount: 32, biCompression: BI_RGB.0, ..Default::default() }, ..Default::default() };
+        let sdc = GetDC(None);
+        let mdc = CreateCompatibleDC(sdc);
+        let mut bits = std::ptr::null_mut();
+        let mut px = None;
+        if let Ok(bm) = CreateDIBSection(sdc, &bi, DIB_RGB_COLORS, &mut bits, None, 0) {
+            let old = SelectObject(mdc, bm);
+            let ok = BitBlt(mdc, 0, 0, w, hh, sdc, r.left, r.top, SRCCOPY | CAPTUREBLT).is_ok();
+            let _ = GdiFlush();
+            SelectObject(mdc, old);
+            if ok {
+                let mut v = std::slice::from_raw_parts(bits as *const u8, w as usize * hh as usize * 4).to_vec();
+                v.chunks_exact_mut(4).for_each(|p| p[3] = 255);
+                px = Some(v);
+            }
+            let _ = DeleteObject(bm);
+        }
+        let _ = DeleteDC(mdc);
+        ReleaseDC(None, sdc);
+        let px = px?;
+        let surf = ui::comp_surface(w, hh, &|dc: &ID2D1DeviceContext| {
+            let rt: ID2D1RenderTarget = dc.cast().unwrap();
+            if let Some(bm) = ui::bitmap(&rt, w as u32, hh as u32, &px) {
+                rt.DrawBitmap(&bm, Some(&rf(0.0, 0.0, w as f32, hh as f32)), 1.0, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, None);
+            }
+        })?;
+        let v = dev.CreateVisual().ok()?;
+        let (vx, vy) = virt();
+        let _ = v.SetContent(&surf);
+        let _ = v.SetOffsetX2(r.left as f32 - vx);
+        let _ = v.SetOffsetY2(r.top as f32 - vy);
+        Some(Layer { v: Some(v), surf: Some(surf), ..Default::default() })
     }
 }
 /// Maximizar/restaurar (flags 4): a foto não estica. Fica no tamanho real, presa no canto de cima à esquerda, e o que
@@ -740,10 +930,17 @@ pub fn start(h: HWND, from: RECT, to: RECT, flags: i32, bar: u32) -> bool {
         // logo abaixo do Dock (como no Mac, janela nenhuma passa por cima dele)
         let _ = SetWindowPos(s().wnd, under_dock(), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
         commit();
-        let _ = DwmFlush(); // a foto já está na tela quando a DLL esconder a janela
     }
     (an.wa, an.ha) = (w, hh);
     an.end = tick() + 1600; // segurança; a foto nova marca o fim de verdade
+    if flags & 8 != 0 {
+        // outro clique com a foto anterior ainda na tela: a nova já está por cima, a velha sai
+        for velha in s().anims.iter_mut().filter(|x| x.h == h) {
+            free(&mut velha.a);
+            free(&mut velha.b);
+        }
+        s().anims.retain(|x| x.h != h);
+    }
     s().anims.push(an);
     unsafe {
         SetTimer(s().wnd, T_CLEAN, 100, None);
@@ -761,6 +958,7 @@ pub fn shown(h: HWND) {
         if an.h == h && (an.b.v.is_some() || an.show_at != 0) && an.fade_at == 0 && an.poll_start == 0 {
             if an.flags & 4 != 0 {
                 an.poll_start = tick(); // confere a janela (check_ready)
+                an.next_poll = 0;
                 an.end = an.poll_start + 2500;
                 continue;
             }
@@ -824,23 +1022,16 @@ pub fn fechar(h: HWND, bar: isize) -> bool {
         }
     }
     an.a = layer;
-    // Tahoe (guia, seção 44): some com fade e encolhe para 98 % numa cubic-bezier(0.25, 1, 0.5, 1) de 0,21 s
-    let th = liquid::on();
-    let d = (if th { 0.21 } else { 0.18 }) * anim::velocidade();
+    // Fechar com fade ease-in-out suave e encolhimento equilibrado (100% -> 93%) simétrico ao abrir
+    let d = (if liquid::on() { 0.20 } else { 0.19 }) * anim::velocidade();
     const K: usize = 16;
     let (vx, vy) = virt();
     let (mut ox, mut oy, mut sx, mut sy, mut op) = (vec![0f32; K], vec![0f32; K], vec![0f32; K], vec![0f32; K], vec![0f32; K]);
     for k in 0..K {
         let t = k as f32 / (K - 1) as f32;
-        let e = t * t; // acelera saindo
-        let mut sc = 1.0 - 0.05 * e;
-        if th {
-            let q = anim::bezier(t, 0.25, 1.0, 0.5, 1.0);
-            sc = 1.0 - 0.02 * q;
-            op[k] = 1.0 - q;
-        } else {
-            op[k] = 1.0 - t * t * (3.0 - 2.0 * t);
-        }
+        let q = anim::bezier(t, 0.4, 0.0, 0.2, 1.0);
+        let sc = 1.0 - 0.07 * q;
+        op[k] = 1.0 - t * t * (3.0 - 2.0 * t);
         ox[k] = vis.left as f32 + ww as f32 * (1.0 - sc) / 2.0 - vx;
         oy[k] = vis.top as f32 + hh_ as f32 * (1.0 - sc) / 2.0 - vy;
         sx[k] = ww as f32 * sc / w as f32;
@@ -868,7 +1059,6 @@ pub fn fechar(h: HWND, bar: isize) -> bool {
         }
         let _ = SetWindowPos(s().wnd, under_dock(), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
         commit();
-        let _ = DwmFlush(); // a foto já está na tela quando a janela sumir
     }
     an.cut = true; // já está sumindo (o fade não mexe)
     an.end = tick() + (d * 1000.0) as u32 + 60;
@@ -909,24 +1099,37 @@ pub fn second_photo(h: HWND) {
         // Maximizar de verdade: anima só a foto de antes; a foto só some quando a janela de verdade já está desenhada
         let an = &mut s().anims[i];
         log!("ampliar: animando a foto de antes até {}x{}", an.to.right - an.to.left, an.to.bottom - an.to.top);
+        let leve = flags & 8 != 0;
+        // barra própria crescendo: o fundo tapa a janela de verdade, que já aparece para a página fazer o layout novo
+        let cresce = an.from.left >= an.to.left && an.from.top >= an.to.top && an.from.right <= an.to.right && an.from.bottom <= an.to.bottom;
+        if leve && cresce {
+            if let Some(fundo) = fundo_da_tela(an.to) {
+                unsafe {
+                    if let (Some(root), Some(vf), Some(va)) = (&s().root, &fundo.v, &an.a.v) {
+                        let _ = root.AddVisual(vf, false, va);
+                    }
+                }
+                an.b = fundo;
+            }
+        }
         let mut dur = zoom_s();
-        if !(grow(an) && animate_clip(false, an, dur)) {
+        // barra própria: a foto estica até o tamanho novo. Sem esticar, o layout velho ficava parado no canto com o resto
+        // vazio até a página se ajeitar (issue #352)
+        if leve || !(grow(an) && animate_clip(false, an, dur)) {
             dur = move_s();
             let (wa, ha) = (an.wa, an.ha);
             animate(&an.a, an, 0.0, wa, ha, 0.0);
         }
         commit();
-        s().show_for = h;
         let an = &mut s().anims[i];
         // restaurar (a janela nova cabe na foto o tempo todo): a janela já pode aparecer por baixo; maximizar: só no fim
         let x = RECT { left: an.from.left.max(an.to.left), top: an.from.top.max(an.to.top), right: an.from.right.min(an.to.right), bottom: an.from.bottom.min(an.to.bottom) };
-        let inside = x == an.to;
+        let inside = x == an.to || an.b.v.is_some();
         an.show_at = tick() + if inside { 0 } else { (dur * 1000.0) as u32 };
         an.end = an.show_at + 2500;
         an.min_hold = tick() + (dur * 1000.0) as u32;
-        unsafe {
-            SetTimer(s().wnd, T_SHOW, if inside { 1 } else { (dur * 1000.0) as u32 - 30 }, None);
-        }
+        let flush = an.b.v.is_some();
+        schedule_show(h, if inside { 0 } else { ((dur * 1000.0) as u32).saturating_sub(30) }, flush);
         return;
     }
     // Sem esticar e sem misturar as duas fotos: crescendo, a foto nova aparece pelo recorte que cresce; encolhendo, a foto
@@ -961,10 +1164,7 @@ pub fn second_photo(h: HWND) {
         commit();
         an.show_at = tick() + (zoom_s() * 1000.0) as u32;
         an.end = an.show_at + 1500;
-        s().show_for = h;
-        unsafe {
-            SetTimer(s().wnd, T_SHOW, (zoom_s() * 1000.0) as u32, None);
-        }
+        schedule_show(h, (zoom_s() * 1000.0) as u32, false);
         return;
     }
     let mut lb = Layer::default();
@@ -998,7 +1198,62 @@ pub fn second_photo(h: HWND) {
             an.retakes = 0;
             SetTimer(s().wnd, T_RETAKE, 20, None);
         }
-        s().show_for = h;
-        SetTimer(s().wnd, T_SHOW, (move_s() * 1000.0) as u32 + 10, None);
+    }
+    schedule_show(h, (move_s() * 1000.0) as u32 + 10, false);
+}
+
+#[cfg(test)]
+mod ampliar_tests {
+    use super::*;
+
+    #[test]
+    fn readiness_poll_interval_backs_off_without_exceeding_timeout() {
+        assert_eq!(poll_interval_ms(0, false), 45);
+        assert_eq!(poll_interval_ms(199, true), 45);
+        assert_eq!(poll_interval_ms(200, false), 60);
+        assert_eq!(poll_interval_ms(200, true), 75);
+        assert!(poll_interval_ms(500, true) < 350);
+    }
+
+    #[test]
+    fn stale_async_show_generation_is_ignored() {
+        assert!(should_dispatch_show(4, 4));
+        assert!(!should_dispatch_show(4, 3));
+        assert!(!should_dispatch_show(4, 5));
+    }
+
+    fn show_job(gen: u32, delay_ms: u64) -> ShowJob {
+        ShowJob { wnd: 0, gen, due: Instant::now() + Duration::from_millis(delay_ms), flush: false }
+    }
+
+    #[test]
+    fn show_slot_holds_a_job_until_it_is_due() {
+        let slot = ShowSlot::default();
+        let job = show_job(1, 40);
+        let due = job.due;
+        slot.put(job);
+        assert_eq!(slot.take_due().gen, 1);
+        assert!(Instant::now() >= due);
+        assert!(slot.job.lock().unwrap().is_none());
+    }
+
+    #[test]
+    fn newer_show_job_wakes_the_worker_before_the_replaced_one() {
+        let slot = std::sync::Arc::new(ShowSlot::default());
+        slot.put(show_job(1, 60_000));
+        let (tx, rx) = std::sync::mpsc::channel();
+        let worker = slot.clone();
+        std::thread::spawn(move || tx.send(worker.take_due().gen));
+        std::thread::sleep(Duration::from_millis(30));
+        slot.put(show_job(2, 0));
+        assert_eq!(rx.recv_timeout(Duration::from_secs(5)), Ok(2));
+    }
+
+    #[test]
+    fn only_a_different_waiting_window_is_released_early() {
+        let (a, b) = (HWND(1 as *mut _), HWND(2 as *mut _));
+        assert!(!displaced(HWND::default(), a));
+        assert!(!displaced(a, a));
+        assert!(displaced(a, b));
     }
 }

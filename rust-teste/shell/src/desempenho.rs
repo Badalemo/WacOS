@@ -48,17 +48,35 @@ fn com<R>(f: impl FnOnce(&mut Est) -> R) -> Option<R> {
     Some(f(g.get_or_insert_with(Est::default)))
 }
 
+static PERIOD: Mutex<Option<(std::time::Instant, f64)>> = Mutex::new(None);
+
+/// Invalida o cache do período da tela (WM_DISPLAYCHANGE / mudança de DPI) para evitar falso alarme em trocas de monitor/Hz (R22).
+pub fn invalidar_periodo() {
+    *PERIOD.lock().unwrap() = None;
+}
+
+fn stutter_threshold_ms(refresh_ms: f64, cadence_ms: f64) -> f64 {
+    refresh_ms.clamp(2.0, 50.0).max(cadence_ms) * 1.5
+}
+
 /// período da tela em ms (para contar trancos)
 pub fn periodo_ms() -> f64 {
-    static P: std::sync::OnceLock<f64> = std::sync::OnceLock::new();
-    *P.get_or_init(|| unsafe {
+    let mut cached = PERIOD.lock().unwrap();
+    if let Some((at, ms)) = *cached {
+        if at.elapsed().as_secs() < 1 {
+            return ms;
+        }
+    }
+    let ms = unsafe {
         let mut ti = DWM_TIMING_INFO { cbSize: std::mem::size_of::<DWM_TIMING_INFO>() as u32, ..Default::default() };
         if DwmGetCompositionTimingInfo(HWND::default(), &mut ti).is_ok() && ti.rateRefresh.uiNumerator != 0 {
             1000.0 * ti.rateRefresh.uiDenominator as f64 / ti.rateRefresh.uiNumerator as f64
         } else {
             1000.0 / 60.0
         }
-    })
+    };
+    *cached = Some((std::time::Instant::now(), ms));
+    ms
 }
 
 pub fn nome_janela(h: HWND) -> String {
@@ -75,11 +93,11 @@ pub fn perdido(nome: &str) {
 }
 /// relógio de quadros: a interface começou a tratar um quadro. `intervalo` desde o quadro anterior tratado (0 = o
 /// primeiro desta corrida), `atraso` entre o aviso e o tratamento, `desde_pedido` > 0 no 1º quadro da corrida
-pub fn quadro(nome: &str, intervalo: f64, atraso: f64, desde_pedido: f64) {
+pub fn quadro(nome: &str, cadence: f64, intervalo: f64, atraso: f64, desde_pedido: f64) {
     if !ligado() {
         return;
     }
-    let per = periodo_ms();
+    let threshold = stutter_threshold_ms(periodo_ms(), cadence);
     com(|e| {
         e.animou = true;
         let r = e.relogios.entry(nome.to_string()).or_default();
@@ -88,7 +106,7 @@ pub fn quadro(nome: &str, intervalo: f64, atraso: f64, desde_pedido: f64) {
         r.pior_atraso = r.pior_atraso.max(atraso);
         if intervalo > 0.0 {
             r.pior_intervalo = r.pior_intervalo.max(intervalo);
-            if intervalo > per * 1.5 {
+            if intervalo > threshold {
                 r.trancos += 1;
             }
         }
@@ -190,4 +208,28 @@ pub fn iniciar() {
             relatorio(&mut cpu0, &mut t0);
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn periodo_cache_invalidates_immediately() {
+        *PERIOD.lock().unwrap() = Some((std::time::Instant::now(), 99.0));
+        assert_eq!(periodo_ms(), 99.0);
+        invalidar_periodo();
+        assert!(PERIOD.lock().unwrap().is_none());
+        let fresh = periodo_ms();
+        assert!((2.0..=50.0).contains(&fresh));
+    }
+
+    #[test]
+    fn stutter_threshold_clamps_refresh_and_respects_cadence() {
+        // 144 Hz refresh -> ~10.4 ms threshold; 33.3 ms battery cadence -> 50 ms threshold
+        assert!((stutter_threshold_ms(1000.0 / 144.0, 0.0) - (1000.0 / 144.0) * 1.5).abs() < 0.01);
+        assert!((stutter_threshold_ms(1000.0 / 144.0, 1000.0 / 30.0) - 50.0).abs() < 0.01);
+        assert_eq!(stutter_threshold_ms(0.1, 0.0), 3.0);
+        assert_eq!(stutter_threshold_ms(200.0, 0.0), 75.0);
+    }
 }

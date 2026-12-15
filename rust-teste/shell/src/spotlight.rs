@@ -170,7 +170,7 @@ const SETTINGS: &[(&str, &str, &str)] = &[
     ("Contas de Internet", "email e-mail contas internet accounts mail", "contas"),
     ("Game Center", "jogos xbox games", "jogos"),
     ("iCloud", "onedrive nuvem backup cloud", "nuvem"),
-    ("Teclado", "repetição teclas digitação keyboard typing repeat", "teclado"),
+    ("Teclado", "repetição teclas digitação teclado de toque touch keyboard tabtip keyboard typing repeat", "teclado"),
     ("Mouse", "rastreamento clique rolagem pointer scroll tracking", "mouse"),
     ("Trackpad", "touchpad gestos gestures", "trackpad"),
     ("Impressoras e Scanners", "imprimir scanner printers print", "impressoras"),
@@ -243,6 +243,7 @@ const WIN_TOOLS: &[(&str, &str, &str, &str, &str)] = &[
     ("Configurações do Mouse", "Mouse settings", "ms-settings:mousetouchpad", "", "mouse speed velocidade scroll"),
     ("Configurações do Touchpad", "Touchpad settings", "ms-settings:devices-touchpad", "", "touchpad gestures gestos"),
     ("Digitação", "Typing settings", "ms-settings:typing", "", "keyboard teclado autocorrect"),
+    ("Teclado de Toque do Windows", "Windows Touch Keyboard", "touchkeyboard:", "", "touch keyboard teclado de toque tabtip on-screen keyboard"),
     ("Reprodução Automática", "AutoPlay settings", "ms-settings:autoplay", "", "autoplay usb"),
     ("Status da Rede", "Network status", "ms-settings:network-status", "", "internet rede network"),
     ("Configurações de Wi-Fi", "Wi-Fi settings", "ms-settings:network-wifi", "", "wifi wireless rede sem fio"),
@@ -415,7 +416,7 @@ struct S {
     /// atalho de palavra-chave ativo ("kl" + Tab: encerrar processo; os outros em Ajustes > Spotlight)
     kw: Option<palavras::Atalho>,
     /// modo encerrar: (pid, detalhe original) de cada resultado, pelo índice em res
-    kill: Vec<(u32, String)>,
+    kill: Vec<(u32, String, Option<u64>)>,
     /// resultado armado pelo primeiro Enter (o segundo encerra); -1 = nenhum
     kill_armed: i32,
 }
@@ -632,9 +633,13 @@ fn palavras_casam(busca: &str, q: &str) -> bool {
     alguma
 }
 /// atalhos que não são apps (desinstaladores, manuais, sites)
-fn skip(n: &str) -> bool {
+fn skip(n: &str, parsing: &str) -> bool {
     let l = n.to_lowercase();
-    ["uninstall", "desinstalar", "remover ", "readme", "leia-me", "read me", "website", "manual", "documentation", "documentação", "release notes", "license", "licença"].iter().any(|w| l.contains(w))
+    if ["remover ", "readme", "leia-me", "read me", "website", "manual", "documentation", "documentação", "release notes", "license", "licença"].iter().any(|w| l.contains(w)) {
+        return true;
+    }
+    // desinstalador se reconhece pelo alvo do atalho: pelo nome, "Revo Uninstaller" (o app) sumia da busca
+    (l.contains("uninstall") || l.contains("desinstalar")) && apps::atalho_desinstalador(parsing)
 }
 // ---- o que o usuário mais usa (spotlight-uso.txt + UserAssist)
 #[derive(Clone, Default)]
@@ -884,6 +889,12 @@ fn abre_win(target: &str) {
     }
     let bytes = with_dados(|d| d.win_id.get(target).cloned()).unwrap_or_default();
     let t = target[WIN_PREFIXO.len()..].to_string();
+    if t == "touchkeyboard:" {
+        std::thread::spawn(|| {
+            comum::touch_keyboard::toggle();
+        });
+        return;
+    }
     std::thread::spawn(move || unsafe {
         let ci = CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
         let (arq, args) = t.split_once('|').map(|(a, b)| (a.to_string(), b.to_string())).unwrap_or((t.clone(), String::new()));
@@ -947,7 +958,7 @@ fn load_apps() {
                     CoTaskMemFree(Some(parse.0 as *const c_void));
                     // atalho do Menu Iniciar para um programa que não existe mais: fica de fora
                     let quebrado = p.as_bytes().get(1) == Some(&b':') && p.as_bytes().get(2) == Some(&b'\\') && !std::path::Path::new(&p).exists();
-                    if !skip(&n) && !quebrado {
+                    if !skip(&n, &p) && !quebrado {
                         found.push(LApp { lower: fold(&n), name: n, parsing: p, ..Default::default() });
                     }
                 }
@@ -1184,6 +1195,35 @@ fn kind_of(path: &str, dir: bool) -> Kind {
 /// Com o índice próprio pronto (indice.rs): tudo na memória, milissegundos. Sem ele (abrindo): o do Windows Search por
 /// ADO, como no C++ (só pelo nome, os mais usados recentemente primeiro). Sem nenhum dos dois (modo foto, serviço parado)
 /// a busca anda pelas pastas do usuário (Mesa, Documentos, Downloads, Imagens, Músicas, Vídeos) até 3 níveis, pelo nome
+// One worker per backend, with a single replaceable pending request.
+#[derive(Default)]
+struct QueryQueue {
+    pending: std::sync::Mutex<Option<(i32, String)>>,
+    wake: std::sync::Condvar,
+}
+
+fn enqueue_query(queue: &'static std::sync::OnceLock<QueryQueue>, run: fn(i32, String), gen: i32, q: String) {
+    let work = queue.get_or_init(|| {
+        std::thread::spawn(move || {
+            let work = queue.wait();
+            loop {
+                let mut next = work.pending.lock().unwrap();
+                while next.is_none() {
+                    next = work.wake.wait(next).unwrap();
+                }
+                let (generation, query) = next.take().unwrap();
+                drop(next);
+                if generation == GEN.load(Ordering::Relaxed) {
+                    run(generation, query);
+                }
+            }
+        });
+        QueryQueue::default()
+    });
+    *work.pending.lock().unwrap() = Some((gen, q));
+    work.wake.notify_one();
+}
+
 fn search_files(gen: i32, q: String) {
     let fq = fold(&q);
     let mut out: Vec<Res> = Vec::new();
@@ -1373,8 +1413,9 @@ fn imagem_do_app(r: &Res, px: i32) -> Option<(ui::Img, bool)> {
 }
 /// a imagem do app, se é pequena e se é um ícone no formato do Mac (pacote ou ícone próprio, GitHub #69)
 fn imagem_do_app_mac(r: &Res, px: i32) -> Option<(ui::Img, bool, bool)> {
-    let exe = if r.target.to_lowercase().ends_with(".exe") { r.target.clone() } else { String::new() };
-    let png = apps::pack_icon_by_name(&r.name, &exe);
+    let exe = if r.target.to_ascii_lowercase().ends_with(".exe") { r.target.clone() } else { String::new() };
+    let icon_exe = if exe.is_empty() { apps::apps_folder_icon_exe(&r.target) } else { String::new() };
+    let png = apps::launcher_icon_path(&r.name, &exe, &icon_exe);
     if let Some(mut i) = if png.is_empty() { None } else { ui::load_png(&png) } {
         if apps::is_custom_icon_path(&png) {
             ui::normalize_mac_icon(&mut i);
@@ -1940,8 +1981,15 @@ fn run_keyword(k: &palavras::Atalho, q: &str) {
     }
     log!("spotlight: atalho {} ({})", k.palavra, k.acao.id());
 }
+fn process_start(handle: HANDLE) -> Option<u64> {
+    let [mut created, mut exited, mut kernel, mut user] = [FILETIME::default(); 4];
+    unsafe { GetProcessTimes(handle, &mut created, &mut exited, &mut kernel, &mut user) }.ok()?;
+    Some(((created.dwHighDateTime as u64) << 32) | created.dwLowDateTime as u64)
+}
+
 struct Proc {
     pid: u32,
+    created: Option<u64>,
     exe: String,
     path: String,
     title: String,
@@ -1989,7 +2037,9 @@ fn list_processes() -> Vec<Proc> {
             let pid = pe.th32ProcessID;
             if pid > 4 && pid != me {
                 let mut path = String::new();
+                let mut created = None;
                 if let Ok(hp) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) {
+                    created = process_start(hp);
                     let mut b = [0u16; 1024];
                     let mut n = b.len() as u32;
                     if QueryFullProcessImageNameW(hp, PROCESS_NAME_WIN32, PWSTR(b.as_mut_ptr()), &mut n).is_ok() {
@@ -1998,7 +2048,7 @@ fn list_processes() -> Vec<Proc> {
                     let _ = CloseHandle(hp);
                 }
                 let title = titles.get(&pid).cloned().unwrap_or_default();
-                out.push(Proc { pid, exe: from_w(&pe.szExeFile), path, title });
+                out.push(Proc { pid, created, exe: from_w(&pe.szExeFile), path, title });
             }
             ok = Process32NextW(snap, &mut pe).is_ok();
         }
@@ -2015,11 +2065,17 @@ fn kill_detail(p: &Proc) -> String {
         format!("{t} · PID {}", p.pid)
     }
 }
+thread_local! {
+    static PROCESS_LIST: std::cell::RefCell<Option<(std::time::Instant, Vec<Proc>)>> = const { std::cell::RefCell::new(None) };
+}
+
 fn build_kill(q: &str) {
+    let cached = PROCESS_LIST.with(|cell| cell.take());
+    let (at, procs) = cached.filter(|(at, _)| at.elapsed().as_millis() < 300)
+        .unwrap_or_else(|| (std::time::Instant::now(), list_processes()));
     let st = s();
     st.kill.clear();
     st.kill_armed = -1;
-    let procs = list_processes();
     let order = kill_order(&procs, q);
     if !liquid::golden() {
         st.rows.push(row(&tr_pick("Processos", "Processes"), -1, RowType::Head));
@@ -2028,8 +2084,9 @@ fn build_kill(q: &str) {
         let p = &procs[i];
         let d = kill_detail(p);
         push_res(res(Kind::Other, &p.exe, &p.path, &d, 0), RowType::Row);
-        st.kill.push((p.pid, d));
+        st.kill.push((p.pid, d, p.created));
     }
+    PROCESS_LIST.with(|cell| cell.replace(Some((at, procs))));
 }
 fn kill_disarm() {
     let st = s();
@@ -2039,14 +2096,13 @@ fn kill_disarm() {
         st.res[a as usize].detail = st.kill[a as usize].1.clone();
     }
 }
-/// encerra o processo; espera um pouco para ele sumir da lista ao refazer
-fn terminate(pid: u32) -> bool {
+// A PID may have been reused since the list was painted. Check the same
+// handle we act on and never wait for process teardown in the window proc.
+fn terminate(pid: u32, expected: Option<u64>) -> bool {
+    let Some(created) = expected else { return false };
     unsafe {
-        let Ok(h) = OpenProcess(PROCESS_TERMINATE | PROCESS_SYNCHRONIZE, false, pid) else { return false };
-        let ok = TerminateProcess(h, 1).is_ok();
-        if ok {
-            let _ = WaitForSingleObject(h, 1000);
-        }
+        let Ok(h) = OpenProcess(PROCESS_TERMINATE | PROCESS_QUERY_LIMITED_INFORMATION, false, pid) else { return false };
+        let ok = process_start(h) == Some(created) && TerminateProcess(h, 1).is_ok();
         let _ = CloseHandle(h);
         ok
     }
@@ -2069,7 +2125,12 @@ fn kill_enter(rowi: i32) {
         return;
     }
     let (pid, name) = (st.kill[ri as usize].0, st.res[ri as usize].name.clone());
-    if terminate(pid) {
+    if terminate(pid, st.kill[ri as usize].2) {
+        PROCESS_LIST.with(|cell| {
+            if let Some((_, procs)) = cell.borrow_mut().as_mut() {
+                procs.retain(|p| p.pid != pid);
+            }
+        });
         log!("spotlight: encerrou {name} (pid {pid})");
         refresh();
         // a seleção fica perto de onde estava
@@ -2415,12 +2476,12 @@ fn colors() -> Pal {
     let p = |a: [Cor; 8]| Pal { tint: a[0], text: a[1], text2: a[2], sep: a[3], sel: a[4], hi: a[5], card: a[6], place: a[7] };
     // macOS 27: sempre escuro e esfumado, com texto branco, também no modo claro
     if liquid::golden() {
-        return p([col(0.09, 0.07, 0.06, 0.42), col(1.0, 1.0, 1.0, 0.95), col(1.0, 1.0, 1.0, 0.55), col(1.0, 1.0, 1.0, 0.10), col(0.04, 0.45, 0.96, 1.0), col(1.0, 1.0, 1.0, 0.14), col(1.0, 1.0, 1.0, 0.08), col(1.0, 1.0, 1.0, 0.50)]);
+        return p([col(0.09, 0.07, 0.06, 0.42), col(1.0, 1.0, 1.0, 0.95), col(1.0, 1.0, 1.0, 0.55), col(1.0, 1.0, 1.0, 0.10), crate::ui::destaque_ou(col(0.04, 0.45, 0.96, 1.0)), col(1.0, 1.0, 1.0, 0.14), col(1.0, 1.0, 1.0, 0.08), col(1.0, 1.0, 1.0, 0.50)]);
     }
     if ui::dark() {
-        return p([col(0.12, 0.12, 0.13, 0.62), col(1.0, 1.0, 1.0, 0.92), col(1.0, 1.0, 1.0, 0.50), col(1.0, 1.0, 1.0, 0.10), col(0.04, 0.40, 0.86, 1.0), col(1.0, 1.0, 1.0, 0.12), col(1.0, 1.0, 1.0, 0.07), col(1.0, 1.0, 1.0, 0.32)]);
+        return p([col(0.12, 0.12, 0.13, 0.62), col(1.0, 1.0, 1.0, 0.92), col(1.0, 1.0, 1.0, 0.50), col(1.0, 1.0, 1.0, 0.10), crate::ui::destaque_ou(col(0.04, 0.40, 0.86, 1.0)), col(1.0, 1.0, 1.0, 0.12), col(1.0, 1.0, 1.0, 0.07), col(1.0, 1.0, 1.0, 0.32)]);
     }
-    p([col(0.97, 0.97, 0.98, 0.62), col(0.0, 0.0, 0.0, 0.86), col(0.0, 0.0, 0.0, 0.48), col(0.0, 0.0, 0.0, 0.10), col(0.04, 0.45, 0.93, 1.0), col(0.0, 0.0, 0.0, 0.09), col(1.0, 1.0, 1.0, 0.55), col(0.0, 0.0, 0.0, 0.28)])
+    p([col(0.97, 0.97, 0.98, 0.62), col(0.0, 0.0, 0.0, 0.86), col(0.0, 0.0, 0.0, 0.48), col(0.0, 0.0, 0.0, 0.10), crate::ui::destaque_ou(col(0.04, 0.45, 0.93, 1.0)), col(0.0, 0.0, 0.0, 0.09), col(1.0, 1.0, 1.0, 0.55), col(0.0, 0.0, 0.0, 0.28)])
 }
 unsafe fn text(rt: &ID2D1RenderTarget, t: &str, tf: &IDWriteTextFormat, r: RectF, br: &ID2D1SolidColorBrush, c: Cor) {
     br.SetColor(&c);
@@ -3323,6 +3384,7 @@ unsafe fn paint_on(dc: &ID2D1DeviceContext, in_glass: bool, fade: f32, scale: f3
                 if let Ok(clip) = ui::d2d().CreateRoundedRectangleGeometry(&comum::rr(r, 10.0, 10.0)) {
                     let lp = D2D1_LAYER_PARAMETERS1 { contentBounds: rf(-1e7, -1e7, 1e7, 1e7), geometricMask: std::mem::ManuallyDrop::new(Some(clip.cast().unwrap())), maskAntialiasMode: D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, maskTransform: mat::ident(), opacity: 1.0, opacityBrush: std::mem::ManuallyDrop::new(None), layerOptions: D2D1_LAYER_OPTIONS1_NONE };
                     dc.PushLayer(&lp, None);
+                    drop(std::mem::ManuallyDrop::into_inner(lp.geometricMask));
                     br.SetColor(&p.card);
                     dc.FillRectangle(&r, &br);
                     draw_icon(&rt, &br, &rs, r, &p);
@@ -3767,6 +3829,9 @@ fn open_row(rowi: i32, reveal: bool) {
         let _ = AllowSetForegroundWindow(ASFW_ANY);
     }
     close(false);
+    if r.kind != Kind::Ai {
+        shell::siri_sound("spotlight_enter", Some("Pop"));
+    }
     crate::apps::espera_abrir(); // o app aberto fica na frente quando o Spotlight some (issue #268)
     match r.kind {
         Kind::App => {
@@ -3866,7 +3931,9 @@ fn start_file_drag(h: HWND, rowi: i32) {
         }
         st.fpress = -1;
         st.file_drag = true;
+        crate::mesa::arrastando(true);
         let hr = SHDoDragDrop(h, &d, None, DROPEFFECT_COPY | DROPEFFECT_LINK);
+        crate::mesa::arrastando(false);
         st.file_drag = false;
         let eff = hr.as_ref().map(|e| e.0).unwrap_or(0);
         log!("spotlight: arrastou {path} -> efeito {eff}");
@@ -4226,10 +4293,11 @@ unsafe extern "system" fn proc_(h: HWND, m: u32, w: WPARAM, mut l: LPARAM) -> LR
                     let _ = KillTimer(h, T_SEARCH);
                     let q = st.query.trim_end().to_string();
                     let gen = GEN.load(Ordering::Relaxed);
-                    let q2 = q.clone();
-                    std::thread::spawn(move || search_files(gen, q2));
+                    static FILES: std::sync::OnceLock<QueryQueue> = std::sync::OnceLock::new();
+                    static SUGGEST: std::sync::OnceLock<QueryQueue> = std::sync::OnceLock::new();
+                    enqueue_query(&FILES, search_files, gen, q.clone());
                     if !q.is_empty() && shell::setting("spotlight_google", "1") == "1" {
-                        std::thread::spawn(move || fetch_suggestions(gen, q));
+                        enqueue_query(&SUGGEST, fetch_suggestions, gen, q);
                     }
                 }
                 T_CARET => {
@@ -5112,6 +5180,9 @@ fn open_with(mode: i32) {
         st.regrabs = 0;
         let _ = ShowWindow(st.wnd, SW_SHOW);
     }
+    if !was_visible {
+        shell::siri_sound("spotlight_open", Some("Tink"));
+    }
     grab(st.wnd);
     st.caret_on = true;
     unsafe { SetTimer(st.wnd, T_CARET, 530, None) };
@@ -5180,7 +5251,7 @@ pub fn e_iniciar_windows(exe: &str) -> bool {
 mod kill_tests {
     use super::*;
     fn p(pid: u32, exe: &str, title: &str) -> Proc {
-        Proc { pid, exe: exe.into(), path: String::new(), title: title.into() }
+        Proc { pid, created: None, exe: exe.into(), path: String::new(), title: title.into() }
     }
     #[test]
     fn run_target_splits_program_and_args() {

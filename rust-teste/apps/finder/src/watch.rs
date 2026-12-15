@@ -23,6 +23,7 @@ const BURST_DEBOUNCE: Duration = Duration::from_millis(80);
 const BURST_MAX_WAIT: Duration = Duration::from_millis(400);
 
 pub enum WatchMsg {
+    Failed { gen: u32, folder: String },
     Patch {
         gen: u32,
         folder: String,
@@ -62,6 +63,8 @@ struct WatchHandle {
 }
 
 static ACTIVE: Mutex<Option<WatchHandle>> = Mutex::new(None);
+#[cfg(test)]
+static WATCH_ARMED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 static GEN: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 
 pub fn current_gen() -> u32 {
@@ -259,20 +262,25 @@ fn watch_loop(
             unsafe {
                 let _ = CloseHandle(dir);
             }
+            post(hwnd, gen, WatchMsg::Failed { gen, folder });
             return;
         }
     };
     let mut buf = vec![0u32; 16384]; // 64 KB alinhado em 4 bytes
     let mut ov = OVERLAPPED { hEvent: io_ev, ..Default::default() };
     let localize = !is_network_path(&folder);
+    let mut pending = false;
 
     loop {
         if GEN.load(Ordering::Relaxed) != gen {
             break;
         }
-        if !issue_read(dir, &mut buf, &mut ov) {
+        if !pending && !issue_read(dir, &mut buf, &mut ov) {
             break;
         }
+        pending = false;
+        #[cfg(test)]
+        WATCH_ARMED.store(gen, Ordering::Release);
         let wait = unsafe { WaitForMultipleObjects(&[stop_ev, io_ev], false, INFINITE) };
         if wait != WAIT_EVENT(WAIT_OBJECT_0.0 + 1) {
             unsafe { cancel_and_drain(dir, &ov) };
@@ -315,12 +323,14 @@ fn watch_loop(
                 }
                 let bs2 = unsafe { std::slice::from_raw_parts(buf.as_ptr() as *const u8, buf.len() * 4) };
                 parse_notifications(bs2, b2 as usize, &mut names, &mut seen, &mut rescan);
+            } else if w2 == WAIT_TIMEOUT {
+                // The next read is already armed. Do not cancel it at the debounce
+                // boundary: a concurrent completion would discard a real change.
+                pending = true;
+                break;
             } else {
-                // parado, erro ou timeout: sempre drena o I/O pendente antes de prosseguir ou sair
                 unsafe { cancel_and_drain(dir, &ov) };
-                if w2 == WAIT_OBJECT_0 || w2 != WAIT_TIMEOUT {
-                    stopped = true;
-                }
+                stopped = true;
                 break;
             }
         }
@@ -348,10 +358,21 @@ fn watch_loop(
     }
 
     unsafe {
+        if pending {
+            cancel_and_drain(dir, &ov);
+        }
         let _ = CloseHandle(io_ev);
         let _ = CloseHandle(dir);
     }
+    // stop() advances the generation before signalling. Any other exit lost the watch.
+    if current_gen() == gen {
+        post(hwnd, gen, WatchMsg::Failed { gen, folder });
+    }
 }
+
+// Search and tab changes stop the process-wide watcher too.
+#[cfg(test)]
+pub(crate) static TEST_LOCK: Mutex<()> = Mutex::new(());
 
 #[cfg(test)]
 mod tests {
@@ -359,7 +380,6 @@ mod tests {
     use comum::windows::Win32::System::LibraryLoader::GetModuleHandleW;
     use comum::windows::Win32::UI::WindowsAndMessaging::*;
 
-    static TEST_LOCK: Mutex<()> = Mutex::new(());
     static TEST_MSGS: Mutex<Vec<WatchMsg>> = Mutex::new(Vec::new());
 
     unsafe extern "system" fn test_wnd_proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT {
@@ -395,7 +415,12 @@ mod tests {
             let dir_s = dir.to_string_lossy().to_string();
             let g = start(hwnd, &dir_s, false, Vec::new()).expect("watch start");
             assert!(g > 0);
-            std::thread::sleep(Duration::from_millis(25));
+            // File creation before the first overlapped read is armed is invisible to the watcher.
+            let start = Instant::now();
+            while WATCH_ARMED.load(Ordering::Acquire) != g {
+                assert!(start.elapsed() < Duration::from_secs(3), "watch did not arm");
+                std::thread::sleep(Duration::from_millis(2));
+            }
 
             // create, modify, then delete after burst
             let f1 = dir.join("alpha.txt");
@@ -424,10 +449,17 @@ mod tests {
                     WatchMsg::Patch { updates, .. } => {
                         assert!(updates.iter().any(|(n, e)| n.eq_ignore_ascii_case("alpha.txt") && e.as_ref().is_some_and(|x| x.size == 5)));
                     }
-                    WatchMsg::Rescan { .. } => panic!("unexpected rescan on single file create"),
+                    WatchMsg::Failed { .. } | WatchMsg::Rescan { .. } => panic!("unexpected watch failure or rescan on create"),
                 }
                 drop(msgs);
             }
+
+            TEST_MSGS.lock().unwrap().clear();
+            std::fs::write(&f1, b"modified").unwrap();
+            assert!(pump_until(&|msgs| msgs.iter().any(|msg| matches!(msg,
+                WatchMsg::Patch { updates, .. } if updates.iter().any(|(name, entry)|
+                    name == "alpha.txt" && entry.as_ref().is_some_and(|e| e.size == 8))
+            ))), "expected modify patch");
 
             TEST_MSGS.lock().unwrap().clear();
             std::fs::remove_file(&f1).unwrap();
@@ -438,7 +470,7 @@ mod tests {
                     WatchMsg::Patch { updates, .. } => {
                         assert!(updates.iter().any(|(n, e)| n.eq_ignore_ascii_case("alpha.txt") && e.is_none()));
                     }
-                    WatchMsg::Rescan { .. } => panic!("unexpected rescan on single file delete"),
+                    WatchMsg::Failed { .. } | WatchMsg::Rescan { .. } => panic!("unexpected watch failure or rescan on delete"),
                 }
             }
 

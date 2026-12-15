@@ -154,6 +154,18 @@ pub fn sequencia(h: &Habito) -> i32 {
     n
 }
 
+/// "aaaa-mm-dd hh:mm" com dígitos ASCII e separadores nos lugares certos: as fatias por byte usadas
+/// na formatação ([..10], [8..10], [5..7], [11..]) só são seguras assim
+fn quando_valido(q: &str) -> bool {
+    let b = q.as_bytes();
+    b.len() == 16
+        && b[4] == b'-'
+        && b[7] == b'-'
+        && b[10] == b' '
+        && b[13] == b':'
+        && b.iter().enumerate().all(|(i, c)| matches!(i, 4 | 7 | 10 | 13) || c.is_ascii_digit())
+}
+
 fn carrega(d: &mut Dados) {
     let Ok(b) = std::fs::read(arquivo()) else { return };
     if b.is_empty() || b.len() >= 8 << 20 {
@@ -175,7 +187,13 @@ fn carrega(d: &mut Dados) {
         let c: Vec<&str> = l.split('\t').collect();
         match (c[0], c.len()) {
             ("T", n) if n >= 4 => d.tarefas.push(Tarefa { texto: c[3].into(), feita: c[1] == "1", criada: c[2].into(), prazo: c.get(4).map(|x| x.to_string()).unwrap_or_default() }),
-            ("L", n) if n >= 4 => d.lembretes.push(Lembrete { texto: c[3].into(), quando: c[1].into(), avisado: c[2] == "1" }),
+            ("L", n) if n >= 4 => {
+                if quando_valido(c[1]) {
+                    d.lembretes.push(Lembrete { texto: c[3].into(), quando: c[1].into(), avisado: c[2] == "1" });
+                } else {
+                    log!("assistente: lembrete com data inválida ignorado");
+                }
+            }
             ("H", n) if n >= 2 => d.habitos.push(Habito { nome: c[1].into(), dias: c.get(2).map(|x| x.split(',').filter(|s| !s.is_empty()).map(String::from).collect()).unwrap_or_default() }),
             ("M", n) if n >= 2 => d.memoria.push(c[1].into()),
             ("R", n) if n >= 3 => d.rotinas.push(Rotina { gatilho: c[1].into(), acao: c[2].into() }),
@@ -289,6 +307,21 @@ pub const COMANDOS: &str = "@task add <text>   or   @task add <YYYY-MM-DD> <text
 @event <YYYY-MM-DD HH:MM> <title>   or   @event <YYYY-MM-DD> <title> (all day)   (adds it to the WacOS Calendar)\n\
 Use @remember, @forget and @routine only when the user's own words ask you to remember, forget or create a routine, and store what the user said (in their words), never your own reply. Choose the category that fits the fact; a standing instruction (\"always answer in English\") goes in Other.\n";
 
+fn matches_stamp(input: &[char], pattern: &str) -> bool {
+    input.len() >= pattern.len() && input.iter().zip(pattern.chars()).all(|(&ch, expected)| {
+        if expected == '#' { ch.is_ascii_digit() } else { ch == expected }
+    })
+}
+
+#[test]
+fn stamp_fields_require_ascii_digits() {
+    let valid = |s: &str| matches_stamp(&s.chars().collect::<Vec<_>>(), "####-##-## ##:##");
+    assert!(valid("2026-12-12 15:30 café"));
+    assert!(!valid("2026-1é-12 15:30"));
+    assert!(!valid("2026-12-12 1９:30"));
+    assert!(!valid("2026-12-12"));
+}
+
 pub fn eh_comando(cmd: &str) -> bool {
     matches!(cmd, "task" | "remind" | "habit" | "remember" | "forget" | "routine" | "event")
 }
@@ -308,8 +341,8 @@ pub fn executa(cmd: &str, arg_bruto: &str) -> String {
                 // o prazo opcional no começo: aaaa-mm-dd [hh:mm]
                 let b: Vec<char> = depois.chars().collect();
                 let (mut prazo, mut texto) = (String::new(), depois.clone());
-                if b.len() >= 11 && b[4] == '-' && b[7] == '-' && b[0].is_ascii_digit() {
-                    let hora = b.len() >= 17 && b[10] == ' ' && b[13] == ':';
+                if b.len() >= 11 && matches_stamp(&b, "####-##-##") {
+                    let hora = b.len() >= 17 && matches_stamp(&b, "####-##-## ##:##");
                     let n = if hora { 16 } else { 10 };
                     prazo = b[..n].iter().collect();
                     texto = limpo(&b[n..].iter().collect::<String>());
@@ -355,10 +388,10 @@ pub fn executa(cmd: &str, arg_bruto: &str) -> String {
                         quando = agora(m, false);
                         texto = depois.clone();
                     }
-                } else if b.len() >= 16 && b[4] == '-' && b[7] == '-' && b[13] == ':' {
+                } else if matches_stamp(&b, "####-##-## ##:##") {
                     quando = b[..16].iter().collect();
                     texto = limpo(&b[16..].iter().collect::<String>());
-                } else if b.len() >= 5 && b[2] == ':' {
+                } else if matches_stamp(&b, "##:##") {
                     // hh:mm: hoje, ou amanhã se já passou
                     let hm: String = b[..5].iter().collect();
                     quando = format!("{} {hm}", hoje());
@@ -595,7 +628,7 @@ pub fn resumo() -> ResumoDia {
     r.habitos = d.habitos.len();
     let h0 = hoje();
     r.habitos_hoje = d.habitos.iter().filter(|x| x.dias.contains(&h0)).count();
-    if let Some(l) = d.lembretes.iter().find(|l| !l.avisado) {
+    if let Some(l) = d.lembretes.iter().find(|l| !l.avisado && quando_valido(&l.quando)) {
         r.proximo_lembrete = format!("{} {}", if l.quando.get(..10) == Some(h0.as_str()) { l.quando[11..].to_string() } else { format!("{}/{}", &l.quando[8..10], &l.quando[5..7]) }, l.texto);
     }
     r
@@ -646,31 +679,28 @@ fn cria_evento(arg: &str) -> String {
     }
     let ini = dias_de(num(0, 4), num(5, 7), num(8, 10)) * 1440 + hh * 60 + mm - fuso_min();
     let f = arquivo_shell("calendario.txt");
-    let txt = std::fs::read_to_string(&f).unwrap_or_default();
-    let mut linhas: Vec<String> = txt.trim_start_matches('\u{feff}').lines().map(String::from).collect();
+    // Under the store lock so an open Calendar cannot save over this event in between.
+    let criado = comum::app2d::with_store_lock(&f, || acrescenta_evento(&f, ini, dia, &titulo));
+    let Ok(Some(id)) = criado else { return String::new() };
+    log!("assistente: evento criado no Calendário (id {id})");
+    let data: String = format!("{}/{}", b[8..10].iter().collect::<String>(), b[5..7].iter().collect::<String>());
+    format!("{} {}", tr("Evento"), if dia { data } else { format!("{data} {}", b[11..16].iter().collect::<String>()) })
+}
+fn acrescenta_evento(f: &std::path::Path, ini: i64, dia: bool, titulo: &str) -> Option<i32> {
+    let mut linhas = comum::app2d::read_store(f, true).ok()?;
     let mut id = 1;
     for l in &linhas {
         let c: Vec<&str> = l.split('\t').collect();
         if c.len() >= 2 && (c[0] == "E" || c[0] == "C") {
-            id = id.max(c[1].parse::<i32>().unwrap_or(0) + 1);
+            let next = c[1].parse::<i32>().ok().and_then(|n| n.checked_add(1))?;
+            id = id.max(next);
         }
     }
     if linhas.is_empty() {
         linhas.push("# Calendário do WacOS (E = evento: id, início, fim em minutos desde 1970, dia inteiro, título, cor, notas)".into());
     }
     linhas.push(format!("E\t{id}\t{ini}\t{}\t{}\t{titulo}\t0\t\t1", ini + if dia { 1440 } else { 60 }, if dia { 1 } else { 0 }));
-    let tmp = f.with_extension("txt.tmp");
-    let mut corpo = String::from("\u{feff}");
-    for l in &linhas {
-        corpo += l;
-        corpo.push('\n');
-    }
-    if std::fs::write(&tmp, corpo).is_err() || std::fs::rename(&tmp, &f).is_err() {
-        return String::new();
-    }
-    log!("assistente: evento criado no Calendário (id {id})");
-    let data: String = format!("{}/{}", b[8..10].iter().collect::<String>(), b[5..7].iter().collect::<String>());
-    format!("{} {}", tr("Evento"), if dia { data } else { format!("{data} {}", b[11..16].iter().collect::<String>()) })
+    (id != i32::MAX && comum::app2d::write_lines(f, &linhas)).then_some(id)
 }
 /// o estado do PC (memória, bateria, disco, tempo ligado), quando a pergunta é sobre ele
 pub fn estado_do_pc() -> String {
@@ -697,7 +727,7 @@ pub fn estado_do_pc() -> String {
 }
 /// o prazo de uma tarefa na lista ("hoje 18:00", "05/12", "atrasada 3 dias"); true = atrasada
 pub fn prazo_texto(p: &str, feita: bool) -> (String, bool) {
-    if p.len() < 10 {
+    if p.len() < 10 || !p.is_ascii() {
         return (String::new(), false);
     }
     let ag = agora(0, false);

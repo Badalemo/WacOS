@@ -100,6 +100,8 @@ fn reg_static(nome: &'static str, slot: &'static AtomicU32) -> u32 {
     v
 }
 static MSG_SETTINGS: AtomicU32 = AtomicU32::new(0);
+/// a janela pediu atenção (pisca do Windows, uma notificação): o Shell avisa quando o pulo está desligado
+static MSG_PISCOU: AtomicU32 = AtomicU32::new(0);
 static MSG_SHOW: AtomicU32 = AtomicU32::new(0);
 static MSG_MOVE: AtomicU32 = AtomicU32::new(0);
 pub unsafe extern "system" fn owner_proc(h: HWND, m: u32, w_: WPARAM, l: LPARAM, _id: usize, rf_: usize) -> LRESULT {
@@ -124,7 +126,15 @@ pub unsafe extern "system" fn owner_proc(h: HWND, m: u32, w_: WPARAM, l: LPARAM,
         }
         let msg_settings = reg_static("ShellAjustesMudaram", &MSG_SETTINGS); // tema trocado (Leopard, Tahoe…): redesenha já
         if m == msg_settings && msg_settings != 0 {
-            semaforo::ler(true);
+            // Só o lado mudou: 1 = esquerda, 2 = direita. Cada janela repinta, mesmo quando
+            // outra janela do processo já atualizou o estado compartilhado.
+            if matches!(w_.0, 1 | 2) {
+                definir_lado(&G_DIREITA, w_.0 == 2);
+                i.hover_lights = false;
+                i.press = -1;
+                paint(i);
+                return LRESULT(0);
+            }
             tema_tahoe_f(true);
             apply_colors(i);
             if !i.custom {
@@ -134,6 +144,11 @@ pub unsafe extern "system" fn owner_proc(h: HWND, m: u32, w_: WPARAM, l: LPARAM,
             // o tema pode ter mudado a altura da barra (Leopard: 22): refaz a moldura e reposiciona a faixa
             let _ = SetWindowPos(h, None, 0, 0, 0, 0, SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
             paint(i);
+        }
+        let msg_piscou = reg_static("ShellJanelaPiscou", &MSG_PISCOU);
+        if m == msg_piscou && msg_piscou != 0 {
+            // "Pular quando chega uma notificação" desligado: o pisca do Windows não acende e apaga os botões da janela
+            i.pisca_ate = tick().wrapping_add(3000);
         }
         // barra própria: o mouse em cima dos botões do Windows escondidos (fora da faixa, numa linha que sobrou) nem chega
         // ao app. O Chrome acendia o Fechar por baixo (o risco vermelho no canto) e um clique ali podia fechá-lo: o
@@ -245,6 +260,11 @@ pub unsafe extern "system" fn owner_proc(h: HWND, m: u32, w_: WPARAM, l: LPARAM,
             toggle_zoom(i);
             return LRESULT(0);
         }
+        // ampliada com cantos não é maximizada para o Windows: o SC_RESTORE tem de desfazer o ampliar
+        if m == WM_SYSCOMMAND && (w_.0 & 0xFFF0) as u32 == SC_RESTORE && !i.custom && i.zoomed && !iconic(h) {
+            toggle_zoom(i);
+            return LRESULT(0);
+        }
         if m == zoom && zoom != 0 && i.custom {
             // barra própria: Win+↑/↓ do Shell maximiza de verdade (w = 0)
             if w_.0 == 0 && !comum::ampliacao::alternar_cantos(h, false) {
@@ -283,12 +303,14 @@ pub unsafe extern "system" fn owner_proc(h: HWND, m: u32, w_: WPARAM, l: LPARAM,
                 }
                 // barra própria só mudando de lugar (arrastando): a faixa anda junto, sem redesenhar
                 let wr = win_rect(h);
-                let (dx, dy) = (wr.left - i.last_pos.x, wr.top - i.last_pos.y);
+                let prev = i.last_pos;
+                let mudou = wr.left != prev.x || wr.top != prev.y;
                 let sem_tam = wp.flags.0 & SWP_NOSIZE.0 != 0;
                 let especiais = wp.flags.0 & (SWP_SHOWWINDOW.0 | SWP_HIDEWINDOW.0 | SWP_FRAMECHANGED.0) != 0;
-                let so = i.custom && sem_tam && !especiais && i.last_pos.x != i32::MIN && (dx != 0 || dy != 0) && visible(i.overlay);
+                let so = i.custom && sem_tam && !especiais && prev.x != i32::MIN && mudou && visible(i.overlay);
                 i.last_pos = POINT { x: wr.left, y: wr.top };
                 if so {
+                    let (dx, dy) = (wr.left - prev.x, wr.top - prev.y);
                     // a faixa filha já andou junto com o app; anda só a janelinha das miniaturas (ou a faixa solta)
                     let mv = if i.filho { i.minis } else { i.overlay };
                     if visible(mv) {
@@ -302,7 +324,7 @@ pub unsafe extern "system" fn owner_proc(h: HWND, m: u32, w_: WPARAM, l: LPARAM,
                     return r;
                 }
                 // barra própria só mudando de ordem (cada troca de foco): a faixa é filha e já veio junto
-                if i.custom && i.filho && sem_tam && dx == 0 && dy == 0 && !especiais && visible(i.overlay) {
+                if i.custom && i.filho && sem_tam && !mudou && !especiais && visible(i.overlay) {
                     if wp.flags.0 & SWP_NOZORDER.0 == 0 {
                         update_shadow(i);
                         keep_above(i);
@@ -480,9 +502,13 @@ pub unsafe extern "system" fn owner_proc(h: HWND, m: u32, w_: WPARAM, l: LPARAM,
                 LRESULT(0)
             }
             WM_NCACTIVATE => {
+                // o pisca do Windows alterna ativo/inativo para chamar atenção: com o pulo da notificação desligado a
+                // janela de trás fica apagada em vez de acender e apagar os três botões
+                let piscando = i.pisca_ate != 0 && (tick().wrapping_sub(i.pisca_ate) as i32) < 0;
+                let ativo = if piscando && GetForegroundWindow() != h { false } else { w_.0 != 0 };
                 if !i.custom && i.rgn.cx != 0 {
                     // sem o desenho clássico da barra (lParam -1); pintamos nós
-                    i.active = w_.0 != 0;
+                    i.active = ativo;
                     DefSubclassProc(h, m, w_, LPARAM(-1));
                     paint_nc(i);
                     paint(i);
@@ -494,7 +520,7 @@ pub unsafe extern "system" fn owner_proc(h: HWND, m: u32, w_: WPARAM, l: LPARAM,
                     }
                     return LRESULT(1);
                 }
-                i.active = w_.0 != 0;
+                i.active = ativo;
                 if i.custom {
                     // a cor lembrada do novo estado já neste quadro (antes ficava a do estado anterior até a leitura)
                     cores_do_estado(i, i.active);
@@ -662,7 +688,15 @@ fn cria_fabricas() {
         if let Some(t) = &tf_tool {
             centro(t);
         }
-        *FAB.get() = Some(Fab { d2d, dw, tf, tf_leo, tf_tool });
+        let tf_integrada = cjk::format(&dw, "Segoe UI", DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_STYLE_NORMAL, 12.0, "pt-br");
+        if let Some(t) = &tf_integrada {
+            let _ = t.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+            let _ = t.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
+            let trimming = DWRITE_TRIMMING { granularity: DWRITE_TRIMMING_GRANULARITY_CHARACTER, delimiter: 0, delimiterCount: 0 };
+            let ellipsis = dw.CreateEllipsisTrimmingSign(t).ok();
+            let _ = t.SetTrimming(&trimming, ellipsis.as_ref());
+        }
+        *FAB.get() = Some(Fab { d2d, dw, tf, tf_integrada, tf_leo, tf_tool });
     }
 }
 pub fn attach(h: HWND, mode: i32) {
@@ -671,6 +705,9 @@ pub fn attach(h: HWND, mode: i32) {
             RegisterClassW(&WNDCLASSW { lpfnWndProc: Some(overlay_proc), hInstance: g_mod(), lpszClassName: w!("MacJanelaBarra"), hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(), ..Default::default() });
         }
         cria_fabricas();
+        // janela nova: lê o ajustes.txt agora, sem o valor que sobrou do cache de 3 s desta thread (o "Botões da janela à
+        // direita" salvo antes de abrir a janela já vale nela)
+        tema_tahoe_f(true);
         let ip = Box::into_raw(Box::new(Info::new(h)));
         let i = &mut *ip;
         i.style = get_style(h);
@@ -688,6 +725,7 @@ pub fn attach(h: HWND, mode: i32) {
             return;
         }
         i.custom = mode == 2;
+        i.aceita_integrada = mode == 1 && !i.tool && !own_app() && unified_bar(h) == 0;
         if i.custom {
             // as cores lembradas deste programa: a faixa já abre na cor da barra dele, sem o cinza #202020 inicial
             for ativa in [false, true] {
@@ -749,7 +787,7 @@ pub fn attach(h: HWND, mode: i32) {
             if exe_name() != "zen.exe" {
                 i.patch_r = *G_ULTIMO_PATCH.get();
             }
-            lead_w_set(lead_w(i) - *G_SETA_AJUSTE.get());
+            lead_w_set(lead_alvo(i));
             if i.cromo && gancho_abas(true) {
                 let _ = SetPropW(h, w!("MacJanelaAbas"), HANDLE(1 as *mut _));
                 refaz_barra(h); // Chrome medido: as abas começam depois dos botões do Mac
@@ -769,6 +807,9 @@ pub fn attach(h: HWND, mode: i32) {
             comum::util::set_wlp(i.overlay, GWLP_USERDATA, ip as isize);
             i.fast_until = tick().wrapping_add(900);
             SetTimer(i.overlay, 1, 16, None);
+            if i.cromo {
+                SetTimer(i.overlay, 12, 40, None); // o menu do ˅ do próprio app (mj3, timer 12)
+            }
             if i.custom && exe_name() == "zen.exe" {
                 medir_botoes(i);
             }
@@ -1017,7 +1058,7 @@ static CHROMIUM: AtomicI32 = AtomicI32::new(-1);
 /// este processo é Chromium/Electron? (só eles recebem o modo barra própria). Calculado uma vez.
 pub fn processo_chromium() -> bool {
     if CHROMIUM.load(Ordering::SeqCst) < 0 {
-        let mut ok = ["chrome.dll", "msedge.dll", "libcef.dll", "opera_browser.dll", "vivaldi.dll"].iter().any(|d| unsafe { GetModuleHandleW(pc(&wz(d))) }.is_ok());
+        let mut ok = ["chrome.dll", "msedge.dll", "libcef.dll", "opera_browser.dll", "vivaldi.dll", "whale.dll"].iter().any(|d| unsafe { GetModuleHandleW(pc(&wz(d))) }.is_ok());
         if !ok {
             let mut p = [0u16; 260];
             let n = unsafe { GetModuleFileNameW(None, &mut p) } as usize;
@@ -1048,6 +1089,11 @@ unsafe fn processar_cantos(h: HWND, m: u32, w_: WPARAM) -> bool {
         return true;
     }
     if m == WM_SYSCOMMAND && (w_.0 & 0xfff0) as u32 == SC_MAXIMIZE && ampliacao::alternar_cantos(h, false) {
+        return true;
+    }
+    // ampliada com cantos não é maximizada para o Windows: sem isto o SC_RESTORE (menu do sistema,
+    // miniatura da barra de tarefas) caía no app e não acontecia nada
+    if m == WM_SYSCOMMAND && (w_.0 & 0xfff0) as u32 == SC_RESTORE && ampliacao::alternar_cantos(h, true) {
         return true;
     }
     if (m == WM_SIZE && w_.0 as u32 == SIZE_MAXIMIZED) || (m == WM_WINDOWPOSCHANGED && zoomed(h)) {
@@ -1151,17 +1197,27 @@ pub unsafe extern "system" fn leve_proc(h: HWND, m: u32, w_: WPARAM, l: LPARAM, 
             let _ = RemovePropW(h, PROP_CANTO);
         }
         if m == WM_TIMER && w_.0 == 0x4D43 {
+            if !visible(h) || iconic(h) {
+                let _ = SetTimer(h, 0x4D43, light_corner_timer_ms(2, economia()), None);
+                return LRESULT(0);
+            }
             // tema claro/escuro mudou: a cor do contorno. A cor do app: só nas duas primeiras voltas com a janela à mostra
-            let vezes = GetPropW(h, w!("MacJanelaFundoN")).0 as isize;
-            if vezes < 2 && visible(h) && !iconic(h) {
-                let _ = SetPropW(h, w!("MacJanelaFundoN"), HANDLE((vezes + 1) as *mut _));
+            let mut vezes = GetPropW(h, w!("MacJanelaFundoN")).0 as isize;
+            if vezes < 2 {
+                vezes += 1;
+                let _ = SetPropW(h, w!("MacJanelaFundoN"), HANDLE(vezes as *mut _));
                 let f = amostra_fundo(h);
                 if f != 0 {
                     let _ = SetPropW(h, PROP_FUNDO, HANDLE(f as isize as *mut _));
                 }
             }
             canto_leve(h);
+            let _ = SetTimer(h, 0x4D43, light_corner_timer_ms(vezes, economia()), None);
             return LRESULT(0);
+        }
+        if m == WM_SETTINGCHANGE || m == WM_THEMECHANGED || m == 0x02E0 || (m == WM_ACTIVATE && (w_.0 & 0xFFFF) as u32 != WA_INACTIVE) {
+            canto_leve(h);
+            let _ = SetTimer(h, 0x4D43, 2000, None);
         }
         // desfazer: solta e PASSA ADIANTE (na barra própria o modo leve fica por cima do owner_proc)
         if m == undo && undo != 0 {
@@ -1277,7 +1333,7 @@ pub fn attach_leve(h: HWND) {
         if st & WS_CHILD.0 != 0 || st & WS_THICKFRAME.0 == 0 || st & WS_MAXIMIZEBOX.0 == 0 || ex & (WS_EX_TOOLWINDOW.0 | WS_EX_NOACTIVATE.0 | WS_EX_LAYOUTRTL.0) != 0 {
             return;
         }
-        if class_name(h) != "Chrome_WidgetWin_1" || !processo_chromium() {
+        if class_name(h) != "Chrome_WidgetWin_1" || !processo_chromium() || chromium_native_frame(h) {
             return;
         }
         let r = win_rect(h);
@@ -1295,6 +1351,29 @@ pub fn attach_leve(h: HWND) {
                 agendar_cantos(h);
             }
         }
+    }
+}
+
+pub(crate) fn light_corner_timer_ms(vezes: isize, economia: bool) -> u32 {
+    if vezes < 2 {
+        2000
+    } else if economia {
+        15000
+    } else {
+        10000
+    }
+}
+
+#[cfg(test)]
+mod s16_light_corner_tests {
+    use super::*;
+
+    #[test]
+    fn light_corner_timer_backs_off_after_initial_samples() {
+        assert_eq!(light_corner_timer_ms(0, false), 2000);
+        assert_eq!(light_corner_timer_ms(1, true), 2000);
+        assert_eq!(light_corner_timer_ms(2, false), 10000);
+        assert_eq!(light_corner_timer_ms(2, true), 15000);
     }
 }
 /// janela ainda presa a uma versão antiga desta DLL (o Shell reiniciou): pede à antiga que solte e assume
