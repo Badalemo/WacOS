@@ -28,6 +28,7 @@ const T_CLEAN: usize = 1;
 const T_SHOW: usize = 2;
 const T_RETAKE: usize = 3;
 const T_FADE: usize = 4;
+const WM_AMPLIAR_SHOW: u32 = WM_APP + 197;
 /// a janela reaparece em ~0,31 s (timer da DLL); a foto fica parada por cima mais um pouco e some de uma vez
 const MOVE_S: f32 = 0.30;
 /// maximizar/restaurar (flags 4): mais rápido, como no Mac
@@ -71,6 +72,7 @@ struct Anim {
     fade_at: u32,
     /// flags 4: conferindo se a janela de verdade já está desenhada
     poll_start: u32,
+    next_poll: u32,
     /// a foto não some antes disto (fim do movimento)
     min_hold: u32,
     sig_first: Vec<u8>,
@@ -88,6 +90,7 @@ struct St {
     target: Option<IDCompositionTarget>,
     root: Option<IDCompositionVisual>,
     show_for: HWND,
+    show_gen: u32,
     anims: Vec<Anim>,
 }
 static ST: Global<Option<St>> = Global::new(None);
@@ -274,6 +277,20 @@ fn layout_velho(an: &Anim, sig: &[u8]) -> bool {
     }
     n > 0 && mudou * 1000 / n <= 250
 }
+fn poll_interval_ms(elapsed_ms: u32, custom_chrome: bool) -> u32 {
+    if elapsed_ms < 200 {
+        45
+    } else if custom_chrome {
+        75
+    } else {
+        60
+    }
+}
+
+fn should_dispatch_show(current_gen: u32, msg_gen: usize) -> bool {
+    msg_gen == current_gen as usize
+}
+
 /// A janela de verdade (que reapareceu por baixo da foto) já está desenhada? O Chrome/Electron mostram primeiro a imagem
 /// velha e só depois pintam o tamanho novo (layout_velho, limite de 1,2 s); nos outros apps espera parar de mudar, com
 /// limite de 350 ms.
@@ -282,11 +299,16 @@ fn check_ready(an: &mut Anim, now: u32) -> bool {
         return false; // ainda se mexendo
     }
     let el = now.wrapping_sub(an.poll_start);
-    if an.flags & 8 != 0 {
+    let custom_chrome = an.flags & 8 != 0;
+    if custom_chrome {
         if el >= 1200 {
             log!("ampliar: a página não mudou de layout em {el} ms, a foto sai assim mesmo");
             return true;
         }
+        if an.next_poll != 0 && (now.wrapping_sub(an.next_poll) as i32) < 0 {
+            return false;
+        }
+        an.next_poll = now.wrapping_add(poll_interval_ms(el, true));
         let Some(sig) = signature(an.h, an.to) else { return el >= 350 };
         let pronta = !layout_velho(an, &sig);
         if pronta {
@@ -297,6 +319,10 @@ fn check_ready(an: &mut Anim, now: u32) -> bool {
     if el >= 350 {
         return true;
     }
+    if an.next_poll != 0 && (now.wrapping_sub(an.next_poll) as i32) < 0 {
+        return false;
+    }
+    an.next_poll = now.wrapping_add(poll_interval_ms(el, false));
     let Some(sig) = signature(an.h, an.to) else { return el >= 100 };
     if an.sig_first.is_empty() {
         an.sig_first = sig.clone();
@@ -320,6 +346,7 @@ unsafe extern "system" fn proc_(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESUL
                 T_SHOW => {
                     // a foto chegou: a janela de verdade aparece embaixo dela
                     let _ = KillTimer(h, T_SHOW);
+                    s().show_gen = s().show_gen.wrapping_add(1);
                     if !s().show_for.0.is_null() {
                         let _ = PostMessageW(s().show_for, reg_msg("MacJanelaMostrar"), WPARAM(0), LPARAM(0));
                     }
@@ -381,6 +408,13 @@ unsafe extern "system" fn proc_(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESUL
                     }
                 }
                 _ => {}
+            }
+            return LRESULT(0);
+        }
+        WM_AMPLIAR_SHOW => {
+            if should_dispatch_show(s().show_gen, w.0) && !s().show_for.0.is_null() {
+                let _ = PostMessageW(s().show_for, reg_msg("MacJanelaMostrar"), WPARAM(0), LPARAM(0));
+                s().show_for = HWND::default();
             }
             return LRESULT(0);
         }
@@ -836,7 +870,6 @@ pub fn start(h: HWND, from: RECT, to: RECT, flags: i32, bar: u32) -> bool {
         // logo abaixo do Dock (como no Mac, janela nenhuma passa por cima dele)
         let _ = SetWindowPos(s().wnd, under_dock(), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
         commit();
-        let _ = DwmFlush(); // a foto já está na tela quando a DLL esconder a janela
     }
     (an.wa, an.ha) = (w, hh);
     an.end = tick() + 1600; // segurança; a foto nova marca o fim de verdade
@@ -865,6 +898,7 @@ pub fn shown(h: HWND) {
         if an.h == h && (an.b.v.is_some() || an.show_at != 0) && an.fade_at == 0 && an.poll_start == 0 {
             if an.flags & 4 != 0 {
                 an.poll_start = tick(); // confere a janela (check_ready)
+                an.next_poll = 0;
                 an.end = an.poll_start + 2500;
                 continue;
             }
@@ -965,7 +999,6 @@ pub fn fechar(h: HWND, bar: isize) -> bool {
         }
         let _ = SetWindowPos(s().wnd, under_dock(), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
         commit();
-        let _ = DwmFlush(); // a foto já está na tela quando a janela sumir
     }
     an.cut = true; // já está sumindo (o fade não mexe)
     an.end = tick() + (d * 1000.0) as u32 + 60;
@@ -1028,12 +1061,8 @@ pub fn second_photo(h: HWND) {
             animate(&an.a, an, 0.0, wa, ha, 0.0);
         }
         commit();
-        if an.b.v.is_some() {
-            unsafe {
-                let _ = DwmFlush(); // o fundo já está na tela quando a janela aparecer
-            }
-        }
         s().show_for = h;
+        s().show_gen = s().show_gen.wrapping_add(1);
         let an = &mut s().anims[i];
         // restaurar (a janela nova cabe na foto o tempo todo): a janela já pode aparecer por baixo; maximizar: só no fim
         let x = RECT { left: an.from.left.max(an.to.left), top: an.from.top.max(an.to.top), right: an.from.right.min(an.to.right), bottom: an.from.bottom.min(an.to.bottom) };
@@ -1041,8 +1070,12 @@ pub fn second_photo(h: HWND) {
         an.show_at = tick() + if inside { 0 } else { (dur * 1000.0) as u32 };
         an.end = an.show_at + 2500;
         an.min_hold = tick() + (dur * 1000.0) as u32;
-        unsafe {
-            SetTimer(s().wnd, T_SHOW, if inside { 1 } else { (dur * 1000.0) as u32 - 30 }, None);
+        if an.b.v.is_some() {
+            crate::genio::schedule_async_flush_post(s().wnd, WM_AMPLIAR_SHOW, s().show_gen);
+        } else {
+            unsafe {
+                SetTimer(s().wnd, T_SHOW, if inside { 1 } else { (dur * 1000.0) as u32 - 30 }, None);
+            }
         }
         return;
     }
@@ -1079,6 +1112,7 @@ pub fn second_photo(h: HWND) {
         an.show_at = tick() + (zoom_s() * 1000.0) as u32;
         an.end = an.show_at + 1500;
         s().show_for = h;
+        s().show_gen = s().show_gen.wrapping_add(1);
         unsafe {
             SetTimer(s().wnd, T_SHOW, (zoom_s() * 1000.0) as u32, None);
         }
@@ -1116,6 +1150,28 @@ pub fn second_photo(h: HWND) {
             SetTimer(s().wnd, T_RETAKE, 20, None);
         }
         s().show_for = h;
+        s().show_gen = s().show_gen.wrapping_add(1);
         SetTimer(s().wnd, T_SHOW, (move_s() * 1000.0) as u32 + 10, None);
+    }
+}
+
+#[cfg(test)]
+mod ampliar_tests {
+    use super::*;
+
+    #[test]
+    fn readiness_poll_interval_backs_off_without_exceeding_timeout() {
+        assert_eq!(poll_interval_ms(0, false), 45);
+        assert_eq!(poll_interval_ms(199, true), 45);
+        assert_eq!(poll_interval_ms(200, false), 60);
+        assert_eq!(poll_interval_ms(200, true), 75);
+        assert!(poll_interval_ms(500, true) < 350);
+    }
+
+    #[test]
+    fn stale_async_show_generation_is_ignored() {
+        assert!(should_dispatch_show(4, 4));
+        assert!(!should_dispatch_show(4, 3));
+        assert!(!should_dispatch_show(4, 5));
     }
 }

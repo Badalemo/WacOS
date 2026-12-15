@@ -327,8 +327,8 @@ IDs refer to [the audit](C:/Projects/docs/WACOS-B69-AUDIT.md). These are source 
 | R01–03, R12 | Coalesced background updates, wired DWM capture rate limit to `MinUpdateInterval` (R02), retained topology signals, paced capture and bounded caches | Window discovery and fallback composition (R01) still run on UI thread. |
 | R04–08, R11 | Checked resize, draw and presentation failures, invalidated stale device resources, released clock and geometry ownership, handled failed waits and posts | Exercise real device removal, sleep, display changes and long uptime. |
 | R09–10, R21–22 | Slept throttled frame clocks before `DwmFlush` (R09), shared UI-thread timer-yield cooldown across clocks (R10), finite animation settings, refresh diagnostics, `WM_DISPLAYCHANGE` period invalidation and clamped stutter thresholds (R22) | Measure variable refresh and mixed-display transitions on hardware. |
-| R13–14, G01–04 | Moved Genie capture (`genio-capture`), strip/curve math (`compute_strip_plans`), and `DwmFlush` hide-cap handoff (`genio-hide-cap`) off the UI thread with flat-segment Hermite coalescing in `genio.rs` and `genio_gpu.rs` (R13); released scale-mode level-0 buffer early and aborted stale 4K media work inside row loops (R14); handled animation failures and stale workers; added GPU bounds, speed handling and recovery | Opt-in alternate GPU init/VRAM sizing (G01–02) remain hardware-bound. |
-| R15–17, R20 | Limited concurrent preview work, used fallback thumbnails, reduced repeated overview work and maximize sampling, shared combined preview cache byte budget across spaces/apps on mixed-DPI displays (R20) | Slow window capture (R15) and maximize readiness polling (R17) remain hardware/DWM-bound. |
+| R13–14, G01–04 | Moved Genie capture (`genio-capture`), strip/curve math (`compute_strip_plans`), and `DwmFlush` hide-cap handoff (`genio-hide-cap`) off the UI thread with flat-segment Hermite coalescing in `genio.rs` and `genio_gpu.rs` (R13); released scale-mode level-0 buffer early and aborted stale 4K media work inside row loops (R14); cached and prewarmed compiled HLSL bytecode without latching transient compile failures (G01); handled animation failures and stale workers; added GPU bounds, speed handling and recovery | Multi-4K MSAA VRAM sizing (G02) remains hardware-bound. |
+| R15–17, R20 | Limited concurrent preview work, bounded GPU `grab(24)` + `<16 ms` CPU fallback, and moved Mission Control `comp_settle` `DwmFlush` off the UI thread (R15); shared combined preview cache byte budget across spaces/apps on mixed-DPI displays (R20); backed off `ampliar` 45/60/75 ms readiness polling, moved `second_photo` `DwmFlush` off UI thread, and removed blocking `DwmFlush` on `start`/`fechar` (R17) | Live dual-display/4K capture behavior should be spot-checked by eye. |
 | R18–19 | Reset Dock idle timing, reduced hover work and replaced blocking Stage restoration with timed retries and recovery state | Test interrupted shutdown and repeated enable/disable with real windows. |
 | S01–05 | Drained cancelled watches, validated index records, scheduled maintenance, coalesced queries, limited ranking and checked process identity | Exercise large indexes, drive removal and process churn. |
 | S06–10 | Synchronized hook state, guarded gesture suppression and restoration, handled wheel delivery failure, prepared clipboard data before clearing, built the restore image in place and checked date syntax | Device and large clipboard behavior need live checks. If Windows rejects every format after clearing, the clipboard stays empty. |
@@ -344,10 +344,10 @@ IDs refer to [the audit](C:/Projects/docs/WACOS-B69-AUDIT.md). These are source 
 
 This is a conservative code review classification. Count each ID once. A code fix addresses the primary reported defect. Partial includes mitigations, unresolved parts of a finding or insufficient evidence to call the issue fixed. Neither classification certifies live performance.
 
-| Group | Fixed in code (65) | Partial (5) | Stock only (2) |
+| Group | Fixed in code (68) | Partial (2) | Stock only (2) |
 |---|---|---|---|
-| Rendering | R02–14, R16, R18–22 | R01, R15, R17 | |
-| Alternate GPU | G03–04 | G01–02 | |
+| Rendering | R02–22 | R01 | |
+| Alternate GPU | G01, G03–04 | G02 | |
 | Shell | S01–20 | | |
 | Sharing | D01–06 | | |
 | Finder | F01–07 | | F08–09 |
@@ -371,6 +371,12 @@ Closed R13 (`shell/src/{genio,genio_gpu}.rs`), bringing fixed code findings to *
 * `cargo test --locked --no-fail-fast -p wacos-shell -p wacos-comum` exited 0: 271 passed (`wacos-shell`: 212, `wacos-comum`: 59 + 1 ignored), 0 failed.
 * `cargo check --locked --workspace --exclude wacos-ferramentas` exited 0.
 * Unica release `WacOSShell.exe` (`CDB6B0C67AC78D5995F9B087585BAFAA0E8EA71E6AF29BC0B99DB970D98F617D`) and `seven-smoke.ps1` (6 Golden Gate/Tahoe PNGs) exited 0.
+
+Closed G01 (`shell/src/{genio_gpu,genio}.rs`), R17 (`shell/src/ampliar.rs`), and R15 (`shell/src/missioncontrol.rs`), bringing fixed code findings to **68/70** (`2` hardware-bound partials: `R01, G02`; `2` stock-only: `F08–09`):
+
+* `cargo test --locked --no-fail-fast -p wacos-shell -p wacos-comum` exited 0: 277 passed (`wacos-shell`: 218, `wacos-comum`: 59 + 1 ignored), 0 failed.
+* `cargo check --locked --workspace --exclude wacos-ferramentas` exited 0.
+* Unica release `WacOSShell.exe` (`0925D0B9875EFB856BB584EB06158B901272E7FAA5A93142C5E4CE580A3B1001`) and `seven-smoke.ps1` (6 Golden Gate/Tahoe PNGs) exited 0.
 
 ### Verification
 

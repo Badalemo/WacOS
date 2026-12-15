@@ -228,6 +228,43 @@ struct GpuState {
 
 static GS: Global<Option<GpuState>> = Global::new(None);
 static ACTIVE_FLAG: AtomicBool = AtomicBool::new(false);
+static PREWARM_STARTED: AtomicBool = AtomicBool::new(false);
+static SHADER_CACHE: std::sync::Mutex<Option<(Vec<u8>, Vec<u8>)>> = std::sync::Mutex::new(None);
+
+fn get_or_compile_shaders_with<F>(
+    cache: &std::sync::Mutex<Option<(Vec<u8>, Vec<u8>)>>,
+    compile: F,
+) -> std::result::Result<(Vec<u8>, Vec<u8>), String>
+where
+    F: FnOnce() -> std::result::Result<(Vec<u8>, Vec<u8>), String>,
+{
+    if let Some(hit) = cache.lock().unwrap().as_ref().cloned() {
+        return Ok(hit);
+    }
+    let compiled = compile()?;
+    let mut guard = cache.lock().unwrap();
+    if let Some(hit) = guard.as_ref().cloned() {
+        return Ok(hit);
+    }
+    *guard = Some(compiled.clone());
+    Ok(compiled)
+}
+
+fn compiled_shaders() -> std::result::Result<(Vec<u8>, Vec<u8>), String> {
+    get_or_compile_shaders_with(&SHADER_CACHE, || {
+        let vs = compile_hlsl(s!("vs\0"), s!("vs_4_0\0"))?;
+        let ps = compile_hlsl(s!("ps\0"), s!("ps_4_0\0"))?;
+        Ok((vs, ps))
+    })
+}
+
+pub fn prewarm_shaders() {
+    if !PREWARM_STARTED.swap(true, Ordering::Relaxed) {
+        let _ = std::thread::Builder::new().name("genio-gpu-prewarm".into()).spawn(|| {
+            let _ = compiled_shaders();
+        });
+    }
+}
 
 fn gs() -> &'static mut GpuState {
     GS.get().get_or_insert_with(|| GpuState {
@@ -391,17 +428,10 @@ fn initialize(hi: HINSTANCE) -> bool {
             return false;
         }
 
-        let vsb = match compile_hlsl(s!("vs\0"), s!("vs_4_0\0")) {
-            Ok(b) => b,
+        let (vsb, psb) = match compiled_shaders() {
+            Ok(pair) => pair,
             Err(e) => {
-                log!("gênio_gpu: vs compile erro: {e}");
-                return false;
-            }
-        };
-        let psb = match compile_hlsl(s!("ps\0"), s!("ps_4_0\0")) {
-            Ok(b) => b,
-            Err(e) => {
-                log!("gênio_gpu: ps compile erro: {e}");
+                log!("gênio_gpu: shader compile erro: {e}");
                 return false;
             }
         };
@@ -956,5 +986,33 @@ mod genio_gpu_tests {
         assert!(should_hide_cap_for_msg(true, 7, 7));
         assert!(!should_hide_cap_for_msg(false, 7, 7));
         assert!(!should_hide_cap_for_msg(true, 7, 6));
+    }
+
+    #[test]
+    fn compiled_shaders_are_cached_and_reused() {
+        let cache = std::sync::Mutex::new(None);
+        let calls = std::cell::Cell::new(0usize);
+        let first = get_or_compile_shaders_with(&cache, || {
+            calls.set(calls.get() + 1);
+            Ok((vec![1, 2, 3], vec![4, 5, 6]))
+        })
+        .unwrap();
+        let second = get_or_compile_shaders_with(&cache, || {
+            calls.set(calls.get() + 1);
+            Ok((vec![9], vec![9]))
+        })
+        .unwrap();
+        assert_eq!(calls.get(), 1);
+        assert_eq!(first, second);
+    }
+
+    #[test]
+    fn transient_shader_failure_is_not_latched() {
+        let cache = std::sync::Mutex::new(None);
+        let err = get_or_compile_shaders_with(&cache, || Err("transient".to_string()));
+        assert!(err.is_err());
+        assert!(cache.lock().unwrap().is_none());
+        let ok = get_or_compile_shaders_with(&cache, || Ok((vec![7], vec![8]))).unwrap();
+        assert_eq!(ok, (vec![7], vec![8]));
     }
 }

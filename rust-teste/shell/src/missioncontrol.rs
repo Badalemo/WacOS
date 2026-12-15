@@ -31,6 +31,7 @@ use comum::*;
 use crate::{anim, apps, dock, espaco_slide, fotojanela, gestos, liquid, log, mesa, mesas, shell, ui};
 
 const WM_MC_FRAME: u32 = WM_APP + 60;
+const WM_MC_CLEAR_SNAPS: u32 = WM_APP + 61;
 const ANIM_MS: f32 = 300.0;
 /// mola suave do Mac (sem quique) para as janelas e a barra
 const RESPONSE: f32 = 0.40;
@@ -150,6 +151,7 @@ struct S {
     comp: bool,
     /// as fotos estão andando (miniaturas vivas escondidas)
     comp_anim: bool,
+    settle_gen: u32,
     live_hs: Vec<HWND>,
     live: Option<fotojanela::Live>,
     /// modo foto: a escala vem da foto
@@ -1201,6 +1203,14 @@ fn snap_win(w: &mut Win) -> bool {
     });
     attach_snap(w, surf, sw, sh)
 }
+fn should_clear_snaps(open: bool, comp_anim: bool, current_gen: u32, msg_gen: usize) -> bool {
+    open && !comp_anim && msg_gen == current_gen as usize
+}
+
+fn should_try_cpu_fallback(elapsed_ms: f64, total_wins: usize) -> bool {
+    elapsed_ms < 16.0 && total_wins <= 4
+}
+
 fn snap_all() -> bool {
     let st = s();
     let t0 = anim::now();
@@ -1214,7 +1224,7 @@ fn snap_all() -> bool {
         st.live = fotojanela::start(&hs, &srcs);
         st.live_hs = hs.clone();
     }
-    let got = fotojanela::grab(st.live.as_ref(), 32);
+    let got = fotojanela::grab(st.live.as_ref(), 24);
     // na ordem de agora (a escolhida pode ter ido para cima)
     let mut gpu: Vec<Option<fotojanela::Gpu>> = (0..st.wins.len()).map(|_| None).collect();
     for (kk, g) in got.into_iter().enumerate() {
@@ -1233,7 +1243,7 @@ fn snap_all() -> bool {
                 continue;
             }
         }
-        if anim::now() - t0 >= 32.0 || !snap_win(&mut st.wins[i]) {
+        if !should_try_cpu_fallback(anim::now() - t0, st.wins.len()) || !snap_win(&mut st.wins[i]) {
             log!("mission control: sem foto de \"{}\"; quadro a quadro", st.wins[i].title);
             return false;
         }
@@ -1297,6 +1307,7 @@ fn comp_animate() {
                 let _ = v.SetEffect(fx); // a barra aparece pela opacidade do compositor, só enquanto anima
             }
         }
+        st.settle_gen = st.settle_gen.wrapping_add(1);
         st.comp_anim = true;
         let _ = cd.Commit();
         SetTimer(st.wnd, T_COMP, st.dur_ms as u32 + 20, None);
@@ -1304,6 +1315,7 @@ fn comp_animate() {
 }
 fn comp_reset(wall_op: f32) {
     let st = s();
+    st.settle_gen = st.settle_gen.wrapping_add(1);
     unsafe {
         if let Some(c) = &st.cwins {
             let _ = c.RemoveAllVisuals();
@@ -1332,6 +1344,7 @@ fn comp_stop() {
     unsafe {
         let _ = KillTimer(st.wnd, T_COMP);
     }
+    st.settle_gen = st.settle_gen.wrapping_add(1);
     st.comp_anim = false;
     comp_reset(0.78);
 }
@@ -1362,15 +1375,8 @@ fn comp_settle() {
         solta_efeito_barra();
     }
     paint(); // miniaturas vivas visíveis (e o contorno, se o mouse estiver em cima)
-    unsafe {
-        let _ = DwmFlush();
-        if let Some(c) = &st.cwins {
-            let _ = c.RemoveAllVisuals();
-        }
-        if let Some(cd) = &st.cd {
-            let _ = cd.Commit();
-        }
-    }
+    st.settle_gen = st.settle_gen.wrapping_add(1);
+    crate::genio::schedule_async_flush_post(st.wnd, WM_MC_CLEAR_SNAPS, st.settle_gen);
 }
 fn wallpaper_path() -> String {
     let mut p = [0u16; 260];
@@ -1506,6 +1512,7 @@ fn finish() {
         }
     }
     st.comp_anim = false;
+    st.settle_gen = st.settle_gen.wrapping_add(1);
     if let Some(l) = st.live.take() {
         fotojanela::stop(l);
         st.live_hs.clear();
@@ -1719,6 +1726,19 @@ unsafe extern "system" fn proc_(h: HWND, m: u32, w_: WPARAM, l: LPARAM) -> LRESU
                     }
                 } else {
                     comp_settle();
+                }
+            }
+            LRESULT(0)
+        }
+        WM_MC_CLEAR_SNAPS => {
+            if should_clear_snaps(st.open, st.comp_anim, st.settle_gen, w_.0) {
+                unsafe {
+                    if let Some(c) = &st.cwins {
+                        let _ = c.RemoveAllVisuals();
+                    }
+                    if let Some(cd) = &st.cd {
+                        let _ = cd.Commit();
+                    }
                 }
             }
             LRESULT(0)
@@ -2751,5 +2771,20 @@ mod missioncontrol_tests {
         assert_eq!(win_thumb_opacity(true, false, true, 0.0), 255);
         assert_eq!(win_thumb_opacity(true, false, true, 0.5), 128);
         assert_eq!(win_thumb_opacity(true, false, true, 1.0), 0);
+    }
+
+    #[test]
+    fn stale_comp_settle_clear_generation_is_ignored() {
+        assert!(should_clear_snaps(true, false, 5, 5));
+        assert!(!should_clear_snaps(false, false, 5, 5));
+        assert!(!should_clear_snaps(true, true, 5, 5));
+        assert!(!should_clear_snaps(true, false, 5, 4));
+    }
+
+    #[test]
+    fn snap_cpu_fallback_respects_budget_and_window_count() {
+        assert!(should_try_cpu_fallback(10.0, 4));
+        assert!(!should_try_cpu_fallback(16.0, 4));
+        assert!(!should_try_cpu_fallback(5.0, 5));
     }
 }

@@ -2554,6 +2554,9 @@ pub fn create(hi: HINSTANCE) -> bool {
             comp_init(hi);
             COMP_INICIADO.store(true, std::sync::atomic::Ordering::Relaxed);
         }
+        if shell::setting("genio_motor", "composicao") == "gpu" {
+            crate::genio_gpu::prewarm_shaders();
+        }
         LIGADO.store(true, std::sync::atomic::Ordering::Relaxed);
         st.hook = SetWinEventHook(EVENT_SYSTEM_MINIMIZESTART, EVENT_SYSTEM_MINIMIZESTART, None, Some(on_minimize), 0, 0, WINEVENT_OUTOFCONTEXT | shell::sem_proprio());
     }
