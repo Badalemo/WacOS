@@ -327,7 +327,7 @@ IDs refer to [the audit](C:/Projects/docs/WACOS-B69-AUDIT.md). These are source 
 | R01–03, R12 | Coalesced background updates, wired DWM capture rate limit to `MinUpdateInterval` (R02), retained topology signals, paced capture and bounded caches | Window discovery and fallback composition (R01) still run on UI thread. |
 | R04–08, R11 | Checked resize, draw and presentation failures, invalidated stale device resources, released clock and geometry ownership, handled failed waits and posts | Exercise real device removal, sleep, display changes and long uptime. |
 | R09–10, R21–22 | Slept throttled frame clocks before `DwmFlush` (R09), shared UI-thread timer-yield cooldown across clocks (R10), finite animation settings, refresh diagnostics, `WM_DISPLAYCHANGE` period invalidation and clamped stutter thresholds (R22) | Measure variable refresh and mixed-display transitions on hardware. |
-| R13–14, G01–04 | Reused Genie strip calculations, released level-0 buffer early in scale mode and aborted stale 4K media work inside row loops (R14), handled animation failures and stale workers, added GPU bounds, speed handling and recovery | Synchronous Genie capture/curve setup (R13) and opt-in alternate GPU init/VRAM sizing (G01–02) remain hardware-bound. |
+| R13–14, G01–04 | Moved Genie capture (`genio-capture`), strip/curve math (`compute_strip_plans`), and `DwmFlush` hide-cap handoff (`genio-hide-cap`) off the UI thread with flat-segment Hermite coalescing in `genio.rs` and `genio_gpu.rs` (R13); released scale-mode level-0 buffer early and aborted stale 4K media work inside row loops (R14); handled animation failures and stale workers; added GPU bounds, speed handling and recovery | Opt-in alternate GPU init/VRAM sizing (G01–02) remain hardware-bound. |
 | R15–17, R20 | Limited concurrent preview work, used fallback thumbnails, reduced repeated overview work and maximize sampling, shared combined preview cache byte budget across spaces/apps on mixed-DPI displays (R20) | Slow window capture (R15) and maximize readiness polling (R17) remain hardware/DWM-bound. |
 | R18–19 | Reset Dock idle timing, reduced hover work and replaced blocking Stage restoration with timed retries and recovery state | Test interrupted shutdown and repeated enable/disable with real windows. |
 | S01–05 | Drained cancelled watches, validated index records, scheduled maintenance, coalesced queries, limited ranking and checked process identity | Exercise large indexes, drive removal and process churn. |
@@ -344,9 +344,9 @@ IDs refer to [the audit](C:/Projects/docs/WACOS-B69-AUDIT.md). These are source 
 
 This is a conservative code review classification. Count each ID once. A code fix addresses the primary reported defect. Partial includes mitigations, unresolved parts of a finding or insufficient evidence to call the issue fixed. Neither classification certifies live performance.
 
-| Group | Fixed in code (64) | Partial (6) | Stock only (2) |
+| Group | Fixed in code (65) | Partial (5) | Stock only (2) |
 |---|---|---|---|
-| Rendering | R02–12, R14, R16, R18–22 | R01, R13, R15, R17 | |
+| Rendering | R02–14, R16, R18–22 | R01, R15, R17 | |
 | Alternate GPU | G03–04 | G01–02 | |
 | Shell | S01–20 | | |
 | Sharing | D01–06 | | |
@@ -365,6 +365,12 @@ Closed S12 (`shell/src/{apps,principal}.rs`), S16 (`janelas/src/{mj3,mj5}.rs`), 
 
 * `cargo test --locked --no-fail-fast -p wacos-shell -p wacos-janelas -p wacos-comum` exited 0: 271 passed (`wacos-shell`: 207, `wacos-janelas`: 5, `wacos-comum`: 59 + 1 ignored), 0 failed.
 * `cargo check --locked --workspace --exclude wacos-ferramentas` exited 0.
+
+Closed R13 (`shell/src/{genio,genio_gpu}.rs`), bringing fixed code findings to **65/70** (`5` hardware-bound partials, `2` stock-only):
+
+* `cargo test --locked --no-fail-fast -p wacos-shell -p wacos-comum` exited 0: 271 passed (`wacos-shell`: 212, `wacos-comum`: 59 + 1 ignored), 0 failed.
+* `cargo check --locked --workspace --exclude wacos-ferramentas` exited 0.
+* Unica release `WacOSShell.exe` (`CDB6B0C67AC78D5995F9B087585BAFAA0E8EA71E6AF29BC0B99DB970D98F617D`) and `seven-smoke.ps1` (6 Golden Gate/Tahoe PNGs) exited 0.
 
 ### Verification
 

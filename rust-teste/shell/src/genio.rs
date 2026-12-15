@@ -32,8 +32,11 @@ use crate::{anim, apps, dock, liquid, log, mesa, revelar, shell, ui};
 
 const MAX_STRIPS: i32 = 120; // uma faixa a cada ~5 px de janela: a curva do funil sem degraus
 pub(crate) const DURATION: f32 = 0.52; // s, ritmo equilibrado do efeito Gênio no macOS
+const COMP_K: usize = 28;
 const WM_GN_FRAME: u32 = WM_APP + 90;
 const WM_GN_MEDIA: u32 = WM_APP + 91;
+const WM_GN_CAPTURED: u32 = WM_APP + 92;
+const WM_GN_HIDE_CAP: u32 = WM_APP + 93;
 const MAX_LEVELS: usize = 6;
 const T_END: usize = 2;
 const T_SETTLE: usize = 3;
@@ -81,6 +84,7 @@ struct Strip {
 }
 /// as cópias feitas na thread: os níveis menores (metade da largura de cada anterior) e as de linhas em média
 static MEDIA_GENERATION: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+static CAPTURE_GENERATION: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 struct Medias {
     gen: u32,
     n: usize,
@@ -92,6 +96,7 @@ struct Medias {
 #[derive(Default)]
 struct Comp {
     media: Option<std::sync::mpsc::Receiver<(usize, Box<Medias>)>>,
+    pending_cap: Option<PendingCapture>,
     timer: usize,
     ctx: Option<ID3D11DeviceContext>,
     dev: Option<IDCompositionDesktopDevice>,
@@ -206,34 +211,33 @@ fn fade_of(p: f32) -> f32 {
 pub(crate) fn genie_fade(p: f32) -> f32 {
     1.0 - smooth(0.88, 1.0, p)
 }
+fn scale_rect_params(win: RECT, slot: RECT, p: f32) -> (f32, f32, f32, f32) {
+    let (ww, wh) = ((win.right - win.left).max(1) as f32, (win.bottom - win.top).max(1) as f32);
+    let (sw, sh) = ((slot.right - slot.left).max(1) as f32, (slot.bottom - slot.top).max(1) as f32);
+    let k = (sw / ww).min(sh / wh);
+    let (tw, th) = (ww * k, wh * k);
+    let (tx, ty) = ((slot.left + slot.right) as f32 / 2.0 - tw / 2.0, (slot.top + slot.bottom) as f32 / 2.0 - th / 2.0);
+    let l = win.left as f32 + (tx - win.left as f32) * p;
+    let t = win.top as f32 + (ty - win.top as f32) * p;
+    (l, t, ww + (tw - ww) * p, wh + (th - wh) * p)
+}
 /// Efeito escala: o retângulo da janela no instante p, do lugar dela até o lugar no Dock (no tamanho que cabe nele, sem
 /// distorcer), com o centro e o tamanho andando juntos
 fn scale_rect(p: f32) -> (f32, f32, f32, f32) {
     let a = &s().a;
-    let (w_, sl) = (a.win, a.slot);
-    let (ww, wh) = ((w_.right - w_.left).max(1) as f32, (w_.bottom - w_.top).max(1) as f32);
-    let (sw, sh) = ((sl.right - sl.left).max(1) as f32, (sl.bottom - sl.top).max(1) as f32);
-    let k = (sw / ww).min(sh / wh);
-    let (tw, th) = (ww * k, wh * k);
-    let (tx, ty) = ((sl.left + sl.right) as f32 / 2.0 - tw / 2.0, (sl.top + sl.bottom) as f32 / 2.0 - th / 2.0);
-    let l = w_.left as f32 + (tx - w_.left as f32) * p;
-    let t = w_.top as f32 + (ty - w_.top as f32) * p;
-    (l, t, ww + (tw - ww) * p, wh + (th - wh) * p)
+    scale_rect_params(a.win, a.slot, p)
 }
 /// curva S senoidal profunda (gargalo de garrafa do Gênio no macOS): larga no topo, aperta fundo perto do Dock
 fn genie_scurve(u: f32) -> f32 {
     let us = clamp01(u).powf(1.22);
     0.5 - 0.5 * (std::f32::consts::PI * us).cos()
 }
-/// onde fica a faixa [v0, v1] da janela (v = 0 no alto, 1 no pé) no instante p (0 = janela na tela, 1 = no Dock)
-pub(crate) fn strip_at(p: f32, v0: f32, v1: f32) -> (f32, f32, f32, f32) {
-    let a = &s().a;
-    if a.escala {
-        let (l, t, w_, h) = scale_rect(p);
+pub(crate) fn strip_at_params(escala: bool, win: RECT, slot: RECT, p: f32, v0: f32, v1: f32) -> (f32, f32, f32, f32) {
+    if escala {
+        let (l, t, w_, h) = scale_rect_params(win, slot, p);
         return (l, l + w_, t + v0 * h, t + v1 * h);
     }
-    let (w_, sl) = (a.win, a.slot);
-    let (wh, sh) = ((w_.bottom - w_.top) as f32, (sl.bottom - sl.top) as f32);
+    let (wh, sh) = ((win.bottom - win.top) as f32, (slot.bottom - slot.top) as f32);
     // Fase 1 (0..0.42): as laterais curvam fundo em S em direção ao ícone do Dock enquanto o topo ainda segura
     let f_t = clamp01(p / 0.42);
     let funnel = 0.5 - 0.5 * (std::f32::consts::PI * f_t).cos();
@@ -243,17 +247,22 @@ pub(crate) fn strip_at(p: f32, v0: f32, v1: f32) -> (f32, f32, f32, f32) {
         let end = 1.00 * (1.0 - v) + 0.80 * v;
         let u = clamp01((p - start) / (end - start));
         let k = anim::bezier(u, 0.32, 0.0, 0.22, 1.0);
-        let y0 = w_.top as f32 + v * wh;
-        let y1 = sl.top as f32 + v * sh;
+        let y0 = win.top as f32 + v * wh;
+        let y1 = slot.top as f32 + v * sh;
         y0 + (y1 - y0) * k
     };
     let (ya, yb) = (ypos(v0), ypos(v1));
     let ym = (ya + yb) / 2.0;
-    let y_top = w_.top as f32;
-    let y_bot = (sl.top as f32).max(y_top + 40.0);
+    let y_top = win.top as f32;
+    let y_bot = (slot.top as f32).max(y_top + 40.0);
     let u_y = clamp01((ym - y_top) / (y_bot - y_top));
     let k = genie_scurve(u_y) * funnel;
-    (w_.left as f32 + (sl.left - w_.left) as f32 * k, w_.right as f32 + (sl.right - w_.right) as f32 * k, ya, yb)
+    (win.left as f32 + (slot.left - win.left) as f32 * k, win.right as f32 + (slot.right - win.right) as f32 * k, ya, yb)
+}
+/// onde fica a faixa [v0, v1] da janela (v = 0 no alto, 1 no pé) no instante p (0 = janela na tela, 1 = no Dock)
+pub(crate) fn strip_at(p: f32, v0: f32, v1: f32) -> (f32, f32, f32, f32) {
+    let a = &s().a;
+    strip_at_params(a.escala, a.win, a.slot, p, v0, v1)
 }
 
 // ---------------------------------------------------------------- motor novo: o compositor anima
@@ -324,26 +333,69 @@ fn comp_init(hi: HINSTANCE) -> bool {
     log!("gênio (compositor): pronto{}", if cm.leve { " (placa integrada: menos faixas)" } else { "" });
     true
 }
+#[derive(Clone, Copy, Debug)]
+struct CubicSeg {
+    offset: f64,
+    c0: f32,
+    c1: f32,
+    c2: f32,
+    c3: f32,
+}
+
+fn build_cubic_segments(v: &[f32], dur: f32) -> Vec<CubicSeg> {
+    let k_ = v.len();
+    if k_ < 2 || dur <= 0.0 {
+        return Vec::new();
+    }
+    let dt = dur / (k_ - 1) as f32;
+    let slope = |k: usize| {
+        if k == 0 {
+            (v[1] - v[0]) / dt
+        } else if k == k_ - 1 {
+            (v[k_ - 1] - v[k_ - 2]) / dt
+        } else {
+            (v[k + 1] - v[k - 1]) / (2.0 * dt)
+        }
+    };
+    let mut out = Vec::with_capacity(k_ - 1);
+    let mut flat_base: Option<f32> = None;
+    for k in 0..k_ - 1 {
+        let (p0, p1, m0, m1) = (v[k], v[k + 1], slope(k), slope(k + 1));
+        if (p1 - p0).abs() <= 1e-6 && m0.abs() <= 1e-6 && m1.abs() <= 1e-6 {
+            if let Some(base) = flat_base {
+                if (p0 - base).abs() <= 1e-6 && (p1 - base).abs() <= 1e-6 {
+                    continue;
+                }
+            }
+            out.push(CubicSeg { offset: k as f64 * dt as f64, c0: p0, c1: 0.0, c2: 0.0, c3: 0.0 });
+            flat_base = Some(p0);
+        } else {
+            let d = (p1 - p0) / dt;
+            out.push(CubicSeg {
+                offset: k as f64 * dt as f64,
+                c0: p0,
+                c1: m0,
+                c2: (3.0 * d - 2.0 * m0 - m1) / dt,
+                c3: (m0 + m1 - 2.0 * d) / (dt * dt),
+            });
+            flat_base = None;
+        }
+    }
+    out
+}
+
 /// curva suave pelos pontos (Hermite com as inclinações de Catmull-Rom): o compositor interpola sozinho
 fn curve(v: &[f32], dur: f32) -> Option<IDCompositionAnimation> {
     let dev = c().dev.as_ref()?;
+    let k_ = v.len();
+    if k_ < 2 {
+        return None;
+    }
+    let segs = build_cubic_segments(v, dur);
     unsafe {
         let an = dev.CreateAnimation().ok()?;
-        let k_ = v.len();
-        let dt = dur / (k_ - 1) as f32;
-        let slope = |k: usize| {
-            if k == 0 {
-                (v[1] - v[0]) / dt
-            } else if k == k_ - 1 {
-                (v[k_ - 1] - v[k_ - 2]) / dt
-            } else {
-                (v[k + 1] - v[k - 1]) / (2.0 * dt)
-            }
-        };
-        for k in 0..k_ - 1 {
-            let (p0, p1, m0, m1) = (v[k], v[k + 1], slope(k), slope(k + 1));
-            let d = (p1 - p0) / dt;
-            an.AddCubic(k as f64 * dt as f64, p0, m0, (3.0 * d - 2.0 * m0 - m1) / dt, (m0 + m1 - 2.0 * d) / (dt * dt)).ok()?;
+        for seg in segs {
+            an.AddCubic(seg.offset, seg.c0, seg.c1, seg.c2, seg.c3).ok()?;
         }
         an.End(dur as f64, v[k_ - 1]).ok()?;
         Some(an)
@@ -408,11 +460,15 @@ fn mostra_foto(px: &[u32], w_: i32, hh: i32, vis: RECT) {
                 return;
             }
             let out = std::slice::from_raw_parts_mut(bits as *mut u32, (vw * vh) as usize);
-            let (wu, vwu) = (w_ as usize, vw as usize);
-            for y in 0..vh as usize {
-                let sy = (y * hh as usize / vh as usize).min(hh as usize - 1);
-                for x in 0..vwu {
-                    out[y * vwu + x] = px[sy * wu + (x * wu / vwu).min(wu - 1)];
+            if w_ == vw && hh == vh {
+                out.copy_from_slice(px);
+            } else {
+                let (wu, vwu) = (w_ as usize, vw as usize);
+                for y in 0..vh as usize {
+                    let sy = (y * hh as usize / vh as usize).min(hh as usize - 1);
+                    for x in 0..vwu {
+                        out[y * vwu + x] = px[sy * wu + (x * wu / vwu).min(wu - 1)];
+                    }
                 }
             }
             let old = SelectObject(mdc, bm);
@@ -448,6 +504,8 @@ fn clear() {
         }
     }
     cm.gen = MEDIA_GENERATION.fetch_add(1, std::sync::atomic::Ordering::Relaxed).wrapping_add(1);
+    CAPTURE_GENERATION.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    cm.pending_cap = None;
     for k in 0..MAX_LEVELS {
         if let (Some(l), Some(root)) = (cm.level[k].take(), &cm.root) {
             unsafe {
@@ -1161,74 +1219,617 @@ fn vis1(v: &Option<IDCompositionVisual2>) -> Option<IDCompositionVisual> {
 fn mat4(m11: f32, m21: f32, m41: f32, m22: f32, m24: f32, m42: f32, m44: f32) -> Matrix4x4 {
     Matrix4x4 { M11: m11, M12: 0.0, M13: 0.0, M14: 0.0, M21: m21, M22: m22, M23: 0.0, M24: m24, M31: 0.0, M32: 0.0, M33: 1.0, M34: 0.0, M41: m41, M42: m42, M43: 0.0, M44: m44 }
 }
+struct StripPlan {
+    level: usize,
+    clip: D2D_RECT_F,
+    m: [[f32; COMP_K]; 7],
+    varying_mask: u8,
+    op: [f32; COMP_K],
+    op2: [f32; COMP_K],
+    fades: bool,
+    fades2: bool,
+    low: bool,
+}
+
+struct CompPlan {
+    levels: usize,
+    dims: [(i32, i32); MAX_LEVELS],
+    strips_per_level: [i32; MAX_LEVELS],
+    strips: Vec<StripPlan>,
+    root_op: [f32; COMP_K],
+}
+
+fn compute_strip_plans(escala: bool, leve: bool, restore: bool, win: RECT, slot: RECT, ovr: RECT, sw: i32, sh: i32) -> CompPlan {
+    let n0 = if escala {
+        1
+    } else if leve {
+        ((win.bottom - win.top) / 10).clamp(16, 64)
+    } else {
+        ((win.bottom - win.top) / 6).clamp(24, 110)
+    };
+    let n_min = if leve { 8 } else { 10 };
+    let strips_of = |lvl: usize| if escala { 1 } else if lvl == 0 { n0 } else { n_min.max((n0 as f32 * 0.55f32.powi(lvl as i32)).round() as i32) };
+
+    let mut dims = [(0i32, 0i32); MAX_LEVELS];
+    let mut strips_per_level = [0i32; MAX_LEVELS];
+    let (mut lw, mut lh) = (sw, sh);
+    let mut levels = 0;
+    while levels < MAX_LEVELS {
+        dims[levels] = (lw, lh);
+        strips_per_level[levels] = strips_of(levels);
+        levels += 1;
+        if lw < 24 || (escala && lh < 24) {
+            break;
+        }
+        lw = ((lw + 1) / 2).max(1);
+        if escala {
+            lh = ((lh + 1) / 2).max(1);
+        }
+    }
+
+    let progress: [f32; COMP_K] = std::array::from_fn(|k| {
+        let t = k as f32 / (COMP_K - 1) as f32;
+        let eased = if escala { anim::ease(t) } else { t };
+        if restore { 1.0 - eased } else { eased }
+    });
+    let first_edge = progress.map(|p| strip_at_params(escala, win, slot, p, 0.0, 0.0));
+    let total_est: usize = strips_per_level[..levels].iter().map(|&n| n.max(0) as usize).sum();
+    let mut strips = Vec::with_capacity(total_est);
+
+    for lvl in 0..levels {
+        let mut edge = first_edge;
+        let n = strips_per_level[lvl];
+        let (lw2, lh2) = (dims[lvl].0 as f32, dims[lvl].1 as f32);
+        for i in 0..n {
+            let (v0, v1) = (i as f32 / n as f32, (i + 1) as f32 / n as f32);
+            let (top, bot) = (v0 * lh2, v1 * lh2);
+            let bh = bot - top;
+            let clip = D2D_RECT_F { left: 0.0, top, right: lw2, bottom: if i + 1 < n { lh2.min(bot + 1.0) } else { bot } };
+            let mut m = [[0f32; COMP_K]; 7];
+            let (mut op, mut op2) = ([0f32; COMP_K], [0f32; COMP_K]);
+            let (mut fades, mut fades2, mut low) = (false, false, false);
+            for k in 0..COMP_K {
+                let (mut l0, mut r0, ya, _) = edge[k];
+                edge[k] = strip_at_params(escala, win, slot, progress[k], v1, v1);
+                let (mut l1, mut r1, yb, _) = edge[k];
+                l0 -= ovr.left as f32;
+                r0 -= ovr.left as f32;
+                l1 -= ovr.left as f32;
+                r1 -= ovr.left as f32;
+                let (ya, yb) = (ya - ovr.top as f32, yb - ovr.top as f32);
+                let w1 = (r1 - l1).max(0.05);
+                let w0 = (r0 - l0).max(0.3 * w1);
+                let hh = (w0 - w1) / w1;
+                let (a, b, e) = (w0, l1 - l0 + hh * l1, yb - ya + hh * yb);
+                m[0][k] = a / lw2;
+                m[1][k] = b / bh;
+                m[2][k] = l0 - b * top / bh;
+                m[3][k] = e / bh;
+                m[4][k] = hh / bh;
+                m[5][k] = ya - e * top / bh;
+                m[6][k] = 1.0 - hh * top / bh;
+                let sxk = (w0 + w1) / 2.0 / lw2;
+                let syk = ((yb - ya) / bh).max(0.0);
+                let sk = if escala { sxk.min(syk) } else { sxk };
+                op2[k] = if lvl + 1 < levels { smooth(0.5, 0.65, sk) } else { 1.0 };
+                if lvl > 0 {
+                    op2[k] *= 1.0 - smooth(0.64, 0.67, sk * 0.5);
+                }
+                op[k] = if escala { op2[k] } else { op2[k] * smooth(0.3, 0.5, syk) };
+                fades2 |= op2[k] < 0.999;
+                fades |= op[k] < 0.999;
+                low |= !escala && syk < 0.5;
+            }
+            let mut varying_mask = 0u8;
+            for j in 0..7 {
+                if !m[j].iter().all(|&value| value == m[j][0]) {
+                    varying_mask |= 1u8 << j;
+                }
+            }
+            strips.push(StripPlan { level: lvl, clip, m, varying_mask, op, op2, fades, fades2, low });
+        }
+    }
+
+    let root_op = std::array::from_fn(|k| {
+        let t = k as f32 / (COMP_K - 1) as f32;
+        let u = if escala { anim::ease(t) } else { t };
+        let pp = if restore { 1.0 - u } else { u };
+        if escala { 1.0 - smooth(0.55, 1.0, pp) } else { genie_fade(pp) }
+    });
+
+    CompPlan { levels, dims, strips_per_level, strips, root_op }
+}
+
+static HIDE_CAP_SLOT: std::sync::OnceLock<std::sync::Arc<(std::sync::Mutex<Option<(isize, u32, u32)>>, std::sync::Condvar)>> = std::sync::OnceLock::new();
+
+pub(crate) fn schedule_async_flush_post(hwnd: HWND, msg: u32, gen: u32) {
+    if hwnd.0.is_null() {
+        return;
+    }
+    let shared = HIDE_CAP_SLOT.get_or_init(|| {
+        let pair = std::sync::Arc::new((std::sync::Mutex::new(None::<(isize, u32, u32)>), std::sync::Condvar::new()));
+        let bg = pair.clone();
+        let _ = std::thread::Builder::new().name("genio-hide-cap".into()).spawn(move || {
+            let (lock, cv) = &*bg;
+            loop {
+                let job = {
+                    let mut guard = lock.lock().unwrap();
+                    while guard.is_none() {
+                        guard = cv.wait(guard).unwrap();
+                    }
+                    guard.take().unwrap()
+                };
+                unsafe {
+                    let _ = DwmFlush();
+                    let _ = PostMessageW(HWND(job.0 as *mut _), job.1, WPARAM(job.2 as usize), LPARAM(0));
+                }
+            }
+        });
+        pair
+    });
+    let (lock, cv) = &**shared;
+    *lock.lock().unwrap() = Some((hwnd.0 as isize, msg, gen));
+    cv.notify_one();
+}
+
+struct CaptureJob {
+    gen: u32,
+    cap_hwnd: isize,
+    notify_hwnd: isize,
+    w_: i32,
+    hh: i32,
+    orig_win: RECT,
+    antes: RECT,
+    medir: bool,
+    maxed: bool,
+    margin_max: i32,
+    r_before_squircle: f32,
+    squircle_rq: Option<f32>,
+    border_color: Option<(u32, u32, u32)>,
+    escala: bool,
+    leve: bool,
+    restore: bool,
+    slot: RECT,
+    ov_rect: RECT,
+    for_gpu: bool,
+    tx: std::sync::mpsc::SyncSender<CaptureResult>,
+}
+
+enum CaptureResult {
+    Ready {
+        px: Vec<u32>,
+        sw: i32,
+        sh: i32,
+        win: RECT,
+        src: RECT,
+        radius: f32,
+        measured: Option<(i32, i32, i32, i32)>,
+        plan: Option<Box<CompPlan>>,
+        cap_ms: f64,
+    },
+    Failed,
+}
+
+struct PendingCapture {
+    gen: u32,
+    rx: std::sync::mpsc::Receiver<CaptureResult>,
+    started_at: f64,
+    target: HWND,
+    slot: RECT,
+    restore: bool,
+    for_gpu: bool,
+    gpu_bounds: RECT,
+}
+
+fn capture_is_current(gen: u32) -> bool {
+    CAPTURE_GENERATION.load(std::sync::atomic::Ordering::Relaxed) == gen
+}
+
+fn matches_pending_gen(active_gen: u32, msg_gen: usize) -> bool {
+    msg_gen == active_gen as usize
+}
+
+static CAPTURE_SLOT: std::sync::OnceLock<std::sync::Arc<(std::sync::Mutex<Option<CaptureJob>>, std::sync::Condvar)>> = std::sync::OnceLock::new();
+
+fn enqueue_capture_job(job: CaptureJob) {
+    let shared = CAPTURE_SLOT.get_or_init(|| {
+        let pair = std::sync::Arc::new((std::sync::Mutex::new(None::<CaptureJob>), std::sync::Condvar::new()));
+        let bg = pair.clone();
+        let _ = std::thread::Builder::new().name("genio-capture".into()).spawn(move || {
+            let (lock, cv) = &*bg;
+            loop {
+                let job = {
+                    let mut guard = lock.lock().unwrap();
+                    while guard.is_none() {
+                        guard = cv.wait(guard).unwrap();
+                    }
+                    guard.take().unwrap()
+                };
+                run_capture_job(job);
+            }
+        });
+        pair
+    });
+    let (lock, cv) = &**shared;
+    *lock.lock().unwrap() = Some(job);
+    cv.notify_one();
+}
+
+fn run_capture_job(job: CaptureJob) {
+    let t0 = anim::now();
+    if !capture_is_current(job.gen) {
+        return;
+    }
+    unsafe {
+        let _ = DwmFlush();
+    }
+    if !capture_is_current(job.gen) {
+        return;
+    }
+    let got = crate::fotojanela::read_capture(HWND(job.cap_hwnd as *mut _), job.w_, job.hh, true, crate::fotojanela::copy_pixels);
+    if !capture_is_current(job.gen) {
+        return;
+    }
+    let Some(mut px) = got else {
+        if job.tx.try_send(CaptureResult::Failed).is_ok() {
+            unsafe {
+                let _ = PostMessageW(HWND(job.notify_hwnd as *mut _), WM_GN_CAPTURED, WPARAM(job.gen as usize), LPARAM(0));
+            }
+        }
+        return;
+    };
+    let (mut sw, mut sh) = (job.w_, job.hh);
+    let mut win = job.orig_win;
+    let mut src = job.antes;
+    let mut measured = None;
+    if job.medir {
+        let (l, tp, rt, bt) = medir_margens(&px, sw, sh, job.margin_max);
+        if l + rt < sw / 2 && tp + bt < sh / 2 {
+            let (nw, nh) = (sw - l - rt, sh - tp - bt);
+            if (l, tp, rt, bt) != (0, 0, 0, 0) {
+                let mut np = Vec::with_capacity((nw * nh) as usize);
+                for y in tp..tp + nh {
+                    let o = (y * sw + l) as usize;
+                    np.extend_from_slice(&px[o..o + nw as usize]);
+                }
+                px = np;
+            }
+            let (ox, oy) = (job.orig_win.left - job.antes.left, job.orig_win.top - job.antes.top);
+            win = RECT { left: ox + l, top: oy + tp, right: ox + sw - rt, bottom: oy + sh - bt };
+            src = RECT { left: l, top: tp, right: sw - rt, bottom: sh - bt };
+            measured = Some((l, tp, rt, bt));
+            (sw, sh) = (nw, nh);
+        }
+    }
+    px.iter_mut().for_each(|c_| *c_ |= 0xFF00_0000);
+    let (mut px, sw, sh) = if job.maxed { (px, sw, sh) } else { apara_borda_preta(px, sw, sh, job.r_before_squircle) };
+    let mut radius = job.r_before_squircle;
+    if !job.for_gpu {
+        if let Some(rq) = job.squircle_rq {
+            let sq = comum::squircle::perfil_sq(rq);
+            let p_ = sq.p.ceil() as i32;
+            let (wu, hu) = (sw as usize, sh as usize);
+            for y in 0..p_.min(sh / 2) {
+                for x in 0..p_.min(sw / 2) {
+                    let a = ((y as f32 + 0.5) - sq.y_at(x as f32 + 0.5) + 0.5).clamp(0.0, 1.0);
+                    if a >= 1.0 {
+                        continue;
+                    }
+                    let fade = |c_: &mut u32| {
+                        let b = ((*c_ & 0xFF) as f32 * a) as u32;
+                        let g = (((*c_ >> 8) & 0xFF) as f32 * a) as u32;
+                        let rch = (((*c_ >> 16) & 0xFF) as f32 * a) as u32;
+                        *c_ = ((255.0 * a) as u32) << 24 | rch << 16 | g << 8 | b;
+                    };
+                    let (x, y) = (x as usize, y as usize);
+                    fade(&mut px[y * wu + x]);
+                    fade(&mut px[y * wu + (wu - 1 - x)]);
+                    fade(&mut px[(hu - 1 - y) * wu + x]);
+                    fade(&mut px[(hu - 1 - y) * wu + (wu - 1 - x)]);
+                }
+            }
+            radius = 0.0;
+        }
+        if radius > 0.0 {
+            let rr = radius.ceil() as i32;
+            let (wu, hu) = (sw as usize, sh as usize);
+            for y in 0..rr.min(sh) {
+                for x in 0..rr.min(sw) {
+                    let (dx, dy) = (radius - (x as f32 + 0.5), radius - (y as f32 + 0.5));
+                    let a = (radius + 0.5 - (dx * dx + dy * dy).sqrt()).clamp(0.0, 1.0);
+                    if a >= 1.0 {
+                        continue;
+                    }
+                    let fade = |c_: &mut u32| {
+                        let b = ((*c_ & 0xFF) as f32 * a) as u32;
+                        let g = (((*c_ >> 8) & 0xFF) as f32 * a) as u32;
+                        let rch = (((*c_ >> 16) & 0xFF) as f32 * a) as u32;
+                        *c_ = ((255.0 * a) as u32) << 24 | rch << 16 | g << 8 | b;
+                    };
+                    let (x, y) = (x as usize, y as usize);
+                    fade(&mut px[y * wu + x]);
+                    fade(&mut px[y * wu + (wu - 1 - x)]);
+                    fade(&mut px[(hu - 1 - y) * wu + x]);
+                    fade(&mut px[(hu - 1 - y) * wu + (wu - 1 - x)]);
+                }
+            }
+            if let Some(cor) = job.border_color {
+                contorno(&mut px, sw, sh, radius, cor);
+            }
+        }
+    }
+    if !capture_is_current(job.gen) {
+        return;
+    }
+    let plan = if job.for_gpu {
+        None
+    } else {
+        Some(Box::new(compute_strip_plans(job.escala, job.leve, job.restore, win, job.slot, job.ov_rect, sw, sh)))
+    };
+    if !capture_is_current(job.gen) {
+        return;
+    }
+    let cap_ms = anim::now() - t0;
+    if job.tx.try_send(CaptureResult::Ready { px, sw, sh, win, src, radius, measured, plan, cap_ms }).is_ok() {
+        unsafe {
+            let _ = PostMessageW(HWND(job.notify_hwnd as *mut _), WM_GN_CAPTURED, WPARAM(job.gen as usize), LPARAM(0));
+        }
+    }
+}
+
+fn cancel_pending_capture() {
+    CAPTURE_GENERATION.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    if c().pending_cap.take().is_some() {
+        s().running = false;
+        end_common();
+    }
+}
+
+fn finish_any_active() {
+    if c().pending_cap.is_some() {
+        cancel_pending_capture();
+    }
+    if s().running {
+        if c().active {
+            finish_comp();
+        } else {
+            finish();
+        }
+    }
+}
+
+fn begin_async_capture(h: HWND, for_gpu: bool, gpu_bounds: RECT) -> bool {
+    if !c().ok {
+        return false;
+    }
+    if c().cap_th != 0 {
+        hide_cap();
+    }
+    let cap = c().cap;
+    let notify_hwnd = c().wnd;
+    if cap.0.is_null() || notify_hwnd.0.is_null() {
+        return false;
+    }
+    let st = s();
+    let restore = st.a.restore;
+    let maxed = st.a.maxed;
+    let escala = st.a.escala;
+    let orig_win = st.a.win;
+    let slot = st.a.slot;
+    let ov_rect = st.ov_rect;
+    unsafe {
+        let Ok(th) = DwmRegisterThumbnail(cap, h) else {
+            return false;
+        };
+        c().cap_th = th;
+        if let (false, Ok(sz)) = (maxed, DwmQueryThumbnailSourceSize(th)) {
+            if let Some(r) = fonte_da_miniatura(&s().a, sz) {
+                s().a.src = r;
+            }
+        }
+        let antes = s().a.src;
+        let medir = !maxed && antes.left >= 0 && antes.top >= 0;
+        if medir {
+            if let Ok(sz) = DwmQueryThumbnailSourceSize(th) {
+                s().a.src = RECT { left: 0, top: 0, right: sz.cx, bottom: sz.cy };
+            }
+        }
+        let cur_src = s().a.src;
+        let (w_, hh) = (cur_src.right.saturating_sub(cur_src.left), cur_src.bottom.saturating_sub(cur_src.top));
+        if crate::fotojanela::pixel_count(w_, hh).is_none() {
+            hide_cap();
+            return false;
+        }
+        let cloak: i32 = if !restore { 0 } else { 1 };
+        let _ = DwmSetWindowAttribute(cap, DWMWA_CLOAK, &cloak as *const _ as *const _, 4);
+        let round_maxed = crate::ampliar::canto_na_maximizada();
+        let corner = capture_corner_pref(maxed, round_maxed);
+        let _ = DwmSetWindowAttribute(cap, DWMWINDOWATTRIBUTE(33), &corner as *const _ as *const _, 4);
+        let (dx, dy) = (antes.left - cur_src.left, antes.top - cur_src.top);
+        let positioned = SetWindowPos(cap, HWND_TOPMOST, orig_win.left - dx, orig_win.top - dy, w_, hh, SWP_NOACTIVATE | SWP_SHOWWINDOW);
+        let tp = DWM_THUMBNAIL_PROPERTIES {
+            dwFlags: DWM_TNP_RECTDESTINATION | DWM_TNP_RECTSOURCE | DWM_TNP_VISIBLE | DWM_TNP_OPACITY | DWM_TNP_SOURCECLIENTAREAONLY,
+            rcSource: cur_src,
+            rcDestination: RECT { left: 0, top: 0, right: w_, bottom: hh },
+            fVisible: true.into(),
+            opacity: 255,
+            fSourceClientAreaOnly: false.into(),
+            ..Default::default()
+        };
+        if positioned.is_err() || DwmUpdateThumbnailProperties(th, &tp).is_err() {
+            hide_cap();
+            return false;
+        }
+        if !restore {
+            dock::raise();
+        }
+        let mut dpi = GetDpiForWindow(h);
+        if dpi == 0 {
+            dpi = 96;
+        }
+        let dwm_corners = cantos_dwm_ativos();
+        let dwm_radius = if dwm_corners && (!maxed || round_maxed) {
+            crate::ampliar::raio_janela(h)
+        } else {
+            0.0
+        };
+        let has_cap = if !dwm_corners && !maxed {
+            let mut b = (h, false);
+            let _ = EnumWindows(Some(canto_cb), LPARAM(&mut b as *mut _ as isize));
+            b.1
+        } else {
+            false
+        };
+        let r_before_squircle = capture_corner_radius(maxed, dpi, dwm_corners, round_maxed, dwm_radius, has_cap, liquid::on());
+        let squircle_rq = if !for_gpu && !maxed && liquid::on() {
+            let mut pid = 0u32;
+            GetWindowThreadProcessId(h, Some(&mut pid));
+            let exe = apps::exe_of_pid(pid).to_lowercase();
+            let nome = exe.rsplit('\\').next().unwrap_or("");
+            if nome.starts_with("wacos") && !nome.contains("shell") {
+                let pt_ = if nome.contains("notes") || nome.contains("notas") || liquid::golden() { 16.0 } else { 26.0 };
+                Some(pt_ * dpi as f32 / 96.0)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        let border_color = if !for_gpu && !maxed { cor_do_contorno(h) } else { None };
+        let leve = match shell::setting("genio_leve", "auto").as_str() {
+            "1" => true,
+            "0" => false,
+            _ => c().leve,
+        };
+        let margin_max = muldiv(16, dpi.max(96), 96);
+        let gen = CAPTURE_GENERATION.fetch_add(1, std::sync::atomic::Ordering::Relaxed).wrapping_add(1);
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        let now = anim::now();
+        s().running = true;
+        s().a.t0 = now;
+        c().pending_cap = Some(PendingCapture { gen, rx, started_at: now, target: h, slot, restore, for_gpu, gpu_bounds });
+        enqueue_capture_job(CaptureJob {
+            gen,
+            cap_hwnd: cap.0 as isize,
+            notify_hwnd: notify_hwnd.0 as isize,
+            w_,
+            hh,
+            orig_win,
+            antes,
+            medir,
+            maxed,
+            margin_max,
+            r_before_squircle,
+            squircle_rq,
+            border_color,
+            escala,
+            leve,
+            restore,
+            slot,
+            ov_rect,
+            for_gpu,
+            tx,
+        });
+        true
+    }
+}
+
+fn handle_captured(msg_gen: usize) {
+    let matches = c().pending_cap.as_ref().is_some_and(|p| matches_pending_gen(p.gen, msg_gen));
+    if !matches {
+        return;
+    }
+    let Some(pending) = c().pending_cap.take() else {
+        return;
+    };
+    let Ok(res) = pending.rx.try_recv() else {
+        s().running = false;
+        end_common();
+        return;
+    };
+    match res {
+        CaptureResult::Failed => {
+            s().running = false;
+            if !pending.for_gpu && !pending.restore && unsafe { IsWindow(pending.target).as_bool() } {
+                log!("gênio (compositor): sem foto da janela; motor antigo");
+                hide_cap();
+                start_legacy(pending.target);
+            } else {
+                end_common();
+            }
+        }
+        CaptureResult::Ready { px, sw, sh, win, src, radius, measured, plan, cap_ms } => {
+            let antes = s().a.src;
+            s().a.win = win;
+            s().a.src = src;
+            if let Some((l, tp, rt, bt)) = measured {
+                if (l, tp, rt, bt) != (0, 0, 0, 0) {
+                    log!(
+                        "gênio: borda transparente medida {l},{tp},{rt},{bt} (palpite era {},{},{},{})",
+                        antes.left,
+                        antes.top,
+                        sw + l + rt - antes.right,
+                        sh + tp + bt - antes.bottom
+                    );
+                }
+            }
+            if pending.for_gpu {
+                s().running = false;
+                if !crate::genio_gpu::start_with_capture(shell::inst(), pending.target, pending.gpu_bounds, pending.restore, px, sw, sh, radius) {
+                    end_common();
+                }
+            } else {
+                let Some(plan) = plan else {
+                    s().running = false;
+                    end_common();
+                    return;
+                };
+                if !comp_commit_captured(px, sw, sh, *plan, cap_ms) {
+                    log!("gênio (compositor): preparo falhou; motor antigo");
+                    s().running = false;
+                    hide_cap();
+                    if unsafe { IsWindow(pending.target).as_bool() } {
+                        start_legacy(pending.target);
+                    } else {
+                        end_common();
+                    }
+                }
+            }
+        }
+    }
+}
+
 /// true: o compositor está animando (o motor antigo não roda)
-fn comp_start(h: HWND) -> bool {
+fn comp_commit_captured(px: Vec<u32>, sw: i32, sh: i32, plan: CompPlan, cap_ms: f64) -> bool {
     if !c().ok {
         return false;
     }
     let st = s();
     let t0 = anim::now();
-    let Some((px, sw, sh)) = snap(h, !st.a.restore) else {
-        log!("gênio (compositor): sem foto da janela; motor antigo");
-        return false;
-    };
-    let t_snap = anim::now() - t0;
-    // faixas de ~6 px de janela no nível 0 (em trapézio a borda é uma linha quebrada sem degraus); cada nível menor só
-    // aparece com a janela já estreita e baixa no funil, com menos faixas
-    // Efeito escala: a janela não se deforma, então uma faixa por nível basta (eram centenas de visuais animados para
-    // uma escala só); os níveis menores encolhem nas duas direções. Placa integrada: faixas de ~10 px (issue #150)
     let escala = st.a.escala;
-    let leve = match shell::setting("genio_leve", "auto").as_str() {
-        "1" => true,
-        "0" => false,
-        _ => c().leve,
-    };
-    let n0 = if escala {
-        1
-    } else if leve {
-        ((st.a.win.bottom - st.a.win.top) / 10).clamp(16, 64)
-    } else {
-        ((st.a.win.bottom - st.a.win.top) / 6).clamp(24, 110)
-    };
-    let n_min = if leve { 8 } else { 10 };
-    let strips_of = |lvl: usize| if escala { 1 } else if lvl == 0 { n0 } else { n_min.max((n0 as f32 * 0.55f32.powi(lvl as i32)).round() as i32) };
+    let restore = st.a.restore;
+    let d = st.a.dur;
     let cm = c();
     cm.gen = MEDIA_GENERATION.fetch_add(1, std::sync::atomic::Ordering::Relaxed).wrapping_add(1);
-    // só o nível 0 (a foto inteira) sobe agora; os menores e as médias são feitos na thread
     diag_grava("nivel0", &px, sw, sh);
     let Some(s0) = upload(&px, sw, sh) else {
-        log!("gênio (compositor): superfície falhou; motor antigo");
         clear();
         return false;
     };
     cm.surf[0] = Some(s0);
-    let mut md = Medias { gen: cm.gen, n: 0, px: vec![Vec::new(); MAX_LEVELS], w: vec![0; MAX_LEVELS], h: vec![0; MAX_LEVELS], strips: vec![0; MAX_LEVELS] };
-    let mut dims = [(0i32, 0i32); MAX_LEVELS];
-    let (mut lw, mut lh) = (sw, sh);
-    cm.levels = 0;
-    while cm.levels < MAX_LEVELS {
-        let k = cm.levels;
-        dims[k] = (lw, lh);
-        md.w[k] = lw;
-        md.h[k] = lh;
-        md.strips[k] = strips_of(k);
-        cm.levels += 1;
-        if lw < 24 || (escala && lh < 24) {
-            break;
-        }
-        lw = ((lw + 1) / 2).max(1); // as medidas de half
-        if escala {
-            lh = ((lh + 1) / 2).max(1); // as de half_v
-        }
+    let mut md = Medias { gen: cm.gen, n: plan.levels, px: vec![Vec::new(); MAX_LEVELS], w: vec![0; MAX_LEVELS], h: vec![0; MAX_LEVELS], strips: vec![0; MAX_LEVELS] };
+    for k in 0..plan.levels {
+        md.w[k] = plan.dims[k].0;
+        md.h[k] = plan.dims[k].1;
+        md.strips[k] = plan.strips_per_level[k];
     }
+    cm.levels = plan.levels;
     md.px[0] = px;
-    md.n = cm.levels;
     let (Some(dev), Some(root)) = (cm.dev.clone(), cm.root.clone()) else {
         clear();
         return false;
     };
     unsafe {
-        // grupos de cada nível: o de baixo (o menor) primeiro, cada um por cima do anterior
         for k in (0..cm.levels).rev() {
             let Ok(v) = dev.CreateVisual() else {
                 clear();
@@ -1251,167 +1852,96 @@ fn comp_start(h: HWND) -> bool {
             return false;
         }
     }
-    let d = st.a.dur;
-    const K: usize = 28; // pontos por curva (Hermite entre eles: curva S profunda sem quebras)
-    let mut total = 0;
-    let restore = st.a.restore;
-    let ovr = st.ov_rect;
-    let progress: [f32; K] = std::array::from_fn(|k| {
-        let t = k as f32 / (K - 1) as f32;
-        let eased = if escala { anim::ease(t) } else { t };
-        if restore { 1.0 - eased } else { eased }
-    });
-    let first_edge = progress.map(|p| strip_at(p, 0.0, 0.0));
-    for lvl in 0..cm.levels {
-        // Adjacent strips share an identical edge at every keyframe.
-        let mut edge = first_edge;
-        let n = strips_of(lvl);
-        let mut prev: Option<IDCompositionVisual2> = None; // cada faixa entra por baixo da anterior
-        let (lw2, lh2) = (dims[lvl].0 as f32, dims[lvl].1 as f32);
-        for i in 0..n {
-            let (v0, v1) = (i as f32 / n as f32, (i + 1) as f32 / n as f32);
-            let (top, bot) = (v0 * lh2, v1 * lh2);
-            let bh = bot - top;
-            unsafe {
-                let Ok(v) = dev.CreateVisual() else {
-                    clear();
-                    return false;
-                };
-                let Ok(v) = v.cast::<IDCompositionVisual2>() else {
-                    clear();
-                    return false;
-                };
-                if let Some(sf) = &c().surf[lvl] {
-                    let _ = v.SetContent(sf);
-                }
-                // 1 linha por baixo da seguinte (as bordas batem; mais que isso a perspectiva pode virar do avesso)
-                let clip = D2D_RECT_F { left: 0.0, top, right: lw2, bottom: if i + 1 < n { lh2.min(bot + 1.0) } else { bot } };
-                let _ = v.SetClip2(&clip);
-                // cada faixa vira um trapézio exato: em cima de L0 a R0 (altura ya), embaixo de L1 a R1 (yb), as mesmas
-                // bordas das vizinhas: uma perspectiva só na altura
-                let mut m = [[0f32; K]; 7];
-                let (mut op, mut op2) = ([0f32; K], [0f32; K]);
-                let (mut fades, mut fades2, mut low) = (false, false, false);
-                for k in 0..K {
-                    let (mut l0, mut r0, ya, _) = edge[k];
-                    edge[k] = strip_at(progress[k], v1, v1);
-                    let (mut l1, mut r1, yb, _) = edge[k];
-                    l0 -= ovr.left as f32;
-                    r0 -= ovr.left as f32;
-                    l1 -= ovr.left as f32;
-                    r1 -= ovr.left as f32;
-                    let (ya, yb) = (ya - ovr.top as f32, yb - ovr.top as f32);
-                    let w1 = (r1 - l1).max(0.05);
-                    let w0 = (r0 - l0).max(0.3 * w1);
-                    let hh = (w0 - w1) / w1;
-                    let (a, b, e) = (w0, l1 - l0 + hh * l1, yb - ya + hh * yb);
-                    m[0][k] = a / lw2;
-                    m[1][k] = b / bh;
-                    m[2][k] = l0 - b * top / bh;
-                    m[3][k] = e / bh;
-                    m[4][k] = hh / bh;
-                    m[5][k] = ya - e * top / bh;
-                    m[6][k] = 1.0 - hh * top / bh;
-                    let sxk = (w0 + w1) / 2.0 / lw2;
-                    let syk = ((yb - ya) / bh).max(0.0);
-                    // escala deste nível na tela: abaixo de ~0,5 o filtro do compositor pula pixels; o nível menor assume
-                    // (no efeito escala ele encolhe nas duas direções: vale a menor das duas)
-                    let sk = if escala { sxk.min(syk) } else { sxk };
-                    op2[k] = if lvl + 1 < c().levels { smooth(0.5, 0.65, sk) } else { 1.0 };
-                    // o nível menor só aparece quando o de cima começa a sumir. Antes ficava inteiro por baixo desde o
-                    // começo e, com faixas mais altas (bordas retas entre menos pontos), saía pelos cantos arredondados:
-                    // o canto ficava quadrado no meio do gênio (Proton VPN, gravado em 10/12)
-                    if lvl > 0 {
-                        op2[k] *= 1.0 - smooth(0.64, 0.67, sk * 0.5);
-                    }
-                    // some quando a faixa fica baixa (a média por baixo assume); no efeito escala não há média
-                    op[k] = if escala { op2[k] } else { op2[k] * smooth(0.3, 0.5, syk) };
-                    fades2 |= op2[k] < 0.999;
-                    fades |= op[k] < 0.999;
-                    low |= !escala && syk < 0.5;
-                }
-                let (Ok(m3), Ok(fx)) = (dev.CreateMatrixTransform3D(), dev.CreateEffectGroup()) else {
-                    clear();
-                    return false;
-                };
-                let _ = m3.SetMatrix(&mat4(m[0][0], m[1][0], m[2][0], m[3][0], m[4][0], m[5][0], m[6][0]));
-                let rc = [(0, 0), (1, 0), (3, 0), (1, 1), (1, 3), (3, 1), (3, 3)];
-                for j in 0..7 {
-                    if m[j].iter().all(|&value| value == m[j][0]) {
-                        continue; // SetMatrix already supplied the constant component
-                    }
-                    let Some(an) = curve(&m[j], d) else {
-                        clear();
-                        return false;
-                    };
-                    if m3.SetMatrixElement(rc[j].0, rc[j].1, &an).is_err() {
-                        clear();
-                        return false;
-                    }
-                }
-                // a transformação 3D direto na faixa (IDCompositionVisual3); pelo grupo de efeitos a faixa sumia
-                let set3d = |vis: &IDCompositionVisual2| vis.cast::<IDCompositionVisual3>().map(|v3| v3.SetTransform(&m3).is_ok()).unwrap_or(false);
-                if !set3d(&v) {
-                    clear();
-                    return false;
-                }
-                if fades {
-                    if let Some(ao) = curve(&op, d) {
-                        let _ = fx.SetOpacity(&ao);
-                    }
-                }
-                let _ = v.SetEffect(&fx);
-                let Some(lvlv) = c().level[lvl].clone() else {
-                    clear();
-                    return false;
-                };
-                let mut st_ = Strip { v: Some(v.clone()), v2: None, level: lvl };
-                // a mesma faixa na cópia de linhas em média, logo por baixo (mesmo recorte e mesmo movimento)
-                let v2 = if low { dev.CreateVisual().and_then(|x| x.cast::<IDCompositionVisual2>()).ok() } else { None };
-                if let Some(v2) = v2 {
-                    if let Some(av) = &c().avg[lvl] {
-                        let _ = v2.SetContent(av);
-                    }
-                    let _ = v2.SetClip2(&clip);
-                    if let Ok(fx2) = dev.CreateEffectGroup() {
-                        set3d(&v2);
-                        if fades2 {
-                            if let Some(ao) = curve(&op2, d) {
-                                let _ = fx2.SetOpacity(&ao);
-                            }
-                        }
-                        let _ = v2.SetEffect(&fx2);
-                    }
-                    if lvlv.AddVisual(&v2, false, vis1(&prev).as_ref()).is_err() || lvlv.AddVisual(&v, true, &v2).is_err() {
-                        clear();
-                        return false;
-                    }
-                    prev = Some(v2.clone());
-                    st_.v2 = Some(v2);
-                } else {
-                    if lvlv.AddVisual(&v, false, vis1(&prev).as_ref()).is_err() {
-                        clear();
-                        return false;
-                    }
-                    prev = Some(v);
-                }
-                c().strips.push(st_);
-                total += 1;
+    let total = plan.strips.len();
+    let rc = [(0, 0), (1, 0), (3, 0), (1, 1), (1, 3), (3, 1), (3, 3)];
+    let mut cur_lvl = usize::MAX;
+    let mut prev: Option<IDCompositionVisual2> = None;
+    for sp in &plan.strips {
+        if sp.level != cur_lvl {
+            cur_lvl = sp.level;
+            prev = None;
+        }
+        unsafe {
+            let Ok(v) = dev.CreateVisual() else {
+                clear();
+                return false;
+            };
+            let Ok(v) = v.cast::<IDCompositionVisual2>() else {
+                clear();
+                return false;
+            };
+            if let Some(sf) = &c().surf[sp.level] {
+                let _ = v.SetContent(sf);
             }
+            let _ = v.SetClip2(&sp.clip);
+            let (Ok(m3), Ok(fx)) = (dev.CreateMatrixTransform3D(), dev.CreateEffectGroup()) else {
+                clear();
+                return false;
+            };
+            let _ = m3.SetMatrix(&mat4(sp.m[0][0], sp.m[1][0], sp.m[2][0], sp.m[3][0], sp.m[4][0], sp.m[5][0], sp.m[6][0]));
+            for j in 0..7 {
+                if sp.varying_mask & (1u8 << j) == 0 {
+                    continue;
+                }
+                let Some(an) = curve(&sp.m[j], d) else {
+                    clear();
+                    return false;
+                };
+                if m3.SetMatrixElement(rc[j].0, rc[j].1, &an).is_err() {
+                    clear();
+                    return false;
+                }
+            }
+            let set3d = |vis: &IDCompositionVisual2| vis.cast::<IDCompositionVisual3>().map(|v3| v3.SetTransform(&m3).is_ok()).unwrap_or(false);
+            if !set3d(&v) {
+                clear();
+                return false;
+            }
+            if sp.fades {
+                if let Some(ao) = curve(&sp.op, d) {
+                    let _ = fx.SetOpacity(&ao);
+                }
+            }
+            let _ = v.SetEffect(&fx);
+            let Some(lvlv) = c().level[sp.level].clone() else {
+                clear();
+                return false;
+            };
+            let mut st_ = Strip { v: Some(v.clone()), v2: None, level: sp.level };
+            let v2 = if sp.low { dev.CreateVisual().and_then(|x| x.cast::<IDCompositionVisual2>()).ok() } else { None };
+            if let Some(v2) = v2 {
+                if let Some(av) = &c().avg[sp.level] {
+                    let _ = v2.SetContent(av);
+                }
+                let _ = v2.SetClip2(&sp.clip);
+                if let Ok(fx2) = dev.CreateEffectGroup() {
+                    set3d(&v2);
+                    if sp.fades2 {
+                        if let Some(ao) = curve(&sp.op2, d) {
+                            let _ = fx2.SetOpacity(&ao);
+                        }
+                    }
+                    let _ = v2.SetEffect(&fx2);
+                }
+                if lvlv.AddVisual(&v2, false, vis1(&prev).as_ref()).is_err() || lvlv.AddVisual(&v, true, &v2).is_err() {
+                    clear();
+                    return false;
+                }
+                prev = Some(v2.clone());
+                st_.v2 = Some(v2);
+            } else {
+                if lvlv.AddVisual(&v, false, vis1(&prev).as_ref()).is_err() {
+                    clear();
+                    return false;
+                }
+                prev = Some(v);
+            }
+            c().strips.push(st_);
         }
     }
     let t_strips = anim::now() - t0;
     if let Some(fx) = &c().fx {
-        // some de todo ao entrar no Dock (e aparece do nada ao sair dele): issue #16
-        let op: Vec<f32> = (0..K)
-            .map(|k| {
-                let t = k as f32 / (K - 1) as f32;
-                let u = if escala { anim::ease(t) } else { t };
-                let pp = if restore { 1.0 - u } else { u };
-                fade_of(pp)
-            })
-            .collect();
-        if let Some(ao) = curve(&op, d) {
+        if let Some(ao) = curve(&plan.root_op, d) {
             unsafe {
                 let _ = fx.SetOpacity(&ao);
             }
@@ -1423,12 +1953,10 @@ fn comp_start(h: HWND) -> bool {
         c().ok = false;
         return false;
     }
+    let t_commit = anim::now() - t0;
     st.running = true;
     c().active = true;
-    // as cópias em média e os níveis menores, fora desta thread (o preparo todo levava 115 ms: issue #29)
     let wnd = c().wnd.0 as isize;
-    // At most two results per transition. Cancelling releases queued images
-    // immediately, even if Windows never dispatches their wakeup messages.
     let (media, rx) = std::sync::mpsc::sync_channel(2);
     c().media = Some(rx);
     let _ = std::thread::Builder::new().spawn(move || {
@@ -1444,7 +1972,7 @@ fn comp_start(h: HWND) -> bool {
                 (p, h_)
             };
             if escala && k == 1 {
-                job.px[0] = Vec::new(); // release level-0 buffer before computing lower levels
+                job.px[0] = Vec::new();
             }
             job.px[k] = p;
             job.w[k] = w_;
@@ -1456,10 +1984,9 @@ fn comp_start(h: HWND) -> bool {
         if !is_cur() { return; }
         if escala {
             job.px[0] = Vec::new();
-            post_medias(&media, wnd, 1, Box::new(job)); // sem as médias de linhas (não há faixas baixas)
+            post_medias(&media, wnd, 1, Box::new(job));
             return;
         }
-        // Level zero is already on the GPU. Only send the lower levels.
         let mut px = Vec::with_capacity(job.n);
         px.push(Vec::new());
         px.extend(job.px[1..job.n].iter().cloned());
@@ -1485,17 +2012,13 @@ fn comp_start(h: HWND) -> bool {
     }
     dock::raise();
     if !restore {
-        unsafe {
-            let _ = DwmFlush();
-        }
-        hide_cap(); // o compositor já está na tela: a foto parada sai
+        schedule_async_flush_post(c().wnd, WM_GN_HIDE_CAP, c().gen);
     }
-    // restaurar: a janela de verdade só volta no fim, por baixo do último quadro (nada cobre o resto da tela)
     if !arm_timer(T_END, (d * 1000.0).round() as u32 + 20) {
         finish_comp();
         return true;
     }
-    log!("gênio (compositor): {total} faixas em {} níveis, foto {sw}x{sh} em {t_snap:.1} ms, faixas até {t_strips:.1} ms, preparo {:.1} ms; o resto é com o DWM", c().levels, anim::now() - t0);
+    log!("gênio (compositor): {total} faixas em {} níveis, foto {sw}x{sh} (bg {cap_ms:.1} ms), faixas_ui {t_strips:.1} ms, commit_ui {t_commit:.1} ms, total_ui {:.1} ms; o resto é com o DWM", c().levels, anim::now() - t0);
     dock::update();
     true
 }
@@ -1583,7 +2106,17 @@ unsafe extern "system" fn comp_proc(h: HWND, m: u32, w_: WPARAM, l: LPARAM) -> L
         if let Some(d) = &cm.dev {
             let _ = d.Commit();
         }
-        log!("gênio (compositor): {} na tela {:.0} ms depois do começo", if w_.0 == 1 { "níveis menores" } else { "médias" }, anim::now() - s().a.t0);
+        log!("gênio (compositor): {} na tela {:.0} ms depois do começo", if kind == 1 { "níveis menores" } else { "médias" }, anim::now() - s().a.t0);
+        return LRESULT(0);
+    }
+    if m == WM_GN_HIDE_CAP && h == cm.wnd {
+        if cm.active && w_.0 == cm.gen as usize {
+            hide_cap();
+        }
+        return LRESULT(0);
+    }
+    if m == WM_GN_CAPTURED && h == cm.wnd {
+        handle_captured(w_.0);
         return LRESULT(0);
     }
     DefWindowProcW(h, m, w_, l)
@@ -1818,20 +2351,13 @@ fn start(h: HWND, slot: RECT, restore: bool) {
     if crate::genio_gpu::is_active() {
         crate::genio_gpu::finish();
     }
-    let st = s();
     if !restore {
         unsafe {
             let _ = EnumWindows(Some(esconde_anexo), LPARAM(h.0 as isize));
         }
     }
-    if st.running {
-        // uma de cada vez
-        if c().active {
-            finish_comp();
-        } else {
-            finish();
-        }
-    }
+    finish_any_active();
+    let st = s();
     let area = window_area(h);
     let Some((vis, src)) = area.filter(|_| slot.right > slot.left) else {
         if restore {
@@ -1866,14 +2392,19 @@ fn start(h: HWND, slot: RECT, restore: bool) {
             right: vis.right.max(slot.right) + 64,
             bottom: vis.bottom.max(slot.bottom) + 64,
         };
-        if crate::genio_gpu::start(shell::inst(), h, bounds, restore) {
+        if crate::genio_gpu::prepare_for_capture(shell::inst(), bounds) && begin_async_capture(h, true, bounds) {
             return;
         }
     }
-    if (motor == "composicao" || motor == "gpu") && comp_init(shell::inst()) && comp_start(h) {
+    if (motor == "composicao" || motor == "gpu") && comp_init(shell::inst()) && begin_async_capture(h, false, RECT::default()) {
         return;
     }
-    let o = st.ov_rect;
+    start_legacy(h);
+}
+
+fn start_legacy(h: HWND) {
+    let st = s();
+    let (o, vis, src, restore) = (st.ov_rect, st.a.win, st.a.src, st.a.restore);
     unsafe {
         let _ = SetWindowPos(st.ov, HWND_TOPMOST, o.left, o.top, o.right - o.left, o.bottom - o.top, SWP_NOACTIVATE);
         let mut whole = 0isize;
@@ -1934,13 +2465,7 @@ fn burst_minimize(h: HWND) -> bool {
         && ((st.running && !st.a.restore && st.a.target != h && now - st.a.t0 < 250.0)
             || (st.last_min_at > 0.0 && now - st.last_min_at < 180.0));
     if rapid {
-        if st.running {
-            if c().active {
-                finish_comp();
-            } else {
-                finish();
-            }
-        }
+        finish_any_active();
         pause(900);
         log!("gênio: várias janelas minimizando juntas; pausado");
         return true;
@@ -2044,13 +2569,7 @@ pub fn stop() {
             st.hook = HWINEVENTHOOK::default();
         }
     }
-    if st.running {
-        if c().active {
-            finish_comp();
-        } else {
-            finish();
-        }
-    }
+    finish_any_active();
     crate::genio_gpu::finish();
     if st.changed_anim {
         // devolve a animação do Windows
@@ -2067,6 +2586,14 @@ pub fn stop() {
 pub fn vigia() {
     crate::genio_gpu::watchdog();
     let (cm, st) = (c(), s());
+    if let Some(p) = &cm.pending_cap {
+        let elapsed = anim::now() - p.started_at;
+        if elapsed > 1500.0 {
+            log!("gênio (compositor): captura atrasada ({elapsed:.0} ms), cancelando");
+            cancel_pending_capture();
+        }
+        return;
+    }
     if !cm.active || !st.running {
         return;
     }
@@ -2197,5 +2724,177 @@ mod media_abort_tests {
 
         let (h, ow, oh) = half(&vec![0xFF204060u32; 8 * 8], 8, 8);
         assert_eq!((ow, oh, h.len()), (4, 8, 32));
+    }
+
+    fn eval_cubic(seg: &CubicSeg, dt: f64) -> f32 {
+        let d = dt as f32;
+        seg.c0 + seg.c1 * d + seg.c2 * d * d + seg.c3 * d * d * d
+    }
+
+    #[test]
+    fn cubic_segments_coalesce_flat_plateaus_with_exact_values() {
+        let dur = 0.52f32;
+        let plateau: Vec<f32> = (0..COMP_K).map(|k| if k < 18 { 1.0 } else if k >= 24 { 0.0 } else { smooth(24.0, 17.0, k as f32) }).collect();
+        let segs = build_cubic_segments(&plateau, dur);
+        assert!(segs.len() * 2 < COMP_K - 1, "expected >50% coalescing, got {} segs", segs.len());
+
+        let constant = [0.75f32; COMP_K];
+        let const_segs = build_cubic_segments(&constant, dur);
+        assert_eq!(const_segs.len(), 1);
+
+        let curve_vals: Vec<f32> = (0..COMP_K).map(|k| smooth(0.0, 1.0, k as f32 / (COMP_K - 1) as f32)).collect();
+        let smooth_segs = build_cubic_segments(&curve_vals, dur);
+        assert_eq!(smooth_segs.len(), COMP_K - 1);
+
+        let dt = dur / (COMP_K - 1) as f32;
+        let slope = |k: usize| {
+            if k == 0 { (plateau[1] - plateau[0]) / dt }
+            else if k == COMP_K - 1 { (plateau[COMP_K - 1] - plateau[COMP_K - 2]) / dt }
+            else { (plateau[k + 1] - plateau[k - 1]) / (2.0 * dt) }
+        };
+        for sample in 0..=100 {
+            let t = dur as f64 * (sample as f64 / 100.0);
+            let k = (((t as f32 / dt).floor() as usize).min(COMP_K - 2)) as usize;
+            let local_t = t - (k as f64 * dt as f64);
+            let (p0, p1, m0, m1) = (plateau[k], plateau[k + 1], slope(k), slope(k + 1));
+            let d = (p1 - p0) / dt;
+            let raw = eval_cubic(&CubicSeg { offset: 0.0, c0: p0, c1: m0, c2: (3.0 * d - 2.0 * m0 - m1) / dt, c3: (m0 + m1 - 2.0 * d) / (dt * dt) }, local_t);
+            let seg = segs.iter().rfind(|s| s.offset <= t + 1e-9).unwrap();
+            let coalesced = if sample == 100 { plateau[COMP_K - 1] } else { eval_cubic(seg, t - seg.offset) };
+            let expected = if sample == 100 { plateau[COMP_K - 1] } else { raw };
+            assert!((coalesced - expected).abs() < 1e-5, "mismatch at t={t}: {coalesced} vs {expected}");
+        }
+    }
+
+    #[test]
+    fn compute_strip_plans_matches_strip_at_and_tracks_varying_components() {
+        let win = RECT { left: 100, top: 80, right: 900, bottom: 680 };
+        let slot = RECT { left: 450, top: 940, right: 510, bottom: 990 };
+        let ovr = RECT { left: 0, top: 0, right: 1600, bottom: 1000 };
+
+        let genie_plan = compute_strip_plans(false, false, false, win, slot, ovr, 800, 600);
+        assert!(genie_plan.levels >= 2);
+        let lvl0 = &genie_plan.strips[0];
+        assert_eq!(lvl0.level, 0);
+        let n0 = genie_plan.strips_per_level[0] as f32;
+        let bh = 600.0 / n0;
+        let p_mid = 14.0 / (COMP_K - 1) as f32;
+        let (l0, _, ya, _) = strip_at_params(false, win, slot, p_mid, 0.0, 0.0);
+        let (l1, r1, yb, _) = strip_at_params(false, win, slot, p_mid, 1.0 / n0, 1.0 / n0);
+        let w1 = (r1 - l1).max(0.05);
+        assert!(lvl0.m[0][14] > 0.0 && w1 > 0.0);
+        assert!((lvl0.m[5][14] - ya).abs() < 1e-3);
+        assert!((lvl0.m[3][14] - ((yb - ya + ((lvl0.m[4][14] * bh) * yb)) / bh)).abs() < 1e-2);
+        assert!((lvl0.m[2][14] - l0).abs() < 1e-3);
+
+        let scale_plan = compute_strip_plans(true, false, false, win, slot, ovr, 800, 600);
+        assert!(scale_plan.strips.iter().all(|sp| sp.varying_mask & (1 << 4) == 0));
+    }
+
+    #[test]
+    fn pending_capture_generation_supersedes_stale_jobs() {
+        let g1 = CAPTURE_GENERATION.fetch_add(1, std::sync::atomic::Ordering::Relaxed).wrapping_add(1);
+        assert!(matches_pending_gen(g1, g1 as usize));
+        assert!(!matches_pending_gen(g1, g1.wrapping_sub(1) as usize));
+        let g2 = CAPTURE_GENERATION.fetch_add(1, std::sync::atomic::Ordering::Relaxed).wrapping_add(1);
+        assert!(capture_is_current(g2));
+        assert!(!capture_is_current(g1));
+    }
+
+    #[test]
+    fn off_thread_print_window_captures_without_blocking_ui_thread() {
+        use std::sync::{Arc, atomic::{AtomicBool, Ordering}};
+        let ui_ready = Arc::new((std::sync::Mutex::new(None::<isize>), std::sync::Condvar::new()));
+        let ui_ready_t = ui_ready.clone();
+        let stop_ui = Arc::new(AtomicBool::new(false));
+        let stop_ui_t = stop_ui.clone();
+
+        unsafe extern "system" fn test_wnd_proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT {
+            if m == WM_PAINT {
+                let mut ps = PAINTSTRUCT::default();
+                let dc = BeginPaint(h, &mut ps);
+                let br = CreateSolidBrush(COLORREF(0x004080C0));
+                let _ = FillRect(dc, &ps.rcPaint, br);
+                let _ = DeleteObject(br);
+                let _ = EndPaint(h, &ps);
+                return LRESULT(0);
+            }
+            DefWindowProcW(h, m, w, l)
+        }
+
+        let ui_thread = std::thread::spawn(move || unsafe {
+            let cls = w!("WacOSGenioOffThreadCapTest");
+            let hi = comum::windows::Win32::System::LibraryLoader::GetModuleHandleW(None).unwrap_or_default();
+            RegisterClassW(&WNDCLASSW { lpfnWndProc: Some(test_wnd_proc), hInstance: hi.into(), lpszClassName: cls, ..Default::default() });
+            let hwnd = CreateWindowExW(
+                WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+                cls,
+                w!("CapTest"),
+                WS_POPUP | WS_VISIBLE,
+                -3200,
+                -3200,
+                96,
+                96,
+                None,
+                None,
+                hi,
+                None,
+            ).unwrap_or_default();
+            let _ = UpdateWindow(hwnd);
+            {
+                let (lk, cv) = &*ui_ready_t;
+                *lk.lock().unwrap() = Some(hwnd.0 as isize);
+                cv.notify_all();
+            }
+            let mut msg = MSG::default();
+            while !stop_ui_t.load(Ordering::Relaxed) {
+                while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
+                    if msg.message == WM_QUIT {
+                        stop_ui_t.store(true, Ordering::Relaxed);
+                        break;
+                    }
+                    let _ = TranslateMessage(&msg);
+                    let _ = DispatchMessageW(&msg);
+                }
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            }
+            if !hwnd.0.is_null() {
+                let _ = DestroyWindow(hwnd);
+            }
+            let _ = UnregisterClassW(cls, hi);
+        });
+
+        let raw_hwnd = {
+            let (lk, cv) = &*ui_ready;
+            let mut g = lk.lock().unwrap();
+            while g.is_none() {
+                g = cv.wait(g).unwrap();
+            }
+            g.unwrap()
+        };
+        assert_ne!(raw_hwnd, 0);
+
+        let worker_done = Arc::new(AtomicBool::new(false));
+        let worker_done_t = worker_done.clone();
+        let worker = std::thread::spawn(move || {
+            let got = crate::fotojanela::read_capture(HWND(raw_hwnd as *mut _), 96, 96, true, crate::fotojanela::copy_pixels);
+            worker_done_t.store(true, Ordering::Relaxed);
+            got
+        });
+
+        while !worker_done.load(Ordering::Relaxed) {
+            let mut res = 0usize;
+            let ok = unsafe { SendMessageTimeoutW(HWND(raw_hwnd as *mut _), WM_NULL, WPARAM(0), LPARAM(0), SMTO_ABORTIFHUNG, 500, Some(&mut res)) };
+            assert_ne!(ok.0, 0, "UI thread stopped responding during off-thread capture");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+
+        let pixels = worker.join().unwrap();
+        stop_ui.store(true, Ordering::Relaxed);
+        let _ = ui_thread.join();
+
+        let px = pixels.expect("off-thread read_capture returned None");
+        assert_eq!(px.len(), 96 * 96);
+        assert!(px.iter().any(|&p| (p & 0x00FF_FFFF) == 0x0040_80C0 || (p & 0x00FF_FFFF) != 0));
     }
 }

@@ -11,7 +11,6 @@ use comum::windows::Win32::Foundation::*;
 use comum::windows::Win32::Graphics::Direct3D::*;
 use comum::windows::Win32::Graphics::Direct3D11::*;
 use comum::windows::Win32::Graphics::DirectComposition::*;
-use comum::windows::Win32::Graphics::Dwm::DwmFlush;
 use comum::windows::Win32::Graphics::Dxgi::Common::*;
 use comum::windows::Win32::Graphics::Dxgi::*;
 use comum::windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
@@ -24,6 +23,7 @@ const ROWS: usize = 64;
 const T_GUARD: usize = 30;
 const T_RELEASE: usize = 31;
 const WM_GG_FRAME: u32 = WM_APP + 195;
+const WM_GG_HIDE_CAP: u32 = WM_APP + 196;
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -186,6 +186,7 @@ pub fn build_mesh_vertices(
 struct GpuState {
     hwnd: HWND,
     generation: u32,
+    hide_gen: u32,
     duration: f32,
     raised: bool,
     ok: bool,
@@ -232,6 +233,7 @@ fn gs() -> &'static mut GpuState {
     GS.get().get_or_insert_with(|| GpuState {
         hwnd: HWND::default(),
         generation: ui::gpu_generation(),
+        hide_gen: 0,
         duration: genio::DURATION,
         raised: false,
         ok: false,
@@ -290,6 +292,12 @@ unsafe extern "system" fn gpu_proc(h: HWND, m: u32, w_: WPARAM, l: LPARAM) -> LR
         WM_GG_FRAME => {
             ui::frame_ack(h, WM_GG_FRAME);
             tick_frame();
+            LRESULT(0)
+        }
+        WM_GG_HIDE_CAP => {
+            if should_hide_cap_for_msg(gs().active, gs().hide_gen, w_.0) {
+                genio::hide_cap();
+            }
             LRESULT(0)
         }
         _ => DefWindowProcW(h, m, w_, l),
@@ -778,6 +786,7 @@ pub fn finish() {
         return;
     }
     g.active = false;
+    g.hide_gen = g.hide_gen.wrapping_add(1);
     ACTIVE_FLAG.store(false, Ordering::Relaxed);
     ui::frame_clock(g.hwnd, WM_GG_FRAME, false);
     let release_now = unsafe {
@@ -791,7 +800,23 @@ pub fn finish() {
     genio::end_common();
 }
 
-pub fn start(hi: HINSTANCE, target_h: HWND, ov_rect: RECT, restore: bool) -> bool {
+fn should_hide_cap_for_msg(active: bool, current_gen: u32, msg_gen: usize) -> bool {
+    active && msg_gen == current_gen as usize
+}
+
+pub fn prepare_for_capture(hi: HINSTANCE, ov_rect: RECT) -> bool {
+    if ACTIVE_FLAG.load(Ordering::Relaxed) {
+        finish();
+    }
+    if !ensure_init(hi) {
+        return false;
+    }
+    let ov_w = ov_rect.right.saturating_sub(ov_rect.left) as u32;
+    let ov_h = ov_rect.bottom.saturating_sub(ov_rect.top) as u32;
+    target_samples(ov_w, ov_h, gs().msaa_supported).is_some()
+}
+
+pub fn start_with_capture(hi: HINSTANCE, target_h: HWND, ov_rect: RECT, restore: bool, px: Vec<u32>, w: i32, h: i32, radius: f32) -> bool {
     if ACTIVE_FLAG.load(Ordering::Relaxed) {
         finish();
     }
@@ -801,9 +826,6 @@ pub fn start(hi: HINSTANCE, target_h: HWND, ov_rect: RECT, restore: bool) -> boo
     let ov_w = ov_rect.right.saturating_sub(ov_rect.left) as u32;
     let ov_h = ov_rect.bottom.saturating_sub(ov_rect.top) as u32;
     let Some(samples) = target_samples(ov_w, ov_h, gs().msaa_supported) else { return false };
-    let Some((px, w, h, radius)) = genio::capture_raw(target_h, !restore) else {
-        return false;
-    };
     if !ensure_targets(ov_w, ov_h, samples) || !upload_texture(w as u32, h as u32, &px) {
         genio::hide_cap();
         reset();
@@ -841,14 +863,22 @@ pub fn start(hi: HINSTANCE, target_h: HWND, ov_rect: RECT, restore: bool) -> boo
     ACTIVE_FLAG.store(true, Ordering::Relaxed);
     dock::raise();
     if !restore {
-        unsafe {
-            let _ = DwmFlush();
-        }
-        genio::hide_cap();
+        g.hide_gen = g.hide_gen.wrapping_add(1);
+        genio::schedule_async_flush_post(g.hwnd, WM_GG_HIDE_CAP, g.hide_gen);
     }
     ui::frame_clock(g.hwnd, WM_GG_FRAME, true);
     dock::update();
     true
+}
+
+pub fn start(hi: HINSTANCE, target_h: HWND, ov_rect: RECT, restore: bool) -> bool {
+    if !prepare_for_capture(hi, ov_rect) {
+        return false;
+    }
+    let Some((px, w, h, radius)) = genio::capture_raw(target_h, !restore) else {
+        return false;
+    };
+    start_with_capture(hi, target_h, ov_rect, restore, px, w, h, radius)
 }
 
 #[cfg(test)]
@@ -919,5 +949,12 @@ mod genio_gpu_tests {
         assert!((shadow_strength(0.65, 0.34) - 0.34).abs() < 1e-6);
         assert!(shadow_strength(0.85, 0.34) < 0.20);
         assert!(shadow_strength(1.0, 0.34).abs() < 1e-6);
+    }
+
+    #[test]
+    fn stale_hide_cap_generation_is_ignored() {
+        assert!(should_hide_cap_for_msg(true, 7, 7));
+        assert!(!should_hide_cap_for_msg(false, 7, 7));
+        assert!(!should_hide_cap_for_msg(true, 7, 6));
     }
 }
