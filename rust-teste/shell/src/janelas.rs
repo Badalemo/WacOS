@@ -709,6 +709,95 @@ fn hung_helper_trips_cooldown_and_recovers() {
     assert!(queue.cooldown_until.is_none());
 }
 
+#[test]
+fn helper_timer_drains_replies_on_message_pump_and_cancels_when_idle() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
+    use std::time::{Duration, Instant};
+
+    cancel_helper_timer();
+    let timeout_mode = Arc::new(AtomicBool::new(true));
+    let mode_worker = timeout_mode.clone();
+    s().helper = HelperQueue::new(move |_| {
+        if mode_worker.load(Ordering::Acquire) {
+            HelperOutcome::TimedOut
+        } else {
+            HelperOutcome::Done(0)
+        }
+    });
+
+    for tid in 1..=3 {
+        let req = HelperRequest { host: 0, window: 0, tid, born: 0, source: "test" };
+        assert!(s().helper.as_mut().unwrap().submit(req));
+    }
+    ensure_helper_timer();
+    assert_ne!(HELPER_TIMER.load(Ordering::Relaxed), 0);
+
+    let pump_until_idle = |limit: Duration| {
+        let until = Instant::now() + limit;
+        unsafe {
+            let mut msg = MSG::default();
+            while Instant::now() < until {
+                while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
+                    let _ = TranslateMessage(&msg);
+                    DispatchMessageW(&msg);
+                }
+                if !helper_needs_tick(s()) && HELPER_TIMER.load(Ordering::Relaxed) == 0 {
+                    return true;
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
+        false
+    };
+
+    assert!(pump_until_idle(Duration::from_secs(2)), "helper timer did not drain 3 timed-out replies in time");
+    assert!(s().helper.as_ref().unwrap().pending.is_empty());
+    assert_eq!(HELPER_TIMER.load(Ordering::Relaxed), 0);
+
+    let req4 = HelperRequest { host: 0, window: 0, tid: 4, born: 0, source: "test" };
+    assert!(!s().helper.as_mut().unwrap().submit(req4), "3 timer-drained timeouts must trip cooldown");
+
+    s().helper.as_mut().unwrap().cooldown_until = Some(Instant::now() - Duration::from_millis(1));
+    timeout_mode.store(false, Ordering::Release);
+    assert!(s().helper.as_mut().unwrap().submit(req4));
+    ensure_helper_timer();
+
+    assert!(pump_until_idle(Duration::from_secs(2)), "helper timer did not drain recovery reply in time");
+    assert!(s().helper.as_ref().unwrap().pending.is_empty());
+    assert!(s().helper.as_ref().unwrap().cooldown_until.is_none());
+    assert_eq!(HELPER_TIMER.load(Ordering::Relaxed), 0);
+
+    s().helper = None;
+    cancel_helper_timer();
+}
+
+static HELPER_TIMER: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+fn helper_needs_tick(st: &S) -> bool {
+    st.takeover.is_some() || st.helper.as_ref().is_some_and(|q| !q.pending.is_empty())
+}
+
+fn ensure_helper_timer() {
+    if HELPER_TIMER.load(std::sync::atomic::Ordering::Relaxed) == 0 {
+        let t = unsafe { SetTimer(None, 0, 50, Some(helper_timer_proc)) };
+        if t != 0 {
+            HELPER_TIMER.store(t, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+}
+
+fn cancel_helper_timer() {
+    let t = HELPER_TIMER.swap(0, std::sync::atomic::Ordering::Relaxed);
+    if t != 0 {
+        unsafe { let _ = KillTimer(None, t); }
+    }
+}
+
+unsafe extern "system" fn helper_timer_proc(_: HWND, _: u32, _: usize, _: u32) {
+    helper_tick();
+}
+
 pub(crate) fn helper_tick() {
     if let Some((process, started)) = s().takeover {
         let status = unsafe { WaitForSingleObject(process, 0) };
@@ -719,6 +808,9 @@ pub(crate) fn helper_tick() {
             start();
         } else {
             log!("janelas: WacOSTitleBars ainda ativo, sem assumir as barras");
+        }
+        if !helper_needs_tick(s()) {
+            cancel_helper_timer();
         }
         return;
     }
@@ -736,6 +828,9 @@ pub(crate) fn helper_tick() {
             s().nasc.insert(req.tid, req.born);
         }
     }
+    if !helper_needs_tick(s()) {
+        cancel_helper_timer();
+    }
 }
 
 fn hook(h: HWND, tid: u32, is32: bool, onde: &'static str) {
@@ -748,7 +843,12 @@ fn hook(h: HWND, tid: u32, is32: bool, onde: &'static str) {
                 st.helper = HelperQueue::new(HelperRequest::run);
             }
             let req = HelperRequest { window: h.0 as isize, host: host.0 as isize, tid, born: nasc_thread(tid), source: onde };
-            if !st.helper.as_mut().is_some_and(|q| q.submit(req)) {
+            if st.helper.as_mut().is_some_and(|q| q.submit(req)) {
+                ensure_helper_timer();
+            } else {
+                if st.helper.as_ref().is_some_and(|q| !q.pending.is_empty()) {
+                    ensure_helper_timer();
+                }
                 adiar(h);
             }
             return;
@@ -1131,6 +1231,7 @@ pub fn start() {
                 let Ok(ph) = OpenProcess(PROCESS_SYNCHRONIZE, false, pid) else { return };
                 if PostMessageW(only, WM_CLOSE, WPARAM(0), LPARAM(0)).is_ok() {
                     st.takeover = Some((ph, std::time::Instant::now()));
+                    ensure_helper_timer();
                 } else {
                     let _ = CloseHandle(ph);
                 }
@@ -1265,6 +1366,9 @@ pub fn start() {
 pub fn lista_mudou() {
     let st = s();
     st.helper = None;
+    if !helper_needs_tick(st) {
+        cancel_helper_timer();
+    }
     let velha = st.extra.clone();
     load_extra();
     sincronizar_zen();
@@ -1334,6 +1438,7 @@ pub fn stop() {
     if let Some((ph, _)) = st.takeover.take() {
         unsafe { let _ = CloseHandle(ph); }
     }
+    cancel_helper_timer();
     let timer = ADIADAS_TIMER.swap(0, std::sync::atomic::Ordering::Relaxed);
     if timer != 0 { unsafe { let _ = KillTimer(None, timer); } }
     ADIADAS.lock().unwrap_or_else(|e| e.into_inner()).clear();
