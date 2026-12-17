@@ -124,6 +124,8 @@ pub struct CcSummary {
 #[derive(Clone, Default, Debug)]
 pub struct Snapshot {
     pub runtime_present: bool,
+    /// Why the AirDrop radio stays off on this PC's Wi-Fi card (None: supported).
+    pub card_blocked: Option<String>,
     pub nekodrop_ui_running: bool,
     pub service: Status,
     pub engine_running: bool,
@@ -155,6 +157,8 @@ pub struct Snapshot {
 #[derive(Default)]
 struct State {
     runtime_dir: Option<PathBuf>,
+    card_blocked: Option<String>,
+    wake_budget: WakeBudget,
     nekodrop_ui_running: bool,
     service: Status,
     radio_start_failed: bool,
@@ -184,6 +188,39 @@ struct State {
     temp_zips: HashMap<String, Vec<PathBuf>>,
     preparing: std::collections::HashSet<String>,
     history: Vec<HistoryEntry>,
+}
+
+/// Caps automatic radio wakes. Every wake on an on-demand card (Realtek,
+/// MT7921/MT7927) takes the card from Windows and drops Wi-Fi, and repeated
+/// wakes after a failed start make Windows restart the driver, so automatic
+/// wakes are spaced out and counted. Explicit clicks do not use the budget.
+#[derive(Default)]
+struct WakeBudget {
+    recent: VecDeque<u64>,
+}
+
+impl WakeBudget {
+    const WINDOW_MS: u64 = 600_000;
+
+    fn limits(on_demand: bool) -> (u64, usize) {
+        if on_demand {
+            (60_000, 3)
+        } else {
+            (8_000, 10)
+        }
+    }
+
+    fn try_take(&mut self, now: u64, on_demand: bool) -> bool {
+        while self.recent.front().is_some_and(|&t| now.saturating_sub(t) >= Self::WINDOW_MS) {
+            self.recent.pop_front();
+        }
+        let (gap, max) = Self::limits(on_demand);
+        if self.recent.back().is_some_and(|&t| now.saturating_sub(t) < gap) || self.recent.len() >= max {
+            return false;
+        }
+        self.recent.push_back(now);
+        true
+    }
 }
 
 impl State {
@@ -221,8 +258,13 @@ impl State {
         self.service = status;
     }
 
+    fn wakes_take_card(&self) -> bool {
+        self.service.effective_mode != NetMode::Concurrent && self.service.mode != NetMode::Concurrent
+    }
+
     fn can_wake_automatically(&self) -> bool {
-        !self.radio_start_failed
+        self.card_blocked.is_none()
+            && !self.radio_start_failed
             && !self.nekodrop_ui_running
             && self.service.service_connected
             && !self.service.mode_changing
@@ -1428,7 +1470,16 @@ fn on_service_state(mut status: Status) {
 }
 
 fn wake_automatically() {
-    if st().lock().unwrap().can_wake_automatically() {
+    let allowed = {
+        let mut g = st().lock().unwrap();
+        if g.can_wake_automatically() {
+            let on_demand = g.wakes_take_card();
+            g.wake_budget.try_take(unsafe { GetTickCount64() }, on_demand)
+        } else {
+            false
+        }
+    };
+    if allowed {
         let _ = nekodrop::wake();
     }
 }
@@ -1443,7 +1494,9 @@ fn on_ble_wake() {
         if g.service.radio == RadioState::Off {
             4_000
         } else if g.service.effective_mode == NetMode::OnDemand {
-            20_000
+            // The radio is already up for this burst of iPhone adverts; a
+            // re-wake would only extend how long Windows loses the card.
+            60_000
         } else {
             return;
         }
@@ -1628,7 +1681,11 @@ fn supervisor_loop() {
         let rt = nekodrop::find_runtime_dir();
         let ui_running = nekodrop::is_nekodrop_ui_running();
         let (enabled, vis, cfg, radar_open, cfg_changed) = sync_settings_into_state();
-        let want_engine = rt.is_some() && !ui_running && (radar_open || (enabled && vis != "ninguem"));
+        let card_blocked = card_block_reason();
+        let want_engine = rt.is_some()
+            && !ui_running
+            && card_blocked.is_none()
+            && (radar_open || (enabled && vis != "ninguem"));
         let want_lan = enabled && radar_open && vis == "todos" && !ui_running
             && shell::setting("airdrop_lan", "0") == "1";
         let mut changed = cfg_changed;
@@ -1639,6 +1696,10 @@ fn supervisor_loop() {
             if g.runtime_dir != rt || g.nekodrop_ui_running != ui_running {
                 changed = true;
             }
+            if g.card_blocked != card_blocked {
+                changed = true;
+            }
+            g.card_blocked = card_blocked;
             g.runtime_dir = rt.clone();
             g.nekodrop_ui_running = ui_running;
             if g.lan_enabled != want_lan {
@@ -1646,7 +1707,7 @@ fn supervisor_loop() {
                 g.lan_error = None;
                 changed = true;
             }
-            if ui_running || rt.is_none() {
+            if ui_running || rt.is_none() || !want_engine {
                 let new_svc = service.unwrap_or_default();
                 if new_svc.service_connected != g.service.service_connected
                     || new_svc.radio != g.service.radio
@@ -1702,11 +1763,9 @@ fn supervisor_loop() {
             if radar_open && can_wake {
                 let now = unsafe { GetTickCount64() };
                 let last = LAST_RADAR_WAKE.load(Ordering::Relaxed);
-                let due = (svc_copy.radio == RadioState::Off
+                let due = svc_copy.radio == RadioState::Off
                     && !svc_copy.mode_changing
-                    && now.saturating_sub(last) >= 4_000)
-                    || (svc_copy.effective_mode == NetMode::OnDemand
-                        && now.saturating_sub(last) >= 30_000);
+                    && now.saturating_sub(last) >= 4_000;
                 if due {
                     LAST_RADAR_WAKE.store(now, Ordering::Relaxed);
                     std::thread::spawn(wake_automatically);
@@ -1779,7 +1838,7 @@ pub fn rescan() {
     ensure_supervisor_started();
     std::thread::spawn(|| {
         lan_runtime().lock().unwrap().refresh();
-        let _ = nekodrop::wake();
+        wake_automatically();
         {
             let h = host().lock().unwrap();
             if let Some(ref eng) = h.engine {
@@ -1862,6 +1921,7 @@ pub fn snapshot() -> Snapshot {
     outgoing.sort_by(|a, b| a.id.cmp(&b.id));
     Snapshot {
         runtime_present: g.runtime_dir.is_some(),
+        card_blocked: g.card_blocked.clone(),
         nekodrop_ui_running: g.nekodrop_ui_running,
         service: g.service.clone(),
         engine_running: g.engine_running,
@@ -1928,6 +1988,9 @@ pub fn show(files: Vec<String>) {
             if !f.is_empty() && !g.queued_files.iter().any(|q| q.eq_ignore_ascii_case(&f)) {
                 g.queued_files.push(f);
             }
+        }
+        if !g.radar_open {
+            g.wake_budget = WakeBudget::default();
         }
         g.radar_open = true;
     }
@@ -2050,7 +2113,7 @@ pub fn send_url_to_peer(peer_id: &str, url: String) {
     airdrop_ui::notify_update();
     let pid = peer_id.to_string();
     std::thread::spawn(move || {
-        if !is_lan_peer(&pid) {
+        if !is_lan_peer(&pid) && st().lock().unwrap().card_blocked.is_none() {
             let _ = nekodrop::wake();
         }
         let ok = with_engine(&pid, |engine, wire_peer| engine.send_urls(&id, wire_peer, &[url]));
@@ -2140,7 +2203,7 @@ pub fn send_to_peer(peer_id: &str, files: Vec<String>) {
                 resolved.push(f);
             }
         }
-        if !is_lan_peer(&pid) && st().lock().unwrap().preparing.contains(&id) {
+        if !is_lan_peer(&pid) && { let g = st().lock().unwrap(); g.preparing.contains(&id) && g.card_blocked.is_none() } {
             let _ = nekodrop::wake();
         }
         let sent = with_engine(&pid, |engine, wire_peer| {
@@ -2246,12 +2309,75 @@ pub fn set_mode(mode: NetMode) {
     }
     bump_gen();
     airdrop_ui::notify_update();
-    std::thread::spawn(move || {
-        let _ = nekodrop::set_mode(mode);
+    std::thread::spawn(move || apply_mode(mode));
+}
+
+fn apply_mode(mode: NetMode) {
+    if nekodrop::set_mode(mode) {
         if mode == NetMode::OnDemand && st().lock().unwrap().radar_open {
-            let _ = nekodrop::wake();
+            wake_automatically();
+        }
+        return;
+    }
+    // The pipe write failed: the service is stopped or not installed. Undo the
+    // optimistic mode so the button does not stay stuck on "changing".
+    let status = nekodrop::query_status();
+    {
+        let mut g = st().lock().unwrap();
+        g.update_service(status);
+        g.service.mode_changing = false;
+        g.last_notice = Some((
+            tr("Serviço AirDrop do WacOS parado."),
+            None,
+        ));
+    }
+    bump_gen();
+    airdrop_ui::notify_update();
+}
+
+/// Starts WacOS's own AirDrop service through a UAC prompt (explicit click only), then
+/// applies `mode` once the service answers.
+pub fn start_service(mode: NetMode) {
+    std::thread::spawn(move || {
+        let started = nekodrop::start_service_elevated() && nekodrop::wait_for_service(15_000);
+        if started {
+            {
+                let mut g = st().lock().unwrap();
+                g.last_notice = None;
+                g.radio_start_failed = false;
+            }
+            if matches!(mode, NetMode::OnDemand | NetMode::Concurrent) {
+                set_mode(mode);
+            } else {
+                on_service_state(nekodrop::query_status());
+            }
+        } else {
+            st().lock().unwrap().last_notice = Some((
+                tr("Não foi possível iniciar o serviço AirDrop do WacOS."),
+                None,
+            ));
+            bump_gen();
+            airdrop_ui::notify_update();
         }
     });
+}
+
+/// The last mode the user picked, for turning the radio back on.
+pub fn last_on_mode() -> NetMode {
+    if LAST_MODE.load(Ordering::Relaxed) == 2 {
+        NetMode::Concurrent
+    } else {
+        NetMode::OnDemand
+    }
+}
+
+/// None when NekoDrop can drive this PC's Wi-Fi card (or the user chose to
+/// try anyway in Settings); otherwise why AirDrop stays off.
+pub fn card_block_reason() -> Option<String> {
+    if shell::setting("airdrop_placa_forcar", "0") == "1" {
+        return None;
+    }
+    comum::nekodrop_card::detect().block_reason()
 }
 
 pub fn set_visibility(vis: &str) {
@@ -2271,7 +2397,9 @@ pub fn set_visibility(vis: &str) {
 
 pub fn wake() {
     std::thread::spawn(|| {
-        let _ = nekodrop::wake();
+        if card_block_reason().is_none() {
+            let _ = nekodrop::wake();
+        }
     });
 }
 
@@ -2326,6 +2454,34 @@ mod tests {
         assert!(state.claim_prepared("late"));
         assert!(!state.cancel_preparation("late")); // forward to the engine
         assert!(!state.claim_prepared("late"));
+    }
+
+    #[test]
+    fn wake_budget_spaces_out_on_demand_wakes() {
+        let mut b = WakeBudget::default();
+        assert!(b.try_take(1_000, true));
+        assert!(!b.try_take(30_000, true));
+        assert!(b.try_take(61_000, true));
+        assert!(b.try_take(121_000, true));
+        assert!(!b.try_take(400_000, true));
+        assert!(b.try_take(601_001, true));
+    }
+
+    #[test]
+    fn wake_budget_is_looser_for_concurrent_cards() {
+        let mut b = WakeBudget::default();
+        assert!(b.try_take(0, false));
+        assert!(!b.try_take(4_000, false));
+        assert!(b.try_take(8_000, false));
+    }
+
+    #[test]
+    fn blocked_card_never_wakes() {
+        let mut state = State::default();
+        state.update_service(on_demand(RadioState::Off));
+        assert!(state.can_wake_automatically());
+        state.card_blocked = Some("unsupported".into());
+        assert!(!state.can_wake_automatically());
     }
 
     fn on_demand(radio: RadioState) -> Status {

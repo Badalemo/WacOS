@@ -7,7 +7,8 @@
 # -Unica (01/12/2026, o usuário decidiu publicar só o Rust): compila como a edição única (comum::edicao::UNICA:
 # Programs\WacOS, tarefa "WacOS", atualiza pelo GitHub), numa pasta de compilação à parte (target-unica, para não
 # misturar com o beta), saída em dist\WacOS-Unica\bin, sem o WacOSTroca. O tools\publicar.ps1 -SoRust empacota daqui.
-param([switch]$SemRecursos, [switch]$Debug, [switch]$Zip, [string]$Versao, [switch]$Unica)
+# -AirDrop <pasta>: opcional, põe o componente AirDrop (NekoDrop 3.1.4, GPL) em bin\airdrop\ pelo tools\airdrop-componente.ps1.
+param([switch]$SemRecursos, [switch]$Debug, [switch]$Zip, [string]$Versao, [switch]$Unica, [string]$AirDrop)
 $ErrorActionPreference = 'Stop'
 $aqui = $PSScriptRoot
 $repo = Split-Path $aqui -Parent
@@ -101,6 +102,10 @@ foreach ($d in @(@("$cpp\icones", 'icones'), @("$repo\icones", 'icones'), @("$pr
         New-Item -ItemType Directory -Force $alvo | Out-Null
         robocopy $d[0] $alvo /E /XO /R:1 /W:1 /NFL /NDL /NJH /NJS /NP | Out-Null
     }
+}
+if ($AirDrop) {
+    & powershell -NoProfile -ExecutionPolicy Bypass -File (Join-Path $repo 'tools\airdrop-componente.ps1') -Fonte $AirDrop -Destino $bin
+    if ($LASTEXITCODE) { throw 'componente AirDrop falhou' }
 }
 # Limpeza: cada mudança de feature do crate windows gera uma cópia nova (~600 MB) em <perfil>\build\windows\<hash>
 # e o cargo nunca apaga as velhas (35 cópias = 16 GB em 09/12). Fica só com as 2 mais recentes de cada perfil.

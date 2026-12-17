@@ -33,6 +33,7 @@ pub mod kit; // botão, interruptor, caixa, progresso e segmentos que todos os a
 pub mod idioma;
 pub mod leopard;
 pub mod nekodrop;
+pub mod nekodrop_card;
 pub mod nomes;
 pub mod palavras; // atalhos de palavra-chave do Spotlight
 pub mod novoarq; // Novo Arquivo (issue #454)

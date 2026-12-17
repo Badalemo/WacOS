@@ -3277,7 +3277,6 @@ unsafe fn paint_tahoe_on(dc: &ID2D1DeviceContext, k: f32, w_: f32, fade: f32, pi
                     if st.has_localsend {
                         row(&tr("Abrir o LocalSend"), "square.and.arrow.up", 0xE72D, false, blue, 13, false, &mut y);
                     }
-                    row(&tr("Instalar NekoDrop (AirDrop Apple)…"), "square.and.arrow.up", 0xE72D, false, blue, 14, false, &mut y);
                 }
                 let settings = if nd_inst { "Ajustes de AirDrop…" } else { "Ajustes do Compartilhamento por Proximidade…" };
                 tail(&tr(settings), &mut y);
@@ -4172,10 +4171,6 @@ fn click(p: Ponto) {
                                         launch_localsend(&ls);
                                     }
                                 }
-                                14 => {
-                                    close();
-                                    comum::nekodrop::open_releases_page();
-                                }
                                 _ => {}
                             }
                         }
@@ -4293,7 +4288,6 @@ fn click(p: Ponto) {
                     items.push(MItem::new(tr("Abrir o LocalSend"), 20));
                 }
                 items.push(MItem::sep());
-                items.push(MItem::new(tr("Instalar NekoDrop (AirDrop Apple)…"), 21));
                 items.push(MItem::new(tr("Ajustes do Compartilhamento por Proximidade…"), 30));
             }
             let mut wr = RECT::default();
@@ -4334,10 +4328,6 @@ fn click(p: Ponto) {
                         close();
                         launch_localsend(&ls);
                     }
-                }
-                21 => {
-                    close();
-                    comum::nekodrop::open_releases_page();
                 }
                 30 if st.nekodrop.installed => open_settings("airdrop"),
                 30 => {

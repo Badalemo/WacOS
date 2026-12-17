@@ -1,6 +1,10 @@
-//! Clean-room client IPC/CLI bridge to an installed NekoDrop instance for Apple AirDrop.
-//! Communicates only through NekoDrop's local named pipe (`\\.\pipe\nekodrop`),
-//! read-only settings file (`%LOCALAPPDATA%\nekodrop\settings.json`), and CLI (`nekodrop.exe`).
+//! Clean-room client for WacOS AirDrop. The radio service and engine are an
+//! unmodified NekoDrop 3.1.4 (GPL-2.0) shipped as separate programs in
+//! `bin\airdrop\` (see tools\airdrop-componente.ps1). tools\airdrop-servico.ps1
+//! installs them as WacOS's own `WacOSAirDrop` service in `%ProgramFiles%\WacOS AirDrop`,
+//! so AirDrop works whether or not NekoDrop is installed. WacOS talks to them only
+//! through the service pipe (`\\.\pipe\nekodrop`), served by the WacOSAirDrop service process, and the
+//! engine's stdio. A NekoDrop install is used only for its own app (launch_*).
 
 use std::ffi::c_void;
 use std::io::{BufRead, BufReader, BufWriter, Read, Write};
@@ -55,6 +59,11 @@ const PIPE_PATH: &str = r"\\.\pipe\nekodrop";
 const UNINSTALL_KEY: &str =
     r"Software\Microsoft\Windows\CurrentVersion\Uninstall\{6C1F2E7A-4B8E-4E57-9C61-5E2B1D0A9F31}_is1";
 const APP_PATHS_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\App Paths\nekodrop.exe";
+/// WacOS's own service name (NekoDrop's is NekoDropService; only one can hold the card).
+pub const SERVICE_NAME: &str = "WacOSAirDrop";
+const SERVICE_EXE: &str = "nekodrop-service-rs.exe";
+const SETUP_SCRIPT: &str = "airdrop-servico.ps1";
+const SERVICE_KEY: &str = r"SYSTEM\CurrentControlSet\Services\WacOSAirDrop";
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub enum RadioState {
@@ -138,6 +147,9 @@ pub struct Status {
     pub detail: String,
     pub discoverable: bool,
     pub receive: ReceivePolicy,
+    /// The pipe is served by another program (NekoDrop's own service), which
+    /// then holds the Wi-Fi card. Turning AirDrop on stops it first.
+    pub foreign_service: bool,
 }
 
 impl Status {
@@ -254,7 +266,42 @@ fn is_trusted_pipe(handle: HANDLE) -> bool {
     trusted
 }
 
-fn open_pipe_with(flags: FILE_FLAGS_AND_ATTRIBUTES, timeout_ms: u32) -> Option<PipeHandle> {
+/// Process id of the process serving the pipe.
+fn pipe_server_pid(handle: HANDLE) -> Option<u32> {
+    use windows::Win32::System::Pipes::GetNamedPipeServerProcessId;
+    let mut pid = 0u32;
+    unsafe { GetNamedPipeServerProcessId(handle, &mut pid).ok()? };
+    (pid != 0).then_some(pid)
+}
+
+/// Process id of the running WacOSAirDrop service. Any user can ask the SCM
+/// for it, while only administrators can register or change the service. A
+/// user process cannot open the LocalSystem service process to read its
+/// image path, so the pipe server is matched by this id instead.
+fn own_service_pid() -> Option<u32> {
+    use windows::Win32::System::Services::{
+        CloseServiceHandle, OpenSCManagerW, OpenServiceW, QueryServiceStatusEx,
+        SC_MANAGER_CONNECT, SC_STATUS_PROCESS_INFO, SERVICE_QUERY_STATUS, SERVICE_RUNNING,
+        SERVICE_STATUS_PROCESS,
+    };
+    let name = wz(SERVICE_NAME);
+    unsafe {
+        let scm = OpenSCManagerW(PCWSTR::null(), PCWSTR::null(), SC_MANAGER_CONNECT).ok()?;
+        let svc = OpenServiceW(scm, pc(&name), SERVICE_QUERY_STATUS);
+        let _ = CloseServiceHandle(scm);
+        let svc = svc.ok()?;
+        let mut buf = [0u8; std::mem::size_of::<SERVICE_STATUS_PROCESS>()];
+        let mut needed = 0u32;
+        let r = QueryServiceStatusEx(svc, SC_STATUS_PROCESS_INFO, Some(&mut buf), &mut needed);
+        let _ = CloseServiceHandle(svc);
+        r.ok()?;
+        let st: SERVICE_STATUS_PROCESS = std::ptr::read_unaligned(buf.as_ptr().cast());
+        (st.dwCurrentState == SERVICE_RUNNING && st.dwProcessId != 0).then_some(st.dwProcessId)
+    }
+}
+
+/// Connects to the pipe. The bool is true when WacOS's own service serves it.
+fn connect_pipe(flags: FILE_FLAGS_AND_ATTRIBUTES, timeout_ms: u32) -> Option<(PipeHandle, bool)> {
     let pw = wz(PIPE_PATH);
     unsafe {
         if !WaitNamedPipeW(pc(&pw), timeout_ms).as_bool() {
@@ -274,12 +321,21 @@ fn open_pipe_with(flags: FILE_FLAGS_AND_ATTRIBUTES, timeout_ms: u32) -> Option<P
         if !is_trusted_pipe(guard.0) {
             return None;
         }
-        Some(guard)
+        let ours = pipe_server_pid(guard.0).is_some_and(|pid| own_service_pid() == Some(pid));
+        Some((guard, ours))
     }
+}
+
+fn open_pipe_with(flags: FILE_FLAGS_AND_ATTRIBUTES, timeout_ms: u32) -> Option<PipeHandle> {
+    connect_pipe(flags, timeout_ms).and_then(|(pipe, ours)| ours.then_some(pipe))
 }
 
 fn open_pipe_overlapped() -> Option<PipeHandle> {
     open_pipe_with(FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OVERLAPPED, 150)
+}
+
+fn open_pipe() -> Option<PipeHandle> {
+    open_pipe_overlapped()
 }
 
 fn read_line_capped(handle: HANDLE, max_bytes: usize) -> Option<String> {
@@ -615,10 +671,14 @@ pub fn query_status() -> Status {
         ..Default::default()
     };
     read_settings_file(&mut st);
-    if let Some(pipe) = open_pipe_overlapped() {
-        if let Some(line) = read_line_capped(pipe.0, 65536) {
-            parse_snapshot_json(&line, &mut st);
+    match connect_pipe(FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OVERLAPPED, 150) {
+        Some((pipe, true)) => {
+            if let Some(line) = read_line_capped(pipe.0, 65536) {
+                parse_snapshot_json(&line, &mut st);
+            }
         }
+        Some((_, false)) => st.foreign_service = true,
+        None => {}
     }
     st
 }
@@ -651,6 +711,126 @@ pub fn set_mode(mode: NetMode) -> bool {
 
 pub fn wake() -> bool {
     write_pipe_cmd("{\"do\":\"wake\"}\n")
+}
+
+/// `bin\airdrop\` next to the WacOS executables (build-rust.ps1 -AirDrop).
+pub fn bundled_dir() -> Option<PathBuf> {
+    let d = std::env::current_exe().ok()?.parent()?.join("airdrop");
+    (d.join(SERVICE_EXE).is_file() && d.join(SETUP_SCRIPT).is_file()).then_some(d)
+}
+
+/// Where airdrop-servico.ps1 installs the service: an admin-only folder,
+/// because the service runs as LocalSystem.
+pub fn installed_dir() -> PathBuf {
+    let pf = std::env::var("ProgramW6432")
+        .or_else(|_| std::env::var("ProgramFiles"))
+        .unwrap_or_else(|_| r"C:\Program Files".into());
+    PathBuf::from(pf).join("WacOS AirDrop")
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ComponentState {
+    /// This WacOS build has no `bin\airdrop\`.
+    Missing,
+    /// Shipped but the WacOSAirDrop service is not set up yet.
+    NotInstalled,
+    Installed,
+}
+
+pub fn component_state() -> ComponentState {
+    let registered = reg_sz(HKEY_LOCAL_MACHINE, SERVICE_KEY, "DisplayName").is_some();
+    if registered && installed_dir().join(SERVICE_EXE).is_file() {
+        ComponentState::Installed
+    } else if bundled_dir().is_some() {
+        ComponentState::NotInstalled
+    } else {
+        ComponentState::Missing
+    }
+}
+
+/// Runs airdrop-servico.ps1 from `dir` through one UAC prompt and waits for it.
+/// True only when the prompt was accepted and the script exited with 0.
+fn run_setup_elevated(dir: &Path, action: &str, timeout_ms: u32) -> bool {
+    use windows::Win32::System::Threading::GetExitCodeProcess;
+    use windows::Win32::UI::Shell::{
+        ShellExecuteExW, SEE_MASK_NOASYNC, SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW,
+    };
+    use windows::Win32::UI::WindowsAndMessaging::SW_HIDE;
+    let script = dir.join(SETUP_SCRIPT);
+    if !script.is_file() {
+        return false;
+    }
+    let sys = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".into());
+    let ps = wz(&format!(r"{sys}\System32\WindowsPowerShell\v1.0\powershell.exe"));
+    let params = wz(&format!(
+        "-NoProfile -NonInteractive -ExecutionPolicy Bypass -WindowStyle Hidden -File \"{}\" -Acao {action}",
+        script.display()
+    ));
+    let verb = wz("runas");
+    let mut info = SHELLEXECUTEINFOW {
+        cbSize: std::mem::size_of::<SHELLEXECUTEINFOW>() as u32,
+        fMask: SEE_MASK_NOCLOSEPROCESS | SEE_MASK_NOASYNC,
+        lpVerb: pc(&verb),
+        lpFile: pc(&ps),
+        lpParameters: pc(&params),
+        nShow: SW_HIDE.0,
+        ..Default::default()
+    };
+    unsafe {
+        if ShellExecuteExW(&mut info).is_err() || info.hProcess.is_invalid() {
+            return false;
+        }
+        let done = WaitForSingleObject(info.hProcess, timeout_ms) == WAIT_OBJECT_0;
+        let mut code = 1u32;
+        let ok = done && GetExitCodeProcess(info.hProcess, &mut code).is_ok() && code == 0;
+        let _ = CloseHandle(info.hProcess);
+        ok
+    }
+}
+
+/// Turns WacOS AirDrop's service on through one UAC prompt: sets it up from
+/// `bin\airdrop\` the first time, otherwise stops NekoDropService (only one
+/// service can hold the card) and starts WacOSAirDrop. The service ACL gives
+/// interactive users no start right. Call only from an explicit user click.
+pub fn start_service_elevated() -> bool {
+    match component_state() {
+        ComponentState::Installed => run_setup_elevated(&installed_dir(), "iniciar", 60_000),
+        ComponentState::NotInstalled => bundled_dir()
+            .is_some_and(|d| run_setup_elevated(&d, "instalar", 300_000)),
+        ComponentState::Missing => false,
+    }
+}
+
+/// Installs or refreshes the service from `bin\airdrop\` (Settings button).
+pub fn install_component_elevated() -> bool {
+    bundled_dir().is_some_and(|d| run_setup_elevated(&d, "instalar", 300_000))
+}
+
+/// Removes the WacOSAirDrop service and its folder (Settings button).
+pub fn remove_component_elevated() -> bool {
+    let dir = installed_dir();
+    let dir = if dir.join(SETUP_SCRIPT).is_file() {
+        dir
+    } else if let Some(d) = bundled_dir() {
+        d
+    } else {
+        return false;
+    };
+    run_setup_elevated(&dir, "remover", 120_000)
+}
+
+/// Waits up to `timeout_ms` for the service pipe to answer.
+pub fn wait_for_service(timeout_ms: u64) -> bool {
+    let start = unsafe { GetTickCount64() };
+    loop {
+        if open_pipe().is_some() {
+            return true;
+        }
+        if unsafe { GetTickCount64() }.saturating_sub(start) >= timeout_ms {
+            return false;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(250));
+    }
 }
 
 pub fn stop_radio() -> bool {
@@ -719,12 +899,62 @@ pub fn downloads_dir() -> String {
     format!("{home}\\Downloads")
 }
 
-fn has_runtime_files(dir: &Path) -> bool {
-    dir.join("python").join("python.exe").is_file()
-        && dir.join("airdrop").join("engine.py").is_file()
+/// Which AirDrop engine a NekoDrop install ships.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RuntimeKind {
+    /// NekoDrop 3.0.3 and later: `nekodrop-airdrop.exe` in the install root.
+    /// The installer deletes the Python `airdrop\` folder on upgrade.
+    Native,
+    /// NekoDrop 2.x: bundled `python\python.exe` running `airdrop\engine.py`.
+    Python,
 }
 
+/// NekoDrop's Apple ID AirDrop identity (`AppleIdentity.Dir` in NekoDrop):
+/// `%LOCALAPPDATA%\nekodrop\appleid\identity`, used only when complete.
+pub fn apple_identity_dir() -> Option<PathBuf> {
+    let local = std::env::var("LOCALAPPDATA").ok()?;
+    let dir = PathBuf::from(local).join("nekodrop").join("appleid").join("identity");
+    ["certificate.der", "key.pk8.der", "validation_record.cms"]
+        .iter()
+        .all(|n| dir.join(n).is_file())
+        .then_some(dir)
+}
+
+pub const NATIVE_ENGINE_EXE: &str = "nekodrop-airdrop.exe";
+
+pub fn runtime_kind(dir: &Path) -> Option<RuntimeKind> {
+    if dir.join(NATIVE_ENGINE_EXE).is_file() {
+        Some(RuntimeKind::Native)
+    } else if dir.join("python").join("python.exe").is_file()
+        && dir.join("airdrop").join("engine.py").is_file()
+    {
+        Some(RuntimeKind::Python)
+    } else {
+        None
+    }
+}
+
+/// True when the bundled Python that the WacOS Quick Share and LocalSend
+/// workers need is present. NekoDrop 3.0.5 and later remove it.
+pub fn has_bundled_python(dir: &Path) -> bool {
+    dir.join("python").join("python.exe").is_file()
+}
+
+fn has_runtime_files(dir: &Path) -> bool {
+    runtime_kind(dir).is_some()
+}
+
+/// The AirDrop engine WacOS runs: its own service copy in Program Files once
+/// installed, else `bin\airdrop\` (turning AirDrop on installs it), else a
+/// legacy `airdrop-runtime\`. A NekoDrop install is never used.
 pub fn find_runtime_dir() -> Option<PathBuf> {
+    let inst = installed_dir();
+    if component_state() == ComponentState::Installed && has_runtime_files(&inst) {
+        return Some(inst);
+    }
+    if let Some(d) = bundled_dir().filter(|d| has_runtime_files(d)) {
+        return Some(d);
+    }
     if let Ok(exe) = std::env::current_exe() {
         if let Some(bin) = exe.parent() {
             if let Some(root) = bin.parent() {
@@ -734,30 +964,6 @@ pub fn find_runtime_dir() -> Option<PathBuf> {
                 }
             }
             let p = bin.join("airdrop-runtime");
-            if has_runtime_files(&p) {
-                return Some(p);
-            }
-        }
-    }
-    let env = |n: &str| std::env::var(n).unwrap_or_default();
-    for root in [env("ProgramFiles"), env("ProgramW6432"), env("ProgramFiles(x86)")] {
-        if !root.is_empty() {
-            let p = PathBuf::from(root).join("nekodrop");
-            if has_runtime_files(&p) {
-                return Some(p);
-            }
-        }
-    }
-    let local = env("LOCALAPPDATA");
-    if !local.is_empty() {
-        let p = PathBuf::from(&local).join("Programs").join("nekodrop");
-        if has_runtime_files(&p) {
-            return Some(p);
-        }
-    }
-    for root in [HKEY_LOCAL_MACHINE, HKEY_CURRENT_USER] {
-        if let Some(loc) = reg_sz(root, UNINSTALL_KEY, "InstallLocation") {
-            let p = PathBuf::from(loc.trim_end_matches('\\'));
             if has_runtime_files(&p) {
                 return Some(p);
             }
@@ -1491,50 +1697,56 @@ impl EngineProcess {
         on_event: impl FnMut(EngineEvent) + Send + 'static,
         on_exit: impl FnMut() + Send + 'static,
     ) -> Result<Self, String> {
-        let python = runtime.join("python").join("python.exe");
-        let script = runtime.join("airdrop").join("engine.py");
-        if !python.is_file() || !script.is_file() {
-            return Err("airdrop runtime missing".into());
-        }
+        let kind = runtime_kind(runtime).ok_or_else(|| "airdrop runtime missing".to_string())?;
         let _ = std::fs::create_dir_all(&cfg.save_folder);
 
-        let mut cmd = Command::new(&python);
-        cmd.current_dir(runtime.join("airdrop"))
-            .arg("-u")
-            .arg(&script)
-            .arg("--name")
+        // Mirrors NekoDrop's own launcher (app/NekoDrop.Core/Protocols/Engine.cs in
+        // 3.0.3): same arguments, same environment, stdio JSON protocol 1.
+        let mut cmd = match kind {
+            RuntimeKind::Native => {
+                let mut cmd = Command::new(runtime.join(NATIVE_ENGINE_EXE));
+                cmd.current_dir(runtime);
+                cmd
+            }
+            RuntimeKind::Python => {
+                let mut cmd = Command::new(runtime.join("python").join("python.exe"));
+                cmd.current_dir(runtime.join("airdrop"))
+                    .arg("-u")
+                    .arg(runtime.join("airdrop").join("engine.py"));
+                cmd.env("PYTHONIOENCODING", "utf-8");
+                let openssl = runtime.join("openssl");
+                if openssl.is_dir() {
+                    let old_path = std::env::var("PATH").unwrap_or_default();
+                    cmd.env("PATH", format!("{};{}", openssl.display(), old_path));
+                }
+                cmd
+            }
+        };
+        cmd.arg("--name")
             .arg(&cfg.device_name)
             .arg("--outdir")
             .arg(&cfg.save_folder);
         if !cfg.ask {
             cmd.arg("--take-all");
         }
-        cmd.env("PYTHONIOENCODING", "utf-8");
         cmd.env("NEKODROP_SERVICE_ID", &cfg.service_id);
+        cmd.env("NEKODROP_PRESERVE_TIMESTAMPS", "1");
         if cfg.ble_standby {
             cmd.env("NEKODROP_BLE_STANDBY", "1");
         }
         if cfg.media_original {
             cmd.env("NEKODROP_MEDIA_MODE", "original");
         }
-        let openssl = runtime.join("openssl");
-        if openssl.is_dir() {
-            let old_path = std::env::var("PATH").unwrap_or_default();
-            cmd.env("PATH", format!("{};{}", openssl.display(), old_path));
-        }
-        if let Ok(local) = std::env::var("LOCALAPPDATA") {
-            let appleid = PathBuf::from(local).join("nekodrop").join("appleid");
-            if appleid.is_dir() {
-                cmd.env("NEKODROP_IDENTITY", appleid);
-                cmd.env(
-                    "NEKODROP_RECEIVE",
-                    if cfg.receive == ReceivePolicy::Contacts {
-                        "contacts"
-                    } else {
-                        "everyone"
-                    },
-                );
-            }
+        if let Some(identity) = apple_identity_dir() {
+            cmd.env("NEKODROP_IDENTITY", identity);
+            cmd.env(
+                "NEKODROP_RECEIVE",
+                if cfg.receive == ReceivePolicy::Contacts {
+                    "contacts"
+                } else {
+                    "everyone"
+                },
+            );
         }
 
         Self::start_worker(cmd, on_event, on_exit)

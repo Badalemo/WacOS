@@ -4,7 +4,7 @@
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
 
-use comum::nekodrop::{self, NetMode, RadioState};
+use comum::nekodrop::{NetMode, RadioState};
 use comum::windows::core::*;
 use comum::windows::Win32::Foundation::*;
 use comum::windows::Win32::Graphics::Direct2D::Common::*;
@@ -1044,7 +1044,9 @@ fn paint_radar() {
                 );
 
                 // Diagnostic hint strip (priority order)
-                let diag_hint = if let Some(err) = snap.lan_error.as_ref().or(snap.fatal_error.as_ref()) {
+                let diag_hint = if snap.card_blocked.is_some() {
+                    Some(tr("Placa Wi-Fi sem suporte do NekoDrop: AirDrop desligado (veja Ajustes)"))
+                } else if let Some(err) = snap.lan_error.as_ref().or(snap.fatal_error.as_ref()) {
                     Some(err.clone())
                 } else if snap.visibility == "ninguem" && snap.engine_running {
                     Some(tr("Modo só envio — recebimentos recusados automaticamente"))
@@ -1077,7 +1079,7 @@ fn paint_radar() {
 
                 // Discovered peers or helper prompt
                 if !snap.runtime_present {
-                    let msg = tr("Instale o NekoDrop para ativar o AirDrop com iPhone, iPad e Mac.");
+                    let msg = tr("Este WacOS não inclui o componente AirDrop.");
                     draw_txt(
                         &dc,
                         &br,
@@ -1093,7 +1095,7 @@ fn paint_radar() {
                         &br,
                         &th,
                         db,
-                        &tr("Baixar Runtime…"),
+                        &tr("Ajustes de AirDrop…"),
                         &tf_btn,
                         true,
                         hover == RHit::DownloadRuntime,
@@ -1664,7 +1666,7 @@ fn on_radar_click(ht: RHit) {
                 spawn_file_picker(None);
             }
         }
-        RHit::DownloadRuntime => nekodrop::open_releases_page(),
+        RHit::DownloadRuntime => shell::open_settings("airdrop"),
         RHit::ShowFinder => {
             if let Some((_, Some(folder))) = snap.last_notice {
                 shell::abrir_finder(&folder);
@@ -1680,9 +1682,18 @@ fn on_radar_click(ht: RHit) {
             airdrop::set_visibility(next);
         }
         RHit::ModeCycle => {
-            let next = if !snap.service.service_connected {
-                NetMode::Concurrent
-            } else {
+            if snap.card_blocked.is_some() {
+                return;
+            }
+            if !snap.service.service_connected {
+                // Stopped service: the pipe would drop the command. Start it
+                // (UAC prompt, like NekoDrop's own tray) and then turn on.
+                if snap.runtime_present {
+                    airdrop::start_service(airdrop::last_on_mode());
+                }
+                return;
+            }
+            let next = {
                 match snap.service.mode {
                     NetMode::Concurrent => NetMode::OnDemand,
                     NetMode::OnDemand => NetMode::Off,

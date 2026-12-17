@@ -76,7 +76,14 @@ impl Profile {
     }
 
     fn start(&self, kind: Kind) -> Result<Worker, String> {
-        let mut cmd = Command::new(self.runtime.join("python").join("python.exe"));
+        let python = self.runtime.join("python").join("python.exe");
+        if !python.is_file() {
+            // NekoDrop 3.0.5+ ships native workers and no bundled Python.
+            return Err(comum::tr(
+                "precisa do Python incluído no NekoDrop 3.0.4 ou anterior; o NekoDrop 3.0.5 e mais novos não trazem Python",
+            ));
+        }
+        let mut cmd = Command::new(python);
         cmd.arg("-u");
         let mut bootstrap = None;
         match kind {

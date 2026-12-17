@@ -511,8 +511,15 @@ pub fn airdrop() -> Page {
             }
         };
         ND_MODE_CACHE.store(mode_idx, std::sync::atomic::Ordering::Relaxed);
-        let status_note = if !nd.service_connected {
-            tr("Serviço AirDrop (NekoDropService) parado.")
+        let component = if crate::modo_foto() {
+            comum::nekodrop::ComponentState::Installed
+        } else {
+            comum::nekodrop::component_state()
+        };
+        let status_note = if nd.foreign_service {
+            tr("O serviço do NekoDrop está com a placa Wi-Fi. Ao iniciar o AirDrop do WacOS, o serviço do NekoDrop é parado.")
+        } else if !nd.service_connected {
+            tr("Serviço AirDrop do WacOS parado.")
         } else {
             let state_lbl = match nd.radio {
                 RadioState::On => tr("Ativado"),
@@ -533,6 +540,14 @@ pub fn airdrop() -> Page {
             }
             s
         };
+        let card = if crate::modo_foto() {
+            comum::nekodrop_card::CardReport::default()
+        } else {
+            comum::nekodrop_card::detect()
+        };
+        let card_block = card.block_reason();
+        let forced = setting("airdrop_placa_forcar", "0") == "1";
+        let card_ok = card_block.is_none() || forced;
         let cur_name = {
             let s = setting("airdrop_nome", "");
             if s.trim().is_empty() { default_airdrop_name() } else { s }
@@ -589,7 +604,7 @@ pub fn airdrop() -> Page {
                     set_setting("airdrop_ativo", if on { "1" } else { "0" });
                     let _ = comum::nekodrop::shell_reload_airdrop();
                 },
-                "Recebe e envia arquivos nativamente pelo WacOS sem precisar abrir o app NekoDrop",
+                "Recebe e envia arquivos pelo WacOS; não precisa do NekoDrop instalado",
             ),
             toggle(
                 "Quick Share e LocalSend",
@@ -630,7 +645,16 @@ pub fn airdrop() -> Page {
                     };
                     ND_MODE_CACHE.store(i.clamp(0, 2), std::sync::atomic::Ordering::Relaxed);
                     std::thread::spawn(move || {
-                        let _ = comum::nekodrop::set_mode(target);
+                        use comum::nekodrop as nd;
+                        // A stopped service drops the pipe command; start it
+                        // (one UAC prompt; it sets the service up the first time) and retry.
+                        if !nd::set_mode(target)
+                            && target != NetMode::Off
+                            && nd::start_service_elevated()
+                            && nd::wait_for_service(15_000)
+                        {
+                            let _ = nd::set_mode(target);
+                        }
                         std::thread::sleep(std::time::Duration::from_millis(150));
                         crate::rebuild();
                     });
@@ -698,7 +722,81 @@ pub fn airdrop() -> Page {
             ),
             button("Abrir AirDrop no WacOS", "Abrir…", || { let _ = comum::nekodrop::shell_open_airdrop(&[]); }, "Enviar arquivos para iPhone, iPad e Mac"),
         ];
-        if nd.service_connected && nd.mode != NetMode::Off && nd.radio == RadioState::Off {
+        if let Some(ref why) = card_block {
+            rows.insert(0, Row { height: 96.0, ..note(why) });
+            rows.insert(
+                1,
+                toggle(
+                    "Usar AirDrop mesmo assim",
+                    || setting("airdrop_placa_forcar", "0") == "1",
+                    |on| {
+                        set_setting("airdrop_placa_forcar", if on { "1" } else { "0" });
+                        let _ = comum::nekodrop::shell_reload_airdrop();
+                    },
+                    "Só para placas novas que o NekoDrop já suporta e o WacOS ainda não conhece; pode derrubar o Wi-Fi",
+                ),
+            );
+        } else if let Some(ref caveat) = card.caveat() {
+            rows.insert(0, Row { height: 58.0, ..note(caveat) });
+        }
+        use comum::nekodrop::ComponentState;
+        if card_ok && has_rt && !nd.service_connected {
+            let (action, desc) = if component == ComponentState::Installed {
+                ("Iniciar…", "Inicia o serviço AirDrop do WacOS e para o do NekoDrop, se houver (pede permissão de administrador)")
+            } else {
+                ("Instalar…", "Instala o serviço AirDrop do WacOS em Arquivos de Programas: driver de registro assinado neste PC, adaptador TAP e regras de firewall link-local (pede permissão de administrador)")
+            };
+            rows.push(button(
+                "Serviço AirDrop",
+                action,
+                || {
+                    std::thread::spawn(|| {
+                        if comum::nekodrop::start_service_elevated() {
+                            let _ = comum::nekodrop::wait_for_service(15_000);
+                        }
+                        crate::rebuild();
+                    });
+                },
+                desc,
+            ));
+        }
+        if component == ComponentState::Installed {
+            rows.push(button(
+                "Remover serviço AirDrop",
+                "Remover…",
+                || {
+                    std::thread::spawn(|| {
+                        let _ = comum::nekodrop::remove_component_elevated();
+                        crate::rebuild();
+                    });
+                },
+                "Apaga o serviço WacOSAirDrop, as regras de firewall e o certificado feito neste PC",
+            ));
+        }
+        rows.push(button(
+            "Licenças do AirDrop",
+            "Abrir…",
+            || {
+                let inst = comum::nekodrop::installed_dir().join("THIRD-PARTY-NOTICES.txt");
+                let f = if inst.is_file() {
+                    Some(inst)
+                } else {
+                    comum::nekodrop::bundled_dir().map(|d| d.join("THIRD-PARTY-NOTICES.txt"))
+                };
+                if let Some(f) = f.filter(|f| f.is_file()) {
+                    let _ = comum::shell_open(&f.to_string_lossy(), None);
+                }
+            },
+            "O rádio e o motor do AirDrop são o NekoDrop 3.1.4 sem modificações (GPL-2.0), com o código-fonte em github.com/zheznanohana/nekodrop",
+        ));
+        if !card_ok {
+            for r in rows.iter_mut() {
+                if r.label == "Modo de rádio AirDrop" {
+                    r.enabled = false;
+                }
+            }
+        }
+        if card_ok && nd.service_connected && nd.mode != NetMode::Off && nd.radio == RadioState::Off {
             rows.push(button(
                 "Acordar rádio AirDrop",
                 "Acordar",
@@ -734,12 +832,7 @@ pub fn airdrop() -> Page {
         p.groups.push(g(rows, "AirDrop (Apple · NekoDrop)", ""));
     } else {
         p.groups.push(g(vec![
-            button(
-                "AirDrop nativo (NekoDrop)",
-                "Baixar…",
-                || comum::nekodrop::open_releases_page(),
-                "Instale o runtime headless do NekoDrop para enviar e receber via AirDrop com iPhone, iPad e Mac",
-            ),
+            note(&tr("Este WacOS não inclui o componente AirDrop.")),
         ], "AirDrop (Apple · NekoDrop)", ""));
     }
     p.groups.push(g(vec![
