@@ -51,6 +51,9 @@ struct Moved {
     at_edge: bool,
     /// parte visível da janela (sem a borda invisível)
     src: RECT,
+    clip_to_mon: bool,
+    clipped: bool,
+    saved_rgn: isize,
 }
 struct S {
     wnd: HWND,
@@ -411,13 +414,69 @@ fn hide_overlay() {
     clear_thumbs();
     free_photos();
 }
+unsafe fn apply_park_clip(m: &mut Moved, h: HWND, parked_rect: RECT, mon: RECT) {
+    if !m.clip_to_mon || m.clipped {
+        return;
+    }
+    let prev = CreateRectRgn(0, 0, 0, 0);
+    if !prev.is_invalid() {
+        if GetWindowRgn(h, prev).0 == 0 {
+            let _ = DeleteObject(prev);
+            m.saved_rgn = 0;
+        } else {
+            m.saved_rgn = prev.0 as isize;
+        }
+    }
+    let rel = clip_rect_for_monitor(parked_rect, mon);
+    let rgn = CreateRectRgn(rel.left, rel.top, rel.right, rel.bottom);
+    if rgn.is_invalid() {
+        if m.saved_rgn != 0 {
+            let _ = DeleteObject(HRGN(m.saved_rgn as *mut _));
+            m.saved_rgn = 0;
+        }
+        return;
+    }
+    if SetWindowRgn(h, rgn, true) != 0 {
+        m.clipped = true;
+    } else {
+        let _ = DeleteObject(rgn);
+        if m.saved_rgn != 0 {
+            let _ = DeleteObject(HRGN(m.saved_rgn as *mut _));
+            m.saved_rgn = 0;
+        }
+    }
+}
+unsafe fn clear_park_clip(m: &mut Moved, h: HWND) {
+    if !m.clipped {
+        if m.saved_rgn != 0 {
+            let _ = DeleteObject(HRGN(m.saved_rgn as *mut _));
+            m.saved_rgn = 0;
+        }
+        return;
+    }
+    let restore_rgn = HRGN(m.saved_rgn as *mut _);
+    if SetWindowRgn(h, restore_rgn, true) == 0 && m.saved_rgn != 0 {
+        let _ = DeleteObject(restore_rgn);
+    }
+    m.clipped = false;
+    m.saved_rgn = 0;
+}
 /// as janelas de verdade: uma por vez e sem esperar (uma travada não segura as outras)
 fn move_real(k: f32) {
+    let ov_rect = s().ov_rect;
     for m in s().moved.iter_mut() {
         let h = HWND(m.h as *mut _);
         unsafe {
             if !IsWindow(h).as_bool() {
+                if m.saved_rgn != 0 {
+                    let _ = DeleteObject(HRGN(m.saved_rgn as *mut _));
+                    m.saved_rgn = 0;
+                }
+                m.clipped = false;
                 continue;
+            }
+            if k < 0.5 {
+                clear_park_clip(m, h);
             }
             let r = at(m, k);
             if IsIconic(h).as_bool() {
@@ -437,6 +496,9 @@ fn move_real(k: f32) {
             let ok = SetWindowPos(h, None, r.left, r.top, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOOWNERZORDER | SWP_ASYNCWINDOWPOS).is_ok();
             if ok {
                 m.at_edge = k > 0.5;
+                if k > 0.5 {
+                    apply_park_clip(m, h, r, ov_rect);
+                }
             } else if !m.failed {
                 m.failed = true;
                 log!("revelar: o Windows não deixou mover \"{}\"", shell::window_text(h));
@@ -485,6 +547,57 @@ fn step() {
         }
     }
 }
+fn rects_overlap(a: &RECT, b: &RECT) -> bool {
+    a.left < b.right && a.right > b.left && a.top < b.bottom && a.bottom > b.top
+}
+fn choose_park_x(vis: RECT, _mon: RECT, work: RECT, peek: i32, others: &[RECT]) -> (i32, bool) {
+    let w_ = vis.right - vis.left;
+    let cx = (vis.left + vis.right) / 2;
+    let mid = (work.left + work.right) / 2;
+    let left_x = work.left - w_ + peek;
+    let right_x = work.right - peek;
+    let left_rect = RECT { left: left_x, top: vis.top, right: left_x + w_, bottom: vis.bottom };
+    let right_rect = RECT { left: right_x, top: vis.top, right: right_x + w_, bottom: vis.bottom };
+    let spills_left = others.iter().any(|o| rects_overlap(&left_rect, o));
+    let spills_right = others.iter().any(|o| rects_overlap(&right_rect, o));
+    if !spills_left && spills_right {
+        (left_x, false)
+    } else if spills_left && !spills_right {
+        (right_x, false)
+    } else if cx < mid {
+        (left_x, spills_left)
+    } else {
+        (right_x, spills_right)
+    }
+}
+fn clip_rect_for_monitor(win_rect: RECT, mon: RECT) -> RECT {
+    RECT {
+        left: (mon.left - win_rect.left).max(0),
+        top: (mon.top - win_rect.top).max(0),
+        right: (mon.right - win_rect.left).min(win_rect.right - win_rect.left),
+        bottom: (mon.bottom - win_rect.top).min(win_rect.bottom - win_rect.top),
+    }
+}
+fn other_monitors(mon: HMONITOR, mon_rect: RECT) -> Vec<RECT> {
+    struct Ctx {
+        mon: HMONITOR,
+        mon_rect: RECT,
+        others: Vec<RECT>,
+    }
+    unsafe extern "system" fn cb(hm: HMONITOR, _: HDC, _: *mut RECT, lp: LPARAM) -> BOOL {
+        let ctx = &mut *(lp.0 as *mut Ctx);
+        let mut mi = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
+        if GetMonitorInfoW(hm, &mut mi).as_bool() && hm != ctx.mon && mi.rcMonitor != ctx.mon_rect {
+            ctx.others.push(mi.rcMonitor);
+        }
+        TRUE
+    }
+    let mut ctx = Ctx { mon, mon_rect, others: Vec::new() };
+    unsafe {
+        let _ = EnumDisplayMonitors(None, None, Some(cb), LPARAM(&mut ctx as *mut Ctx as isize));
+    }
+    ctx.others
+}
 fn reveal() {
     let st = s();
     unsafe {
@@ -494,12 +607,12 @@ fn reveal() {
         let mut mi = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
         let _ = GetMonitorInfoW(mon, &mut mi);
         st.ov_rect = mi.rcMonitor;
+        let others = other_monitors(mon, mi.rcMonitor);
         let mb = menubar::hwnd();
         let dpi = GetDpiForWindow(if mb.0.is_null() { GetDesktopWindow() } else { mb });
         let peek = PEEK * if dpi == 0 { 96 } else { dpi as i32 } / 96;
         let vdm: Option<IVirtualDesktopManager> = if mesa::standalone() { None } else { CoCreateInstance(&VirtualDesktopManager, None, CLSCTX_ALL).ok() };
         st.moved.clear();
-        let mid = (mi.rcWork.left + mi.rcWork.right) / 2;
         let mut h = GetTopWindow(None).unwrap_or_default();
         while !h.0.is_null() {
             if wanted(h, vdm.as_ref()) && MonitorFromWindow(h, MONITOR_DEFAULTTONULL) == mon {
@@ -512,11 +625,12 @@ fn reveal() {
                     let _ = IntersectRect(&mut vis, &v, &mi.rcMonitor); // maximizada: só o que está na tela
                 }
                 m.src = RECT { left: vis.left - m.from.left, top: vis.top - m.from.top, right: vis.right - m.from.left, bottom: vis.bottom - m.from.top };
-                let (left, w_, cx) = (vis.left - m.from.left, vis.right - vis.left, (vis.left + vis.right) / 2);
-                // para a borda mais perto, deixando uma faixa (as maximizadas também, como no Mac)
-                let nx = if cx < mid { mi.rcWork.left - w_ + peek } else { mi.rcWork.right - peek };
+                let left = vis.left - m.from.left;
+                // Evita estacionar dentro de outro monitor; quando todos os lados invadem outro monitor, recorta no monitor atual
+                let (nx, needs_clip) = choose_park_x(vis, mi.rcMonitor, mi.rcWork, peek, &others);
                 let dx = nx - left - m.from.left;
                 m.to = RECT { left: m.from.left + dx, top: m.from.top, right: m.from.right + dx, bottom: m.from.bottom };
+                m.clip_to_mon = needs_clip;
                 st.moved.push(m);
             }
             h = GetWindow(h, GW_HWNDNEXT).unwrap_or_default();
@@ -742,6 +856,40 @@ fn only_parked_windows_skip_the_work_area_check() {
     assert!(!parked_during_reveal(false, &windows, 7));
     assert!(!parked_during_reveal(true, &[], 7));
 }
+#[test]
+fn single_monitor_parks_toward_nearest_edge_without_clip() {
+    let mon = RECT { left: 0, top: 0, right: 1920, bottom: 1080 };
+    let work = RECT { left: 0, top: 28, right: 1920, bottom: 1008 };
+    let left_win = RECT { left: 100, top: 100, right: 700, bottom: 700 };
+    let right_win = RECT { left: 1100, top: 100, right: 1800, bottom: 700 };
+    assert_eq!(choose_park_x(left_win, mon, work, 40, &[]), (0 - 600 + 40, false));
+    assert_eq!(choose_park_x(right_win, mon, work, 40, &[]), (1920 - 40, false));
+}
+#[test]
+fn dual_monitor_parks_away_from_adjacent_display() {
+    let mon1 = RECT { left: 0, top: 0, right: 1920, bottom: 1080 };
+    let work1 = RECT { left: 0, top: 28, right: 1920, bottom: 1008 };
+    let mon2 = RECT { left: 1920, top: 0, right: 3840, bottom: 1080 };
+    let work2 = RECT { left: 1920, top: 28, right: 3840, bottom: 1008 };
+    // Window in right half of primary must still park left to avoid spilling onto secondary
+    let win_on_primary = RECT { left: 1100, top: 100, right: 1800, bottom: 700 };
+    assert_eq!(choose_park_x(win_on_primary, mon1, work1, 40, &[mon2]), (0 - 700 + 40, false));
+    // Window in left half of secondary must still park right to avoid spilling onto primary
+    let win_on_secondary = RECT { left: 2000, top: 100, right: 2700, bottom: 700 };
+    assert_eq!(choose_park_x(win_on_secondary, mon2, work2, 40, &[mon1]), (3840 - 40, false));
+}
+#[test]
+fn middle_monitor_with_neighbors_on_both_sides_requests_monitor_clip() {
+    let mon_l = RECT { left: -1920, top: 0, right: 0, bottom: 1080 };
+    let mon_c = RECT { left: 0, top: 0, right: 1920, bottom: 1080 };
+    let work_c = RECT { left: 0, top: 28, right: 1920, bottom: 1008 };
+    let mon_r = RECT { left: 1920, top: 0, right: 3840, bottom: 1080 };
+    let win_r = RECT { left: 1100, top: 100, right: 1800, bottom: 700 };
+    let (nx, clip) = choose_park_x(win_r, mon_c, work_c, 40, &[mon_l, mon_r]);
+    assert_eq!((nx, clip), (1920 - 40, true));
+    let parked = RECT { left: nx, top: 100, right: nx + 700, bottom: 700 };
+    assert_eq!(clip_rect_for_monitor(parked, mon_c), RECT { left: 0, top: 0, right: 40, bottom: 600 });
+}
 pub fn active() -> bool {
     s().revealed
 }
@@ -752,11 +900,16 @@ pub fn stop() {
     }
     if st.revealed {
         // devolve as janelas na hora
-        for m in &st.moved {
+        for m in st.moved.iter_mut() {
             let h = HWND(m.h as *mut _);
             unsafe {
                 if IsWindow(h).as_bool() {
+                    clear_park_clip(m, h);
                     let _ = SetWindowPos(h, None, m.from.left, m.from.top, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+                } else if m.saved_rgn != 0 {
+                    let _ = DeleteObject(HRGN(m.saved_rgn as *mut _));
+                    m.saved_rgn = 0;
+                    m.clipped = false;
                 }
             }
         }
