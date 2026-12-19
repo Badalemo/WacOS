@@ -16,6 +16,10 @@ use crate::windows::core::PCWSTR;
 use crate::windows::Win32::Foundation::{CloseHandle, HANDLE};
 use crate::windows::Win32::System::Threading::{CreateMutexW, ReleaseMutex, WaitForSingleObject};
 
+pub const DOCK_MIDDLE_CLOSE_WINDOW: &str = "dock_meio_janela";
+pub const MISSION_CONTROL_SHOW_MINIMIZED: &str = "mc_mostrar_minimizadas";
+pub const MISSION_CONTROL_MIDDLE_CLOSE: &str = "mc_meio_fechar";
+
 const BOM: char = '\u{feff}';
 /// Bound UI waits. Never publish an unlocked read-modify-write.
 const TEMPO_TRAVA_MS: u32 = 250;

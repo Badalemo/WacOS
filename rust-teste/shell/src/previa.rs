@@ -58,6 +58,8 @@ struct S {
     rastreando: bool,
     /// o ponteiro sobre o botão de fechar da miniatura em `hover`
     x_hover: bool,
+    /// aberta manualmente pelo botão do meio no Dock (mostra mesmo com `dock_previa` desligado)
+    manual: bool,
     /// as janelas que mandamos fechar há pouco (e quando): o Dock ainda as lista até o app fechar de fato
     fechadas: Vec<(HWND, u64)>,
 }
@@ -88,6 +90,45 @@ pub fn fechando() -> bool {
 /// ligado nos Ajustes (Mesa e Dock > Prévia das janelas)
 pub fn ligado() -> bool {
     shell::setting("dock_previa", "0") == "1"
+}
+fn limpa_fechadas(st: &mut S) {
+    let agora = agora_ms();
+    st.fechadas.retain(|f| agora.saturating_sub(f.1) < 2000);
+}
+pub fn marcar_fechada(h: HWND) {
+    let st = s();
+    limpa_fechadas(st);
+    if !st.fechadas.iter().any(|f| f.0 == h) {
+        st.fechadas.push((h, agora_ms()));
+    }
+}
+pub fn esta_fechada(h: HWND) -> bool {
+    let st = s();
+    limpa_fechadas(st);
+    st.fechadas.iter().any(|f| f.0 == h)
+}
+pub fn aberta_para(wins: &[(HWND, String)]) -> bool {
+    let st = s();
+    st.aberto && !wins.is_empty() && st.wins.iter().map(|w| w.0).eq(wins.iter().map(|w| w.0))
+}
+/// abre na hora (ex.: botão do meio num app com várias janelas), mesmo com `dock_previa` desligado
+pub fn abrir_agora(wins: Vec<(HWND, String)>, anchor: POINT, pos: i32, sc: f32) {
+    let st = s();
+    limpa_fechadas(st);
+    let wins: Vec<(HWND, String)> = wins.into_iter().filter(|w| !st.fechadas.iter().any(|f| f.0 == w.0)).collect();
+    if wins.is_empty() || !cria() {
+        return;
+    }
+    unsafe {
+        let _ = KillTimer(st.wnd, T_ABRE);
+        let _ = KillTimer(st.wnd, T_FECHA);
+    }
+    st.quer = wins.into_iter().take(MAX_JANELAS).collect();
+    st.anchor = anchor;
+    st.pos = pos;
+    st.sc = if sc > 0.0 { sc } else { 1.0 };
+    st.manual = true;
+    mostra();
 }
 
 fn cria() -> bool {
@@ -154,7 +195,11 @@ pub fn quer(wins: Vec<(HWND, String)>, anchor: POINT, pos: i32, sc: f32) {
     st.sc = sc;
     unsafe {
         if st.aberto {
-            mostra(); // já aberto: o do vizinho na hora, como no Mac
+            if st.manual {
+                SetTimer(st.wnd, T_ABRE, atraso().max(250), None);
+            } else {
+                mostra(); // já aberto: o do vizinho na hora, como no Mac
+            }
         } else {
             SetTimer(st.wnd, T_ABRE, atraso(), None);
         }
@@ -171,7 +216,8 @@ pub fn solta() {
         let _ = KillTimer(st.wnd, T_ABRE);
         if st.aberto && !st.fechando {
             st.fechando = true;
-            SetTimer(st.wnd, T_FECHA, 350, None);
+            let delay = if st.manual { 650 } else { 350 };
+            SetTimer(st.wnd, T_FECHA, delay, None);
         }
     }
 }
@@ -185,6 +231,7 @@ pub fn esconde() {
     st.quer.clear();
     st.aberto = false;
     st.fechando = false;
+    st.manual = false;
     st.hover = -1;
     unsafe {
         let _ = KillTimer(st.wnd, T_ABRE);
@@ -244,6 +291,7 @@ fn esconde_ja() {
     st.cells.clear();
     st.aberto = false;
     st.fechando = false;
+    st.manual = false;
     st.hover = -1;
     st.rastreando = false;
     st.alfa = 0.0;
@@ -500,9 +548,10 @@ fn fecha(i: usize) {
 fn ativa(i: usize) {
     let Some((h, _)) = s().wins.get(i).cloned() else { return };
     esconde();
+    crate::apps::unhide(h);
     unsafe {
         if IsIconic(h).as_bool() {
-            let _ = ShowWindowAsync(h, SW_RESTORE);
+            shell::restaurar(h);
         }
     }
     shell::traz_pra_frente(h);
@@ -559,6 +608,7 @@ unsafe extern "system" fn proc_(h: HWND, m: u32, w_: WPARAM, l: LPARAM) -> LRESU
         WM_MOUSEMOVE => {
             let _ = KillTimer(h, T_FECHA);
             st.fechando = false;
+            st.manual = false;
             if !st.rastreando {
                 let mut tme = TRACKMOUSEEVENT { cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32, dwFlags: TME_LEAVE, hwndTrack: h, dwHoverTime: 0 };
                 let _ = TrackMouseEvent(&mut tme);
@@ -597,6 +647,17 @@ unsafe extern "system" fn proc_(h: HWND, m: u32, w_: WPARAM, l: LPARAM) -> LRESU
             let i = hit(x, y);
             if i >= 0 {
                 ativa(i as usize);
+            }
+            return LRESULT(0);
+        }
+        WM_MBUTTONUP => {
+            if !crate::dock::middle_click_closes_windows() {
+                return LRESULT(0);
+            }
+            let (x, y) = ((l.0 & 0xFFFF) as i16 as i32, ((l.0 >> 16) & 0xFFFF) as i16 as i32);
+            let i = if no_fechar(x, y) { st.hover } else { hit(x, y) };
+            if i >= 0 {
+                fecha(i as usize);
             }
             return LRESULT(0);
         }

@@ -381,7 +381,14 @@ pub fn mesa_dock() -> Page {
     // issue #8: a janela minimizada vai para o ícone do app
     let min_icon = flag1("Minimizar janelas no ícone do aplicativo", "dock_minimizar_no_icone", "0");
     // pedido: fechar o app com o botão do meio do rato, desligado por padrão
-    let meio_fecha = flag("Fechar o app com o botão do meio", "dock_meio_fecha", "0", "Desligado, o botão do meio abre uma janela nova do app.");
+    let meio_fecha = flag("Fechar o app com o botão do meio", "dock_meio_fecha", "0",
+        &tr_pick("Com as duas opções desligadas, o botão do meio abre uma nova janela.", "With both options off, middle-click opens a new window."));
+    let meio_janela = flag(
+        &tr_pick("Fechar uma janela com o botão do meio", "Middle-click to close a window"),
+        ajustes::DOCK_MIDDLE_CLOSE_WINDOW,
+        "0",
+        &tr_pick("Com várias janelas, escolha uma na prévia. Fechar o app tem prioridade.", "For multiple windows, choose one in the preview. Quit app takes priority."),
+    );
     // issue #607: clicar no ícone do app que já está na frente oculta as janelas dele (ligado por padrão, como era)
     let clique_oculta = flag("Ocultar o app ao clicar no ícone dele", "dock_clique_oculta", "1", "Só vale para o app que já está na frente. Desligado, o clique não faz nada, como no Mac.");
     // pedido: travar os ícones do Dock (desligado por padrão); ligado, nenhum ícone sai do lugar nem do Dock ao ser arrastado
@@ -426,7 +433,7 @@ pub fn mesa_dock() -> Page {
     let pers = link_subpagina("Personalizar o Dock…", "Personalizar o Dock", personalizar_dock, 0, 0);
     let mut linhas = vec![dock];
     if dock_on {
-        linhas.extend([size, mag, mag_size, pos, mon_row, barra_win, hide, barra, min_efeito, min_jogos, titulo_duplo, min_icon, meio_fecha, clique_oculta, travar, anim, velocidade, ind, previa, previa_tam, previa_atraso, limites, dl, mesa_btn, mola, pers]);
+        linhas.extend([size, mag, mag_size, pos, mon_row, barra_win, hide, barra, min_efeito, min_jogos, titulo_duplo, min_icon, meio_fecha, meio_janela, clique_oculta, travar, anim, velocidade, ind, previa, previa_tam, previa_atraso, limites, dl, mesa_btn, mola, pers]);
     }
     p.groups.push(g(linhas, "Dock", ""));
     for (dev, name) in mons.iter().skip(2) {
@@ -511,6 +518,17 @@ pub fn mesa_dock() -> Page {
         flag("Mostrar o Finder no Alt+Tab mesmo sem janelas", "seletor_finder", "0", ""),
         uri("Navegador padrão", "ms-settings:defaultapps", 0, 0),
     ], "Janelas", ""));
+    p.groups.push(g(vec![flag(
+        &tr_pick("Botão do meio fecha janelas no Mission Control", "Middle-click closes windows in Mission Control"),
+        ajustes::MISSION_CONTROL_MIDDLE_CLOSE,
+        "0",
+        &tr_pick("Clique com o botão do meio numa miniatura para fechar a janela.", "Middle-click a window thumbnail to close it."),
+    ), flag(
+        &tr_pick("Mostrar janelas minimizadas", "Show minimized windows"),
+        ajustes::MISSION_CONTROL_SHOW_MINIMIZED,
+        "0",
+        "",
+    )], "Mission Control", ""));
     // Organizador Visual (Stage Manager)
     p.groups.push(g(vec![
         flag1("Organizador Visual", "organizador", "0"),
