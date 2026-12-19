@@ -2477,8 +2477,8 @@ pub fn trackpad() -> Page {
             || setting("gestos_expose_apps", "0") == "1",
             |on| set_setting("gestos_expose_apps", if on { "1" } else { "0" }),
             &tr_pick(
-                "No Exposé, deslize três dedos para os lados para alternar entre apps no monitor sob o cursor. Requer gestos de três dedos do WacOS.",
-                "In App Exposé, swipe left or right with three fingers to cycle through apps on the display under the pointer. Requires WacOS three-finger gestures.",
+                "No Exposé, deslize três dedos para os lados para alternar entre apps no monitor sob o cursor. Toque com três dedos ou deslize para baixo de novo para abrir o app. Requer gestos de três dedos do WacOS.",
+                "In App Exposé, swipe left or right with three fingers to cycle through apps on the display under the pointer. Tap with three fingers or swipe down again to open the app. Requires WacOS three-finger gestures.",
             ),
         ),
         toggle(

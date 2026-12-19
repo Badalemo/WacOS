@@ -3126,6 +3126,26 @@ pub fn cycle_app(dir: i32, mon: RECT) {
     }
     paint();
 }
+/// Abre o app que o Exposé mostra: a janela sob o cursor ou, sem nenhuma, a da frente.
+pub fn expose_select() {
+    let st = s();
+    if !is_app_expose_open() || !st.open || st.closing || st.scrub_active || L_DOWN.load(std::sync::atomic::Ordering::Relaxed) {
+        return;
+    }
+    if let Some(slide) = &st.expose_slide {
+        // O toque pode vir antes de a troca assentar: vale o app de destino.
+        finish_expose_slide(slide.settle.is_some_and(|target| target != 0.0));
+        paint();
+    }
+    let st = s();
+    // `wins` vai de trás para a frente. Minimizada ou em outra Mesa, só se não houver outra.
+    let hovered = usize::try_from(st.hover).ok().and_then(|i| st.wins.get(i));
+    let pick = hovered.or_else(|| st.wins.iter().rfind(|w| !w.placeholder)).or(st.wins.last()).map(|w| w.h);
+    if let Some(h) = pick {
+        log!("mission control: gesto escolheu {}", st.app_name);
+        close(h);
+    }
+}
 pub fn is_blocking_reveal() -> bool {
     MC_BLOCKING_REVEAL.load(std::sync::atomic::Ordering::Acquire)
 }

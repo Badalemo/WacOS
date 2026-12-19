@@ -37,7 +37,9 @@ use comum::windows::Win32::UI::WindowsAndMessaging::*;
 
 use crate::{anim, apps, espaco_slide, jogo, launchpad, log, mesa, missioncontrol, shell, ui};
 
+mod escolha;
 mod pinca;
+use escolha::{Choice, ExposeChoice};
 use pinca::{Action, Motion, Pinch};
 
 const T_SCRUB_END: usize = 0x4754;
@@ -614,6 +616,7 @@ struct InputState {
     horiz_3: HorizTracker,
     horiz_4: HorizTracker,
     expose: ExposeSwipe,
+    choice: ExposeChoice,
     mc_swipe_fired: bool,
     pinch: Pinch,
 }
@@ -770,6 +773,7 @@ fn ensure_input_thread(need: bool) {
                     st.horiz_3.reset();
                     st.horiz_4.reset();
                     st.pinch.reset();
+                    st.choice = ExposeChoice::default();
                 });
                 while WANT_ACTIVE.load(Ordering::Acquire) && GetMessageW(&mut msg, None, 0, 0).as_bool() {
                     let _ = TranslateMessage(&msg);
@@ -915,6 +919,7 @@ fn ensure_dev(st: &mut InputState, h: HANDLE) -> bool {
 unsafe fn relatorio(st: &mut InputState, dev_key: isize, rep: &[u8]) {
     if PAUSED.load(Ordering::Relaxed) || jogo::vidro_pausado() {
         st.pinch.reset();
+        st.choice.cancel();
         return;
     }
     let Some(Some(d)) = st.devs.get(&dev_key) else { return };
@@ -922,6 +927,7 @@ unsafe fn relatorio(st: &mut InputState, dev_key: isize, rep: &[u8]) {
     let agora = GetTickCount();
     if agora.wrapping_sub(st.ultimo) > 150 {
         st.pinch.reset();
+        st.choice.cancel();
         st.contatos.clear(); // ficou parado (ou um "soltou" se perdeu): começa do zero
         st.frame_contatos.clear();
         st.frame_rem = 0;
@@ -960,6 +966,7 @@ unsafe fn relatorio(st: &mut InputState, dev_key: isize, rep: &[u8]) {
         let mut bn = busos.len() as u32;
         if HidP_GetUsages(HIDP_INPUT, PAG_BOTAO, blink, busos.as_mut_ptr(), &mut bn, pp, rep.as_ptr(), rep.len() as u32) == HIDP_OK && busos[..bn as usize].contains(&0x01) {
             st.pinch.reset();
+            st.choice.block();
             st.contatos.clear();
             st.frame_contatos.clear();
             st.frame_rem = 0;
@@ -1093,6 +1100,34 @@ unsafe fn relatorio(st: &mut InputState, dev_key: isize, rep: &[u8]) {
     if n == 0 {
         st.swipe.reset();
         st.down_swipe.reset();
+    }
+
+    // Depois de trocar de app, um toque de três dedos ou outro deslize para
+    // baixo escolhe. Venha antes do 1:1, que leria a descida como "fechar".
+    if st.expose.tracker.scrubbing || st.horiz_4.scrubbing || st.horiz_3.scrubbing || st.tracker.scrubbing || st.mc_swipe_fired || st.swipe.horiz_fired {
+        st.choice.cancel();
+    }
+    if n == 0 && expose_cycle && !st.wnd.0.is_null() {
+        // Todos os dedos saíram: o prazo deste contato não pode apagar o toque seguinte.
+        let _ = KillTimer(st.wnd, T_SCRUB_END);
+    }
+    let open_fingers = if quer_scrub { CFG_TARGET_FINGERS.load(Ordering::Acquire) } else { 3 };
+    match st.choice.update(&st.contatos, expose_cycle, open_fingers, now_ms) {
+        Choice::Pass => {}
+        Choice::Hold => return,
+        Choice::Pick => {
+            st.horiz_4.reset();
+            st.horiz_3.reset();
+            st.tracker.reset();
+            st.expose.tracker.reset();
+            st.swipe.reset();
+            st.down_swipe.reset();
+            if !st.wnd.0.is_null() {
+                let _ = KillTimer(st.wnd, T_SCRUB_END);
+            }
+            queue_expose_select();
+            return;
+        }
     }
 
     // Antes do primeiro deslocamento do centro, dê à pinça a chance de
@@ -1351,7 +1386,7 @@ unsafe fn relatorio(st: &mut InputState, dev_key: isize, rep: &[u8]) {
         }
 
         if !horiz_dom && !st.swipe.horiz_fired && !st.down_swipe.vert_done {
-            let (start_scrub, dy, ended) = st.tracker.update_dir(n, c.1, target_fingers, mc_open, now_ms);
+            let (start_scrub, dy, ended) = st.tracker.update_dir(n, c.1, target_fingers, mc_open && !expose_cycle, now_ms);
             if n == target_fingers && !st.wnd.0.is_null() {
                 let _ = SetTimer(st.wnd, T_SCRUB_END, 220, None);
             }
@@ -1404,6 +1439,14 @@ fn queue_expose_cycle(dir: i32) {
     shell::na_interface(Box::new(move || {
         if CFG_EXPOSE_CYCLE.load(Ordering::Acquire) {
             missioncontrol::cycle_app(dir, mon);
+        }
+    }));
+}
+
+fn queue_expose_select() {
+    shell::na_interface(Box::new(|| {
+        if CFG_EXPOSE_CYCLE.load(Ordering::Acquire) {
+            missioncontrol::expose_select();
         }
     }));
 }
@@ -1587,6 +1630,7 @@ unsafe extern "system" fn proc_(h: HWND, m: u32, w_: WPARAM, l: LPARAM) -> LRESU
             st.frame_rem = 0;
             st.swipe.reset();
             st.down_swipe.reset();
+            st.choice.cancel();
             st.expose.finish(false);
             if st.horiz_4.scrubbing {
                 let vel = st.horiz_4.vel_x;
@@ -1620,6 +1664,7 @@ unsafe extern "system" fn proc_(h: HWND, m: u32, w_: WPARAM, l: LPARAM) -> LRESU
             let mut st = cell.borrow_mut();
             st.devs.clear();
             st.pinch.reset();
+            st.choice.cancel();
             st.expose.finish(true);
         });
     }
