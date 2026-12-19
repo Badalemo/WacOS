@@ -235,6 +235,7 @@ const WS_GLASS_CACHE_MAX: usize = 6;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct GlassCacheKey {
     papel_key: usize,
+    mesa_generation: u64,
     x: i32,
     y: i32,
     w: i32,
@@ -1280,6 +1281,7 @@ mod backdrop_cache_tests {
         };
         let k1 = GlassCacheKey {
             papel_key: 111,
+            mesa_generation: 1,
             x: 20,
             y: 40,
             w: 300,
@@ -1301,6 +1303,10 @@ mod backdrop_cache_tests {
 
         let mut lru = Vec::new();
         glass_cache_lru_insert(&mut lru, k1, 10u32, 2);
+        // Mesmo papel e mesmo lugar, mas a captura da mesa chegou depois (#873).
+        let refreshed = GlassCacheKey { mesa_generation: 2, ..k1 };
+        assert!(glass_cache_lru_get(&mut lru, refreshed).is_none());
+        assert_eq!(glass_cache_lru_get(&mut lru, k1), Some(10u32));
         glass_cache_lru_insert(&mut lru, k2, 20u32, 2);
         assert_eq!(glass_cache_lru_get(&mut lru, k1), Some(10u32));
         glass_cache_lru_insert(&mut lru, k3, 30u32, 2);

@@ -270,6 +270,8 @@ pub mod rg {
         fx_dc: Option<ID2D1DeviceContext>,
         papel: Option<ID2D1Bitmap1>,
         papel_key: usize,
+        // A captura da mesa pode chegar depois da troca do papel (#873).
+        mesa_generation: u64,
         papel_tela: RECT,
         papel_cache: Vec<(usize, RECT, ID2D1Bitmap1)>,
         papel_scratch: Option<(u32, u32, ID2D1Bitmap1)>,
@@ -519,6 +521,7 @@ pub mod rg {
         if m == reg_msg("ShellVidroMesaPreta") {
             // teste do issue #31: a mesa capturada preta
             r.finge_mesa_preta = w.0 != 0;
+            r.mesa_generation = r.mesa_generation.wrapping_add(1);
             ALL_DIRTY.store(true, Ordering::SeqCst);
             CAP_DIRTY.store(true, Ordering::SeqCst);
             return LRESULT(1);
@@ -1255,6 +1258,10 @@ pub mod rg {
         if !changed {
             changed = next.len() != r.caps.len() || next.iter().zip(&r.caps).any(|(a, b)| !Arc::ptr_eq(a, b));
         }
+        let desktops = |c: &&Arc<WinCap>| c.mesa;
+        if changed && !r.caps.iter().filter(desktops).map(Arc::as_ptr).eq(next.iter().filter(desktops).map(Arc::as_ptr)) {
+            r.mesa_generation = r.mesa_generation.wrapping_add(1);
+        }
         r.caps = next;
         if changed {
             CAP_DIRTY.store(true, Ordering::SeqCst);
@@ -1455,6 +1462,21 @@ pub mod rg {
             CAP_DIRTY.store(true, Ordering::SeqCst);
         }
     }
+    fn desktop_frame_changes_glass(previous_black: i32, black: i32, force_black: bool) -> bool {
+        // Enquanto a captura continua preta só se desenha o papel.
+        !force_black && (black != 1 || previous_black == 0)
+    }
+
+    #[test]
+    fn desktop_capture_refreshes_glass_even_when_the_wallpaper_key_stays_the_same() {
+        assert!(desktop_frame_changes_glass(-1, 0, false));
+        assert!(desktop_frame_changes_glass(0, 0, false));
+        assert!(desktop_frame_changes_glass(0, 1, false));
+        assert!(desktop_frame_changes_glass(1, 0, false));
+        assert!(!desktop_frame_changes_glass(1, 1, false));
+        assert!(!desktop_frame_changes_glass(0, 0, true));
+    }
+
     fn compose(mut menu: Option<&mut MenuFrame>) {
         conferir_tela();
         MONTAGEM.fetch_add(1, Ordering::SeqCst);
@@ -1488,6 +1510,7 @@ pub mod rg {
         let locks: Vec<_> = caps.iter().map(|c| c.m.lock().unwrap()).collect(); // os quadros não são trocados até o fim
         papel_atual();
         let mut keep = 0usize;
+        let mut mesa_changed = false;
         let all = ALL_DIRTY.swap(false, Ordering::SeqCst);
         r.last_dirty.clear();
         let hr = unsafe {
@@ -1533,6 +1556,7 @@ pub mod rg {
                                 let antes = c.preto.load(Ordering::Relaxed);
                                 let p = sf.cast::<ID3D11Texture2D>().map(|t| quadro_preto(&t, cs.Width as u32, cs.Height as u32) as i32).unwrap_or(0);
                                 c.preto.store(p, Ordering::Relaxed);
+                                mesa_changed |= desktop_frame_changes_glass(antes, p, r.finge_mesa_preta);
                                 if p != antes && p == 1 {
                                     log!("vidro real: a captura de {} veio preta; vale o papel de parede", class_of(c.hwnd()));
                                 }
@@ -1572,6 +1596,9 @@ pub mod rg {
             hr
         };
         drop(locks);
+        if mesa_changed && hr.is_ok() {
+            r.mesa_generation = r.mesa_generation.wrapping_add(1);
+        }
         if let Some(m) = menu {
             m.finish(&r.last_dirty, hr.is_ok());
         }
@@ -2483,6 +2510,7 @@ pub mod rg {
         if can_cache {
             let cache_key = GlassCacheKey {
                 papel_key,
+                mesa_generation: r.mesa_generation,
                 x: wr_mon.left,
                 y: wr_mon.top,
                 w: cw as i32,
