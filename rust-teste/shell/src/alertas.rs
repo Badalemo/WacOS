@@ -28,7 +28,7 @@ use comum::windows::Win32::Graphics::DirectWrite::*;
 use comum::windows::Win32::Graphics::Dwm::*;
 use comum::windows::Win32::Graphics::Gdi::*;
 use comum::windows::Win32::System::Com::*;
-use comum::windows::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId, OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION};
+use comum::windows::Win32::System::Threading::{AttachThreadInput, GetCurrentProcessId, GetCurrentThreadId, OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION};
 use comum::windows::Win32::UI::Accessibility::*;
 use comum::windows::Win32::UI::Input::KeyboardAndMouse::*;
 use comum::windows::Win32::UI::WindowsAndMessaging::*;
@@ -197,6 +197,8 @@ struct S {
     /// caixas que o alerta viu e deixou para o Windows (dialogs.rs não passa o véu delas para cá)
     recusadas: Vec<isize>,
     hook_fg: HWINEVENTHOOK,
+    /// as caixas do próprio Shell (GitHub #166): nascer/aparecer e o foco
+    hooks_proprios: [HWINEVENTHOOK; 2],
 }
 static SS: Global<Option<S>> = Global::new(None);
 fn g() -> &'static mut S {
@@ -2688,6 +2690,19 @@ pub fn assume(h: HWND, had_layered: bool) -> bool {
     }
     true
 }
+fn do_shell(h: HWND) -> bool {
+    let mut pid = 0u32;
+    unsafe {
+        GetWindowThreadProcessId(h, Some(&mut pid));
+        pid == GetCurrentProcessId()
+    }
+}
+/// GitHub #166: apagar de vez pela mesa e os erros de abrir um item dela põem a caixa do Windows aqui dentro do Shell,
+/// e os ganchos de fora pulam o próprio processo (como a janela de progresso, em progresso.rs)
+unsafe fn ouvir_o_shell() -> [HWINEVENTHOOK; 2] {
+    let pid = GetCurrentProcessId();
+    [(EVENT_OBJECT_CREATE, EVENT_OBJECT_SHOW), (EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND)].map(|(a, b)| SetWinEventHook(a, b, None, Some(on_show), pid, 0, WINEVENT_OUTOFCONTEXT))
+}
 unsafe extern "system" fn on_show(_: HWINEVENTHOOK, ev: u32, h: HWND, obj: i32, _: i32, _: u32, quando: u32) {
     if obj != OBJID_WINDOW.0 || h.0.is_null() {
         return;
@@ -2712,7 +2727,8 @@ unsafe extern "system" fn on_show(_: HWINEVENTHOOK, ev: u32, h: HWND, obj: i32, 
         // nasce invisível até sabermos o que é (com o véu do dialogs.rs ligado, ele faz isso nas #32770 com barra)
         nasceu(h, anim::now() - comum::windows::Win32::System::SystemInformation::GetTickCount().wrapping_sub(quando) as f64);
         let barra = GetWindowLongW(h, GWL_STYLE) as u32 & WS_CAPTION.0 == WS_CAPTION.0;
-        if ligado && (cls == "Shell_Dialog" || (barra && !crate::dialogs::veu_ativo())) {
+        // o dialogs.rs não ouve as do próprio Shell: o véu delas é sempre daqui
+        if ligado && (cls == "Shell_Dialog" || (barra && (do_shell(h) || !crate::dialogs::veu_ativo()))) {
             veu(h);
         }
         return;
@@ -3022,6 +3038,9 @@ pub fn create(hi: HINSTANCE) -> bool {
         // do nascer (o véu) ao aparecer (a decisão); e o foco, para o alerta não perder as teclas para a original
         st.hook = SetWinEventHook(EVENT_OBJECT_CREATE, EVENT_OBJECT_SHOW, None, Some(on_show), 0, 0, WINEVENT_OUTOFCONTEXT | shell::sem_proprio());
         st.hook_fg = SetWinEventHook(EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND, None, Some(on_show), 0, 0, WINEVENT_OUTOFCONTEXT | shell::sem_proprio());
+        if shell::sem_proprio() != 0 {
+            st.hooks_proprios = ouvir_o_shell();
+        }
         // a DLL das janelas pergunta de programas comuns mesmo com o Shell como administrador
         let _ = ChangeWindowMessageFilterEx(st.wnd, msg_novo(), MSGFLT_ALLOW, None);
         // a primeira vez desenhada já agora (fontes, superfície da GPU), escondida: o 1º alerta de verdade não espera
@@ -3044,6 +3063,11 @@ pub fn stop() {
         if !st.hook_fg.is_invalid() {
             let _ = UnhookWinEvent(st.hook_fg);
             st.hook_fg = HWINEVENTHOOK::default();
+        }
+        for hk in std::mem::take(&mut st.hooks_proprios) {
+            if !hk.is_invalid() {
+                let _ = UnhookWinEvent(hk);
+            }
         }
         if !st.target.0.is_null() && IsWindow(st.target).as_bool() {
             // devolve a janela original à tela
@@ -3133,4 +3157,42 @@ pub fn foto_de(tela_w: f32, tela_h: f32, qual: &str) {
     let k = ui::foto_scale();
     st.s.foto_pos = ((tela_w - aw()) / 2.0 * k, (tela_h / 3.0 - panel_h() / 2.0) * k);
     paint();
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    /// GitHub #166: a caixa que nasce em outra thread do próprio Shell chega ao alerta (a janela do teste fica escondida)
+    #[test]
+    fn caixa_do_proprio_shell_chega_ao_alerta() {
+        unsafe {
+            let hooks = ouvir_o_shell();
+            assert!(hooks.iter().all(|h| !h.is_invalid()));
+            let (tx, rx) = std::sync::mpsc::channel::<isize>();
+            let (fim_tx, fim_rx) = std::sync::mpsc::channel::<()>();
+            let th = std::thread::spawn(move || {
+                let h = CreateWindowExW(WS_EX_TOOLWINDOW, w!("#32770"), w!("teste"), WS_POPUP, 0, 0, 10, 10, None, None, None, None).unwrap();
+                tx.send(h.0 as isize).unwrap();
+                let _ = fim_rx.recv();
+                let _ = DestroyWindow(h);
+            });
+            let k = rx.recv().unwrap();
+            assert!(do_shell(HWND(k as *mut _)));
+            let ini = std::time::Instant::now();
+            let mut viu = false;
+            while !viu && ini.elapsed().as_secs() < 5 {
+                let mut m = MSG::default();
+                while PeekMessageW(&mut m, None, 0, 0, PM_REMOVE).as_bool() {
+                    DispatchMessageW(&m);
+                }
+                viu = g().nascidos.iter().any(|x| x.0 == k);
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            let _ = fim_tx.send(());
+            th.join().unwrap();
+            for h in hooks {
+                let _ = UnhookWinEvent(h);
+            }
+            assert!(viu);
+        }
+    }
 }
