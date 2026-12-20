@@ -242,6 +242,22 @@ fn trocar(h: isize, onde: RECT) {
     }
     log!("propriedades: {caminho} -> Obter Informações do Finder");
 }
+/// o caminho para o --info-arquivo, se o item existe no disco (a raiz vai sem a barra, que escaparia a aspa)
+fn caminho_direto(caminho: &str, existe: impl Fn(&str) -> bool) -> Option<String> {
+    (!caminho.is_empty() && existe(caminho)).then(|| caminho.trim_end_matches('\\').to_string())
+}
+/// issue #151: as propriedades pedidas pela própria mesa. A folha nasceria neste processo, que o gancho ignora
+/// (WINEVENT_SKIPOWNPROCESS), e a do Windows ficava na tela: abre direto o Obter Informações do Finder
+pub fn direto(caminho: &str) -> bool {
+    if !ligado() {
+        return false;
+    }
+    let finder = format!("{}\\{}", shell::dir(), nomes::EXE_FINDER);
+    let existe = |p: &str| std::path::Path::new(p).exists();
+    let Some(c) = caminho_direto(caminho, existe).filter(|_| existe(&finder)) else { return false };
+    shell::abrir(Some("open"), &finder, &format!("--info-arquivo \"{c}\""), "", SW_SHOWNORMAL);
+    true
+}
 fn pegar(h: HWND) {
     {
         let mut g = VISTAS.lock().unwrap();
@@ -296,6 +312,14 @@ mod testes {
         assert_eq!(letra_de_unidade("C:"), None);
         let existe = |p: &str| p == "C:\\";
         assert_eq!(caminho_de("C:\\", "", "", existe), Some("C:".into()));
+    }
+    #[test]
+    fn caminho_pedido_pela_mesa() {
+        let existe = |p: &str| p == "D:\\" || p == "C:\\Users\\x\\Desktop";
+        assert_eq!(caminho_direto("D:\\", existe), Some("D:".into()));
+        assert_eq!(caminho_direto("C:\\Users\\x\\Desktop", existe), Some("C:\\Users\\x\\Desktop".into()));
+        assert_eq!(caminho_direto("::{645FF040-5081-101B-9F08-00AA002F954E}", existe), None);
+        assert_eq!(caminho_direto("", existe), None);
     }
     #[test]
     fn titulos() {

@@ -2062,6 +2062,9 @@ fn disco_obj<T: Interface>(raiz: &str, bhid: &GUID) -> Option<T> {
 }
 /// um verbo do Windows ("properties", "eject") no disco
 fn disco_verbo(owner: HWND, raiz: &str, verbo: &str) {
+    if verbo == "properties" && crate::propriedades::direto(raiz) {
+        return;
+    }
     let Some(cm) = disco_obj::<IContextMenu>(raiz, &BHID_SFUIObject) else {
         log!("mesa: sem menu do shell para {raiz}");
         return;
@@ -3134,6 +3137,9 @@ fn folder_drop_target(owner: HWND, folder: &str) -> Option<IDropTarget> {
 /// um verbo do Windows ("copy", "cut", "paste", "properties") nos arquivos (ou, sem arquivos, na pasta)
 fn invoke_verb(owner: HWND, folder: &str, paths: &[String], verb: &str) {
     let alvo: Vec<String> = if paths.is_empty() { vec![folder.to_string()] } else { paths.to_vec() };
+    if verb == "properties" && alvo.len() == 1 && crate::propriedades::direto(&alvo[0]) {
+        return;
+    }
     let Some(cm) = ui_object::<IContextMenu>(owner, &alvo) else { return };
     unsafe {
         let v = std::ffi::CString::new(verb).unwrap();
