@@ -3380,6 +3380,7 @@ unsafe fn paint_on(dc: &ID2D1DeviceContext, in_glass: bool, fade: f32, scale: f3
                 if let Ok(clip) = ui::d2d().CreateRoundedRectangleGeometry(&comum::rr(r, 10.0, 10.0)) {
                     let lp = D2D1_LAYER_PARAMETERS1 { contentBounds: rf(-1e7, -1e7, 1e7, 1e7), geometricMask: std::mem::ManuallyDrop::new(Some(clip.cast().unwrap())), maskAntialiasMode: D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, maskTransform: mat::ident(), opacity: 1.0, opacityBrush: std::mem::ManuallyDrop::new(None), layerOptions: D2D1_LAYER_OPTIONS1_NONE };
                     dc.PushLayer(&lp, None);
+                    drop(std::mem::ManuallyDrop::into_inner(lp.geometricMask)); // o D2D guarda a própria referência
                     br.SetColor(&p.card);
                     dc.FillRectangle(&r, &br);
                     draw_icon(&rt, &br, &rs, r, &p);
