@@ -115,6 +115,16 @@ fn nomes_do_campo(results: &[String]) -> String {
         _ => results.iter().map(|r| format!("\"{}\"", file_name(r))).collect::<Vec<_>>().join(" "),
     }
 }
+/// "Texto|*.txt||Todos|*.*": os tipos como o Finder lê em --tipos. Um '|' no nome ou um padrão vazio se misturava com o
+/// separador: o padrão lido não servia para nenhum arquivo e a janela só mostrava pastas (issue #615)
+fn tipos_do_cmd(tipos: &[(String, String)]) -> String {
+    let um = |(nome, padrao): &(String, String)| {
+        let padrao = padrao.replace('|', ";");
+        let padrao = if padrao.trim_matches([' ', ';']).is_empty() { "*.*" } else { padrao.as_str() };
+        format!("{}|{padrao}", nome.replace('|', " "))
+    };
+    tipos.iter().map(um).collect::<Vec<_>>().join("||")
+}
 /// aspas do jeito que o CommandLineToArgvW do Finder entende: barras antes de aspa dobram e aspas internas são escapadas
 /// (só pôr aspas em volta quebrava tudo com uma pasta "D:\": issue #19)
 fn q(s: &str) -> String {
@@ -308,7 +318,7 @@ impl IModalWindow_Impl for $t {
                     cmd += " --sem-confirmar";
                 }
                 if !st.types.is_empty() {
-                    let t = st.types.iter().map(|(d, sp)| format!("{d}|{sp}")).collect::<Vec<_>>().join("||");
+                    let t = tipos_do_cmd(&st.types);
                     cmd += &format!(" --tipos {} --tipo {}", q(&t), st.type_index.max(1) - 1);
                 }
                 if !st.file_name.is_empty() {
@@ -1021,7 +1031,18 @@ fn _usa(x: &[u16]) -> String {
 
 #[cfg(test)]
 mod testes {
-    use super::nomes_do_campo;
+    use super::{nomes_do_campo, tipos_do_cmd};
+    /// a mesma leitura do --tipos no Finder (apps/finder/src/main.rs)
+    fn le(cmd: &str) -> Vec<(&str, &str)> {
+        cmd.split("||").filter_map(|um| um.split_once('|')).collect()
+    }
+    #[test]
+    fn tipos_com_barra_ou_sem_padrao_chegam_inteiros() {
+        let t = |n: &str, p: &str| (n.to_string(), p.to_string());
+        assert_eq!(le(&tipos_do_cmd(&[t("Texto", "*.txt;*.md"), t("Todos", "*.*")])), [("Texto", "*.txt;*.md"), ("Todos", "*.*")]);
+        assert_eq!(le(&tipos_do_cmd(&[t("Anexos", ""), t("Todos", "*.*")])), [("Anexos", "*.*"), ("Todos", "*.*")]);
+        assert_eq!(le(&tipos_do_cmd(&[t("", ""), t("Fotos|Vídeos", "*.png|*.mp4")])), [("", "*.*"), ("Fotos Vídeos", "*.png;*.mp4")]);
+    }
     #[test]
     fn um_nome_ou_varios_entre_aspas() {
         assert_eq!(nomes_do_campo(&[r"C:\a\x.png".into()]), "x.png");
