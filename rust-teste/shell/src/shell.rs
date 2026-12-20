@@ -443,6 +443,12 @@ pub fn alheias_no_topo() -> Vec<HWND> {
                 let mut pid = 0;
                 GetWindowThreadProcessId(w, Some(&mut pid));
                 if pid == eu {
+                    // os cantos arredondados da tela ficam acima de tudo: parar neles escondia a camada do
+                    // Print Screen logo abaixo, e a barra de menus subia por cima dela (issue #560)
+                    if crate::cantos_tela::eh_canto(w) {
+                        w = next;
+                        continue;
+                    }
                     break; // daqui para baixo já estavam abaixo das nossas
                 }
                 let mut cloak = 0u32;
@@ -483,7 +489,8 @@ pub fn devolve_alheias(v: &[HWND]) {
             if w.0.is_null() || !visitadas.insert(w.0) || GetWindowLongW(w, GWL_EXSTYLE) as u32 & WS_EX_TOPMOST.0 == 0 {
                 return;
             }
-            if nossa(w) && IsWindowVisible(w).as_bool() {
+            // os cantos da tela continuam por cima de tudo
+            if nossa(w) && IsWindowVisible(w).as_bool() && !crate::cantos_tela::eh_canto(w) {
                 nossas.push(w);
             }
             w = GetWindow(w, GW_HWNDNEXT).unwrap_or_default();
@@ -789,5 +796,63 @@ pub fn roda_na_interface(l: LPARAM) {
     if l.0 != 0 {
         let f = unsafe { Box::from_raw(l.0 as *mut Tarefa) };
         f();
+    }
+}
+
+#[cfg(test)]
+mod testes_alheias {
+    use super::*;
+    use comum::windows::core::w;
+
+    const TITULO: PCWSTR = w!("WacOS test 560");
+
+    /// roda só no processo filho do teste de baixo: uma janela "sempre por cima" de outro programa
+    #[test]
+    #[ignore]
+    fn filho_com_janela_no_topo() {
+        unsafe {
+            let _h = CreateWindowExW(WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, w!("STATIC"), TITULO, WS_POPUP | WS_VISIBLE, -9000, -9000, 8, 8, None, None, None, None).unwrap();
+            let fim = std::time::Instant::now() + std::time::Duration::from_secs(20);
+            let mut m = MSG::default();
+            while std::time::Instant::now() < fim {
+                while PeekMessageW(&mut m, None, 0, 0, PM_REMOVE).as_bool() {
+                    DispatchMessageW(&m);
+                }
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+        }
+    }
+
+    // issue #560: com o canto arredondado por cima, a janela do outro programa continua sendo achada
+    #[test]
+    fn canto_da_tela_nao_esconde_a_janela_alheia() {
+        unsafe extern "system" fn padrao(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT {
+            unsafe { DefWindowProcW(h, m, w, l) }
+        }
+        let mut filho = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "shell::testes_alheias::filho_com_janela_no_topo", "--ignored"])
+            .stdout(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let mut achou = false;
+        unsafe {
+            RegisterClassW(&WNDCLASSW { lpfnWndProc: Some(padrao), lpszClassName: w!("WacOSCantosTela"), ..Default::default() });
+            let canto = CreateWindowExW(WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, w!("WacOSCantosTela"), w!(""), WS_POPUP | WS_VISIBLE, -9000, -9000, 8, 8, None, None, None, None).unwrap();
+            for _ in 0..200 {
+                if let Ok(alheia) = FindWindowW(None, TITULO) {
+                    let _ = SetWindowPos(alheia, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+                    let _ = SetWindowPos(canto, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+                    if alheias_no_topo().contains(&alheia) {
+                        achou = true;
+                        break;
+                    }
+                }
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+            let _ = DestroyWindow(canto);
+        }
+        let _ = filho.kill();
+        let _ = filho.wait();
+        assert!(achou);
     }
 }
