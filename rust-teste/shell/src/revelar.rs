@@ -304,7 +304,7 @@ fn comp_show(desk: &[HWND], k: f32) -> bool {
     }
     let t0 = anim::now();
     let got = crate::fotojanela::windows(&hs, &srcs, 150);
-    if got.iter().any(|g| g.surf.is_none()) {
+    if got.len() != hs.len() || got.iter().any(|g| g.surf.is_none()) {
         log!("revelar: sem foto de uma janela; quadro a quadro");
         return false;
     }
