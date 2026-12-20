@@ -3037,7 +3037,10 @@ unsafe fn paint_on(rt: &ID2D1RenderTarget, k: f32, lbox: Option<LabelBox>) {
     let l = apps::list();
     // ícones de vidro (Transparente/Tingido) com o vidro pela GPU: cada ícone ganha uma lente do shader atrás, na
     // janela de fundo do Dock (o corpo do ícone é 80 % do quadro, cantos de 22,5 %, como a grade do macOS)
-    let com_lentes = !leo && st.glass && st.foto.is_none() && backdrop::real() && backdrop::vidro_gpu() && matches!(ui::icon_style().as_str(), "transparente" | "tingido");
+    // com a Ampliação ativa, não: a lente é pintada na janela de fundo, que é redimensionada e apresentada à parte da
+    // janela dos ícones, e ficava um quadro atrás do ícone crescendo; a borda dela aparecia como uma caixa em volta
+    let ampliando = st.magnify && st.mag_amt > 0.001;
+    let com_lentes = !leo && !ampliando && st.glass && st.foto.is_none() && backdrop::real() && backdrop::vidro_gpu() && matches!(ui::icon_style().as_str(), "transparente" | "tingido");
     let bgw = rect_to_win(bg);
     st.lentes.clear();
     for i in 0..st.items.len() {
