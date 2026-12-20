@@ -332,6 +332,10 @@ fn le_atalho_spot() -> i32 {
         _ => 0,
     }
 }
+/// issue #350: o Win+U só é nosso com "Abrir o Ajustes do WacOS no lugar das Configurações do Windows" ligado
+fn win_u_nosso(vk: u32, modificador: bool, ligado: impl Fn() -> bool) -> bool {
+    vk == 'U' as u32 && !modificador && ligado()
+}
 unsafe extern "system" fn key_hook(code: i32, w: WPARAM, l: LPARAM) -> LRESULT {
     GANCHO_VISTO.store(GetTickCount(), Ordering::Relaxed);
     let next = || CallNextHookEx(HHOOK(KB_HOOK.load(Ordering::Relaxed) as *mut _), code, w, l);
@@ -709,6 +713,15 @@ unsafe extern "system" fn key_hook(code: i32, w: WPARAM, l: LPARAM) -> LRESULT {
     if st.win_down && down && !st.win_combo && vk == 'I' as u32 {
         eat(st);
         post(WM_APP_SETTINGS, 0, 0); // Win+I: o nosso Ajustes do Sistema
+        return LRESULT(1);
+    }
+    if st.win_down && down && win_u_nosso(vk, shift || ctrl || alt, crate::configuracoes::ligado) {
+        // issue #350: com o Ajustes no lugar do Configurações, o Win+U ainda abria o do Windows, que piscava até ser
+        // trocado. A repetição da tecla segurada também fica aqui
+        if !st.win_combo {
+            post(WM_APP_SETTINGS, 1, 0);
+        }
+        eat(st);
         return LRESULT(1);
     }
     if st.win_down && down && (vk == 'A' as u32 || vk == 'N' as u32) && !shift && !ctrl && !alt {
@@ -3160,7 +3173,8 @@ unsafe extern "system" fn msg_proc(h: HWND, m: u32, w_: WPARAM, l: LPARAM) -> LR
             return LRESULT(0);
         }
         WM_APP_SETTINGS => {
-            shell::open_settings("");
+            // 1 = Win+U: a Acessibilidade (issue #350)
+            shell::open_settings(if w_.0 == 1 { "ms-settings:easeofaccess" } else { "" });
             return LRESULT(0);
         }
         WM_WORKSPACE_ARROW => {
@@ -3754,6 +3768,15 @@ mod tests {
         assert!(!super::vigia_teclado(&a(&["--mesa-vigia", "1234"])));
         // argumentos ruins: o modo é reconhecido e sai na hora, sem virar um Shell
         assert!(super::vigia_teclado(&a(&["--teclado-vigia", "x"])));
+    }
+
+    #[test]
+    fn win_u_is_ours_only_when_replacing_windows_settings() {
+        use super::win_u_nosso;
+        assert!(win_u_nosso('U' as u32, false, || true));
+        assert!(!win_u_nosso('U' as u32, false, || false)); // ajuste desligado: o Windows trata
+        assert!(!win_u_nosso('U' as u32, true, || true)); // Win+Ctrl+U etc.
+        assert!(!win_u_nosso('I' as u32, false, || true));
     }
 }
 
