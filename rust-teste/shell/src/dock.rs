@@ -347,6 +347,8 @@ struct D {
     lentes: Vec<(RectF, f32)>,
     items: Vec<It>,
     bmps: HashMap<String, Option<ID2D1Bitmap>>,
+    /// a placa de cada ícone (fração do bitmap) para a lente do vidro; None = sem formato de placa (sem lente)
+    placas: HashMap<usize, (ID2D1Bitmap, Option<[f32; 4]>)>,
     bmp_rt: usize,
     tf_label: Option<IDWriteTextFormat>,
     mouse_x: f32,
@@ -529,6 +531,7 @@ fn new_d() -> D {
         lentes: Vec::new(),
         items: Vec::new(),
         bmps: HashMap::new(),
+        placas: HashMap::new(),
         bmp_rt: 0,
         tf_label: None,
         mouse_x: -1.0,
@@ -1348,6 +1351,7 @@ fn reset_bmps(rt: &ID2D1RenderTarget) {
     let k = ui::chave_alvo(rt);
     if d().bmp_rt != k {
         d().bmps.clear();
+        d().placas.clear();
         d().bmp_rt = k;
     }
 }
@@ -1684,11 +1688,13 @@ fn fixo_proprio(rt: &ID2D1RenderTarget, nome: &str) -> Option<ID2D1Bitmap> {
     let img = if f.is_empty() { None } else { apps::load_custom_icon(&f) };
     d().custom_icon.insert(ck, img.is_some());
     let mut img = img?;
+    let pl = placa_do_icone(img.w, img.h, &img.px);
     let st = ui::icon_style();
     if st != "padrao" {
         ui::style_icon(img.w, img.h, &mut img.px, &st);
     }
     let b = ui::bitmap(rt, img.w, img.h, &img.px);
+    guarda_placa(&b, pl);
     d().bmps.insert(bk, b.clone());
     b
 }
@@ -1703,11 +1709,13 @@ fn icon_bitmap(rt: &ID2D1RenderTarget, a: &mut App) -> Option<ID2D1Bitmap> {
         let img = if f.is_empty() { None } else { apps::load_custom_icon(&f) };
         d().custom_icon.insert(a.id.clone(), img.is_some());
         if let Some(mut img) = img {
+            let pl = placa_do_icone(img.w, img.h, &img.px);
             let st = ui::icon_style();
             if st != "padrao" {
                 ui::style_icon(img.w, img.h, &mut img.px, &st);
             }
             let b = ui::bitmap(rt, img.w, img.h, &img.px);
+            guarda_placa(&b, pl);
             d().bmps.insert(pk, b.clone());
             if b.is_some() {
                 a.mac = true;
@@ -1746,12 +1754,58 @@ fn icon_bitmap(rt: &ID2D1RenderTarget, a: &mut App) -> Option<ID2D1Bitmap> {
     if jail_on && !is_tile_shaped(a.iw, a.ih, &base) {
         base = jail(a.iw, a.ih, &base, st == "escuro");
     }
+    let pl = placa_do_icone(a.iw, a.ih, &base);
     if st != "padrao" {
         ui::style_icon(a.iw, a.ih, &mut base, &st);
     }
     let b = if base.is_empty() { None } else { ui::bitmap(rt, a.iw, a.ih, &base) };
+    guarda_placa(&b, pl);
     d().bmps.insert(key, b.clone());
     b
+}
+/// guarda onde fica a placa do ícone no bitmap, para a lente do vidro coincidir com ela
+fn guarda_placa(b: &Option<ID2D1Bitmap>, placa: Option<[f32; 4]>) {
+    if let Some(b) = b {
+        let placas = &mut d().placas;
+        if placas.len() > 512 {
+            placas.clear();
+        }
+        placas.insert(b.as_raw() as usize, (b.clone(), placa));
+    }
+}
+/// a placa (quadrado arredondado) do ícone em fração do bitmap: [esquerda, topo, direita, baixo]. None quando o
+/// desenho não é uma placa (forma livre): aí a lente quadrada aparecia em volta como uma caixa
+fn placa_do_icone(w: u32, h: u32, px: &[u8]) -> Option<[f32; 4]> {
+    if w == 0 || h == 0 || px.len() < (w * h * 4) as usize {
+        return None;
+    }
+    // só o corpo (alfa >= 128): a sombra suave dos ícones do Mac não entra
+    let (mut x0, mut y0, mut x1, mut y1) = (w as i32, h as i32, -1i32, -1i32);
+    for y in 0..h {
+        for x in 0..w {
+            if px[((y * w + x) * 4 + 3) as usize] >= 128 {
+                x0 = x0.min(x as i32);
+                x1 = x1.max(x as i32);
+                y0 = y0.min(y as i32);
+                y1 = y1.max(y as i32);
+            }
+        }
+    }
+    if x1 < 0 {
+        return None;
+    }
+    let (bw, bh) = ((x1 - x0 + 1) as f32, (y1 - y0 + 1) as f32);
+    if bw / bh < 0.9 || bw / bh > 1.1 {
+        return None;
+    }
+    let a = |fx: f32, fy: f32| {
+        let (x, y) = (x0 + (fx * (bw - 1.0)) as i32, y0 + (fy * (bh - 1.0)) as i32);
+        px[((y as u32 * w + x as u32) * 4 + 3) as usize]
+    };
+    if ![(0.5, 0.06), (0.06, 0.5), (0.94, 0.5), (0.5, 0.94), (0.5, 0.5), (0.2, 0.2), (0.8, 0.8)].iter().all(|q| a(q.0, q.1) >= 200) {
+        return None;
+    }
+    Some([x0 as f32 / w as f32, y0 as f32 / h as f32, (x1 + 1) as f32 / w as f32, (y1 + 1) as f32 / h as f32])
 }
 /// magnification weight for distance d (in units of the reach): smoothstep when physics=true, else classic cos²
 fn mag_curve_with(d: f32, physics: bool) -> f32 {
@@ -3121,9 +3175,24 @@ unsafe fn paint_on(rt: &ID2D1RenderTarget, k: f32, lbox: Option<LabelBox>) {
         let ir = rf(it.cx - art / 2.0, baseline - (s + art) / 2.0 + dy, it.cx + art / 2.0, baseline - (s - art) / 2.0 + dy);
         if com_lentes && b.is_some() && matches!(it.kind, Kind::App | Kind::Launchpad) && !(st.dragging && i as i32 == st.press) {
             let iw = up(ir);
-            let (cx, cy, c) = ((iw.left + iw.right) / 2.0, (iw.top + iw.bottom) / 2.0, s * 0.80 / 2.0);
-            let lr = rf((cx - c - bgw.left) * k, (cy - c - bgw.top) * k, (cx + c - bgw.left) * k, (cy + c - bgw.top) * k);
-            st.lentes.push((lr, 2.0 * c * 0.225 * k));
+            // a lente segue a placa do próprio ícone (o tamanho dela muda de ícone para ícone); sem placa, sem lente
+            let placa = b.as_ref().and_then(|bb| st.placas.get(&(bb.as_raw() as usize))).map(|p| p.1);
+            let caixa = match placa {
+                Some(Some(f)) => {
+                    let (ww, hh) = (iw.right - iw.left, iw.bottom - iw.top);
+                    Some(rf(iw.left + f[0] * ww, iw.top + f[1] * hh, iw.left + f[2] * ww, iw.top + f[3] * hh))
+                }
+                Some(None) => None,
+                None => {
+                    // ícone do pacote (sem registro): o corpo é 80 % do quadro, como a grade do macOS
+                    let (cx, cy, c) = ((iw.left + iw.right) / 2.0, (iw.top + iw.bottom) / 2.0, s * 0.80 / 2.0);
+                    Some(rf(cx - c, cy - c, cx + c, cy + c))
+                }
+            };
+            if let Some(cx) = caixa {
+                let lr = rf((cx.left - bgw.left) * k, (cx.top - bgw.top) * k, (cx.right - bgw.left) * k, (cx.bottom - bgw.top) * k);
+                st.lentes.push((lr, (cx.right - cx.left).min(cx.bottom - cx.top) * 0.225 * k));
+            }
         }
         if let Some(bb) = &b {
             reflect(baseline + dy, &|| rt.DrawBitmap(bb, Some(&ir), 1.0, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, None));
@@ -5738,6 +5807,35 @@ mod dock_apple_curves_tests {
 #[cfg(test)]
 mod dock_middle_close_tests {
     use super::*;
+
+    #[test]
+    fn lens_follows_the_icon_plate_and_skips_free_shapes() {
+        // placa de 64 px no meio de um bitmap de 128 (como um ícone do Windows dentro da margem)
+        let (w, h) = (128u32, 128u32);
+        let mut px = vec![0u8; (w * h * 4) as usize];
+        for y in 32..96 {
+            for x in 32..96 {
+                px[((y * w + x) * 4 + 3) as usize] = 255;
+            }
+        }
+        assert_eq!(placa_do_icone(w, h, &px), Some([0.25, 0.25, 0.75, 0.75]));
+        // forma livre (uma faixa): sem lente
+        let mut faixa = vec![0u8; (w * h * 4) as usize];
+        for y in 60..68 {
+            for x in 0..128 {
+                faixa[((y * w + x) * 4 + 3) as usize] = 255;
+            }
+        }
+        assert_eq!(placa_do_icone(w, h, &faixa), None);
+        // anel (miolo vazio): sem lente
+        let mut anel = px.clone();
+        for y in 48..80 {
+            for x in 48..80 {
+                anel[((y * w + x) * 4 + 3) as usize] = 0;
+            }
+        }
+        assert_eq!(placa_do_icone(w, h, &anel), None);
+    }
 
     #[test]
     fn middle_click_decides_none_close_show_and_hide() {
