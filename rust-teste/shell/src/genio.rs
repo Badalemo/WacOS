@@ -1797,8 +1797,17 @@ fn wanted(h: HWND) -> bool {
         let ex = WINDOW_EX_STYLE(GetWindowLongW(h, GWL_EXSTYLE) as u32);
         // janelas de moldura própria (Chromium maximizado, ChatGPT, Spotify...) vêm sem WS_CAPTION: o gênio as recusava e
         // elas sumiam sem animação. Quem tem o botão de minimizar também vale (como no #494 da edição C++)
-        !ex.contains(WS_EX_TOOLWINDOW) && st.0 & (WS_CAPTION.0 | WS_MINIMIZEBOX.0) != 0 && !jogo_sem_animacao(h)
+        !ex.contains(WS_EX_TOOLWINDOW) && st.0 & (WS_CAPTION.0 | WS_MINIMIZEBOX.0) != 0 && !frameless_overlay(st, ex) && !jogo_sem_animacao(h)
     }
+}
+/// issue #658: a floating panel with no native frame (the Recordly HUD) is mostly transparent, and the snapshot is made
+/// opaque, so the empty area around it showed up as a black box. The open animation already skips these windows
+fn frameless_overlay(st: WINDOW_STYLE, ex: WINDOW_EX_STYLE) -> bool {
+    let framed = st.0 & WS_CAPTION.0 == WS_CAPTION.0 || st.contains(WS_THICKFRAME);
+    !framed && (ex.contains(WS_EX_TOPMOST) || ex.contains(WS_EX_LAYERED))
+}
+fn is_frameless_overlay(h: HWND) -> bool {
+    unsafe { frameless_overlay(WINDOW_STYLE(GetWindowLongW(h, GWL_STYLE) as u32), WINDOW_EX_STYLE(GetWindowLongW(h, GWL_EXSTYLE) as u32)) }
 }
 /// jogo (pela classe da janela ou pelo programa): com "Animar jogos ao minimizar" desligado (o padrão), o jogo
 /// minimiza e volta na hora, sem o gênio/escala; no Alt+Tab de um jogo em tela cheia não se espera a animação acabar
@@ -2228,7 +2237,7 @@ pub fn phase(h: HWND) -> i32 {
 }
 /// clique na miniatura do Dock: a janela sai do lugar dela (tela) e volta pelo funil
 pub fn restore(h: HWND, from_slot: RECT) -> bool {
-    if s().ov.0.is_null() || !ligado() || jogo_sem_animacao(h) {
+    if s().ov.0.is_null() || !ligado() || is_frameless_overlay(h) || jogo_sem_animacao(h) {
         return false;
     }
     start(h, from_slot, true);
@@ -2256,5 +2265,21 @@ pub fn remembered_rect(h: HWND) -> Option<RECT> {
         } else {
             None
         }
+    }
+}
+
+#[cfg(test)]
+mod overlay_tests {
+    use super::*;
+
+    #[test]
+    fn transparent_overlays_skip_the_genie_but_app_windows_keep_it() {
+        // Electron transparent + alwaysOnTop: no caption or sizing border, minimize box kept
+        assert!(frameless_overlay(WS_MINIMIZEBOX | WS_SYSMENU, WS_EX_TOPMOST));
+        assert!(frameless_overlay(WS_MINIMIZEBOX, WS_EX_LAYERED));
+        // custom title bars keep the sizing border; a pinned normal window keeps its caption
+        assert!(!frameless_overlay(WS_THICKFRAME | WS_MINIMIZEBOX, WS_EX_TOPMOST));
+        assert!(!frameless_overlay(WS_CAPTION | WS_MINIMIZEBOX, WS_EX_TOPMOST));
+        assert!(!frameless_overlay(WS_MINIMIZEBOX, WINDOW_EX_STYLE(0)));
     }
 }
