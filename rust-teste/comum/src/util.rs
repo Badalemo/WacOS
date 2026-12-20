@@ -585,10 +585,14 @@ pub fn agora_utc() -> windows::Win32::Foundation::SYSTEMTIME {
 /// agora na hora local (na foto com o agora fixo: no fuso da foto)
 pub fn agora_local() -> windows::Win32::Foundation::SYSTEMTIME {
     use windows::Win32::System::Time::*;
-    if let (Some(u), Some(z)) = (foto_agora_utc(), foto_fuso()) {
-        let mut out = windows::Win32::Foundation::SYSTEMTIME::default();
-        if unsafe { SystemTimeToTzSpecificLocalTimeEx(Some(&z), &u, &mut out) }.is_ok() {
-            return out;
+    // Do not enumerate Windows time zones on every live clock read.
+    // The tuple evaluated foto_fuso() even without WACOS_FOTO_AGORA.
+    if let Some(u) = foto_agora_utc() {
+        if let Some(z) = foto_fuso() {
+            let mut out = windows::Win32::Foundation::SYSTEMTIME::default();
+            if unsafe { SystemTimeToTzSpecificLocalTimeEx(Some(&z), &u, &mut out) }.is_ok() {
+                return out;
+            }
         }
     }
     unsafe { windows::Win32::System::SystemInformation::GetLocalTime() }
