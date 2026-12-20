@@ -1569,6 +1569,11 @@ unsafe fn draw_rows(rt: &ID2D1RenderTarget, br: &ID2D1SolidColorBrush, pal: &Pal
     }
     rt.PopAxisAlignedClip();
 }
+/// O histórico cresce da direita para a esquerda com o mesmo passo desde a primeira leitura.
+fn history_axis(n: i32, samples: i32, width: f32) -> (i32, f32) {
+    let have = (samples - 1).clamp(2, n);
+    (n - have, width / (n - 1) as f32)
+}
 /// gráfico de área; mirror: a segunda série vai para baixo do eixo (disco e rede, como no Mac)
 #[allow(clippy::too_many_arguments)]
 unsafe fn graph(rt: &ID2D1RenderTarget, br: &ID2D1SolidColorBrush, r: RectF, va: &[f32], ca: Cor, vb: Option<&[f32]>, cb: Cor, mirror: bool, stack: bool) {
@@ -1579,12 +1584,11 @@ unsafe fn graph(rt: &ID2D1RenderTarget, br: &ID2D1SolidColorBrush, r: RectF, va:
     let samples = co().samples;
     let path = |v: &[f32], under: Option<&[f32]>, sign: f32, c: Cor| {
         let n = v.len() as i32;
-        let have = (samples - 1).clamp(2, n); // o gráfico nasce na direita e anda para a esquerda
-        let x = |i: i32| r.left + wd * (i - (n - have)) as f32 / (have - 1) as f32;
+        let (i0, step) = history_axis(n, samples, wd);
+        let x = |i: i32| r.left + step * i as f32;
         let u = |i: i32| under.map(|u| u[i as usize]).unwrap_or(0.0);
         let y = |i: i32| base - sign * (u(i) + v[i as usize]) * amp;
         let yu = |i: i32| base - sign * u(i) * amp;
-        let i0 = n - have;
         let Ok(g) = d2d().CreatePathGeometry() else { return };
         let Ok(sk) = g.Open() else { return };
         sk.BeginFigure(pt(x(i0), yu(i0)), D2D1_FIGURE_BEGIN_FILLED);
@@ -2726,6 +2730,17 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn history_grows_from_the_right_without_rescaling() {
+        let n = HIST as i32;
+        let width = (n - 1) as f32 * 4.0;
+        for (samples, visible) in [(0, 2), (3, 2), (4, 3), (20, 19), (n + 1, n), (n + 20, n)] {
+            let (first, step) = history_axis(n, samples, width);
+            assert_eq!(step * (n - 1) as f32, width);
+            assert_eq!(step * first as f32, width - 4.0 * (visible - 1) as f32);
+        }
+    }
 
     #[test]
     fn snapshot_leaves_the_buffer_with_the_sampler() {
