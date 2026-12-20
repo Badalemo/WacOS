@@ -845,15 +845,20 @@ unsafe extern "system" fn key_hook(code: i32, w: WPARAM, l: LPARAM) -> LRESULT {
         post(WM_APP_WINKEY, vk as usize, 0);
         return LRESULT(1);
     }
-    if st.win_down && down && !st.win_combo && vk == 'X' as u32 && !shift && !ctrl && !alt && crate::winx::ligado() {
-        eat(st);
-        post(WM_APP_WINKEY, vk as usize, 0); // Win+X: o menu do Mac (winx.rs, winx_mac=1)
-        return LRESULT(1);
-    }
-    if st.win_down && down && !st.win_combo && vk == 'P' as u32 && !shift && !ctrl && !alt && crate::projetar::ligado() {
-        eat(st);
-        post(WM_APP_WINKEY, vk as usize, 0); // Win+P: projetar no menu do Mac (projetar.rs, projetar_mac=1)
-        return LRESULT(1);
+    if st.win_down && down && !shift && !ctrl && !alt {
+        // Win+X: o menu do Mac (winx.rs, winx_mac=1); Win+P: projetar no menu do Mac (projetar.rs, projetar_mac=1)
+        match menu_do_win(vk, st.win_combo, crate::winx::ligado, crate::projetar::ligado) {
+            MenuDoWin::Abre => {
+                eat(st);
+                post(WM_APP_WINKEY, vk as usize, 0);
+                return LRESULT(1);
+            }
+            MenuDoWin::Engole => {
+                eat(st);
+                return LRESULT(1);
+            }
+            MenuDoWin::Passa => {}
+        }
     }
     if st.win_down && down && !st.win_combo && mesa::standalone() && vk == 'R' as u32 {
         eat(st);
@@ -873,6 +878,22 @@ unsafe extern "system" fn key_hook(code: i32, w: WPARAM, l: LPARAM) -> LRESULT {
         }
     }
     next()
+}
+#[derive(Debug, PartialEq, Eq)]
+enum MenuDoWin {
+    Abre,
+    Engole,
+    Passa,
+}
+/// issues #162 e #118: Win+X e Win+P com o nosso menu ligado. A repetição da tecla, e o segundo toque com o Win ainda
+/// segurado, são engolidos: passando, o Windows abria o menu dele por cima do nosso
+fn menu_do_win(vk: u32, win_combo: bool, winx: impl Fn() -> bool, projetar: impl Fn() -> bool) -> MenuDoWin {
+    let nosso = (vk == 'X' as u32 && winx()) || (vk == 'P' as u32 && projetar());
+    match (nosso, win_combo) {
+        (false, _) => MenuDoWin::Passa,
+        (true, false) => MenuDoWin::Abre,
+        (true, true) => MenuDoWin::Engole,
+    }
 }
 /// issue #568: a ação de um atalho escolhido pelo usuário (código = índice em teclas::ACOES + 1). Só avisos postados:
 /// o gancho não pode demorar
@@ -3670,6 +3691,19 @@ pub fn rodar(args: &[String]) -> i32 {
 #[cfg(test)]
 mod tests {
     use super::key_thread_needed;
+
+    #[test]
+    fn held_win_x_and_win_p_never_reach_windows() {
+        use super::{menu_do_win, MenuDoWin};
+        let (sim, nao) = (|| true, || false);
+        for vk in ['X' as u32, 'P' as u32] {
+            assert_eq!(menu_do_win(vk, false, sim, sim), MenuDoWin::Abre);
+            assert_eq!(menu_do_win(vk, true, sim, sim), MenuDoWin::Engole);
+            assert_eq!(menu_do_win(vk, true, nao, nao), MenuDoWin::Passa);
+        }
+        assert_eq!(menu_do_win('P' as u32, false, sim, nao), MenuDoWin::Passa);
+        assert_eq!(menu_do_win('L' as u32, false, sim, sim), MenuDoWin::Passa);
+    }
 
     #[test]
     fn only_single_display_fullscreen_games_defer_the_fallback_scan() {
