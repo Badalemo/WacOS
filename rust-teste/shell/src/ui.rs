@@ -2794,24 +2794,41 @@ pub fn load_png(path: &str) -> Option<Img> {
     let (w, h, px) = png_pixels(std::path::Path::new(path))?;
     Some(Img { w, h, px })
 }
+/// the clipboard history's PNG, already read into memory, decoded up to `limit` bytes of pixels
+pub(crate) fn decode_history_png(bytes: &[u8], limit: usize) -> Option<Img> {
+    use comum::windows::Win32::UI::Shell::SHCreateMemStream;
+    unsafe {
+        let stream = SHCreateMemStream(Some(bytes))?;
+        let wic: IWICImagingFactory = CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER).ok()?;
+        let dec = wic.CreateDecoderFromStream(&stream, std::ptr::null(), WICDecodeMetadataCacheOnDemand).ok()?;
+        let (w, h, px) = decode_pixels(&wic, &dec, limit)?;
+        Some(Img { w, h, px })
+    }
+}
 pub fn png_pixels(file: &std::path::Path) -> Option<(u32, u32, Vec<u8>)> {
     unsafe {
         let wic: IWICImagingFactory = CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER).ok()?;
         let wf = wz(&file.to_string_lossy());
         let dec = wic.CreateDecoderFromFilename(pc(&wf), None, GENERIC_READ, WICDecodeMetadataCacheOnDemand).ok()?;
-        let fr = dec.GetFrame(0).ok()?;
-        let cv = wic.CreateFormatConverter().ok()?;
-        cv.Initialize(&fr, &GUID_WICPixelFormat32bppPBGRA, WICBitmapDitherTypeNone, None, 0.0, WICBitmapPaletteTypeCustom).ok()?;
-        let (mut w, mut h) = (0, 0);
-        cv.GetSize(&mut w, &mut h).ok()?;
         // a imagem pode vir da internet (seletor de ícones, GitHub #69): tamanho absurdo não vira alocação gigante
-        if w == 0 || h == 0 || w as u64 * h as u64 > 80_000_000 {
-            return None;
-        }
-        let mut px = vec![0u8; (w * h * 4) as usize];
-        cv.CopyPixels(std::ptr::null(), w * 4, &mut px).ok()?;
-        Some((w, h, px))
+        decode_pixels(&wic, &dec, 320_000_000)
     }
+}
+unsafe fn decode_pixels(wic: &IWICImagingFactory, dec: &IWICBitmapDecoder, limit: usize) -> Option<(u32, u32, Vec<u8>)> {
+    let fr = dec.GetFrame(0).ok()?;
+    let cv = wic.CreateFormatConverter().ok()?;
+    cv.Initialize(&fr, &GUID_WICPixelFormat32bppPBGRA, WICBitmapDitherTypeNone, None, 0.0, WICBitmapPaletteTypeCustom).ok()?;
+    let (mut w, mut h) = (0, 0);
+    cv.GetSize(&mut w, &mut h).ok()?;
+    let len = (w as usize).checked_mul(h as usize)?.checked_mul(4)?;
+    if len == 0 || len > limit {
+        return None;
+    }
+    let mut px = Vec::new();
+    px.try_reserve_exact(len).ok()?;
+    px.resize(len, 0);
+    cv.CopyPixels(std::ptr::null(), w * 4, &mut px).ok()?;
+    Some((w, h, px))
 }
 /// foto inteira (JPG, PNG, WebP, HEIC...) pelo WIC, girada pelo EXIF e reduzida até max_side (o Quick Look)
 pub fn load_photo(path: &str, max_side: u32) -> Option<Img> {
