@@ -1709,6 +1709,7 @@ extern "system" fn wnd_proc(h: HWND, m: u32, w_: WPARAM, l: LPARAM) -> LRESULT {
             0x00AE | 0x00AF if CANTOS.get().2 != 0 => return LRESULT(0),
             WM_NCPAINT if CANTOS.get().2 != 0 => return LRESULT(0),
             WM_NCACTIVATE if CANTOS.get().2 != 0 => return DefWindowProcW(h, m, w_, LPARAM(-1)),
+            WM_SETTEXT => return comum::app2d::troca_titulo(h, || DefWindowProcW(h, m, w_, l)),
             WM_NCHITTEST => return hit_test_nc(h, l),
             WM_NCLBUTTONDBLCLK if w_.0 == HTCAPTION as usize => ampliacao::alternar(h), // a mesma animação do botão verde
             WM_GETMINMAXINFO => {

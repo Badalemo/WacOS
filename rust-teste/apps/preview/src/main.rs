@@ -1844,6 +1844,9 @@ extern "system" fn wnd_proc(h: HWND, m: u32, w_: WPARAM, l: LPARAM) -> LRESULT {
             }
             return LRESULT(HTCAPTION as isize);
         }
+        if a().unified && m == WM_SETTEXT {
+            return comum::app2d::troca_titulo(h, || DefWindowProcW(h, m, w_, l));
+        }
         match m {
             WM_PAINT => {
                 let mut ps = PAINTSTRUCT::default();
