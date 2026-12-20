@@ -74,6 +74,8 @@ struct Anim {
     fade_at: u32,
     /// flags 4: conferindo se a janela de verdade já está desenhada
     poll_start: u32,
+    /// Prazo relativo a poll_start, para não depender da volta do GetTickCount.
+    next_sample_ms: u32,
     /// a foto não some antes disto (fim do movimento)
     min_hold: u32,
     sig_first: Vec<u8>,
@@ -347,8 +349,20 @@ fn schedule_show(h: HWND, delay_ms: u32) {
     }
 }
 
+// T_FADE também anima outras janelas a cada 15 ms. Limita só a leitura de pixels desta janela.
+fn sample_due(next: &mut u32, elapsed: u32, custom: bool) -> bool {
+    if elapsed < *next {
+        return false;
+    }
+    let interval = if elapsed < 200 { 45 } else if custom { 75 } else { 60 };
+    // Se a captura falhar, check_ready pode encerrar a espera já neste prazo.
+    let fallback = if custom { 350 } else { 100 };
+    *next = if elapsed < fallback { (elapsed + interval).min(fallback) } else { elapsed + interval };
+    true
+}
+
 /// A janela de verdade (que reapareceu por baixo da foto) já está desenhada? O Chrome/Electron mostram primeiro a imagem
-/// velha e só depois pintam o tamanho novo (layout_velho, limite de 1,2 s); nos outros apps espera parar de mudar, com
+/// velha e só depois pintam o tamanho novo (layout_velho, limite de 500 ms); nos outros apps espera parar de mudar, com
 /// limite de 350 ms.
 fn check_ready(an: &mut Anim, now: u32) -> bool {
     let movendo = an.min_hold != 0 && (now.wrapping_sub(an.min_hold) as i32) < 0;
@@ -371,6 +385,9 @@ fn check_ready(an: &mut Anim, now: u32) -> bool {
             log!("ampliar: a página não mudou de layout em {el} ms, a foto sai assim mesmo");
             return true;
         }
+        if !sample_due(&mut an.next_sample_ms, el, true) {
+            return false;
+        }
         let Some(sig) = signature(an.h, an.to) else { return !movendo && el >= 350 };
         // a janela de verdade mudou desde que apareceu e parou de mudar: o layout novo chegou
         if an.sig_first.is_empty() {
@@ -389,6 +406,9 @@ fn check_ready(an: &mut Anim, now: u32) -> bool {
     }
     if el >= 350 {
         return true;
+    }
+    if !sample_due(&mut an.next_sample_ms, el, false) {
+        return false;
     }
     let Some(sig) = signature(an.h, an.to) else { return el >= 100 };
     if an.sig_first.is_empty() {
@@ -1080,6 +1100,7 @@ pub fn shown(h: HWND) {
         if an.h == h && (an.b.v.is_some() || an.show_at != 0) && an.fade_at == 0 && an.poll_start == 0 {
             if an.flags & 4 != 0 {
                 an.poll_start = tick(); // confere a janela (check_ready)
+                an.next_sample_ms = 0;
                 an.end = an.poll_start + 2500;
                 continue;
             }
@@ -1363,6 +1384,29 @@ pub fn second_photo(h: HWND) {
 #[cfg(test)]
 mod ampliar_tests {
     use super::*;
+
+    #[test]
+    fn readiness_samples_skip_ticks_but_keep_capture_fallbacks() {
+        let mut next = 0;
+        assert!(sample_due(&mut next, 0, false));
+        assert!(!sample_due(&mut next, 15, false));
+        assert!(sample_due(&mut next, 45, false));
+        assert!(sample_due(&mut next, 90, false));
+        assert!(sample_due(&mut next, 100, false));
+        assert!(sample_due(&mut next, 210, false));
+        assert_eq!(next, 270);
+        assert!(sample_due(&mut next, 270, true));
+        assert_eq!(next, 345);
+        assert!(sample_due(&mut next, 345, true));
+        assert!(sample_due(&mut next, 350, true));
+    }
+
+    #[test]
+    fn normal_window_timeout_precedes_next_sample() {
+        let mut an = Anim { poll_start: u32::MAX - 200, next_sample_ms: 380, ..Default::default() };
+        assert!(!check_ready(&mut an, 148));
+        assert!(check_ready(&mut an, 149));
+    }
 
     fn show_job(gen: u32, delay_ms: u64) -> ShowJob {
         ShowJob { wnd: 0, gen, due: Instant::now() + Duration::from_millis(delay_ms) }
