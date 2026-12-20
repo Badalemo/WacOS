@@ -448,8 +448,7 @@ fn app_da_web(id: &str, exe: &str) -> bool {
     if !id.starts_with("aumid:") || !is_shared_browser_exe(&exe) {
         return false;
     }
-    let id = lower(id);
-    id.contains("._crx_") || id.contains("._app_") || (base_name(&exe) == "msedge.exe" && id.contains('!') && !id.contains("microsoftedge"))
+    browser_app_target(id, &exe)
 }
 /// the name is still the .exe's ("chrome"): the real one comes later, from a thread
 fn nome_provisorio(a: &App) -> bool {
@@ -1879,9 +1878,47 @@ pub(crate) fn activate_packaged_retry(target: &str) -> bool {
     activate_packaged_inner(target, "", false)
 }
 
+// O item instalado pelo navegador guarda o perfil e o identificador do site.
+// Deixe o Windows executar esse item com os parâmetros originais (#673).
+fn browser_app_target(id: &str, exe: &str) -> bool {
+    let id = lower(id);
+    id.contains("._crx_") || id.contains("._app_") || (matches!(lower(base_name(exe)).as_str(), "msedge.exe" | "msedge_proxy.exe") && id.contains('!') && !id.contains("microsoftedge"))
+}
+
+fn edge_app_shortcut(exe: &str, args: &str) -> bool {
+    let name = base_name(exe);
+    name.eq_ignore_ascii_case("msedge_proxy.exe") || (name.eq_ignore_ascii_case("msedge.exe") && args.contains("--app-id="))
+}
+
+fn retry_apps_folder(activated: bool, explorer_pending: bool, args: &str) -> bool {
+    !activated && !explorer_pending && args.is_empty()
+}
+
+fn open_apps_folder_item(id: &str) {
+    let target = wz(&format!("shell:AppsFolder\\{id}"));
+    unsafe {
+        let mut pidl = std::ptr::null_mut();
+        if SHParseDisplayName(pc(&target), None, &mut pidl, 0, None).is_err() {
+            log!("AppsFolder: item não encontrado: {id}");
+            return;
+        }
+        let mut se = SHELLEXECUTEINFOW {
+            cbSize: std::mem::size_of::<SHELLEXECUTEINFOW>() as u32,
+            fMask: SEE_MASK_IDLIST | SEE_MASK_NOASYNC,
+            lpIDList: pidl as *mut c_void,
+            nShow: SW_SHOWNORMAL.0,
+            ..Default::default()
+        };
+        if let Err(e) = ShellExecuteExW(&mut se) {
+            log!("AppsFolder: falha ao abrir {id} (0x{:08X})", e.code().0 as u32);
+        }
+        CoTaskMemFree(Some(pidl as *const c_void));
+    }
+}
+
 fn activate_packaged_inner(target: &str, args: &str, allow_explorer: bool) -> bool {
     let Some(id) = target.strip_prefix("shell:AppsFolder\\") else { return false };
-    if !id.contains('!') {
+    if !id.contains('!') || id.contains(['\\', '/']) {
         return false;
     }
     let done = Arc::new(AtomicBool::new(false));
@@ -1897,7 +1934,7 @@ fn activate_packaged_inner(target: &str, args: &str, allow_explorer: bool) -> bo
     }
     let (id, args) = (id.to_string(), args.to_string());
     std::thread::spawn(move || unsafe {
-        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+        let ci = CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
         let t0 = GetTickCount();
         let r = CoCreateInstance::<_, IApplicationActivationManager>(&ApplicationActivationManager, None, CLSCTX_LOCAL_SERVER).and_then(|am| {
             let (iw, aw) = (wz(&id), wz(&args));
@@ -1910,8 +1947,12 @@ fn activate_packaged_inner(target: &str, args: &str, allow_explorer: bool) -> bo
         }
         if r.is_err() && retry {
             shell::na_interface(Box::new(move || mesa::need_explorer(&id)));
+        } else if retry_apps_folder(r.is_ok(), retry, &args) {
+            open_apps_folder_item(&id);
         }
-        CoUninitialize();
+        if ci.is_ok() {
+            CoUninitialize();
+        }
     });
     true
 }
@@ -1930,6 +1971,9 @@ pub fn launch_no_occlusion(target: &str, args: &str, exe_hint: &str) -> bool {
     }
     unsafe {
         if let Some(id) = target.strip_prefix("shell:AppsFolder\\") {
+            if browser_app_target(id, &hint) {
+                return false;
+            }
             if id.contains('!') {
                 if hint.is_empty() || !is_chromium(&hint) {
                     return false;
@@ -1979,7 +2023,7 @@ pub fn launch_no_occlusion(target: &str, args: &str, exe_hint: &str) -> bool {
             exe = hint;
         }
     }
-    if exe.is_empty() || !std::path::Path::new(&exe).exists() {
+    if edge_app_shortcut(&exe, &cmd_args) || exe.is_empty() || !std::path::Path::new(&exe).exists() {
         return false;
     }
     let mut base = base_name(&exe).to_lowercase();
@@ -3038,6 +3082,26 @@ mod dock_match_tests {
         for dir in [&profile, &root, exe.parent().unwrap(), root.parent().unwrap(), &local.join("Google"), &local] {
             fs::remove_dir(dir).unwrap();
         }
+    }
+
+    #[test]
+    fn browser_app_targets_keep_their_registered_launch_command() {
+        assert!(browser_app_target("MSEdge._crx_example", ""));
+        assert!(browser_app_target("Example_abc!App", r"C:\Edge\msedge.exe"));
+        assert!(browser_app_target("Example_abc!App", r"C:\Edge\msedge_proxy.exe"));
+        assert!(edge_app_shortcut(r"C:\Edge\msedge_proxy.exe", ""));
+        assert!(edge_app_shortcut("MSEdge.exe", "--profile-directory=Default --app-id=example"));
+        assert!(!edge_app_shortcut("msedge.exe", "--profile-directory=Default"));
+        assert!(!browser_app_target("Microsoft.MicrosoftEdge_abc!App", r"C:\Edge\msedge.exe"));
+        assert!(!browser_app_target("Example_abc!App", r"C:\Other\app.exe"));
+    }
+
+    #[test]
+    fn apps_folder_retry_only_follows_failed_plain_activation() {
+        assert!(retry_apps_folder(false, false, ""));
+        assert!(!retry_apps_folder(true, false, ""));
+        assert!(!retry_apps_folder(false, true, ""));
+        assert!(!retry_apps_folder(false, false, "--open document"));
     }
 
     #[test]
