@@ -164,8 +164,8 @@ impl Drop for Vez {
         ATIVO.store(0, Ordering::SeqCst);
     }
 }
-/// a janela visível do Finder que já atende este processo vem para a frente
-fn traz_o_finder(pid: u32) {
+/// a janela visível do Finder que já atende este processo
+fn janela_do_finder(pid: u32) -> Option<HWND> {
     unsafe extern "system" fn cb(h: HWND, l: LPARAM) -> BOOL {
         let mut p = 0u32;
         GetWindowThreadProcessId(h, Some(&mut p));
@@ -181,13 +181,42 @@ fn traz_o_finder(pid: u32) {
         TRUE
     }
     if pid == 0 || pid == EM_PREPARO {
-        return;
+        return None;
     }
     let mut alvo = (pid, HWND::default());
     unsafe {
         let _ = EnumWindows(Some(cb), LPARAM(&mut alvo as *mut _ as isize));
-        if !alvo.1 .0.is_null() {
-            let _ = SetForegroundWindow(alvo.1);
+    }
+    (!alvo.1 .0.is_null()).then_some(alvo.1)
+}
+/// ... vem para a frente
+fn traz_o_finder(pid: u32) {
+    if let Some(h) = janela_do_finder(pid) {
+        unsafe {
+            let _ = SetForegroundWindow(h);
+        }
+    }
+}
+/// Waits for the picker while the program's messages keep running. False when the program is quitting or the wait
+/// fails: WM_QUIT goes back to the queue for the program's own loop instead of being lost here.
+unsafe fn espera_o_finder(processo: HANDLE) -> bool {
+    loop {
+        let w_ = MsgWaitForMultipleObjects(Some(&[processo]), false, INFINITE, QS_ALLINPUT);
+        if w_ == WAIT_OBJECT_0 {
+            return true;
+        }
+        if w_ == WAIT_FAILED {
+            log("  falha ao esperar o Finder");
+            return false;
+        }
+        let mut m = MSG::default();
+        while PeekMessageW(&mut m, None, 0, 0, PM_REMOVE).as_bool() {
+            if m.message == WM_QUIT {
+                PostQuitMessage(m.wParam.0 as i32);
+                return false;
+            }
+            let _ = TranslateMessage(&m);
+            DispatchMessageW(&m);
         }
     }
 }
@@ -337,9 +366,9 @@ impl IModalWindow_Impl for $t {
                 }
                 log(&format!("Show: {cmd}"));
                 drop(st);
-                if !root.0.is_null() {
-                    let _ = EnableWindow(root, false); // modal, como o original (antes de o Finder aparecer: sem 2º clique)
-                }
+                // modal, como o original (antes de o Finder aparecer: sem 2º clique); EnableWindow devolve se já estava
+                // desabilitada, e então continua assim na volta
+                let reabilita = !root.0.is_null() && !EnableWindow(root, false).as_bool();
                 let processo = match pela_reserva(&cmd) {
                     Some((hp, pid)) => {
                         // a reserva só responde depois de a janela estar na tela: este é o tempo até o 1º quadro
@@ -353,7 +382,7 @@ impl IModalWindow_Impl for $t {
                         let mut pi = PROCESS_INFORMATION::default();
                         if let Err(e) = CreateProcessW(None, PWSTR(c.as_mut_ptr()), None, None, false, PROCESS_CREATION_FLAGS(0), None, None, &si, &mut pi) {
                             log(&format!("  não abriu o Finder ({}): diálogo original", e.code().0 as u32));
-                            if !root.0.is_null() {
+                            if reabilita {
                                 let _ = EnableWindow(root, true);
                             }
                             return self.inner.Show(owner);
@@ -365,23 +394,17 @@ impl IModalWindow_Impl for $t {
                         pi.hProcess
                     }
                 };
-                loop {
-                    // espera o Finder fechar sem travar o programa (mensagens continuam)
-                    let w_ = MsgWaitForMultipleObjects(Some(&[processo]), false, INFINITE, QS_ALLINPUT);
-                    if w_ == WAIT_OBJECT_0 {
-                        break;
-                    }
-                    let mut m = MSG::default();
-                    while PeekMessageW(&mut m, None, 0, 0, PM_REMOVE).as_bool() {
-                        let _ = TranslateMessage(&m);
-                        DispatchMessageW(&m);
-                    }
-                }
                 let mut code = 1u32;
-                let _ = GetExitCodeProcess(processo, &mut code);
+                if espera_o_finder(processo) {
+                    let _ = GetExitCodeProcess(processo, &mut code);
+                } else if let Some(h) = janela_do_finder(ATIVO.load(Ordering::SeqCst)) {
+                    let _ = PostMessageW(h, WM_CLOSE, WPARAM(0), LPARAM(0));
+                }
                 let _ = CloseHandle(processo);
-                if !root.0.is_null() {
+                if reabilita {
                     let _ = EnableWindow(root, true);
+                }
+                if !root.0.is_null() {
                     let _ = SetForegroundWindow(root);
                 }
                 let mut st = self.st.borrow_mut();
@@ -1027,6 +1050,26 @@ pub extern "system" fn DllMain(h: HINSTANCE, why: u32, _: *mut core::ffi::c_void
 #[allow(dead_code)]
 fn _usa(x: &[u16]) -> String {
     from_w(x)
+}
+
+#[cfg(test)]
+mod espera_testes {
+    use super::*;
+
+    #[test]
+    fn waiting_returns_on_failure_and_keeps_the_quit_message() {
+        unsafe {
+            // a null handle makes the wait fail
+            assert!(!espera_o_finder(HANDLE::default()));
+            let busy = comum::windows::Win32::System::Threading::CreateEventW(None, true, false, None).unwrap();
+            PostQuitMessage(42);
+            assert!(!espera_o_finder(busy));
+            let mut m = MSG::default();
+            assert!(PeekMessageW(&mut m, None, WM_QUIT, WM_QUIT, PM_REMOVE).as_bool());
+            assert_eq!(m.wParam.0, 42);
+            let _ = CloseHandle(busy);
+        }
+    }
 }
 
 #[cfg(test)]
