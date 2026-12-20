@@ -1543,10 +1543,15 @@ fn load_preview(path: &str, px: i32, icon: bool, dir: bool, photo: bool, screen:
             log!("quick look: SVG não abriu ({path})");
         }
     }
-    if dir && !crate::mesa::icone_proprio(path) {
+    let pasta = if dir { crate::dock::folder_icon(path) } else { "" };
+    if dir && (!crate::mesa::icone_proprio(path) || pasta != "folder default" && crate::mesa::icone_do_windows(path)) {
         // a pasta do Mac (pacote de ícones) em todos os temas, como na mesa; antes só no Golden Gate, e nos outros vinha a
-        // pasta amarela do Windows
-        let png = ui::pack_icon("folder default");
+        // pasta amarela do Windows. Mesa, Documentos etc. têm desktop.ini com o ícone do Windows: o desenho do pacote, como
+        // no Dock (issue #174)
+        let mut png = ui::pack_icon(pasta);
+        if png.is_empty() {
+            png = ui::pack_icon("folder default");
+        }
         if !png.is_empty() {
             got = ui::load_png(&png);
         }

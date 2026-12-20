@@ -1187,6 +1187,31 @@ fn blend_reveal_annulus(
 }
 
 #[cfg(test)]
+mod icone_da_pasta_tests {
+    use super::*;
+
+    #[test]
+    fn windows_folder_icons_are_not_a_user_choice() {
+        let dir = std::env::temp_dir().join(format!("wacos-icone-pasta-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.to_string_lossy().into_owned();
+        let grava = |t: &str| {
+            let mut b = vec![0xFF, 0xFE];
+            b.extend(t.encode_utf16().flat_map(u16::to_le_bytes));
+            std::fs::write(dir.join("desktop.ini"), b).unwrap();
+            (icone_proprio(&p), icone_do_windows(&p))
+        };
+        let nome = grava("[.ShellClassInfo]\r\nLocalizedResourceName=@%SystemRoot%\\system32\\shell32.dll,-21770\r\n");
+        let windows = grava("[.ShellClassInfo]\r\nIconResource=%SystemRoot%\\system32\\imageres.dll,-112\r\nIconFile=%SystemRoot%\\system32\\shell32.dll\r\nIconIndex=-235\r\n");
+        let usuario = grava("[.ShellClassInfo]\r\nIconResource=C:\\Icones\\azul.ico,0\r\n");
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(nome, (false, false));
+        assert_eq!(windows, (true, true));
+        assert_eq!(usuario, (true, false));
+    }
+}
+
+#[cfg(test)]
 mod mesa_reveal_tests {
     use super::*;
 
@@ -6127,15 +6152,21 @@ pub fn papel(key: &mut usize) -> Option<(RECT, Option<(i32, i32, Vec<u8>)>)> {
 }
 /// o desktop.ini só conta quando ele troca o ícone (muitos só traduzem o nome)
 pub(crate) fn icone_proprio(pasta: &str) -> bool {
+    !icones_do_ini(pasta).is_empty()
+}
+/// o ícone do desktop.ini é o que o próprio Windows põe nas pastas dele (Mesa, Documentos...): não foi escolha do usuário
+pub(crate) fn icone_do_windows(pasta: &str) -> bool {
+    let v = icones_do_ini(pasta);
+    !v.is_empty() && v.iter().all(|l| l.contains("\\imageres.dll") || l.contains("\\shell32.dll"))
+}
+/// as linhas do desktop.ini que trocam o ícone da pasta, em minúsculas
+fn icones_do_ini(pasta: &str) -> Vec<String> {
     let ini = format!("{pasta}\\desktop.ini");
-    let Ok(t) = std::fs::read(&ini) else { return false };
+    let Ok(t) = std::fs::read(&ini) else { return Vec::new() };
     let s = if t.len() >= 2 && t[0] == 0xFF && t[1] == 0xFE {
         String::from_utf16_lossy(&t[2..].chunks(2).map(|c| u16::from_le_bytes([c[0], *c.get(1).unwrap_or(&0)])).collect::<Vec<_>>())
     } else {
         String::from_utf8_lossy(&t).into_owned()
     };
-    s.lines().any(|l| {
-        let l = l.trim().to_lowercase();
-        ["iconresource=", "iconfile=", "clsid="].iter().any(|k| l.starts_with(k) && l.len() > k.len())
-    })
+    s.lines().map(|l| l.trim().to_lowercase()).filter(|l| ["iconresource=", "iconfile=", "clsid="].iter().any(|k| l.starts_with(k) && l.len() > k.len())).collect()
 }

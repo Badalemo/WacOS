@@ -3037,7 +3037,8 @@ unsafe extern "system" fn msg_proc(h: HWND, m: u32, w_: WPARAM, l: LPARAM) -> LR
         if p.is_empty() {
             quicklook::close();
         } else {
-            quicklook::toggle(&p);
+            // o Finder fica com o foco: as setas dele trocam o arquivo e o espaço fecha (issue #174)
+            quicklook::toggle_with(&p, false);
         }
         return LRESULT(0);
     }

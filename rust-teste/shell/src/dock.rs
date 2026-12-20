@@ -220,7 +220,7 @@ fn pasta_icone_nome(path: &str) -> String {
     format!("Pasta {nome} {h:08x}")
 }
 /// o desenho do pacote para a pasta: as conhecidas têm glifo próprio (como no Mac); as demais, a pasta azul comum
-fn folder_icon(path: &str) -> &'static str {
+pub(crate) fn folder_icon(path: &str) -> &'static str {
     let a = path.trim_end_matches('\\').to_lowercase();
     let eq = |id: &GUID| {
         let k = menubar::known_folder(id);
