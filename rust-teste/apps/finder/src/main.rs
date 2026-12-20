@@ -1726,7 +1726,7 @@ unsafe extern "system" fn wnd_proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRE
         }
         quicklook::WM_APP_QLTEXT => {
             // texto do Quick Look lido pela thread (load_ql_text, issue #117)
-            quicklook::ql_text_chegou(l);
+            quicklook::ql_text_chegou(w, l);
             return LRESULT(0);
         }
         WM_APP_THUMB => {
