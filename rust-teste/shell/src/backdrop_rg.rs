@@ -70,6 +70,15 @@ pub mod rg {
     fn janela_gap(economia: bool) -> f64 {
         if economia { 32.0 } else { 15.5 }
     }
+    fn capture_interval_ms(limitado: bool, recent_touch: bool, economia: bool) -> i32 {
+        if limitado {
+            100
+        } else if recent_touch {
+            if economia { 33 } else { 0 }
+        } else {
+            100
+        }
+    }
     // Os avisos compartilham a mesma montagem. Estima a carga no ritmo normal, não no ritmo já limitado.
     fn carga_janelas(pedidos: i32, segundos: f64, gap: f64, media_ms: f64) -> f64 {
         (pedidos as f64 / segundos).min(1000.0 / gap) * media_ms
@@ -93,6 +102,15 @@ pub mod rg {
         fn normalizes_delayed_samples_and_recovers_with_lighter_work() {
             assert_eq!(carga_janelas(80, 2.0, janela_gap(false), 1.0), 40.0);
             assert!(carga_janelas(580, 1.0, janela_gap(false), 0.74) < 60.0);
+        }
+
+        #[test]
+        fn capture_interval_respects_load_limit_and_economy() {
+            assert_eq!(capture_interval_ms(true, true, false), 100);
+            assert_eq!(capture_interval_ms(true, true, true), 100);
+            assert_eq!(capture_interval_ms(false, true, false), 0);
+            assert_eq!(capture_interval_ms(false, true, true), 33);
+            assert_eq!(capture_interval_ms(false, false, false), 100);
         }
     }
     /// a cada 1 s (thread da interface): liga ou desliga o ritmo sob carga
@@ -179,6 +197,7 @@ pub mod rg {
         preto: AtomicI32,
         /// intervalo mínimo entre quadros pedido à captura, ms
         ritmo: AtomicI32,
+        retry_at: AtomicU64,
         /// último quadro que mudou atrás de alguma peça
         toque_at: AtomicU64,
         /// GitHub #9/#140 (o Shell travava e era reiniciado ao trocar de área de trabalho): o FrameArrived roda dentro do
@@ -489,7 +508,9 @@ pub mod rg {
         let mw = MSG_WND.load(Ordering::Relaxed);
         if mw != 0 && !POSTED.swap(true, Ordering::SeqCst) {
             unsafe {
-                let _ = PostMessageW(HWND(mw as *mut _), WM_RG_FRAME, WPARAM(w), LPARAM(0));
+                if PostMessageW(HWND(mw as *mut _), WM_RG_FRAME, WPARAM(w), LPARAM(0)).is_err() {
+                    POSTED.store(false, Ordering::SeqCst);
+                }
             }
         }
     }
@@ -732,6 +753,7 @@ pub mod rg {
                 mesa,
                 preto: AtomicI32::new(-1),
                 ritmo: AtomicI32::new(0),
+                retry_at: AtomicU64::new(0),
                 toque_at: AtomicU64::new(tick64()),
                 uso: Arc::new(Mutex::new(())),
             });
@@ -766,14 +788,23 @@ pub mod rg {
                 // Quantos quadros desta janela o DWM entrega (24H2+, MinUpdateInterval): mudando perto de uma peça, ritmo
                 // cheio; 1 s seguido mudando só longe dela, 10 por segundo; fora de trás de qualquer peça, 4 por segundo
                 let ritmo = |ms: i32| {
-                    let ms = if SEM_RITMO.load(Ordering::Relaxed) { 0 } else { ms };
-                    if ms == c.ritmo.load(Ordering::Relaxed) {
+                    let ms = if SEM_RITMO.load(Ordering::Relaxed) {
+                        0
+                    } else if LIMITADO.load(Ordering::Relaxed) {
+                        ms.max(LIM_GAP as i32)
+                    } else {
+                        ms
+                    };
+                    if ms == c.ritmo.load(Ordering::Relaxed) || tick64() < c.retry_at.load(Ordering::Relaxed) {
                         return;
                     }
                     let s = c.m.lock().unwrap().session.clone(); // a chamada fica fora da trava
                     if let Some(s) = s {
-                        let _ = s.SetMinUpdateInterval(TimeSpan { Duration: ms as i64 * 10_000 });
-                        c.ritmo.store(ms, Ordering::Relaxed);
+                        if s.SetMinUpdateInterval(TimeSpan { Duration: ms as i64 * 10_000 }).is_ok() {
+                            c.ritmo.store(ms, Ordering::Relaxed);
+                        } else {
+                            c.retry_at.store(tick64() + 5000, Ordering::Relaxed);
+                        }
                     }
                 };
                 let agora = tick64();
@@ -812,7 +843,11 @@ pub mod rg {
                     if touches {
                         c.toque_at.store(agora, Ordering::Relaxed);
                     }
-                    ritmo(if agora - c.toque_at.load(Ordering::Relaxed) < 1000 { if crate::leve::economia() { 33 } else { 0 } } else { 100 });
+                    ritmo(capture_interval_ms(
+                        LIMITADO.load(Ordering::Relaxed),
+                        agora - c.toque_at.load(Ordering::Relaxed) < 1000,
+                        crate::leve::economia(),
+                    ));
                     if !touches {
                         ST_SKIPPED.fetch_add(1, Ordering::Relaxed);
                         return Ok(()); // o quadro fica guardado (a próxima montagem já usa o mais novo)
@@ -2084,6 +2119,24 @@ pub mod rg {
         let bp = D2D1_BITMAP_PROPERTIES { pixelFormat: D2D1_PIXEL_FORMAT { format: DXGI_FORMAT_B8G8R8A8_UNORM, alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED }, dpiX: 96.0, dpiY: 96.0 };
         unsafe { util.CreateBitmap(D2D_SIZE_U { width: w as u32, height: h as u32 }, Some(px.as_ptr() as *const _), w as u32 * 4, &bp).ok() }
     }
+    fn cache_bitmap(cache: &mut HashMap<String, ID2D1Bitmap>, key: String, bitmap: &ID2D1Bitmap, limit: usize) {
+        const MAX_BYTES: u64 = 32 * 1024 * 1024;
+        let bytes = |b: &ID2D1Bitmap| {
+            let size = unsafe { b.GetPixelSize() };
+            u64::from(size.width) * u64::from(size.height) * 4
+        };
+        if bytes(bitmap) > MAX_BYTES {
+            return;
+        }
+        let mut used = bytes(bitmap) + cache.values().map(bytes).sum::<u64>();
+        while cache.len() >= limit || used > MAX_BYTES {
+            let Some(victim) = cache.keys().next().cloned() else { break };
+            if let Some(old) = cache.remove(&victim) {
+                used -= bytes(&old);
+            }
+        }
+        cache.insert(key, bitmap.clone());
+    }
     /// Brilho especular da borda (o "rim" do Liquid Glass): a luz vem de cima; um fio nítido na beirada e um brilho
     /// suave que entra um pouco no vidro. Branco pré-multiplicado, desenhado por cima da peça.
     fn spec_for(w: i32, h: i32, rad: f32, px: f32, dark: bool) -> Option<ID2D1Bitmap> {
@@ -2092,9 +2145,6 @@ pub mod rg {
         let r = rg();
         if let Some(b) = r.specs.get(&key) {
             return Some(b.clone());
-        }
-        if r.specs.len() > 48 {
-            r.specs.clear();
         }
         let mut out = vec![0u32; (w * h).max(0) as usize];
         let rr_ = rad.min(w as f32 / 2.0).min(h as f32 / 2.0);
@@ -2127,7 +2177,7 @@ pub mod rg {
             }
         }
         let b = bitmap(&out, w, h)?;
-        r.specs.insert(key, b.clone());
+        cache_bitmap(&mut r.specs, key, &b, 48);
         Some(b)
     }
     /// Mapa de deslocamento de uma peça arredondada (px): na faixa da borda cada ponto lê a tela um pouco mais para
@@ -2137,9 +2187,6 @@ pub mod rg {
         let r = rg();
         if let Some(b) = r.maps.get(&key) {
             return Some(b.clone());
-        }
-        if r.maps.len() > 64 {
-            r.maps.clear();
         }
         let rr_ = rad.min(w as f32 / 2.0).min(h as f32 / 2.0);
         let mut px = vec![0u32; (w * h).max(0) as usize];
@@ -2155,7 +2202,7 @@ pub mod rg {
             }
         }
         let b = bitmap(&px, w, h)?;
-        r.maps.insert(key, b.clone());
+        cache_bitmap(&mut r.maps, key, &b, 64);
         Some(b)
     }
     /// Receita limpa derivada do CoreMaterial do macOS 27 (dockLight/Dark, platformContentThin/Content)
