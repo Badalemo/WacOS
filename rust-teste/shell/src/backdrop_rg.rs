@@ -2616,6 +2616,7 @@ pub mod rg {
         let wr = win_rect(e.hwnd);
         e.last_rect = wr;
         e.rg_gen = MONTAGEM.load(Ordering::SeqCst);
+        e.lentes_novas = false; // este redesenho já usa as lentes guardadas
         let px = unsafe { GetDpiForWindow(e.hwnd) } as f32 / 96.0;
         let px = if px <= 0.0 { 1.0 } else { px };
         let mon_left = r.mon.left;

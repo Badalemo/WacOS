@@ -2897,16 +2897,24 @@ fn paint_v() {
             }
         }
     }
+    // as lentes deste quadro ficam guardadas antes do paint_back: ele redimensiona o vidro de trás e o redesenha, e com
+    // as lentes do quadro anterior a tela mostrava, a cada passo da Ampliação, a lente fora do lugar do ícone (uma
+    // caixa em volta). Só redesenha de novo se o paint_back não redesenhou
+    let lentes_com_margem = |m: i32| -> Vec<(RectF, f32)> {
+        // o vidro de trás está maior (a sombra do rust-glass): as lentes andam junto
+        let m = m as f32;
+        d().lentes.iter().map(|(r, rr)| (rf(r.left + m, r.top + m, r.right + m, r.bottom + m), *rr)).collect()
+    };
+    let margem_antes = st.liq_margem;
+    if !st.back.0.is_null() {
+        backdrop::guardar_lentes(st.back, &lentes_com_margem(margem_antes));
+    }
     paint_back();
     if !st.back.0.is_null() {
-        if st.liq_margem != 0 {
-            // o vidro de trás está maior (a sombra do rust-glass): as lentes andam junto
-            let m = st.liq_margem as f32;
-            let l: Vec<(RectF, f32)> = st.lentes.iter().map(|(r, rr)| (rf(r.left + m, r.top + m, r.right + m, r.bottom + m), *rr)).collect();
-            backdrop::set_lentes(st.back, &l);
-        } else {
-            backdrop::set_lentes(st.back, &st.lentes);
+        if st.liq_margem != margem_antes {
+            backdrop::guardar_lentes(st.back, &lentes_com_margem(st.liq_margem));
         }
+        backdrop::redesenhar_lentes_pendentes(st.back);
     }
     update_thumbs(st.bg.top + pad_top() + st.tile);
 }
@@ -3037,10 +3045,7 @@ unsafe fn paint_on(rt: &ID2D1RenderTarget, k: f32, lbox: Option<LabelBox>) {
     let l = apps::list();
     // ícones de vidro (Transparente/Tingido) com o vidro pela GPU: cada ícone ganha uma lente do shader atrás, na
     // janela de fundo do Dock (o corpo do ícone é 80 % do quadro, cantos de 22,5 %, como a grade do macOS)
-    // com a Ampliação ativa, não: a lente é pintada na janela de fundo, que é redimensionada e apresentada à parte da
-    // janela dos ícones, e ficava um quadro atrás do ícone crescendo; a borda dela aparecia como uma caixa em volta
-    let ampliando = st.magnify && st.mag_amt > 0.001;
-    let com_lentes = !leo && !ampliando && st.glass && st.foto.is_none() && backdrop::real() && backdrop::vidro_gpu() && matches!(ui::icon_style().as_str(), "transparente" | "tingido");
+    let com_lentes = !leo && st.glass && st.foto.is_none() && backdrop::real() && backdrop::vidro_gpu() && matches!(ui::icon_style().as_str(), "transparente" | "tingido");
     let bgw = rect_to_win(bg);
     st.lentes.clear();
     for i in 0..st.items.len() {
