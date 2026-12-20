@@ -1152,7 +1152,10 @@ fn custom_keys(name: &str, exe: &str) -> Vec<String> {
             return vec![n];
         }
     }
-    if e.len() > 4 && e.to_lowercase().ends_with(".exe") && !e.contains(':') {
+    // os apps da Loja dividem a moldura (ApplicationFrameHost.exe) e os da web antigos o WWAHost.exe: com a chave do .exe,
+    // trocar o ícone de um trocava o de todos (#910)
+    let store_host = e.eq_ignore_ascii_case("ApplicationFrameHost.exe") || e.eq_ignore_ascii_case("WWAHost.exe");
+    if !store_host && e.len() > 4 && e.to_lowercase().ends_with(".exe") && !e.contains(':') {
         let e = icon_key(&e[..e.len() - 4]);
         if !e.is_empty() {
             k.push(e);
@@ -3114,6 +3117,16 @@ mod dock_match_tests {
         assert_eq!(launchpad[0], dock[0]);
         assert_eq!(launchpad[1], "Word"); // fallback para ícones salvos só pelo nome
         assert_eq!(icon_exe_from_metadata(target, ""), target);
+    }
+
+    #[test]
+    fn store_apps_do_not_share_the_frame_host_icon() {
+        let host = r"c:\windows\system32\applicationframehost.exe";
+        assert_eq!(custom_keys("Photos", host), vec!["Photos"]);
+        assert_eq!(custom_keys("Calculator", host), vec!["Calculator"]);
+        assert_eq!(custom_keys("Netflix", r"C:\Windows\System32\WWAHost.exe"), vec!["Netflix"]);
+        assert!(custom_keys("", host).is_empty());
+        assert_eq!(custom_keys("Word", r"C:\Office\WINWORD.EXE"), vec!["WINWORD", "Word"]);
     }
 
     #[test]
