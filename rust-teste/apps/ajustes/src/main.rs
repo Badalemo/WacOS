@@ -927,9 +927,10 @@ pub fn accent() -> Cor {
     if s1_theme() {
         return col(0.0, 0.0, 0.0, 1.0); // System 1: o destaque é o preto da inversão
     }
-    const COLS: [(&str, u32); 9] = [("azul", 0x007AFF), ("roxo", 0x953D96), ("rosa", 0xF74F9E), ("vermelho", 0xE0383E), ("laranja", 0xF7821B), ("amarelo", 0xFCB827), ("verde", 0x62BA46), ("grafite", 0x8C8C8C), ("lavanda", 0x98A8D9)];
     let d = setting("destaque", "azul");
-    COLS.iter().find(|(n, _)| *n == d).map(|(_, c)| gg_rgb(*c)).unwrap_or(gg_rgb(if a().dark { 0x0A84FF } else { 0x007AFF }))
+    let gg = golden();
+    let def = if gg { 0x007AFF } else if a().dark { 0x0A84FF } else { 0x007AFF };
+    gg_rgb(comum::accent_rgb(&d, a().dark, gg).unwrap_or(def))
 }
 /// ms-settings:..., arquivos, URLs
 pub fn open_uri(u: &str) {
@@ -1168,6 +1169,7 @@ unsafe fn intelligence_gradient(c: &Ctx, r: RectF) -> Option<ID2D1LinearGradient
 
 pub fn tile(c: &Ctx, r: RectF, glyph: u16, color: u32, symbol: &str, id: &str) {
     let w_ = r.right - r.left;
+    let color = if golden() { comum::system_color_27(color, c.dark) } else { color };
     unsafe {
         // Tahoe: os ícones seguem Aparência > Estilo de ícones e widgets (Escuro, Transparente, Tingido)
         let mut est = if a().tahoe { setting("estilo_icones", "padrao") } else { "padrao".into() };
@@ -1586,6 +1588,10 @@ fn colors() -> Pal {
         // barra lateral (43,41,40); seleção na cor de destaque pura
         p.side = if dark { rgb(43, 41, 40, 1.0) } else { rgb(236, 235, 236, 1.0) };
         p.content = if dark { rgb(29, 28, 29, 1.0) } else { col(1.0, 1.0, 1.0, 1.0) };
+        let ink = if dark { 1.0 } else { 0.0 };
+        p.text = col(ink, ink, ink, 0.847);
+        p.text2 = col(ink, ink, ink, if dark { 0.549 } else { 0.498 });
+        p.text3 = col(ink, ink, ink, if dark { 0.247 } else { 0.259 });
         p.group = if dark { col(1.0, 1.0, 1.0, 0.088) } else { col(0.0, 0.0, 0.0, 0.031) };
         p.divider = if dark { col(0.0, 0.0, 0.0, 0.5) } else { col(0.0, 0.0, 0.0, 0.06) };
         if a().win_active {
