@@ -3379,6 +3379,10 @@ extern "system" fn wnd_proc(h: HWND, m: u32, w_: WPARAM, l: LPARAM) -> LRESULT {
                     }
                 }
                 save_all_dirty();
+                if store().notes.iter().any(|n| n.dirty) {
+                    app2d::message_box(&tr("Não foi possível salvar o documento."), &tr("Notas"), MB_OK | MB_ICONERROR);
+                    return LRESULT(0);
+                }
                 save_state();
                 let _ = DestroyWindow(h);
             }
