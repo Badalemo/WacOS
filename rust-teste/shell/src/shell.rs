@@ -551,27 +551,40 @@ pub fn hora(st: &SYSTEMTIME, segundos: bool, ampm: bool) -> String {
         format!("{r} {sufixo}")
     }
 }
+/// O Launchpad e o Spotlight podem receber um caminho completo dentro de AppsFolder.
+/// lpDirectory precisa da pasta real. Para atalhos e identificadores, consulte o Shell.
+fn pasta_do_exe(alvo: &str) -> Option<&str> {
+    let p = alvo.strip_prefix("shell:AppsFolder\\").unwrap_or(alvo);
+    let p = if let Some(quoted) = p.strip_prefix('"') { quoted.split_once('"')?.0 } else { p };
+    let path = std::path::Path::new(p);
+    if !path.is_absolute() || !path.extension()?.eq_ignore_ascii_case("exe") {
+        return None;
+    }
+    path.parent()?.to_str()
+}
+#[test]
+fn apps_folder_uses_the_executable_directory() {
+    let expected = Some(r"C:\Program Files\Example App");
+    assert_eq!(pasta_do_exe(r"shell:AppsFolder\C:\Program Files\Example App\Example App.exe"), expected);
+    assert_eq!(pasta_do_exe(r#""C:\Program Files\Example App\Example App.EXE" --start"#), expected);
+    assert_eq!(pasta_do_exe(r"shell:AppsFolder\C:\Example.exe"), Some("C:\\"));
+}
+#[test]
+fn apps_folder_keeps_shell_resolution_for_non_file_targets() {
+    for target in [r"shell:AppsFolder\Example_abc!App", r"shell:AppsFolder\{folder}\App.exe", r"C:\App.lnk", r"C:App.exe", r"app.exe"] {
+        assert_eq!(pasta_do_exe(target), None);
+    }
+}
 /// a pasta do programa por trás de um item da pasta Aplicativos, de um atalho ou de um .exe (issue #38: DELTARUNE)
 pub fn pasta_do_app(alvo: &str) -> String {
-    let pasta_do_exe = |p: &str| -> String {
-        let mut p = p.to_string();
-        if p.len() > 1 && p.starts_with('"') {
-            p = p[1..].split('"').next().unwrap_or("").to_string();
-        }
-        if p.len() < 5 || !p.to_lowercase().ends_with(".exe") || !p.contains(":\\") {
-            return String::new();
-        }
-        p.rfind('\\').map(|b| p[..b].to_string()).unwrap_or_default()
-    };
-    let d = pasta_do_exe(alvo);
-    if !d.is_empty() {
-        return d;
+    if let Some(d) = pasta_do_exe(alvo) {
+        return d.to_string();
     }
     unsafe {
         let wa = wz(alvo);
         if let Ok(it) = SHCreateItemFromParsingName::<_, _, IShellItem2>(pc(&wa), None) {
             if let Ok(t) = it.GetString(&PKEY_Link_TargetParsingPath) {
-                let r = pasta_do_exe(&from_w(t.as_wide()));
+                let r = pasta_do_exe(&from_w(t.as_wide())).unwrap_or_default().to_string();
                 CoTaskMemFree(Some(t.0 as *const c_void));
                 return r;
             }
