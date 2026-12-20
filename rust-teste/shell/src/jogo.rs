@@ -270,6 +270,10 @@ fn check(fg: HWND, periodic: bool) {
             // os avisos de posição só ficam desligados com o jogo na frente: com ele aberto atrás, as outras janelas
             // arrastadas deixavam a sombra (e o resto que segue a posição) no lugar antigo, como uma moldura fantasma
             ganchos(!frente);
+            // a prioridade baixa e o EcoQoS seguem o vidro real: com o jogo atrás o vidro volta e captura a janela dele
+            // (Moonlight, um stream que muda a cada quadro); no EcoQoS a interface ficava 15 s sem responder e o vigia
+            // da mesa reiniciava o Shell
+            eco(frente);
             if !frente {
                 crate::sombras::refresca();
             }
