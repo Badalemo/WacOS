@@ -352,7 +352,7 @@ struct D {
     items: Vec<It>,
     bmps: HashMap<String, Option<ID2D1Bitmap>>,
     /// a placa de cada ícone (fração do bitmap) para a lente do vidro; None = sem formato de placa (sem lente)
-    placas: HashMap<usize, (ID2D1Bitmap, Option<[f32; 4]>)>,
+    placas: HashMap<usize, (ID2D1Bitmap, Option<[f32; 5]>)>,
     bmp_rt: usize,
     tf_label: Option<IDWriteTextFormat>,
     mouse_x: f32,
@@ -1769,7 +1769,7 @@ fn icon_bitmap(rt: &ID2D1RenderTarget, a: &mut App) -> Option<ID2D1Bitmap> {
     b
 }
 /// guarda onde fica a placa do ícone no bitmap, para a lente do vidro coincidir com ela
-fn guarda_placa(b: &Option<ID2D1Bitmap>, placa: Option<[f32; 4]>) {
+fn guarda_placa(b: &Option<ID2D1Bitmap>, placa: Option<[f32; 5]>) {
     if let Some(b) = b {
         let placas = &mut d().placas;
         if placas.len() > 512 {
@@ -1778,9 +1778,10 @@ fn guarda_placa(b: &Option<ID2D1Bitmap>, placa: Option<[f32; 4]>) {
         placas.insert(b.as_raw() as usize, (b.clone(), placa));
     }
 }
-/// a placa (quadrado arredondado) do ícone em fração do bitmap: [esquerda, topo, direita, baixo]. None quando o
-/// desenho não é uma placa (forma livre): aí a lente quadrada aparecia em volta como uma caixa
-fn placa_do_icone(w: u32, h: u32, px: &[u8]) -> Option<[f32; 4]> {
+/// a placa (quadrado arredondado) do ícone em fração do bitmap: [esquerda, topo, direita, baixo, raio do canto em
+/// fração do lado]. None quando o desenho não é uma placa (forma livre): aí a lente quadrada aparecia em volta como
+/// uma caixa
+fn placa_do_icone(w: u32, h: u32, px: &[u8]) -> Option<[f32; 5]> {
     if w == 0 || h == 0 || px.len() < (w * h * 4) as usize {
         return None;
     }
@@ -1810,7 +1811,19 @@ fn placa_do_icone(w: u32, h: u32, px: &[u8]) -> Option<[f32; 4]> {
     if ![(0.5, 0.06), (0.06, 0.5), (0.94, 0.5), (0.5, 0.94), (0.5, 0.5), (0.2, 0.2), (0.8, 0.8)].iter().all(|q| a(q.0, q.1) >= 200) {
         return None;
     }
-    Some([x0 as f32 / w as f32, y0 as f32 / h as f32, (x1 + 1) as f32 / w as f32, (y1 + 1) as f32 / h as f32])
+    // o canto de cada placa: os ícones do Windows não têm o canto do macOS (o do Notion é quase reto) e a lente com
+    // 22,5 % deixava as pontas do ícone para fora dela. Na diagonal, o corpo começa a t px do canto do recorte; num
+    // canto redondo de raio r, t = r (1 - 1/raiz de 2). Vale o maior dos quatro: a lente não passa da borda do ícone
+    let lado = bw.min(bh);
+    let alfa = |x: i32, y: i32| px[((y as u32 * w + x as u32) * 4 + 3) as usize];
+    let mut t_max = 0i32;
+    for (cx, cy, dx, dy) in [(x0, y0, 1, 1), (x1, y0, -1, 1), (x0, y1, 1, -1), (x1, y1, -1, -1)] {
+        let lim = (lado as i32) / 2;
+        let t = (0..lim).find(|&t| alfa(cx + dx * t, cy + dy * t) >= 128).unwrap_or(lim);
+        t_max = t_max.max(t);
+    }
+    let raio = (t_max as f32 / (1.0 - std::f32::consts::FRAC_1_SQRT_2) / lado).clamp(0.0, 0.5);
+    Some([x0 as f32 / w as f32, y0 as f32 / h as f32, (x1 + 1) as f32 / w as f32, (y1 + 1) as f32 / h as f32, raio])
 }
 /// magnification weight for distance d (in units of the reach): smoothstep when physics=true, else classic cos²
 fn mag_curve_with(d: f32, physics: bool) -> f32 {
@@ -3206,22 +3219,22 @@ unsafe fn paint_on(rt: &ID2D1RenderTarget, k: f32, lbox: Option<LabelBox>) {
             let caixa = match placa {
                 Some(Some(f)) => {
                     let (ww, hh) = (iw.right - iw.left, iw.bottom - iw.top);
-                    Some(rf(iw.left + f[0] * ww, iw.top + f[1] * hh, iw.left + f[2] * ww, iw.top + f[3] * hh))
+                    Some((rf(iw.left + f[0] * ww, iw.top + f[1] * hh, iw.left + f[2] * ww, iw.top + f[3] * hh), f[4]))
                 }
                 Some(None) => None,
                 None => {
                     // ícone do pacote (sem registro): o corpo é 80 % do quadro, como a grade do macOS
                     let (cx, cy, c) = ((iw.left + iw.right) / 2.0, (iw.top + iw.bottom) / 2.0, s * 0.80 / 2.0);
-                    Some(rf(cx - c, cy - c, cx + c, cy + c))
+                    Some((rf(cx - c, cy - c, cx + c, cy + c), 0.225))
                 }
             };
-            if let (Some(cx), Some((mx, my))) = (caixa, origem) {
+            if let (Some((cx, canto)), Some((mx, my))) = (caixa, origem) {
                 // meio px por dentro (embaixo do fio do próprio ícone), como a lente do vidro de trás
                 let dd = 0.5 / k;
                 let dest = rf(cx.left + dd, cx.top + dd, cx.right - dd, cx.bottom - dd);
                 let (w, h) = ((dest.right - dest.left) * k, (dest.bottom - dest.top) * k);
                 if w >= 4.0 && h >= 4.0 {
-                    let rad = ((cx.right - cx.left).min(cx.bottom - cx.top) * 0.225 * k).min(w.min(h) / 2.0);
+                    let rad = ((cx.right - cx.left).min(cx.bottom - cx.top) * canto * k).min(w.min(h) / 2.0);
                     lente = Some(backdrop::LenteUi { dest, sx: (faixa.left - mx) as f32 + dest.left * k, sy: (faixa.top - my) as f32 + dest.top * k, w, h, rad });
                 }
             }
@@ -5861,7 +5874,22 @@ mod dock_middle_close_tests {
                 px[((y * w + x) * 4 + 3) as usize] = 255;
             }
         }
-        assert_eq!(placa_do_icone(w, h, &px), Some([0.25, 0.25, 0.75, 0.75]));
+        assert_eq!(placa_do_icone(w, h, &px), Some([0.25, 0.25, 0.75, 0.75, 0.0]));
+        // canto redondo de raio 16 (25 % do lado): a lente segue o canto do ícone, não o do macOS
+        let mut redondo = px.clone();
+        for y in 32..96i32 {
+            for x in 32..96i32 {
+                let (qx, qy) = ((x - 32).min(95 - x), (y - 32).min(95 - y));
+                if qx < 16 && qy < 16 {
+                    let (ex, ey) = (16.0 - qx as f32 - 0.5, 16.0 - qy as f32 - 0.5);
+                    if ex * ex + ey * ey > 256.0 {
+                        redondo[((y as u32 * w + x as u32) * 4 + 3) as usize] = 0;
+                    }
+                }
+            }
+        }
+        let r = placa_do_icone(w, h, &redondo).unwrap()[4];
+        assert!((r - 0.25).abs() < 0.04, "raio {r}");
         // forma livre (uma faixa): sem lente
         let mut faixa = vec![0u8; (w * h * 4) as usize];
         for y in 60..68 {
