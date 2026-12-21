@@ -4605,7 +4605,10 @@ unsafe fn icons_proc_v(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT {
         }
         WM_DOCKLENTES => {
             backdrop::lentes_aviso_lido();
+            // este quadro veio do vidro montado de novo (um app mudando atrás do Dock): o custo entra no ritmo sob carga
+            let t0 = std::time::Instant::now();
             paint();
+            backdrop::lentes_custo(t0.elapsed().as_secs_f64() * 1000.0);
             return LRESULT(0);
         }
         WM_TIMER if w.0 == TIMER_DISPLAYS => {

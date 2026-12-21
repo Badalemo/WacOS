@@ -113,6 +113,13 @@ pub mod rg {
             assert_eq!(capture_interval_ms(false, false, false), 100);
         }
     }
+    /// trabalho que uma montagem pediu fora dela (as lentes do Dock, pintadas na janela dos ícones): entra na média
+    /// do custo de cada montagem
+    pub(super) fn custo_extra(ms: f64) {
+        if ms.is_finite() && ms > 0.0 {
+            *SEG_MS.get() += ms.min(250.0);
+        }
+    }
     /// a cada 1 s (thread da interface): liga ou desliga o ritmo sob carga
     fn avalia_ritmo() {
         let n = std::mem::replace(SEG_N.get(), 0);

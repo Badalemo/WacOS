@@ -1245,6 +1245,11 @@ pub fn origem_da_montagem() -> Option<(i32, i32)> {
 }
 pub use rg::gpu::LenteUi;
 /// a janela dona das lentes recebeu o aviso de lentes_fora: o próximo pode vir
+/// o quadro das lentes dos ícones pedido por uma montagem do vidro real levou `ms` na thread da interface: conta no
+/// custo de cada montagem (o ritmo sob carga via só a montagem e ficava ligando e desligando com um app ocupado atrás)
+pub fn lentes_custo(ms: f64) {
+    rg::custo_extra(ms);
+}
 pub fn lentes_aviso_lido() {
     rg::LENTES_AVISO.store(false, std::sync::atomic::Ordering::SeqCst);
 }
