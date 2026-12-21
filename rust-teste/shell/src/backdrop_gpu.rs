@@ -200,6 +200,8 @@ float4 ps_vidro(V i) : SV_Target {
         w: u32,
         h: u32,
         bmp: Option<ID2D1Bitmap1>,
+        /// o bitmap da mesma textura no dc de outra janela (lentes_na_ui): o dc e o bitmap
+        bmp_ui: Option<(ID2D1DeviceContext, ID2D1Bitmap1)>,
     }
     #[derive(Default)]
     struct Gpu {
@@ -211,8 +213,9 @@ float4 ps_vidro(V i) : SV_Target {
         cb: Option<ID3D11Buffer>,
         /// a textura da tela (rg.tex) e a vista dela; refeita quando o rg recria a textura
         tela: Option<(ID3D11Texture2D, ID3D11ShaderResourceView)>,
-        /// 0 e 1: o fundo reduzido e desfocado (vai e volta); 2: a peça pronta (com o bitmap do D2D)
-        alvos: [Option<Alvo>; 3],
+        /// 0 e 1: o fundo reduzido e desfocado (vai e volta); 2: a peça pronta (com o bitmap do D2D); 3: a lente de um
+        /// ícone desenhada na janela dos ícones (lentes_na_ui)
+        alvos: [Option<Alvo>; 4],
         dev: Option<ID3D11Device>,
         snmax: f32,
     }
@@ -334,7 +337,7 @@ float4 ps_vidro(V i) : SV_Target {
                 } else {
                     None
                 };
-                g.alvos[i] = Some(Alvo { tex, rtv: rtv.ok_or(Error::from(E_FAIL))?, srv: srv.ok_or(Error::from(E_FAIL))?, w: aw, h: ah, bmp });
+                g.alvos[i] = Some(Alvo { tex, rtv: rtv.ok_or(Error::from(E_FAIL))?, srv: srv.ok_or(Error::from(E_FAIL))?, w: aw, h: ah, bmp, bmp_ui: None });
             }
         }
         Ok(g.alvos[i].as_ref().unwrap())
@@ -349,6 +352,228 @@ float4 ps_vidro(V i) : SV_Target {
         ctx.PSSetShader(ps, None);
         ctx.Draw(3, 0);
         ctx.PSSetShaderResources(0, Some(&[None]));
+    }
+    /// a lente e o material de uma peça w x h px: o que muda com o tamanho dela e com os ajustes
+    struct Lente {
+        dmax: f32,
+        bezel: f32,
+        kk: f32,
+        lente: [f32; 4],
+        lupa: f32,
+        lupa_teto: f32,
+        /// a folga do recorte em volta da peça (desfoque + desvio da lente + lupa)
+        m: f32,
+    }
+    fn lente_de(w: f32, h: f32, sigma: f32, bezel: f32, dmax: f32, cromatico: bool) -> Lente {
+        let k = current().refraction.clamp(0.0, 1.0);
+        // vidro_lente=1: o material do rust-glass por cima da lente (arco-íris contínuo, borda e fio com cor)
+        let lente_on = crate::shell::setting("vidro_lente", "1") == "1";
+        let lente = if lente_on { [1.0f32, 0.14, 0.22, 0.18] } else { [0.0f32; 4] };
+        let kk = if cromatico { 0.06f32 } else if lente_on { 0.05 } else { 0.0 };
+        // comparado com o Dock da Apple a lente do D2D dobrava demais: metade do desvio, faixa 30 % mais estreita
+        let (dmax, bezel) = (dmax * 0.45, bezel * 0.7);
+        // a lupa do miolo: lê um pouco para o centro (aumenta), no máximo 5 % do lado menor
+        let lupa = 0.010 * (0.4 + k);
+        let lupa_teto = 0.05 * w.min(h);
+        let m = (3.0 * sigma + dmax * (1.0 + kk) + lupa_teto + 2.0).ceil();
+        Lente { dmax, bezel, kk, lente, lupa, lupa_teto, m }
+    }
+    /// reduz o recorte [x0, y0, rw, rh] da tela montada (1x, 1/2 ou 1/4, conforme o desfoque) e desfoca: o resultado
+    /// fica no alvo 0. Devolve a redução e (1/largura, 1/altura, px usados) do alvo, para a passada final
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn desfocar(d3d: &ID3D11Device, ctx: &ID3D11DeviceContext, tela_srv: &ID3D11ShaderResourceView, x0: f32, y0: f32, rw: f32, rh: f32, sigma: f32, tw: f32, th: f32) -> Result<(f32, [f32; 4])> {
+        // a redução conforme o desfoque: o gaussiano grande fica barato e sem degraus
+        let ds = if sigma < 3.0 {
+            1.0f32
+        } else if sigma < 14.0 {
+            2.0
+        } else {
+            4.0
+        };
+        let (bw, bh) = ((rw / ds).ceil().max(1.0) as u32, (rh / ds).ceil().max(1.0) as u32);
+        // a média de caixa já desfoca um pouco (variância (ds² - 1) / 12): o gaussiano faz só o resto
+        let sd = ((sigma * sigma - (ds * ds - 1.0) / 12.0).max(0.0)).sqrt() / ds;
+        let pares = if sd < 0.3 { 0.0 } else { (3.0 * sd).ceil().min(63.0) };
+        *BLUR_UI.get() = None;
+        let a0 = alvo(d3d, 0, bw, bh, false)?;
+        let a1 = alvo(d3d, 1, bw, bh, false)?;
+        let g = G.get().as_ref().ok_or(Error::from(E_FAIL))?;
+        let z = [0f32; 4];
+        ctx.IASetInputLayout(None);
+        ctx.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+        ctx.VSSetShader(g.vs.as_ref().unwrap(), None);
+        ctx.PSSetSamplers(0, Some(&[g.samp.clone()]));
+        ctx.PSSetConstantBuffers(0, Some(&[g.cb.clone()]));
+        passada(ctx, g.down.as_ref().unwrap(), tela_srv, a0, bw, bh, &[[x0, y0, ds, 0.0], [1.0 / tw, 1.0 / th, 0.0, 0.0], z, z, z, z, z, z]);
+        let (aw, ah) = (a0.w as f32, a0.h as f32);
+        let inv = [1.0 / aw, 1.0 / ah, bw as f32, bh as f32];
+        passada(ctx, g.blur.as_ref().unwrap(), &a0.srv, a1, bw, bh, &[[1.0, 0.0, sd, pares], inv, z, z, z, z, z, z]);
+        passada(ctx, g.blur.as_ref().unwrap(), &a1.srv, a0, bw, bh, &[[0.0, 1.0, sd, pares], inv, z, z, z, z, z, z]);
+        Ok((ds, inv))
+    }
+    /// as constantes da passada final de uma peça w x h px: (dx, dy) = onde ela começa no recorte desfocado
+    #[allow(clippy::too_many_arguments)]
+    fn constantes_vidro(w: f32, h: f32, rad: f32, px: f32, q: &Lente, dx: f32, dy: f32, ds: f32, inv: [f32; 4], brilho: bool, snmax: f32) -> [[f32; 4]; 8] {
+        let fio = comum::vidro::contorno();
+        let escuro = ui::dark();
+        let ganho = if brilho { (if escuro { 0.75 } else { 0.85 }) * fio } else { 0.0 };
+        let faixa = 3.0 * px;
+        // dockLight: saturação 1,8, +0,08, luma 0,30..0,77; dockDark: saturação 1,6, luma 0,08..0,65
+        // claro medido contra um print do macOS 26 (MacStories, tema claro) no mesmo papel de parede: sobre um azul-marinho
+        // o corpo do Dock dele fica (52,64,165); com saturação 1,8 e +0,08 o nosso ficava (101,98,188), lilás e leitoso
+        let (sat, clarear, lmin, lmax) = if escuro { (1.6f32, 0.0f32, 0.08f32, 0.65f32) } else { (1.3, 0.01, 0.23, 0.78) };
+        // ícone: o mesmo material do Dock, um pouco mais claro (no Clear do macOS 26 o corpo do ícone é quase tão
+        // transparente quanto o Dock; escurecer deixava os ícones pesados)
+        let icone = ICONE.load(Ordering::Relaxed);
+        // diag_vidro_claro=sat,clarear,lmin,lmax,curva: troca o material do claro na hora (para medir contra prints do Mac)
+        let diag: Vec<f32> = if escuro { Vec::new() } else { crate::shell::setting("diag_vidro_claro", "").split(',').filter_map(|v| v.trim().parse().ok()).collect() };
+        let (sat, clarear, lmin, lmax, curva) = if !icone && diag.len() >= 5 {
+            (diag[0], diag[1], diag[2], diag[3], diag[4])
+        } else if !icone {
+            (sat, clarear, lmin, lmax, 0.5f32)
+        } else if escuro {
+            (1.6, 0.03, 0.12, 0.66, 0.5)
+        } else {
+            (1.8, 0.10, 0.34, 0.80, 0.5)
+        };
+        // o slider de transparência (vidro_tinta) também vale aqui: o material do Dock da Apple puxa a luz do fundo para
+        // 0,30..0,77 no claro, e num papel de parede escuro isso virava um véu leitoso por cima mesmo com o slider no
+        // máximo. 50 % (o padrão) é o material inteiro; 0 deixa um quarto dele (como o véu branco do vidro comum)
+        let mk = (2.0 * crate::backdrop::current().tint_k).clamp(0.25, 1.0);
+        let (sat, clarear, lmin, lmax) = (1.0 + (sat - 1.0) * mk, clarear * mk, lmin * mk, 1.0 + (lmax - 1.0) * mk);
+        [[w, h, rad, q.bezel], [q.dmax, snmax, q.kk, sat], [dx, dy, ds, q.lupa], inv, [px, ganho, clarear, faixa], [-1.0, -1.0, q.lupa_teto, curva], [lmin, lmax, if icone { 1.0 } else { 0.0 }, 5.0], q.lente]
+    }
+    /// o desfoque guardado no alvo 0 para as lentes_na_ui deste quadro: a textura da tela, o sigma, o recorte (px da
+    /// tela montada), a redução e o inv do alvo. Qualquer outro desfoque (o vidro de trás) o apaga
+    #[derive(Clone, Copy)]
+    struct BlurUi {
+        tex: usize,
+        sigma: f32,
+        r: [f32; 4],
+        ds: f32,
+        inv: [f32; 4],
+    }
+    static BLUR_UI: Global<Option<BlurUi>> = Global::new(None);
+    /// a área (px da tela montada) que o primeiro desfoque do quadro cobre, para as lentes seguintes aproveitarem
+    static AREA_UI: Global<Option<[f32; 4]>> = Global::new(None);
+    /// começo de um quadro dos ícones: esquece o desfoque anterior (a tela montada pode ter mudado) e guarda a área
+    /// que as lentes deste quadro vão ler
+    pub fn lentes_quadro(area: Option<[f32; 4]>) {
+        *BLUR_UI.get() = None;
+        *AREA_UI.get() = area;
+    }
+    /// a lente de um ícone de vidro desenhada na própria janela dos ícones (lentes_na_ui)
+    pub struct LenteUi {
+        /// onde fica no dc (DIPs do dc)
+        pub dest: RectF,
+        /// onde fica na tela montada (px, origem em rg.mon) e o tamanho em px
+        pub sx: f32,
+        pub sy: f32,
+        pub w: f32,
+        pub h: f32,
+        pub rad: f32,
+    }
+    /// As lentes dos ícones de vidro (Dock, Transparente/Tingido) desenhadas no dc da própria janela dos ícones (o
+    /// mesmo dispositivo D3D do vidro real, comum::gpu): na janela de trás do Dock elas chegavam à tela num quadro e os
+    /// ícones noutro, e ao ampliar a lente aparecia fora do lugar como uma caixa em volta do ícone. Um desfoque só para
+    /// todas (o recorte que cobre as lentes), depois a passada final de cada uma. false = não deu (sem lentes)
+    pub unsafe fn lentes_na_ui(dc: &ID2D1DeviceContext, lentes: &[LenteUi], px: f32, cromatico: bool) -> bool {
+        if !ligado() || lentes.is_empty() {
+            return false;
+        }
+        let t0 = std::time::Instant::now();
+        let r = rg();
+        if !r.active {
+            return false;
+        }
+        let (Some(d3d), Some(ctx), Some(tex)) = (r.d3d.clone(), r.ctx.clone(), r.tex.clone()) else { return false };
+        let s = current();
+        let k = s.refraction.clamp(0.0, 1.0);
+        let sigma = (0.6 + 11.0 * s.tint_k).max(4.0) * px;
+        ICONE.store(true, Ordering::Relaxed);
+        let res = (|| -> Result<()> {
+            preparar(&d3d).map_err(|e| {
+                desistir("preparar os shaders", &e);
+                e
+            })?;
+            let g = G.get().as_mut().ok_or(Error::from(E_FAIL))?;
+            if g.tela.as_ref().map(|(t, _)| t != &tex).unwrap_or(true) {
+                let mut srv = None;
+                d3d.CreateShaderResourceView(&tex, None, Some(&mut srv))?;
+                g.tela = Some((tex.clone(), srv.ok_or(Error::from(E_FAIL))?));
+            }
+            let tela_srv = g.tela.as_ref().unwrap().1.clone();
+            let qs: Vec<Lente> = lentes
+                .iter()
+                .map(|l| {
+                    let hh = l.w.min(l.h);
+                    lente_de(l.w, l.h, sigma, hh * 0.50, hh * 1.30 * (0.4 + k), cromatico)
+                })
+                .collect();
+            // o recorte que cobre todas as lentes, com a folga de cada uma
+            let (mut x0, mut y0, mut x1, mut y1) = (f32::MAX, f32::MAX, f32::MIN, f32::MIN);
+            for (l, q) in lentes.iter().zip(&qs) {
+                x0 = x0.min(l.sx - q.m);
+                y0 = y0.min(l.sy - q.m);
+                x1 = x1.max(l.sx + l.w + q.m);
+                y1 = y1.max(l.sy + l.h + q.m);
+            }
+            // o desfoque deste quadro ainda cobre tudo (mesma tela montada, mesmo sigma): só a passada final
+            let bu = *BLUR_UI.get();
+            let vale = bu.filter(|b| b.tex == tex.as_raw() as usize && b.sigma == sigma && b.r[0] <= x0 && b.r[1] <= y0 && b.r[2] >= x1 && b.r[3] >= y1);
+            let (x0, y0, ds, inv) = match vale {
+                Some(b) => (b.r[0], b.r[1], b.ds, b.inv),
+                None => {
+                    // a primeira lente do quadro: desfoca a área toda que as próximas vão usar (a faixa do Dock)
+                    let a = (*AREA_UI.get()).unwrap_or([x0, y0, x1, y1]);
+                    let (x0, y0, x1, y1) = (x0.min(a[0]).floor(), y0.min(a[1]).floor(), x1.max(a[2]).ceil(), y1.max(a[3]).ceil());
+                    let (ds, inv) = desfocar(&d3d, &ctx, &tela_srv, x0, y0, x1 - x0, y1 - y0, sigma, r.tex_w as f32, r.tex_h as f32)?;
+                    *BLUR_UI.get() = Some(BlurUi { tex: tex.as_raw() as usize, sigma, r: [x0, y0, x1, y1], ds, inv });
+                    (x0, y0, ds, inv)
+                }
+            };
+            for (l, q) in lentes.iter().zip(&qs) {
+                let (wc, hc) = (l.w.ceil().max(1.0) as u32, l.h.ceil().max(1.0) as u32);
+                alvo(&d3d, 3, wc, hc, false)?;
+                let bmp = bitmap_ui(3, dc)?;
+                let g = G.get().as_ref().ok_or(Error::from(E_FAIL))?;
+                let (a0, out) = (g.alvos[0].as_ref().ok_or(Error::from(E_FAIL))?, g.alvos[3].as_ref().ok_or(Error::from(E_FAIL))?);
+                passada(&ctx, g.vidro.as_ref().unwrap(), &a0.srv, out, wc, hc, &constantes_vidro(l.w, l.h, l.rad, px, q, l.sx - x0, l.sy - y0, ds, inv, false, g.snmax));
+                ctx.OMSetRenderTargets(Some(&[None]), None);
+                dc.DrawBitmap(&bmp, Some(&l.dest), 1.0, D2D1_INTERPOLATION_MODE_LINEAR, Some(&rf(0.0, 0.0, l.w, l.h)), None);
+                // a próxima lente reescreve a mesma textura: entrega esta já
+                dc.Flush(None, None)?;
+            }
+            Ok(())
+        })();
+        ICONE.store(false, Ordering::Relaxed);
+        match res {
+            Ok(()) => {
+                N.fetch_add(lentes.len() as i32, Ordering::Relaxed);
+                US.fetch_add(t0.elapsed().as_micros() as u64, Ordering::Relaxed);
+                true
+            }
+            Err(e) => {
+                desistir("desenhar as lentes dos ícones", &e);
+                false
+            }
+        }
+    }
+    /// o bitmap do alvo `i` no dc de outra janela (o mesmo dispositivo D3D, outro dispositivo D2D); refeito quando o
+    /// alvo ou o dc mudam
+    fn bitmap_ui(i: usize, dc: &ID2D1DeviceContext) -> Result<ID2D1Bitmap1> {
+        let g = G.get().as_mut().ok_or(Error::from(E_FAIL))?;
+        let a = g.alvos[i].as_mut().ok_or(Error::from(E_FAIL))?;
+        if let Some((d, b)) = &a.bmp_ui {
+            if d == dc {
+                return Ok(b.clone());
+            }
+        }
+        let sf: IDXGISurface = a.tex.cast()?;
+        let bp = D2D1_BITMAP_PROPERTIES1 { pixelFormat: D2D1_PIXEL_FORMAT { format: DXGI_FORMAT_B8G8R8A8_UNORM, alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED }, dpiX: 96.0, dpiY: 96.0, bitmapOptions: D2D1_BITMAP_OPTIONS_NONE, colorContext: std::mem::ManuallyDrop::new(None) };
+        let b = unsafe { dc.CreateBitmapFromDxgiSurface(&sf, Some(&bp))? };
+        a.bmp_ui = Some((dc.clone(), b.clone()));
+        Ok(b)
     }
     /// o shader está pedido nos ajustes e ainda não falhou nesta sessão
     pub fn ligado() -> bool {
@@ -388,86 +613,16 @@ float4 ps_vidro(V i) : SV_Target {
                 g.tela = Some((tex.clone(), srv.ok_or(Error::from(E_FAIL))?));
             }
             let tela_srv = g.tela.as_ref().unwrap().1.clone();
-            let s = current();
-            let k = s.refraction.clamp(0.0, 1.0);
             let (wc, hc) = (w.ceil().max(1.0) as u32, h.ceil().max(1.0) as u32);
-            // vidro_lente=1: o material do rust-glass por cima da lente (arco-íris contínuo, borda e fio com cor)
-            let lente_on = crate::shell::setting("vidro_lente", "1") == "1";
-            let lente = if lente_on { [1.0f32, 0.14, 0.22, 0.18] } else { [0.0f32; 4] };
-            let kk = if cromatico { 0.06f32 } else if lente_on { 0.05 } else { 0.0 };
-            // comparado com o Dock da Apple a lente do D2D dobrava demais: metade do desvio, faixa 30 % mais estreita
-            let (dmax, bezel) = (dmax * 0.45, bezel * 0.7);
-            // a lupa do miolo: lê um pouco para o centro (aumenta), no máximo 5 % do lado menor
-            let lupa = 0.010 * (0.4 + k);
-            let lupa_teto = 0.05 * w.min(h);
+            let q = lente_de(w, h, sigma, bezel, dmax, cromatico);
             // o recorte da tela atrás da peça, com folga para o desfoque e para o desvio da lente
-            let m = (3.0 * sigma + dmax * (1.0 + kk) + lupa_teto + 2.0).ceil();
-            let (x0, y0) = ((sx - m).floor(), (sy - m).floor());
-            let (rw, rh) = ((sx + w + m).ceil() - x0, (sy + h + m).ceil() - y0);
-            // a redução conforme o desfoque: o gaussiano grande fica barato e sem degraus
-            let ds = if sigma < 3.0 {
-                1.0f32
-            } else if sigma < 14.0 {
-                2.0
-            } else {
-                4.0
-            };
-            let (bw, bh) = ((rw / ds).ceil() as u32, (rh / ds).ceil() as u32);
-            // a média de caixa já desfoca um pouco (variância (ds² - 1) / 12): o gaussiano faz só o resto
-            let sd = ((sigma * sigma - (ds * ds - 1.0) / 12.0).max(0.0)).sqrt() / ds;
-            let pares = if sd < 0.3 { 0.0 } else { (3.0 * sd).ceil().min(63.0) };
-            let a0 = alvo(&d3d, 0, bw, bh, false)?;
-            let a1 = alvo(&d3d, 1, bw, bh, false)?;
+            let (x0, y0) = ((sx - q.m).floor(), (sy - q.m).floor());
+            let (rw, rh) = ((sx + w + q.m).ceil() - x0, (sy + h + q.m).ceil() - y0);
+            let (ds, inv) = desfocar(&d3d, &ctx, &tela_srv, x0, y0, rw, rh, sigma, r.tex_w as f32, r.tex_h as f32)?;
             let out = alvo(&d3d, 2, wc, hc, true)?;
             let g = G.get().as_ref().ok_or(Error::from(E_FAIL))?;
-            let z = [0f32; 4];
-            ctx.IASetInputLayout(None);
-            ctx.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
-            ctx.VSSetShader(g.vs.as_ref().unwrap(), None);
-            ctx.PSSetSamplers(0, Some(&[g.samp.clone()]));
-            ctx.PSSetConstantBuffers(0, Some(&[g.cb.clone()]));
-            let (tw, th) = (r.tex_w as f32, r.tex_h as f32);
-            passada(&ctx, g.down.as_ref().unwrap(), &tela_srv, a0, bw, bh, &[[x0, y0, ds, 0.0], [1.0 / tw, 1.0 / th, 0.0, 0.0], z, z, z, z, z, z]);
-            let (aw, ah) = (a0.w as f32, a0.h as f32);
-            let inv = [1.0 / aw, 1.0 / ah, bw as f32, bh as f32];
-            passada(&ctx, g.blur.as_ref().unwrap(), &a0.srv, a1, bw, bh, &[[1.0, 0.0, sd, pares], inv, z, z, z, z, z, z]);
-            passada(&ctx, g.blur.as_ref().unwrap(), &a1.srv, a0, bw, bh, &[[0.0, 1.0, sd, pares], inv, z, z, z, z, z, z]);
-            let fio = comum::vidro::contorno();
-            let escuro = ui::dark();
-            let ganho = if brilho { (if escuro { 0.75 } else { 0.85 }) * fio } else { 0.0 };
-            let faixa = 3.0 * px;
-            // dockLight: saturação 1,8, +0,08, luma 0,30..0,77; dockDark: saturação 1,6, luma 0,08..0,65
-            // claro medido contra um print do macOS 26 (MacStories, tema claro) no mesmo papel de parede: sobre um azul-marinho
-            // o corpo do Dock dele fica (52,64,165); com saturação 1,8 e +0,08 o nosso ficava (101,98,188), lilás e leitoso
-            let (sat, clarear, lmin, lmax) = if escuro { (1.6f32, 0.0f32, 0.08f32, 0.65f32) } else { (1.3, 0.01, 0.23, 0.78) };
-            // ícone: o mesmo material do Dock, um pouco mais claro (no Clear do macOS 26 o corpo do ícone é quase tão
-            // transparente quanto o Dock; escurecer deixava os ícones pesados)
-            let icone = ICONE.load(Ordering::Relaxed);
-            // diag_vidro_claro=sat,clarear,lmin,lmax,curva: troca o material do claro na hora (para medir contra prints do Mac)
-            let diag: Vec<f32> = if escuro { Vec::new() } else { crate::shell::setting("diag_vidro_claro", "").split(',').filter_map(|v| v.trim().parse().ok()).collect() };
-            let (sat, clarear, lmin, lmax, curva) = if !icone && diag.len() >= 5 {
-                (diag[0], diag[1], diag[2], diag[3], diag[4])
-            } else if !icone {
-                (sat, clarear, lmin, lmax, 0.5f32)
-            } else if escuro {
-                (1.6, 0.03, 0.12, 0.66, 0.5)
-            } else {
-                (1.8, 0.10, 0.34, 0.80, 0.5)
-            };
-            // o slider de transparência (vidro_tinta) também vale aqui: o material do Dock da Apple puxa a luz do fundo para
-            // 0,30..0,77 no claro, e num papel de parede escuro isso virava um véu leitoso por cima mesmo com o slider no
-            // máximo. 50 % (o padrão) é o material inteiro; 0 deixa um quarto dele (como o véu branco do vidro comum)
-            let mk = (2.0 * crate::backdrop::current().tint_k).clamp(0.25, 1.0);
-            let (sat, clarear, lmin, lmax) = (1.0 + (sat - 1.0) * mk, clarear * mk, lmin * mk, 1.0 + (lmax - 1.0) * mk);
-            passada(
-                &ctx,
-                g.vidro.as_ref().unwrap(),
-                &a0.srv,
-                out,
-                wc,
-                hc,
-                &[[w, h, rad, bezel], [dmax, g.snmax, kk, sat], [sx - x0, sy - y0, ds, lupa], inv, [px, ganho, clarear, faixa], [-1.0, -1.0, lupa_teto, curva], [lmin, lmax, if icone { 1.0 } else { 0.0 }, 5.0], lente],
-            );
+            let a0 = g.alvos[0].as_ref().ok_or(Error::from(E_FAIL))?;
+            passada(&ctx, g.vidro.as_ref().unwrap(), &a0.srv, out, wc, hc, &constantes_vidro(w, h, rad, px, &q, sx - x0, sy - y0, ds, inv, brilho, g.snmax));
             ctx.OMSetRenderTargets(Some(&[None]), None);
             let bmp = out.bmp.as_ref().ok_or(Error::from(E_FAIL))?;
             dc.DrawBitmap(bmp, Some(&rf(ox, oy, ox + wc as f32, oy + hc as f32)), 1.0, D2D1_INTERPOLATION_MODE_LINEAR, Some(&rf(0.0, 0.0, wc as f32, hc as f32)), None);

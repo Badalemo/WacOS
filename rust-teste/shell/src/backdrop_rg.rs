@@ -1086,6 +1086,35 @@ pub mod rg {
             log!("vidro real: fundo montado antes de abrir em {:.1} ms", crate::anim::now() - t0);
         }
     }
+    /// um aviso de lentes_fora já está na fila da janela dona (um só até ela redesenhar)
+    pub(super) static LENTES_AVISO: AtomicBool = AtomicBool::new(false);
+    /// a `area` (px da tela) ainda não está no fundo montado: monta de novo (como uma peça que saiu da área montada)
+    pub(super) fn garantir_area(area: RECT) {
+        let r = rg();
+        if !r.active || !r.ok || r.busy {
+            return;
+        }
+        let all = RECT { left: 0, top: 0, right: r.tex_w as i32, bottom: r.tex_h as i32 };
+        let Some(a) = inter(&offset(area, -r.mon.left, -r.mon.top), &all) else { return };
+        if !inside(&a, &r.composed) {
+            CAP_DIRTY.store(true, Ordering::SeqCst);
+            ALL_DIRTY.store(true, Ordering::SeqCst);
+            poll(true);
+        }
+    }
+    /// a origem (px da tela) da textura montada; None sem vidro real ativo
+    pub(super) fn origem() -> Option<(i32, i32)> {
+        let r = rg();
+        (r.active && r.tex.is_some()).then_some((r.mon.left, r.mon.top))
+    }
+    /// a aberração cromática do vidro (vidro_cromatico)
+    pub(super) fn cromatico() -> bool {
+        let r = rg();
+        if r.cromatico < 0 {
+            r.cromatico = (shell::setting("vidro_cromatico", "1") != "0") as i32;
+        }
+        r.cromatico == 1
+    }
     /// as áreas das peças e as reservadas (só para escolher o que fica capturado: a montagem do fundo continua só onde
     /// há peça à mostra, e quando a peça aparece a montagem já acha os quadros guardados)
     fn areas_captura(menu: Option<&MenuFrame>) -> Vec<RECT> {
@@ -1116,6 +1145,11 @@ pub mod rg {
             let r = offset(win_rect(e.hwnd), -r_.mon.left, -r_.mon.top);
             let mg = margin_for(e, &r);
             let r = RECT { left: r.left - mg, top: r.top - mg, right: r.right + mg, bottom: r.bottom + mg };
+            // as lentes dos ícones desenhadas na janela deles (lentes_fora) também leem o fundo montado
+            let r = match e.lentes_fora {
+                Some((a, _, _)) => union(&r, &offset(a, -r_.mon.left, -r_.mon.top)),
+                None => r,
+            };
             let Some(r) = inter(&r, &all) else { continue };
             let r = com_folga(r, &r_.composed, &all);
             match v.iter_mut().find(|o| inter(o, &r).is_some()) {
@@ -1849,6 +1883,16 @@ pub mod rg {
                     r.busy = false; // redraw pode pedir uma montagem nova: aqui não
                     r.busy = true;
                     redraw(e); // o fundo atrás desta peça mudou
+                }
+                if let Some((a, dono, msg)) = e.lentes_fora {
+                    // as lentes dos ícones (na janela deles) leem o fundo novo: ela se redesenha
+                    if dirty.iter().any(|d| inter(&offset(a, -mon.left, -mon.top), d).is_some()) {
+                        unsafe {
+                            if !LENTES_AVISO.swap(true, Ordering::SeqCst) && PostMessageW(dono, msg, WPARAM(0), LPARAM(0)).is_err() {
+                                LENTES_AVISO.store(false, Ordering::SeqCst);
+                            }
+                        }
+                    }
                 }
             }
             let ms_ = crate::anim::now() - t0;

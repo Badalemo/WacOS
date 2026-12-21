@@ -208,6 +208,9 @@ struct Entry {
     lentes: Vec<(RectF, f32)>,
     /// as lentes mudaram e o vidro ainda não foi redesenhado com elas
     lentes_novas: bool,
+    /// lentes desenhadas noutra janela (os ícones do Dock, lentes_na_ui): a área delas (px da tela) também é montada,
+    /// e a janela recebe a mensagem quando o fundo atrás delas muda
+    lentes_fora: Option<(RECT, HWND, u32)>,
     piece_tint: Cor,
     piece_frost: f32,
     content: Option<SpriteVisual>,
@@ -855,6 +858,7 @@ pub fn attach(h: HWND) -> bool {
             pecas_fosco: Vec::new(),
             lentes: Vec::new(),
             lentes_novas: false,
+            lentes_fora: None,
             piece_tint: col(0.0, 0.0, 0.0, 0.0),
             piece_frost: 0.0,
             content: None,
@@ -1222,6 +1226,37 @@ pub fn guardar_lentes(h: HWND, lentes: &[(RectF, f32)]) {
     }
     e.lentes = lentes.to_vec();
     e.lentes_novas = true;
+}
+/// As lentes dos ícones de vidro desenhadas na própria janela `dono` (o Dock, lentes_na_ui), não no vidro `h`: a
+/// `area` (px da tela) delas entra na montagem do fundo junto com o vidro, e `dono` recebe `msg` quando o fundo atrás
+/// delas muda. Se a área ainda não foi montada, monta já. None = sem lentes fora
+pub fn lentes_fora(h: HWND, f: Option<(RECT, HWND, u32)>) {
+    let Some(e) = entry(h) else { return };
+    e.lentes_fora = f;
+    if let Some((a, _, _)) = f {
+        if e.real && e.has_set {
+            rg::garantir_area(a);
+        }
+    }
+}
+/// a origem (px da tela) da tela montada do vidro real: as lentes_na_ui leem nela
+pub fn origem_da_montagem() -> Option<(i32, i32)> {
+    rg::origem()
+}
+pub use rg::gpu::LenteUi;
+/// a janela dona das lentes recebeu o aviso de lentes_fora: o próximo pode vir
+pub fn lentes_aviso_lido() {
+    rg::LENTES_AVISO.store(false, std::sync::atomic::Ordering::SeqCst);
+}
+/// começo de um quadro dos ícones com lentes: `area` = onde elas leem (px da tela), para um desfoque só
+pub fn lentes_quadro(area: Option<RECT>) {
+    let o = rg::origem().unwrap_or((0, 0));
+    rg::gpu::lentes_quadro(area.map(|a| [(a.left - o.0) as f32, (a.top - o.1) as f32, (a.right - o.0) as f32, (a.bottom - o.1) as f32]));
+}
+/// as lentes dos ícones de vidro no dc da própria janela (o mesmo dispositivo D3D do vidro real); false = não deu
+pub fn lentes_na_ui(dc: &ID2D1DeviceContext, lentes: &[LenteUi], px: f32) -> bool {
+    let cromatico = rg::cromatico();
+    unsafe { rg::gpu::lentes_na_ui(dc, lentes, px, cromatico) }
 }
 /// redesenha o vidro se as lentes guardadas ainda não foram desenhadas
 pub fn redesenhar_lentes_pendentes(h: HWND) {

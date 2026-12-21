@@ -269,6 +269,8 @@ fn poof_ms() -> f64 {
 }
 const WM_DOCKFRAME: u32 = WM_APP + 40;
 const WM_DOCKSTACK: u32 = WM_APP + 43;
+/// o fundo atrás das lentes dos ícones de vidro mudou (backdrop::lentes_fora): redesenha os ícones
+const WM_DOCKLENTES: u32 = WM_APP + 48;
 const TIMER_HIDECHECK: usize = 7101;
 /// confere se o ponteiro ainda está no Dock enquanto ele acha que está (a ampliação não fica presa)
 const TIMER_SAIDA: usize = 7103;
@@ -345,6 +347,8 @@ struct D {
     last_bg: RectF,
     /// ícones de vidro com o vidro pela GPU: a lente de cada um (px da janela de fundo, raio) para o backdrop
     lentes: Vec<(RectF, f32)>,
+    /// a faixa dos ícones (px da tela) e a mensagem registradas em backdrop::lentes_fora
+    lentes_dono: Option<(RECT, HWND, u32)>,
     items: Vec<It>,
     bmps: HashMap<String, Option<ID2D1Bitmap>>,
     /// a placa de cada ícone (fração do bitmap) para a lente do vidro; None = sem formato de placa (sem lente)
@@ -529,6 +533,7 @@ fn new_d() -> D {
         win: RECT::default(),
         last_bg: rf(0.0, 0.0, 0.0, 0.0),
         lentes: Vec::new(),
+        lentes_dono: None,
         items: Vec::new(),
         bmps: HashMap::new(),
         placas: HashMap::new(),
@@ -3046,8 +3051,20 @@ unsafe fn paint_on(rt: &ID2D1RenderTarget, k: f32, lbox: Option<LabelBox>) {
     // ícones de vidro (Transparente/Tingido) com o vidro pela GPU: cada ícone ganha uma lente do shader atrás, na
     // janela de fundo do Dock (o corpo do ícone é 80 % do quadro, cantos de 22,5 %, como a grade do macOS)
     let com_lentes = !leo && st.glass && st.foto.is_none() && backdrop::real() && backdrop::vidro_gpu() && matches!(ui::icon_style().as_str(), "transparente" | "tingido");
-    let bgw = rect_to_win(bg);
     st.lentes.clear();
+    // as lentes ficam nesta janela, desenhadas logo antes de cada ícone (backdrop::lentes_na_ui): na janela de trás
+    // elas chegavam à tela num quadro e os ícones noutro, e ao ampliar a lente aparecia fora do lugar (uma caixa)
+    let faixa = strip();
+    let origem = if com_lentes { backdrop::origem_da_montagem() } else { None };
+    if !st.back.0.is_null() {
+        let dono = origem.map(|_| (faixa, st.icons, WM_DOCKLENTES));
+        if dono != st.lentes_dono {
+            st.lentes_dono = dono;
+            backdrop::lentes_fora(st.back, dono);
+        }
+    }
+    backdrop::lentes_quadro(origem.map(|_| faixa));
+    let dc_lentes = origem.and_then(|_| rt.cast::<ID2D1DeviceContext>().ok());
     for i in 0..st.items.len() {
         let it = st.items[i];
         // um app saiu da lista e o Dock pintou antes de refazer os ícones: o índice velho derrubava o Shell
@@ -3181,6 +3198,7 @@ unsafe fn paint_on(rt: &ID2D1RenderTarget, k: f32, lbox: Option<LabelBox>) {
         // ícones do pacote já têm a margem do Mac; os do Windows (recortados) ficam com o mesmo corpo visual
         let art = s * if mac { art_pack() } else { art_win() };
         let ir = rf(it.cx - art / 2.0, baseline - (s + art) / 2.0 + dy, it.cx + art / 2.0, baseline - (s - art) / 2.0 + dy);
+        let mut lente: Option<backdrop::LenteUi> = None;
         if com_lentes && b.is_some() && matches!(it.kind, Kind::App | Kind::Launchpad) && !(st.dragging && i as i32 == st.press) {
             let iw = up(ir);
             // a lente segue a placa do próprio ícone (o tamanho dela muda de ícone para ícone); sem placa, sem lente
@@ -3197,9 +3215,15 @@ unsafe fn paint_on(rt: &ID2D1RenderTarget, k: f32, lbox: Option<LabelBox>) {
                     Some(rf(cx - c, cy - c, cx + c, cy + c))
                 }
             };
-            if let Some(cx) = caixa {
-                let lr = rf((cx.left - bgw.left) * k, (cx.top - bgw.top) * k, (cx.right - bgw.left) * k, (cx.bottom - bgw.top) * k);
-                st.lentes.push((lr, (cx.right - cx.left).min(cx.bottom - cx.top) * 0.225 * k));
+            if let (Some(cx), Some((mx, my))) = (caixa, origem) {
+                // meio px por dentro (embaixo do fio do próprio ícone), como a lente do vidro de trás
+                let dd = 0.5 / k;
+                let dest = rf(cx.left + dd, cx.top + dd, cx.right - dd, cx.bottom - dd);
+                let (w, h) = ((dest.right - dest.left) * k, (dest.bottom - dest.top) * k);
+                if w >= 4.0 && h >= 4.0 {
+                    let rad = ((cx.right - cx.left).min(cx.bottom - cx.top) * 0.225 * k).min(w.min(h) / 2.0);
+                    lente = Some(backdrop::LenteUi { dest, sx: (faixa.left - mx) as f32 + dest.left * k, sy: (faixa.top - my) as f32 + dest.top * k, w, h, rad });
+                }
             }
         }
         if let Some(bb) = &b {
@@ -3211,6 +3235,9 @@ unsafe fn paint_on(rt: &ID2D1RenderTarget, k: f32, lbox: Option<LabelBox>) {
             // Calendário de vidro com a lente do shader: o ícone do pacote traz uma data fixa gravada e por isso o
             // corpo era opaco; aqui o desenho todo é o do draw_calendar_date (corpo translúcido sobre a lente)
             let cal_vidro = com_lentes && b.is_some() && mac && it.kind == Kind::App && is_calendar_app(&l[it.app as usize]);
+            if let (Some(le), Some(dc)) = (&lente, &dc_lentes) {
+                backdrop::lentes_na_ui(dc, std::slice::from_ref(le), k);
+            }
             if cal_vidro {
             } else if let Some(bb) = &b {
                 if let Ok(dc) = rt.cast::<ID2D1DeviceContext>() {
@@ -4573,6 +4600,11 @@ unsafe fn icons_proc_v(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT {
             return LRESULT(0);
         }
         WM_DOCKSTACK => {
+            paint();
+            return LRESULT(0);
+        }
+        WM_DOCKLENTES => {
+            backdrop::lentes_aviso_lido();
             paint();
             return LRESULT(0);
         }
