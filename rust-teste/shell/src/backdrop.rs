@@ -1250,6 +1250,8 @@ pub fn lentes_aviso_lido() {
 }
 /// começo de um quadro dos ícones com lentes: `area` = onde elas leem (px da tela), para um desfoque só
 pub fn lentes_quadro(area: Option<RECT>) {
+    // o dono está pintando: um aviso perdido (janela fechada com ele na fila) não trava os próximos
+    rg::LENTES_AVISO.store(false, std::sync::atomic::Ordering::SeqCst);
     let o = rg::origem().unwrap_or((0, 0));
     rg::gpu::lentes_quadro(area.map(|a| [(a.left - o.0) as f32, (a.top - o.1) as f32, (a.right - o.0) as f32, (a.bottom - o.1) as f32]));
 }
