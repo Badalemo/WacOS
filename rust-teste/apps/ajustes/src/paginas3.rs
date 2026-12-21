@@ -140,6 +140,8 @@ pub fn personalizar_dock() -> Page {
         ),
         flag("Pular como no Mac", "dock_pulo_mac", "0", "O app que pede atenção pula 60 segundos e depois 3 segundos a cada minuto, até você abri-lo."),
         flag("Ampliação com a curva do Mac", "dock_curva_mac", "0", "Usa o alcance e a curva da ampliação do Dock do macOS 27."),
+        // opt-in: apertar e arrastar um arquivo da pilha (Downloads, Aplicativos) leva para a mesa, o Finder ou um app
+        flag("Arrastar arquivos para fora das pilhas", "pilhas_arrastar", "0", "Arraste um item da pilha de Downloads para a mesa, uma janela do Finder ou um app. A pilha fecha ao começar o arraste."),
     ], "Itens e Animações", ""));
     let online_nota = tr_pick(
         "Desligado por padrão. Quando ligado, Alterar Ícone… busca o catálogo do GitHub sob demanda.",

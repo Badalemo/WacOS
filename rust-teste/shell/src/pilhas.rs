@@ -16,6 +16,7 @@ use comum::windows::Win32::Graphics::DirectWrite::*;
 use comum::windows::Win32::Graphics::Dwm::*;
 use comum::windows::Win32::Graphics::Gdi::*;
 use comum::windows::Win32::System::Com::*;
+use comum::windows::Win32::System::Ole::*;
 use comum::windows::Win32::System::Threading::{AttachThreadInput, GetCurrentProcessId, GetCurrentThreadId};
 use comum::windows::Win32::UI::Controls::WM_MOUSELEAVE;
 use comum::windows::Win32::UI::Input::KeyboardAndMouse::*;
@@ -165,6 +166,8 @@ struct S {
     sig: Vec<(String, u64, std::time::SystemTime)>,
     /// modo foto: a largura da tela em px (a borda direita)
     foto_w: i32,
+    /// arrastar para fora (pilhas_arrastar): o item apertado e onde, até passar do limite de arraste ou soltar
+    press: Option<(usize, POINT)>,
 }
 static FILES: Mutex<Vec<File>> = Mutex::new(Vec::new());
 static GEN: AtomicI32 = AtomicI32::new(0);
@@ -695,6 +698,63 @@ fn open_file(p: &str) {
 fn path_at(i: i32) -> String {
     FILES.lock().unwrap().get(i.max(0) as usize).map(|f| f.path.clone()).filter(|_| i >= 0).unwrap_or_default()
 }
+/// opt-in (Ajustes > Dock): apertar e arrastar um item da pilha leva o arquivo para fora, como no Mac
+fn drag_on() -> bool {
+    shell::setting("pilhas_arrastar", "0") == "1"
+}
+fn release_press(h: HWND) {
+    s().press = None;
+    unsafe {
+        if GetCapture() == h {
+            let _ = ReleaseCapture();
+        }
+    }
+}
+/// a imagem que segue o ponteiro: o ícone do item já lido, com o ponteiro no meio
+unsafe fn drag_image(obj: &IDataObject, img: &ui::Img) {
+    let (w, h) = (img.w as i32, img.h as i32);
+    if w <= 0 || h <= 0 || img.px.len() < (w * h * 4) as usize {
+        return; // o ícone ainda não carregou: fica a imagem do Windows
+    }
+    let Ok(helper) = CoCreateInstance::<_, IDragSourceHelper>(&CLSID_DragDropHelper, None, CLSCTX_INPROC_SERVER) else { return };
+    let bi = BITMAPINFO { bmiHeader: BITMAPINFOHEADER { biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32, biWidth: w, biHeight: -h, biPlanes: 1, biBitCount: 32, biCompression: BI_RGB.0, ..Default::default() }, ..Default::default() };
+    let mut bits: *mut core::ffi::c_void = std::ptr::null_mut();
+    let Ok(hb) = CreateDIBSection(None, &bi, DIB_RGB_COLORS, &mut bits, None, 0) else { return };
+    if bits.is_null() {
+        let _ = DeleteObject(hb);
+        return;
+    }
+    std::ptr::copy_nonoverlapping(img.px.as_ptr(), bits as *mut u8, (w * h * 4) as usize);
+    let di = SHDRAGIMAGE { sizeDragImage: SIZE { cx: w, cy: h }, ptOffset: POINT { x: w / 2, y: h / 2 }, hbmpDragImage: hb, crColorKey: COLORREF(0xFFFFFFFF) };
+    if helper.InitializeFromBitmap(&di, obj).is_err() {
+        let _ = DeleteObject(hb); // o helper só fica com o bitmap se aceitar
+    }
+}
+/// leva o item para fora da pilha: a pilha fecha (não cobre onde soltar) e o Windows cuida do resto
+/// (mover no mesmo disco, copiar entre discos, Ctrl copia, Alt cria atalho)
+fn drag_out(h: HWND, i: usize) {
+    release_press(h);
+    let (p, img) = {
+        let files = FILES.lock().unwrap();
+        let Some(f) = files.get(i) else { return };
+        (f.path.clone(), f.img.as_ref().map(copia))
+    };
+    if p.is_empty() || !std::path::Path::new(&p).exists() {
+        return;
+    }
+    unsafe {
+        let Ok(it) = SHCreateItemFromParsingName::<_, _, IShellItem>(pc(&wz(&p)), None) else { return };
+        let Ok(d) = it.BindToHandler::<_, IDataObject>(None, &BHID_DataObject) else { return };
+        if let Some(img) = &img {
+            drag_image(&d, img);
+        }
+        hide(false);
+        crate::mesa::arrastando(true);
+        let r = SHDoDragDrop(h, &d, None, DROPEFFECT_COPY | DROPEFFECT_MOVE | DROPEFFECT_LINK);
+        crate::mesa::arrastando(false);
+        log!("pilha: arrastou {p} -> efeito {}", r.map(|e| e.0).unwrap_or(0));
+    }
+}
 unsafe extern "system" fn proc_(h: HWND, m: u32, w_: WPARAM, l: LPARAM) -> LRESULT {
     let st = s();
     match m {
@@ -745,7 +805,27 @@ unsafe extern "system" fn proc_(h: HWND, m: u32, w_: WPARAM, l: LPARAM) -> LRESU
             }
             LRESULT(0)
         }
+        WM_LBUTTONDOWN => {
+            let i = hit_at(l);
+            if i >= 0 && !st.closing && drag_on() {
+                st.press = Some((i as usize, POINT { x: get_x_lparam(l), y: get_y_lparam(l) }));
+                SetCapture(h);
+            }
+            LRESULT(0)
+        }
+        WM_CAPTURECHANGED => {
+            st.press = None;
+            LRESULT(0)
+        }
         WM_MOUSEMOVE => {
+            if let Some((i, p0)) = st.press {
+                if w_.0 & 1 == 0 { // MK_LBUTTON: o botão já foi solto
+                    release_press(h);
+                } else if (get_x_lparam(l) - p0.x).abs() >= GetSystemMetrics(SM_CXDRAG) || (get_y_lparam(l) - p0.y).abs() >= GetSystemMetrics(SM_CYDRAG) {
+                    drag_out(h, i);
+                    return LRESULT(0);
+                }
+            }
             let hv = hit_at(l);
             if hv != st.hover {
                 st.hover = hv;
@@ -763,6 +843,9 @@ unsafe extern "system" fn proc_(h: HWND, m: u32, w_: WPARAM, l: LPARAM) -> LRESU
             LRESULT(0)
         }
         WM_LBUTTONUP => {
+            if st.press.is_some() {
+                release_press(h);
+            }
             match hit_at(l) {
                 H_BTN => {
                     hide(false);
