@@ -352,7 +352,7 @@ struct D {
     items: Vec<It>,
     bmps: HashMap<String, Option<ID2D1Bitmap>>,
     /// a placa de cada ícone (fração do bitmap) para a lente do vidro; None = sem formato de placa (sem lente)
-    placas: HashMap<usize, (ID2D1Bitmap, Option<[f32; 5]>)>,
+    placas: HashMap<usize, (ID2D1Bitmap, Option<[f32; 5]>, Option<ID2D1Bitmap>)>,
     bmp_rt: usize,
     tf_label: Option<IDWriteTextFormat>,
     mouse_x: f32,
@@ -1694,12 +1694,13 @@ fn fixo_proprio(rt: &ID2D1RenderTarget, nome: &str) -> Option<ID2D1Bitmap> {
     d().custom_icon.insert(ck, img.is_some());
     let mut img = img?;
     let pl = placa_do_icone(img.w, img.h, &img.px);
+    let mk = mascara_da_placa(rt, pl, img.w, img.h, &img.px);
     let st = ui::icon_style();
     if st != "padrao" {
         ui::style_icon(img.w, img.h, &mut img.px, &st);
     }
     let b = ui::bitmap(rt, img.w, img.h, &img.px);
-    guarda_placa(&b, pl);
+    guarda_placa(&b, pl, mk);
     d().bmps.insert(bk, b.clone());
     b
 }
@@ -1715,12 +1716,13 @@ fn icon_bitmap(rt: &ID2D1RenderTarget, a: &mut App) -> Option<ID2D1Bitmap> {
         d().custom_icon.insert(a.id.clone(), img.is_some());
         if let Some(mut img) = img {
             let pl = placa_do_icone(img.w, img.h, &img.px);
+            let mk = mascara_da_placa(rt, pl, img.w, img.h, &img.px);
             let st = ui::icon_style();
             if st != "padrao" {
                 ui::style_icon(img.w, img.h, &mut img.px, &st);
             }
             let b = ui::bitmap(rt, img.w, img.h, &img.px);
-            guarda_placa(&b, pl);
+            guarda_placa(&b, pl, mk);
             d().bmps.insert(pk, b.clone());
             if b.is_some() {
                 a.mac = true;
@@ -1760,23 +1762,45 @@ fn icon_bitmap(rt: &ID2D1RenderTarget, a: &mut App) -> Option<ID2D1Bitmap> {
         base = jail(a.iw, a.ih, &base, st == "escuro");
     }
     let pl = placa_do_icone(a.iw, a.ih, &base);
+    let mk = mascara_da_placa(rt, pl, a.iw, a.ih, &base);
     if st != "padrao" {
         ui::style_icon(a.iw, a.ih, &mut base, &st);
     }
     let b = if base.is_empty() { None } else { ui::bitmap(rt, a.iw, a.ih, &base) };
-    guarda_placa(&b, pl);
+    guarda_placa(&b, pl, mk);
     d().bmps.insert(key, b.clone());
     b
 }
 /// guarda onde fica a placa do ícone no bitmap, para a lente do vidro coincidir com ela
-fn guarda_placa(b: &Option<ID2D1Bitmap>, placa: Option<[f32; 5]>) {
+fn guarda_placa(b: &Option<ID2D1Bitmap>, placa: Option<[f32; 5]>, mascara: Option<ID2D1Bitmap>) {
     if let Some(b) = b {
         let placas = &mut d().placas;
         if placas.len() > 512 {
             placas.clear();
         }
-        placas.insert(b.as_raw() as usize, (b.clone(), placa));
+        placas.insert(b.as_raw() as usize, (b.clone(), placa, mascara));
     }
+}
+/// a silhueta do ícone (o alfa de antes do estilo Tingido/Transparente), para recortar a lente: ícones que não são um
+/// quadrado arredondado (o Notion é um cubo inclinado) deixavam a lente aparecer para fora do desenho
+fn mascara_da_placa(rt: &ID2D1RenderTarget, placa: Option<[f32; 5]>, w: u32, h: u32, px: &[u8]) -> Option<ID2D1Bitmap> {
+    placa?;
+    let m = mascara_px(w, h, px)?;
+    ui::bitmap(rt, w, h, &m)
+}
+/// branco pré-multiplicado com o alfa do ícone reforçado (o corpo fica cheio; a sombra fraca do Mac quase some)
+fn mascara_px(w: u32, h: u32, px: &[u8]) -> Option<Vec<u8>> {
+    let n = (w * h) as usize;
+    if n == 0 || px.len() < n * 4 {
+        return None;
+    }
+    let mut m = vec![0u8; n * 4];
+    for i in 0..n {
+        let a = px[i * 4 + 3] as i32;
+        let v = ((a - 64) * 2).clamp(0, 255) as u8;
+        m[i * 4..i * 4 + 4].copy_from_slice(&[v, v, v, v]);
+    }
+    Some(m)
 }
 /// a placa (quadrado arredondado) do ícone em fração do bitmap: [esquerda, topo, direita, baixo, raio do canto em
 /// fração do lado]. None quando o desenho não é uma placa (forma livre): aí a lente quadrada aparecia em volta como
@@ -1811,18 +1835,18 @@ fn placa_do_icone(w: u32, h: u32, px: &[u8]) -> Option<[f32; 5]> {
     if ![(0.5, 0.06), (0.06, 0.5), (0.94, 0.5), (0.5, 0.94), (0.5, 0.5), (0.2, 0.2), (0.8, 0.8)].iter().all(|q| a(q.0, q.1) >= 200) {
         return None;
     }
-    // o canto de cada placa: os ícones do Windows não têm o canto do macOS (o do Notion é quase reto) e a lente com
-    // 22,5 % deixava as pontas do ícone para fora dela. Na diagonal, o corpo começa a t px do canto do recorte; num
-    // canto redondo de raio r, t = r (1 - 1/raiz de 2). Vale o maior dos quatro: a lente não passa da borda do ícone
+    // o canto de cada placa: os ícones do Windows não têm o canto do macOS e a lente com 22,5 % não batia com eles. Na
+    // diagonal, o corpo começa a t px do canto do recorte; num canto redondo de raio r, t = r (1 - 1/raiz de 2). Vale
+    // o menor dos quatro: a lente cobre o corpo todo e a máscara (mascara_da_placa) corta o que sobra fora do desenho
     let lado = bw.min(bh);
     let alfa = |x: i32, y: i32| px[((y as u32 * w + x as u32) * 4 + 3) as usize];
-    let mut t_max = 0i32;
+    let mut t_min = i32::MAX;
     for (cx, cy, dx, dy) in [(x0, y0, 1, 1), (x1, y0, -1, 1), (x0, y1, 1, -1), (x1, y1, -1, -1)] {
         let lim = (lado as i32) / 2;
         let t = (0..lim).find(|&t| alfa(cx + dx * t, cy + dy * t) >= 128).unwrap_or(lim);
-        t_max = t_max.max(t);
+        t_min = t_min.min(t);
     }
-    let raio = (t_max as f32 / (1.0 - std::f32::consts::FRAC_1_SQRT_2) / lado).clamp(0.0, 0.5);
+    let raio = (t_min as f32 / (1.0 - std::f32::consts::FRAC_1_SQRT_2) / lado).clamp(0.0, 0.5);
     Some([x0 as f32 / w as f32, y0 as f32 / h as f32, (x1 + 1) as f32 / w as f32, (y1 + 1) as f32 / h as f32, raio])
 }
 /// magnification weight for distance d (in units of the reach): smoothstep when physics=true, else classic cos²
@@ -3212,10 +3236,13 @@ unsafe fn paint_on(rt: &ID2D1RenderTarget, k: f32, lbox: Option<LabelBox>) {
         let art = s * if mac { art_pack() } else { art_win() };
         let ir = rf(it.cx - art / 2.0, baseline - (s + art) / 2.0 + dy, it.cx + art / 2.0, baseline - (s - art) / 2.0 + dy);
         let mut lente: Option<backdrop::LenteUi> = None;
+        let mut mascara: Option<ID2D1Bitmap> = None;
         if com_lentes && b.is_some() && matches!(it.kind, Kind::App | Kind::Launchpad) && !(st.dragging && i as i32 == st.press) {
             let iw = up(ir);
             // a lente segue a placa do próprio ícone (o tamanho dela muda de ícone para ícone); sem placa, sem lente
-            let placa = b.as_ref().and_then(|bb| st.placas.get(&(bb.as_raw() as usize))).map(|p| p.1);
+            let reg = b.as_ref().and_then(|bb| st.placas.get(&(bb.as_raw() as usize)));
+            let placa = reg.map(|p| p.1);
+            mascara = reg.and_then(|p| p.2.clone());
             let caixa = match placa {
                 Some(Some(f)) => {
                     let (ww, hh) = (iw.right - iw.left, iw.bottom - iw.top);
@@ -3249,7 +3276,24 @@ unsafe fn paint_on(rt: &ID2D1RenderTarget, k: f32, lbox: Option<LabelBox>) {
             // corpo era opaco; aqui o desenho todo é o do draw_calendar_date (corpo translúcido sobre a lente)
             let cal_vidro = com_lentes && b.is_some() && mac && it.kind == Kind::App && is_calendar_app(&l[it.app as usize]);
             if let (Some(le), Some(dc)) = (&lente, &dc_lentes) {
+                // recortada pela silhueta do ícone: a lente não sai do desenho em ícones de forma própria
+                let camada = mascara.as_ref().and_then(|m| {
+                    let props = D2D1_BITMAP_BRUSH_PROPERTIES1 { extendModeX: D2D1_EXTEND_MODE_CLAMP, extendModeY: D2D1_EXTEND_MODE_CLAMP, interpolationMode: D2D1_INTERPOLATION_MODE_LINEAR };
+                    let br = dc.CreateBitmapBrush(m, Some(&props), None).ok()?;
+                    let sz = m.GetSize();
+                    if sz.width <= 0.0 || sz.height <= 0.0 {
+                        return None;
+                    }
+                    br.SetTransform(&mat::mul(&mat::scale((iw.right - iw.left) / sz.width, (iw.bottom - iw.top) / sz.height, 0.0, 0.0), &mat::trans(iw.left, iw.top)));
+                    let lp = D2D1_LAYER_PARAMETERS1 { contentBounds: iw, geometricMask: std::mem::ManuallyDrop::new(None), maskAntialiasMode: D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, maskTransform: mat::ident(), opacity: 1.0, opacityBrush: std::mem::ManuallyDrop::new(Some(br.into())), layerOptions: D2D1_LAYER_OPTIONS1_NONE };
+                    dc.PushLayer(&lp, None);
+                    drop(std::mem::ManuallyDrop::into_inner(lp.opacityBrush)); // o D2D guarda a própria referência
+                    Some(())
+                });
                 backdrop::lentes_na_ui(dc, std::slice::from_ref(le), k);
+                if camada.is_some() {
+                    dc.PopLayer();
+                }
             }
             if cal_vidro {
             } else if let Some(bb) = &b {
@@ -5890,6 +5934,13 @@ mod dock_middle_close_tests {
         }
         let r = placa_do_icone(w, h, &redondo).unwrap()[4];
         assert!((r - 0.25).abs() < 0.04, "raio {r}");
+        // a máscara: corpo cheio, fora vazio, a sombra fraca quase some
+        let mut sombra = px.clone();
+        sombra[((10 * w + 10) * 4 + 3) as usize] = 60;
+        let m = mascara_px(w, h, &sombra).unwrap();
+        assert_eq!(m[((64 * w + 64) * 4 + 3) as usize], 255);
+        assert_eq!(m[((5 * w + 5) * 4 + 3) as usize], 0);
+        assert_eq!(m[((10 * w + 10) * 4 + 3) as usize], 0);
         // forma livre (uma faixa): sem lente
         let mut faixa = vec![0u8; (w * h * 4) as usize];
         for y in 60..68 {
