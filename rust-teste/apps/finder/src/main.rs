@@ -2077,6 +2077,7 @@ fn clique_outra_coluna(p: Ponto, so_item: bool) -> bool {
     false
 }
 unsafe fn on_lbutton_down(h: HWND, w: WPARAM, l: LPARAM) {
+    comum::dica::quer(h, ""); // o clique esconde a dica, como no Mac: ela ficava por cima do que abria (issue #1103)
     let p = to_dip(l);
     if power::overlay_click(p) || painel::go_click(p) || quicklook::ql_click(p) || cover::cover_flow_click(p) || opcoes::view_opts_click(p) || escolher::picker_click(p) {
         return;
