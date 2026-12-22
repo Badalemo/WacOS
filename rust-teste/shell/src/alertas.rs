@@ -1458,6 +1458,15 @@ pub fn perguntar(p: Pergunta, alvo: HWND, centro: Option<(i32, i32)>, f: Box<dyn
     show(cx, cy);
     true
 }
+/// Nomes dos botões no idioma do Windows. Se nenhum bater, a original volta.
+fn botao_resposta(nome: &str, yes: bool) -> bool {
+    let s_ = nome.replace('&', "").to_lowercase();
+    if yes {
+        ["yes", "sim", "sí", "si", "oui", "ja", "tak", "evet", "да"].contains(&s_.as_str())
+    } else {
+        ["no", "não", "nao", "non", "nein", "nee", "nie", "hayır", "нет"].contains(&s_.as_str())
+    }
+}
 /// responde na janela original (o botão dela) ou faz a pergunta do próprio Shell
 fn answer(yes: bool, third: bool) {
     let st = g();
@@ -1517,11 +1526,8 @@ fn answer(yes: bool, third: bool) {
         let Ok(arr) = root.FindAll(TreeScope_Descendants, &cond) else { return };
         for i in 0..arr.Length().unwrap_or(0) {
             let Ok(e) = arr.GetElement(i) else { continue };
-            let s_ = e.CurrentName().map(|b| b.to_string()).unwrap_or_default().replace('&', "").to_lowercase();
-            // os nomes dos botões no idioma do Windows (os outros caem na rede de segurança: a original volta)
-            let is_yes = ["yes", "sim", "sí", "si", "oui", "ja", "tak", "evet", "да"].contains(&s_.as_str());
-            let is_no = ["no", "não", "nao", "non", "nein", "nie", "hayır", "нет"].contains(&s_.as_str());
-            if (yes && is_yes) || (!yes && is_no) {
+            let s_ = e.CurrentName().map(|b| b.to_string()).unwrap_or_default();
+            if botao_resposta(&s_, yes) {
                 if let Ok(inv) = e.GetCurrentPatternAs::<IUIAutomationInvokePattern>(UIA_InvokePatternId) {
                     let _ = inv.Invoke();
                 }
@@ -1587,6 +1593,35 @@ fn tira_da_tela(dlg: HWND) -> Option<RECT> {
     }
     Some(wr)
 }
+/// Só a confirmação de salvar pode substituir. Nome vazio se o texto não o identifica.
+fn nome_substituir(cap: &str, texts: &[String], s_: &TextosSis) -> Option<String> {
+    let save_as = cap.eq_ignore_ascii_case("Confirm Save As")
+        || cap.eq_ignore_ascii_case("Confirmar Salvar como")
+        || (!s_.salvar.is_empty() && cap.to_lowercase() == s_.salvar.to_lowercase());
+    if !save_as {
+        return None;
+    }
+    for t in texts {
+        let l = t.to_lowercase();
+        let at = l.find(" already exists").or_else(|| l.find(" já existe"));
+        if let Some(at) = at.filter(|&a| a > 0) {
+            return Some(l.get(..at).and_then(|_| t.get(..at)).unwrap_or(&l[..at]).to_string());
+        }
+        // no idioma do Windows: "<antes>nome<depois>" ("x.png ya existe.")
+        if s_.existe_depois.is_empty() || !l.starts_with(s_.existe_antes.as_str()) {
+            continue;
+        }
+        let ini = s_.existe_antes.len();
+        if let Some(at) = l[ini..].find(s_.existe_depois.as_str()).filter(|&a| a > 0) {
+            let mut name = l[ini..ini + at].to_string();
+            if let Some(orig) = t.get(ini..ini + at) {
+                name = orig.to_string(); // com as maiúsculas do original quando os índices batem
+            }
+            return Some(name);
+        }
+    }
+    Some(String::new())
+}
 /// textos da janela original (pergunta, nome do arquivo) e o alerta do Mac no lugar
 fn take(dlg: HWND) {
     let st = g();
@@ -1619,55 +1654,24 @@ fn take(dlg: HWND) {
             }
         }
     }
-    // substituir: "x.wav already exists." / "x.wav já existe." + "Do you want to replace it?"
-    let cap = caption(dlg);
-    let save_as = cap.eq_ignore_ascii_case("Confirm Save As")
-        || cap.eq_ignore_ascii_case("Confirmar Salvar como")
-        || (!sis().salvar.is_empty() && cap.to_lowercase() == sis().salvar.to_lowercase());
-    let mut achou = false;
-    let mut name = String::new();
-    for t in &texts {
-        let l = t.to_lowercase();
-        let at = l.find(" already exists").or_else(|| l.find(" já existe"));
-        if let Some(at) = at.filter(|&a| a > 0) {
-            name = l.get(..at).and_then(|_| t.get(..at)).unwrap_or(&l[..at]).to_string();
-            achou = true;
-            break;
-        }
-        // no idioma do Windows: "<antes>nome<depois>" ("x.png ya existe.")
-        let s_ = sis();
-        if s_.existe_depois.is_empty() || !l.starts_with(s_.existe_antes.as_str()) {
-            continue;
-        }
-        let ini = s_.existe_antes.len();
-        if let Some(at) = l[ini..].find(s_.existe_depois.as_str()).filter(|&a| a > 0) {
-            name = l[ini..ini + at].to_string();
-            if let Some(orig) = t.get(ini..ini + at) {
-                name = orig.to_string(); // com as maiúsculas do original quando os índices batem
+    if let Some(mut name) = nome_substituir(&caption(dlg), &texts, sis()) {
+        if name.is_empty() {
+            // a do Abrir/Salvar novo (a do Ableton) é um TaskDialog: nem o texto nem a UI Automation leem por fora; olha de novo
+            // algumas vezes; sem texto, o nome vem do que foi escolhido no Finder
+            if texts.is_empty() && (st.tentando != dlg || st.tentativas < 3) {
+                if st.tentando != dlg {
+                    st.tentando = dlg;
+                    st.tentativas = 0;
+                }
+                st.tentativas += 1;
+                unsafe { SetTimer(st.wnd, 2, 150, None) };
+                return;
             }
-            achou = true;
-            break;
-        }
-    }
-    // a do Abrir/Salvar novo (a do Ableton) é um TaskDialog: nem o texto nem a UI Automation leem por fora; olha de novo
-    // algumas vezes; sem texto, o nome vem do que foi escolhido no Finder
-    if !achou && save_as {
-        if texts.is_empty() && (st.tentando != dlg || st.tentativas < 3) {
-            if st.tentando != dlg {
-                st.tentando = dlg;
-                st.tentativas = 0;
+            let last = dialogs::last_saved();
+            if !last.is_empty() {
+                name = last.rsplit('\\').next().unwrap_or("").to_string();
             }
-            st.tentativas += 1;
-            unsafe { SetTimer(st.wnd, 2, 150, None) };
-            return;
         }
-        let last = dialogs::last_saved();
-        if !last.is_empty() {
-            name = last.rsplit('\\').next().unwrap_or("").to_string();
-        }
-        achou = true;
-    }
-    if achou {
         st.title = if name.is_empty() { tr("Já existe um item com este nome. Deseja substituí-lo?") } else { format!("“{name}{}", tr("” já existe. Deseja substituí-lo?")) };
         st.info = tr("Já existe um arquivo com o mesmo nome. Substituí-lo irá sobrescrever o conteúdo atual.");
         st.yes = tr("Substituir");
@@ -2743,12 +2747,13 @@ unsafe extern "system" fn on_show(_: HWINEVENTHOOK, ev: u32, h: HWND, obj: i32, 
     if st.lendo.iter().any(|x| x.0 == h.0 as isize) {
         return;
     }
-    if is_delete_dialog(h) {
+    // alertas_mac fala das caixas de mensagem: a exclusão do Explorer continua no alerta mesmo com ele desligado
+    if !ligado && (do_shell(h) || !is_delete_dialog(h)) {
+        desvela(h);
+    } else if is_delete_dialog(h) {
         // fora do evento: a UI Automation não pode rodar dentro dele
         veu(h);
         let _ = PostMessageW(st.wnd, WM_AL_CHECK, WPARAM(0), LPARAM(h.0 as isize));
-    } else if !ligado {
-        desvela(h);
     } else if cls == "Shell_Dialog" || e_task(h) {
         // lida pela UI Automation numa thread; aqui só sai da tela, invisível
         if !comecar_leitura(h) {
@@ -3161,6 +3166,20 @@ pub fn foto_de(tela_w: f32, tela_h: f32, qual: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn nome_de_arquivo_nao_transforma_exclusao_em_substituicao() {
+        let s = TextosSis::default();
+        let textos = ["Are you sure you want to permanently delete this file?".into(), "Report already exists.txt".into()];
+        assert_eq!(nome_substituir("Delete File", &textos, &s), None);
+        assert_eq!(nome_substituir("Confirm Save As", &[], &s).as_deref(), Some(""));
+        assert_eq!(nome_substituir("Confirm Save As", &["Report.txt already exists.".into()], &s).as_deref(), Some("Report.txt"));
+    }
+    #[test]
+    fn cancelar_em_holandes() {
+        assert!(botao_resposta("&Nee", false));
+        assert!(!botao_resposta("&Nee", true));
+        assert!(!botao_resposta("&Ja", false));
+    }
     /// GitHub #166: a caixa que nasce em outra thread do próprio Shell chega ao alerta (a janela do teste fica escondida)
     #[test]
     fn caixa_do_proprio_shell_chega_ao_alerta() {
