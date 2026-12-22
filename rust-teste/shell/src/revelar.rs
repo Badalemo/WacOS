@@ -862,7 +862,7 @@ pub fn stop() {
         }
         st.moved.clear();
         st.revealed = false;
-        esquece_diario();
+        recupera(); // confere se chegaram; a que não chegou fica anotada para a próxima partida
     }
     let t = HOOK_THREAD.load(Ordering::Relaxed);
     if t != 0 {

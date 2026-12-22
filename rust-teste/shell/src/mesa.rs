@@ -5741,11 +5741,26 @@ pub fn stop(restart_explorer: bool) {
         espera_troca(); // no reiniciar, o Shell novo devolve o valor ao abrir
     }
     let mut assumiu = true;
-    if was && !st.no_explorer_on_exit && !shell::foto() && unsafe { GetSystemMetrics(SM_SHUTTINGDOWN) } == 0 {
+    if !st.no_explorer_on_exit && !shell::foto() && unsafe { GetSystemMetrics(SM_SHUTTINGDOWN) } == 0 {
+        // a mesa acabou de ser entregue (ajuste explorer=1) e o Explorador ainda pode estar abrindo: uns segundos antes de
+        // abrir outro. Vale o que há na tela agora, não o que havia no começo da saída
+        for _ in 0..if was { 0 } else { 20 } {
+            if !explorer_progman().0.is_null() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(250));
+        }
         assumiu = start_explorer_conferido("Shell saindo") || !explorer_progman().0.is_null();
     }
-    // sem o Explorador na mesa não avisa: o vigia vê o Shell sair e não deixa a tela preta
-    if assumiu && !st.end_event.is_invalid() {
+    SAIDA_BOA.store(assumiu, Ordering::SeqCst);
+}
+/// stop() terminou com alguém dono da mesa
+static SAIDA_BOA: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// no fim da saída, com as janelas estacionadas já de volta: só agora o vigia larga este processo. Sem o Explorador na mesa
+/// não avisa: o vigia vê o Shell sair e não deixa a tela preta
+pub fn saida_completa() {
+    let st = s();
+    if SAIDA_BOA.load(Ordering::SeqCst) && !st.end_event.is_invalid() {
         unsafe {
             let _ = SetEvent(st.end_event); // saída normal: o vigia não faz nada
         }
@@ -6115,8 +6130,9 @@ pub fn watchdog(args: &[String]) -> bool {
                 if !fora && winlogon_guardado().exists() {
                     fora = WaitForSingleObject(proc_, 25000) == WAIT_OBJECT_0;
                 }
-                // caiu no meio da saída: segue para baixo e abre o Explorador daqui
-                if fora && (WaitForSingleObject(ev, 0) == WAIT_OBJECT_0 || !GetShellWindow().0.is_null()) {
+                // caiu no meio da saída: segue para baixo, que abre o Explorador se falta e devolve o resto (o valor do
+                // Winlogon, as janelas); o Explorador já na mesa não diz que a saída terminou
+                if fora && WaitForSingleObject(ev, 0) == WAIT_OBJECT_0 {
                     vlog("o Shell saiu e devolveu o Explorador");
                     *done = true;
                     return;
@@ -6293,6 +6309,10 @@ pub fn watchdog(args: &[String]) -> bool {
 fn nome_pronta(pid: u32) -> Vec<u16> {
     wz(&format!("SequoiaShellPartidaPronta-{pid}"))
 }
+/// existe desde que a partida terminou (o evento de cima só é avisado quando o vigia da mesa assume)
+fn nome_feita(pid: u32) -> Vec<u16> {
+    wz(&format!("SequoiaShellPartidaFeita-{pid}"))
+}
 /// no começo da partida: com o Shell registrado no Winlogon e sem Explorador, abre o vigia da partida
 pub fn vigia_partida_inicia() {
     if shell::foto() || !winlogon_is_ours() || !explorer_progman().0.is_null() {
@@ -6307,8 +6327,8 @@ pub fn vigia_partida_inicia() {
         let _ = std::process::Command::new(&exe).arg("--vigia-partida").arg(pid.to_string()).creation_flags(0x0800_0000).spawn();
     }
 }
-/// fim da partida: o vigia da partida sai quando o da mesa avisa que já segue este processo. Sem aviso sai do mesmo jeito
-/// antes dos 2 min dele: a partida acabou, ele não pode encerrar um Shell que funciona
+/// fim da partida: o vigia da partida só sai quando o da mesa avisa que já segue este processo. Sem aviso ele fica (com a
+/// partida terminada ele não encerra o Shell, só cuida de uma queda)
 pub fn vigia_partida_pronta() {
     let fim = || unsafe {
         if let Ok(h) = OpenEventW(EVENT_MODIFY_STATE, false, pc(&nome_pronta(GetCurrentProcessId()))) {
@@ -6316,16 +6336,18 @@ pub fn vigia_partida_pronta() {
             let _ = CloseHandle(h);
         }
     };
-    let r = std::thread::Builder::new().spawn(move || {
-        let v = VIGIA_OK.load(Ordering::Relaxed);
-        if v != 0 {
-            unsafe { WaitForSingleObject(HANDLE(v as _), 30_000) };
-        }
-        fim();
-    });
-    if r.is_err() {
-        fim();
+    // fica aberto até o Shell sair: o vigia da partida o vê pelo nome e não encerra mais por demora
+    if unsafe { CreateEventW(None, true, true, pc(&nome_feita(GetCurrentProcessId()))) }.is_err() {
+        fim(); // sem ele o vigia encerraria um Shell que funciona
+        return;
     }
+    // sem a confirmação (evento, espera ou thread que falhou) o vigia da partida só fica até o Shell sair
+    let _ = std::thread::Builder::new().spawn(move || {
+        let v = VIGIA_OK.load(Ordering::Relaxed);
+        if v != 0 && unsafe { WaitForSingleObject(HANDLE(v as _), INFINITE) } == WAIT_OBJECT_0 {
+            fim();
+        }
+    });
 }
 /// WacOSShell.exe --vigia-partida <pid>: o Shell saiu antes de ficar pronto, ou ficou 2 min sem ficar pronto, e não há
 /// Explorador: abre o Explorador (encerrando o Shell preso) para a tela não ficar preta
@@ -6333,18 +6355,50 @@ pub fn vigia_partida(args: &[String]) -> bool {
     let Some(i) = args.iter().position(|a| a == "--vigia-partida") else { return false };
     let pid: u32 = args.get(i + 1).and_then(|p| p.parse().ok()).unwrap_or(0);
     unsafe {
-        let Ok(proc_) = OpenProcess(PROCESS_SYNCHRONIZE | PROCESS_TERMINATE, false, pid) else { return true };
+        let proc_ = match OpenProcess(PROCESS_SYNCHRONIZE | PROCESS_TERMINATE, false, pid) {
+            Ok(h) => h,
+            // já não existe: o Shell caiu antes de este vigia abrir, e é justo o caso dele
+            Err(e) if pid != 0 && e.code() == ERROR_INVALID_PARAMETER.to_hresult() => HANDLE::default(),
+            Err(_) => return true,
+        };
         let pronta = OpenEventW(SYNCHRONIZATION_SYNCHRONIZE, false, pc(&nome_pronta(pid))).unwrap_or_default();
         let vlog = |t: &str| socorro::vlog("vigia da partida", t);
-        let r = if pronta.is_invalid() { WaitForSingleObject(proc_, 120_000) } else { WaitForMultipleObjects(&[pronta, proc_], false, 120_000) };
-        let saiu = if pronta.is_invalid() { r == WAIT_OBJECT_0 } else { r.0 == WAIT_OBJECT_0.0 + 1 };
-        let pronto = !pronta.is_invalid() && r == WAIT_OBJECT_0;
+        // o "saída normal" do vigia da mesa
+        let nome_fim = wz(&format!("SequoiaMesaFim-{pid}"));
+        let mut fim = HANDLE::default();
+        let mut feita = false;
+        let mut esperas = 0; // de 1 s cada: o tempo com o PC suspenso não conta
+        let (mut saiu, mut pronto) = (proc_.is_invalid(), false);
+        while !saiu && !pronto {
+            let r = if pronta.is_invalid() { WaitForSingleObject(proc_, 1000) } else { WaitForMultipleObjects(&[proc_, pronta], false, 1000) };
+            saiu = r == WAIT_OBJECT_0;
+            pronto = !saiu && r.0 == WAIT_OBJECT_0.0 + 1;
+            if fim.is_invalid() {
+                fim = OpenEventW(SYNCHRONIZATION_SYNCHRONIZE, false, pc(&nome_fim)).unwrap_or_default();
+            }
+            esperas += 1;
+            if !feita {
+                if let Ok(h) = OpenEventW(SYNCHRONIZATION_SYNCHRONIZE, false, pc(&nome_feita(pid))) {
+                    feita = true;
+                    let _ = CloseHandle(h);
+                }
+            }
+            if r == WAIT_FAILED && feita {
+                pronto = true; // a partida terminou e não dá mais para seguir: não encerra um Shell que funciona
+            } else if r == WAIT_FAILED || !feita && esperas > 120 {
+                break;
+            }
+        }
+        if saiu && !fim.is_invalid() && WaitForSingleObject(fim, 0) == WAIT_OBJECT_0 {
+            pronto = true; // terminou a partida e saiu direito
+        }
         // a vez antes de encerrar: o vigia da mesa também vê o Shell sumir, e um reabria enquanto o outro devolvia o Windows
-        let vez = if !pronto && GetSystemMetrics(SM_SHUTTINGDOWN) == 0 && explorer_progman().0.is_null() { socorro::minha_vez("vigia da partida") } else { None };
+        // se o Shell caiu, também com o Explorador já na mesa: ele pode ter caído no meio da troca do Winlogon
+        let vez = if !pronto && GetSystemMetrics(SM_SHUTTINGDOWN) == 0 && (saiu || explorer_progman().0.is_null()) { socorro::minha_vez("vigia da partida") } else { None };
         if vez.is_some() {
             let mut morto = true;
             if saiu {
-                vlog("o Shell saiu antes de terminar a partida; abrindo o Explorador");
+                vlog("o Shell saiu sem o vigia da mesa; devolvendo o Windows");
             } else {
                 vlog("o Shell não terminou a partida em 2 min; encerrando e abrindo o Explorador");
                 let _ = TerminateProcess(proc_, 1);
@@ -6352,7 +6406,7 @@ pub fn vigia_partida(args: &[String]) -> bool {
             }
             socorro::devolve_windows("vigia da partida", "o Shell não terminou a partida", !morto);
         }
-        for h in [pronta, proc_] {
+        for h in [pronta, proc_, fim] {
             if !h.is_invalid() {
                 let _ = CloseHandle(h);
             }

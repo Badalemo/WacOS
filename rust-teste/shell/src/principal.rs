@@ -1919,6 +1919,7 @@ fn restore() {
         let mut ow = *ORIG_WORK.lock().unwrap();
         let _ = SystemParametersInfoW(SPI_SETWORKAREA, 0, Some(&mut ow as *mut _ as *mut _), SPIF_SENDCHANGE);
     }
+    mesa::saida_completa();
     log!("saindo: barra do Windows e área de trabalho devolvidas");
 }
 /// saindo de verdade (não o reiniciar): a Captura residente e o Finder reserva fecham; as pastas voltam ao Explorador

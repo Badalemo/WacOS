@@ -626,8 +626,7 @@ fn traz_todas() {
             }
         }
     }
-    st.vagas.clear();
-    grava();
+    let casas: Vec<(isize, Vaga)> = std::mem::take(&mut st.vagas).into_iter().collect();
     let t0 = agora();
     let mut reenviou = false;
     while !st.voltando.is_empty() && agora().wrapping_sub(t0) < 1000 {
@@ -640,11 +639,25 @@ fn traz_todas() {
         }
         std::thread::sleep(std::time::Duration::from_millis(20));
     }
+    // as que não chegaram (app travado) ficam anotadas para a próxima partida; o diário só sai depois disso
+    let mut faltam = String::new();
     for k in st.voltando.keys().copied().collect::<Vec<_>>() {
+        if let Some((_, v)) = casas.iter().find(|c| c.0 == k) {
+            faltam += &format!("{} {} {} {} {}\n", k as u64, v.casa.left, v.casa.top, v.lugar.x, v.lugar.y);
+        }
         let r = encaixa(onde(hw(k)));
         por(hw(k), POINT { x: r.left, y: r.top }, VOLTAR);
     }
     st.voltando.clear();
+    if faltam.is_empty() || anota_recusadas(&faltam) {
+        grava();
+    }
+}
+/// junta ao arquivo que `recupera_de` lê (ele mesmo descarta as que já voltaram)
+fn anota_recusadas(t: &str) -> bool {
+    use std::io::Write;
+    let f = std::path::PathBuf::from(diario()).with_extension("recusadas.txt");
+    std::fs::OpenOptions::new().create(true).append(true).open(f).and_then(|mut a| a.write_all(t.as_bytes())).is_ok()
 }
 // ---------------------------------------------------------------- o modelo do palco (stage.go, um monitor)
 type Grupo = Vec<String>;
@@ -2350,6 +2363,7 @@ pub fn recupera_de(f: &std::path::Path) -> i32 {
     }
     let mut n = 0;
     let mut ficam = String::new();
+    let mut mandadas: Vec<(HWND, POINT, &str)> = Vec::new();
     for l in t.lines() {
         let v: Vec<i64> = l.split_whitespace().filter_map(|x| x.parse().ok()).collect();
         if v.len() != 5 {
@@ -2372,7 +2386,21 @@ pub fn recupera_de(f: &std::path::Path) -> i32 {
         unsafe {
             let _ = RedrawWindow(h, None, None, RDW_INVALIDATE | RDW_ERASE | RDW_FRAME | RDW_ALLCHILDREN);
         }
+        mandadas.push((h, POINT { x: casa.left, y: casa.top }, l));
         n += 1;
+    }
+    // o pedido é assíncrono e o app pode recusar ou estar travado: a que não chegou fica no diário para a próxima vez
+    for _ in 0..20 {
+        mandadas.retain(|(h, p, _)| unsafe { IsWindow(*h).as_bool() } && !chegou(*h, *p));
+        if mandadas.is_empty() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    for (_, _, l) in &mandadas {
+        ficam += l;
+        ficam.push('\n');
+        n -= 1;
     }
     let guardadas = if ficam.is_empty() {
         if antes.is_some() {
