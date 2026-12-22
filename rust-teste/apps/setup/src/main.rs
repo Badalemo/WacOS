@@ -216,7 +216,7 @@ fn kill(exe: &str) {
 }
 // A timed-out helper may still be writing. Stop before touching its files.
 fn helper_finished(exe: &str, args: &str, ms: u32, hide: bool) -> bool {
-    if run_wait(exe, args, ms, hide) != WAIT_TIMEOUT.0 {
+    if run_wait(exe, args, ms, hide).is_some() {
         return true;
     }
     fail(&t("Não foi possível confirmar o fim do processo auxiliar. Verifique-o antes de tentar novamente.",
@@ -224,7 +224,12 @@ fn helper_finished(exe: &str, args: &str, ms: u32, hide: bool) -> bool {
     false
 }
 
-fn run_wait(exe: &str, args: &str, ms: u32, hide: bool) -> u32 {
+fn process_exited(wait: WAIT_EVENT) -> bool {
+    wait == WAIT_OBJECT_0
+}
+
+// None se o processo ainda pode estar em execução.
+fn run_wait(exe: &str, args: &str, ms: u32, hide: bool) -> Option<u32> {
     unsafe {
         let mut cmd = wz(&format!("\"{exe}\" {args}"));
         let dir = wz(&parent(exe));
@@ -235,15 +240,17 @@ fn run_wait(exe: &str, args: &str, ms: u32, hide: bool) -> u32 {
         }
         let mut pi = PROCESS_INFORMATION::default();
         if CreateProcessW(None, PWSTR(cmd.as_mut_ptr()), None, None, FALSE, if hide { CREATE_NO_WINDOW } else { PROCESS_CREATION_FLAGS(0) }, None, pc(&dir), &si, &mut pi).is_err() {
-            return u32::MAX;
+            return Some(u32::MAX);
         }
         let wait = WaitForSingleObject(pi.hProcess, ms);
-        let mut code = WAIT_TIMEOUT.0;
-        if wait == WAIT_TIMEOUT {
-            anota(&format!("helper: {exe}, timeout, pid={}", pi.dwProcessId));
+        let code = if process_exited(wait) {
+            let mut code = 0u32;
+            GetExitCodeProcess(pi.hProcess, &mut code).ok().map(|_| code)
         } else {
-            let _ = GetExitCodeProcess(pi.hProcess, &mut code);
-        }
+            let reason = if wait == WAIT_TIMEOUT { "timeout" } else { "wait failed" };
+            anota(&format!("helper: {exe}, {reason}, pid={}", pi.dwProcessId));
+            None
+        };
         let _ = CloseHandle(pi.hThread);
         let _ = CloseHandle(pi.hProcess);
         code
@@ -954,6 +961,9 @@ fn close_everything() -> bool {
         let tb = format!("{}\\bin\\WacOSTitleBars.exe", p().dest);
         if exists(&tb) {
             if !helper_finished(&tb, "--sair", 10000, true) {
+                if !running("WacOSShell.exe") {
+                    ensure_explorer();
+                }
                 return false;
             }
         }
@@ -1949,6 +1959,13 @@ mod tests {
     const GOOD: &str = "debe85f48db809eaf93ae180e251699262a856ecc9ac49dda41976708137bd3b";
     const ORIG: &str = "https://github.com/renzyxreal/WacOS/releases/download/";
     #[test]
+    fn only_a_signaled_process_confirms_exit() {
+        assert!(super::process_exited(super::WAIT_OBJECT_0));
+        assert!(!super::process_exited(super::WAIT_TIMEOUT));
+        assert!(!super::process_exited(super::WAIT_FAILED));
+    }
+
+    #[test]
     fn copies_in_one_directory_do_not_share_staging_or_backup_names() {
         let path = r"C:\WacOS\bin\app.exe";
         let mut names = std::collections::HashSet::new();
@@ -2294,9 +2311,11 @@ fn do_update() {
         return;
     }
     let tar = run_wait(&format!("{}\\System32\\tar.exe", env("WINDIR")), &format!("-xf \"{zip}\" -C \"{out}\""), 600000, true);
-    if tar != 0 {
+    if tar != Some(0) {
         fail(&t("A extração do pacote falhou. A instalação atual não foi alterada.", "The package could not be extracted. The current installation was not changed."));
-        shell_delete(&tmp);
+        if tar.is_some() {
+            shell_delete(&tmp);
+        }
         done(false);
         return;
     }
@@ -3456,7 +3475,7 @@ fn main() {
             s += &format!("nota={n}\r\n");
         }
         if e.is_empty() {
-            let tmp = format!("{}\\wacos-diag", env("TEMP"));
+            let tmp = format!("{}\\wacos-diag-{}-{}", env("TEMP"), unsafe { comum::windows::Win32::System::SystemInformation::GetTickCount64() }, unsafe { GetCurrentProcessId() });
             mk_dirs(&tmp);
             let zip = format!("{tmp}\\p.zip");
             let (host, path) = split_url(&r.url);
@@ -3464,8 +3483,12 @@ fn main() {
             let sha = if ok { sha256_file(&zip) } else { String::new() };
             s += &format!("baixou={}\r\nsha_confere={}\r\n", ok as i32, (!sha.is_empty() && sha == r.sha) as i32);
             let ec = run_wait(&format!("{}\\System32\\tar.exe", env("WINDIR")), &format!("-xf \"{zip}\" -C \"{tmp}\""), 600000, true);
-            s += &format!("tar={ec}\r\nbin_shell={}\r\nversao={}\r\n", exists(&format!("{tmp}\\bin\\WacOSShell.exe")) as i32, version_of(&tmp));
-            shell_delete(&tmp);
+            if let Some(ec) = ec {
+                s += &format!("tar={ec}\r\nbin_shell={}\r\nversao={}\r\n", exists(&format!("{tmp}\\bin\\WacOSShell.exe")) as i32, version_of(&tmp));
+                shell_delete(&tmp);
+            } else {
+                s += &format!("tar={}\r\nbin_shell=0\r\nversao=\r\n", WAIT_TIMEOUT.0);
+            }
         }
         write_text(&out, &s);
         return;
