@@ -80,8 +80,14 @@ pub mod rg {
         }
     }
     // Os avisos compartilham a mesma montagem. Estima a carga no ritmo normal, não no ritmo já limitado.
-    fn carga_janelas(pedidos: i32, segundos: f64, gap: f64, media_ms: f64) -> f64 {
-        (pedidos as f64 / segundos).min(1000.0 / gap) * media_ms
+    fn carga_janelas(pedidos: i32, segundos: f64, gap: f64, media_ms: f64, captura_limitada: bool) -> f64 {
+        let fps = pedidos as f64 / segundos;
+        // Perto do teto da captura, os avisos não revelam a demanda no ritmo cheio. A folga cobre os vídeos de 24 e 30
+        // quadros, que o intervalo mínimo entrega a 8 e 7,5 por segundo.
+        if captura_limitada && fps >= 0.7 * (1000.0 / LIM_GAP) {
+            return (1000.0 / gap) * media_ms;
+        }
+        fps.min(1000.0 / gap) * media_ms
     }
     #[cfg(test)]
     mod ritmo_tests {
@@ -89,19 +95,31 @@ pub mod rg {
 
         #[test]
         fn coalesce_busy_capture_notifications() {
-            assert!(carga_janelas(580, 1.0, janela_gap(false), 1.0) < 100.0);
+            assert!(carga_janelas(580, 1.0, janela_gap(false), 1.0, false) < 100.0);
         }
 
         #[test]
         fn still_limits_expensive_frames_and_accounts_for_economy() {
-            assert!(carga_janelas(100, 1.0, janela_gap(false), 12.0) > 100.0);
-            assert!(carga_janelas(100, 1.0, janela_gap(true), 2.0) < 100.0);
+            assert!(carga_janelas(100, 1.0, janela_gap(false), 12.0, false) > 100.0);
+            assert!(carga_janelas(100, 1.0, janela_gap(true), 2.0, false) < 100.0);
         }
 
         #[test]
         fn normalizes_delayed_samples_and_recovers_with_lighter_work() {
-            assert_eq!(carga_janelas(80, 2.0, janela_gap(false), 1.0), 40.0);
-            assert!(carga_janelas(580, 1.0, janela_gap(false), 0.74) < 60.0);
+            assert_eq!(carga_janelas(80, 2.0, janela_gap(false), 1.0, false), 40.0);
+            assert!(carga_janelas(580, 1.0, janela_gap(false), 0.74, false) < 60.0);
+        }
+
+        #[test]
+        fn throttled_video_stays_limited_until_activity_or_cost_drops() {
+            let gap = janela_gap(false);
+            assert!(carga_janelas(60, 1.0, gap, 3.0, false) > 100.0);
+            assert!(carga_janelas(10, 1.0, gap, 3.0, true) >= 60.0);
+            assert!(carga_janelas(18, 2.0, gap, 3.0, true) >= 60.0);
+            assert!(carga_janelas(15, 2.0, gap, 4.0, true) >= 60.0); // 30 quadros por segundo
+            assert!(carga_janelas(2, 1.0, gap, 3.0, true) < 60.0);
+            assert!(carga_janelas(10, 1.0, gap, 0.74, true) < 60.0);
+            assert!(carga_janelas(10, 1.0, gap, 3.0, false) < 60.0);
         }
 
         #[test]
@@ -114,7 +132,7 @@ pub mod rg {
         }
     }
     /// a cada 1 s (thread da interface): liga ou desliga o ritmo sob carga
-    fn avalia_ritmo() {
+    fn avalia_ritmo(caps: &[Arc<WinCap>]) {
         let n = std::mem::replace(SEG_N.get(), 0);
         let ms = std::mem::replace(SEG_MS.get(), 0.0);
         if n > 0 {
@@ -127,8 +145,12 @@ pub mod rg {
         if segundos <= 0.0 {
             return;
         }
-        let carga = carga_janelas(pedidos, segundos, janela_gap(crate::leve::economia()), *MEDIA_MS.get());
-        if !LIMITADO.load(Ordering::Relaxed) {
+        let limitado = LIMITADO.load(Ordering::Relaxed);
+        let captura_limitada = limitado && caps.iter().any(|c| {
+            !c.mesa && c.relevant.load(Ordering::Relaxed) && c.ritmo.load(Ordering::Relaxed) == LIM_GAP as i32
+        });
+        let carga = carga_janelas(pedidos, segundos, janela_gap(crate::leve::economia()), *MEDIA_MS.get(), captura_limitada);
+        if !limitado {
             *SEG_ABAIXO.get() = 0;
             if carga > 100.0 {
                 *SEG_ACIMA.get() += 1;
@@ -225,8 +247,9 @@ pub mod rg {
             }
             let s = self.m.lock().unwrap().session.clone(); // a chamada fica fora da trava (como no FrameArrived)
             if let Some(s) = s {
-                let _ = s.SetMinUpdateInterval(TimeSpan { Duration: ms as i64 * 10_000 });
-                self.ritmo.store(ms, Ordering::Relaxed);
+                if s.SetMinUpdateInterval(TimeSpan { Duration: ms as i64 * 10_000 }).is_ok() {
+                    self.ritmo.store(ms, Ordering::Relaxed);
+                }
             }
         }
         /// fecha numa thread à parte: o Close da sessão espera uma trava interna da captura do Windows e, com o
@@ -501,12 +524,20 @@ pub mod rg {
     static ATRASO_SOMA_US: AtomicU64 = AtomicU64::new(0);
     static ATRASO_N: AtomicU64 = AtomicU64::new(0);
     static ATRASO_MAX_US: AtomicU64 = AtomicU64::new(0);
+    fn mark_dirty(w: usize) {
+        if w == 1 {
+            FRAME_DIRTY.store(true, Ordering::SeqCst);
+        } else {
+            CAP_DIRTY.store(true, Ordering::SeqCst);
+        }
+    }
     fn post_frame(w: usize) {
         let _ = QUADRO_EM.compare_exchange(0, crate::anim::now().to_bits(), Ordering::SeqCst, Ordering::Relaxed);
         let mw = MSG_WND.load(Ordering::Relaxed);
         if mw != 0 && !POSTED.swap(true, Ordering::SeqCst) {
             unsafe {
                 if PostMessageW(HWND(mw as *mut _), WM_RG_FRAME, WPARAM(w), LPARAM(0)).is_err() {
+                    mark_dirty(w); // o temporizador recolhe a mudança
                     POSTED.store(false, Ordering::SeqCst);
                 }
             }
@@ -559,11 +590,7 @@ pub mod rg {
         if m == WM_RG_FRAME {
             // quadro novo, ou janela apareceu/sumiu/mudou de ordem: monta o fundo já (até 60 por segundo)
             POSTED.store(false, Ordering::SeqCst);
-            if w.0 == 1 {
-                FRAME_DIRTY.store(true, Ordering::SeqCst);
-            } else {
-                CAP_DIRTY.store(true, Ordering::SeqCst);
-            }
+            mark_dirty(w.0);
             static LAST: Global<f64> = Global::new(0.0);
             // só o papel de parede animado mudando: 30 por segundo
             let so_papel = w.0 == 1 && !CAP_DIRTY.load(Ordering::SeqCst) && !ST_NON_DESK.load(Ordering::SeqCst);
@@ -616,7 +643,7 @@ pub mod rg {
             }
             r.tick += 1;
             if r.tick % 4 == 0 {
-                avalia_ritmo(); // ~1 s
+                avalia_ritmo(&r.caps); // ~1 s
             }
             if r.tick % 8 == 0 {
                 apply_affinity(); // ~2 s
@@ -2092,19 +2119,21 @@ pub mod rg {
         let bp = D2D1_BITMAP_PROPERTIES { pixelFormat: D2D1_PIXEL_FORMAT { format: DXGI_FORMAT_B8G8R8A8_UNORM, alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED }, dpiX: 96.0, dpiY: 96.0 };
         unsafe { util.CreateBitmap(D2D_SIZE_U { width: w as u32, height: h as u32 }, Some(px.as_ptr() as *const _), w as u32 * 4, &bp).ok() }
     }
-    fn cache_bitmap(cache: &mut HashMap<String, ID2D1Bitmap>, key: String, bitmap: &ID2D1Bitmap, limit: usize) {
+    fn cache_bitmap(cache: &mut HashMap<String, ID2D1Bitmap>, other: &mut HashMap<String, ID2D1Bitmap>, key: String, bitmap: &ID2D1Bitmap, limit: usize) {
         const MAX_BYTES: u64 = 32 * 1024 * 1024;
         let bytes = |b: &ID2D1Bitmap| {
             let size = unsafe { b.GetPixelSize() };
             u64::from(size.width) * u64::from(size.height) * 4
         };
-        if bytes(bitmap) > MAX_BYTES {
+        let size = bytes(bitmap);
+        if size > MAX_BYTES {
             return;
         }
-        let mut used = bytes(bitmap) + cache.values().map(bytes).sum::<u64>();
+        let mut used = size + cache.values().chain(other.values()).map(bytes).sum::<u64>();
         while cache.len() >= limit || used > MAX_BYTES {
-            let Some(victim) = cache.keys().next().cloned() else { break };
-            if let Some(old) = cache.remove(&victim) {
+            let source = if cache.is_empty() { &mut *other } else { &mut *cache };
+            let Some(victim) = source.keys().next().cloned() else { return };
+            if let Some(old) = source.remove(&victim) {
                 used -= bytes(&old);
             }
         }
@@ -2150,7 +2179,7 @@ pub mod rg {
             }
         }
         let b = bitmap(&out, w, h)?;
-        cache_bitmap(&mut r.specs, key, &b, 48);
+        cache_bitmap(&mut r.specs, &mut r.maps, key, &b, 48);
         Some(b)
     }
     /// Mapa de deslocamento de uma peça arredondada (px): na faixa da borda cada ponto lê a tela um pouco mais para
@@ -2175,7 +2204,7 @@ pub mod rg {
             }
         }
         let b = bitmap(&px, w, h)?;
-        cache_bitmap(&mut r.maps, key, &b, 64);
+        cache_bitmap(&mut r.maps, &mut r.specs, key, &b, 64);
         Some(b)
     }
     /// Receita limpa derivada do CoreMaterial do macOS 27 (dockLight/Dark, platformContentThin/Content)
