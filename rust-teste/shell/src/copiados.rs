@@ -75,6 +75,27 @@ static MINIS: Mutex<Option<HashMap<u64, Arc<ui::Img>>>> = Mutex::new(None);
 static PREVIA: Mutex<Option<(u64, Arc<ui::Img>)>> = Mutex::new(None);
 static LIGADO: AtomicBool = AtomicBool::new(false);
 static CARREGADO: AtomicBool = AtomicBool::new(false);
+/// leituras do índice ainda não juntadas a ITENS: até lá, gravar apagaria do disco o que falta ler
+static CARREGANDO: AtomicU32 = AtomicU32::new(0);
+struct Carga(u32);
+impl Carga {
+    fn nova(epoch: u32) -> Carga {
+        CARREGANDO.fetch_add(1, Ordering::AcqRel);
+        Carga(epoch)
+    }
+}
+impl Drop for Carga {
+    fn drop(&mut self) {
+        CARREGANDO.fetch_sub(1, Ordering::AcqRel);
+        // o que foi copiado durante a leitura ainda não foi para o disco. Lista vazia não grava: se o índice não
+        // abriu (arquivo ocupado, DPAPI), gravar apagaria um histórico que ainda pode abrir na próxima vez. Só se a
+        // pessoa apagou tudo durante a leitura
+        let apagou = HISTORY_EPOCH.load(Ordering::Acquire) != self.0;
+        if apagou || ITENS.lock().is_ok_and(|v| !v.is_empty()) {
+            salva();
+        }
+    }
+}
 static WND: AtomicIsize = AtomicIsize::new(0);
 
 struct S {
@@ -90,6 +111,8 @@ struct S {
     busca: String,
     sel: usize,
     topo: usize,
+    vistos: Vec<u64>, // ids da lista desenhada: sel, topo e o mouse valem sobre ela, não sobre ITENS
+    colando: Option<u32>, // pedido de usa() à espera do WM_CP_RESTORED
     antes: HWND,
     k: f32,
     bmps: HashMap<u64, ID2D1Bitmap>,
@@ -113,6 +136,8 @@ fn s() -> &'static mut S {
         busca: String::new(),
         sel: 0,
         topo: 0,
+        vistos: Vec::new(),
+        colando: None,
         antes: HWND::default(),
         k: 1.0,
         bmps: HashMap::new(),
@@ -245,6 +270,9 @@ impl Drop for SaveSnapshot<'_> {
 fn save_index() {
     let (mut items, epoch) = {
         let items = ITENS.lock().unwrap();
+        if CARREGANDO.load(Ordering::Acquire) != 0 {
+            return; // quem termina a leitura chama salva()
+        }
         (items.clone(), HISTORY_EPOCH.load(Ordering::Acquire))
     };
     let mut texto = {
@@ -284,7 +312,9 @@ fn carrega() {
         return;
     }
     let epoch = HISTORY_EPOCH.load(Ordering::Acquire);
+    let carga = Carga::nova(epoch);
     std::thread::spawn(move || unsafe {
+        let carga = carga;
         com_na_thread();
         let Some(mut buf) = bounded_read(&pasta().join("indice.bin"), 64 * 1024 * 1024) else { return };
         let inb = CRYPT_INTEGER_BLOB { cbData: buf.len() as u32, pbData: buf.as_mut_ptr() };
@@ -299,19 +329,18 @@ fn carrega() {
         let _ = LocalFree(HLOCAL(out.pbData as *mut _));
         let lidos = le_indice(&t);
         limpar_temporario(t.as_mut_ptr(), t.len());
-        let imgs = {
+        let (imgs, fora) = {
             let mut v = ITENS.lock().unwrap();
             if !ligado() || HISTORY_EPOCH.load(Ordering::Acquire) != epoch {
                 return;
             }
-            for it in lidos {
-                if !v.iter().any(|x| x.id == it.id) {
-                    v.push(it);
-                }
-            }
-            v.truncate(MAX_ITENS);
-            v.iter().filter(|i| matches!(i.tipo, Tipo::Imagem { .. })).map(|i| i.id).collect::<Vec<_>>()
+            let fora = junta(&mut v, lidos);
+            (v.iter().filter(|i| matches!(i.tipo, Tipo::Imagem { .. })).map(|i| i.id).collect::<Vec<_>>(), fora)
         };
+        drop(carga);
+        for f in &fora {
+            apaga_png(f);
+        }
         for id in imgs {
             if HISTORY_EPOCH.load(Ordering::Acquire) != epoch { return }
             if let Some(img) = ui::load_photo(&png_de(id), MINI) {
@@ -325,6 +354,15 @@ fn carrega() {
         log!("copiados: {} itens no histórico", ITENS.lock().unwrap().len());
         avisa();
     });
+}
+/// põe os itens do disco depois dos copiados durante a leitura; devolve os que passaram do limite
+fn junta(v: &mut Vec<Item>, lidos: Vec<Item>) -> Vec<Item> {
+    for it in lidos {
+        if !v.iter().any(|x| x.id == it.id) {
+            v.push(it);
+        }
+    }
+    if v.len() > MAX_ITENS { v.split_off(MAX_ITENS) } else { Vec::new() }
 }
 fn avisa() {
     let h = WND.load(Ordering::Relaxed);
@@ -500,18 +538,22 @@ fn app_da_frente() -> String {
 // The clipboard only exposes its current value. Coalesce updates while decoding
 // an image instead of allowing a backlog of 96 MiB buffers or blocking the UI.
 fn request_read() {
-    static READ: std::sync::OnceLock<std::sync::mpsc::SyncSender<u32>> = std::sync::OnceLock::new();
+    // The slot is only a wakeup; the epoch travels apart, so a wakeup queued
+    // before a clear still reads what was copied after it.
+    static EPOCH: AtomicU32 = AtomicU32::new(0);
+    static READ: std::sync::OnceLock<std::sync::mpsc::SyncSender<()>> = std::sync::OnceLock::new();
     let sender = READ.get_or_init(|| {
         let (tx, rx) = std::sync::mpsc::sync_channel(1);
         std::thread::spawn(move || {
             com_na_thread();
-            while let Ok(epoch) = rx.recv() {
-                le_area(epoch);
+            while rx.recv().is_ok() {
+                le_area(EPOCH.load(Ordering::Acquire));
             }
         });
         tx
     });
-    let _ = sender.try_send(HISTORY_EPOCH.load(Ordering::Acquire));
+    EPOCH.store(HISTORY_EPOCH.load(Ordering::Acquire), Ordering::Release);
+    let _ = sender.try_send(());
 }
 
 fn le_area(epoch: u32) {
@@ -797,6 +839,30 @@ mod clipboard_tests {
         assert_eq!(loaded.last().unwrap().id, MAX_ITENS as u64 - 1);
     }
 
+    fn texto(id: u64) -> Item {
+        Item { id, quando: 0, app: String::new(), tipo: Tipo::Texto(id.to_string()) }
+    }
+
+    #[test]
+    fn startup_copy_is_kept_in_front_of_the_loaded_history() {
+        let mut v = vec![texto(1000)];
+        let fora = junta(&mut v, (0..MAX_ITENS as u64).map(texto).collect());
+        assert_eq!((v.len(), v[0].id, v[1].id), (MAX_ITENS, 1000, 0));
+        assert_eq!(fora.iter().map(|i| i.id).collect::<Vec<_>>(), [MAX_ITENS as u64 - 1]);
+        assert!(junta(&mut v, vec![texto(1000)]).is_empty());
+        assert_eq!(v.len(), MAX_ITENS);
+    }
+
+    #[test]
+    fn selection_stays_on_the_item_that_was_drawn() {
+        assert_eq!(segue(&[1, 2, 3], &[9, 1, 2, 3], 0, 0), (1, 0));
+        assert_eq!(segue(&[1, 2, 3], &[9, 1, 2, 3], 2, 1), (3, 2));
+        assert_eq!(segue(&[1, 2, 3], &[3, 1, 2], 2, 1), (0, 0));
+        // deleted, or a new search: the position is what counts
+        assert_eq!(segue(&[1, 2, 3], &[1, 3], 1, 0), (1, 0));
+        assert_eq!(segue(&[], &[7, 8], 0, 0), (0, 0));
+    }
+
     #[test]
     fn stale_or_ambiguous_paste_is_cancelled() {
         assert!(paste_current(41, 41, false));
@@ -937,6 +1003,12 @@ fn filtrados() -> Vec<Item> {
         })
         .cloned()
         .collect()
+}
+/// a lista mudou por baixo (algo copiado agora entrou na frente): a seleção continua no mesmo item
+fn segue(antes: &[u64], agora: &[u64], sel: usize, topo: usize) -> (usize, usize) {
+    let Some(novo) = antes.get(sel).and_then(|id| agora.iter().position(|x| x == id)) else { return (sel, topo) };
+    let topo = if topo == 0 { 0 } else { (topo + novo).saturating_sub(sel) };
+    (novo, topo)
 }
 fn visiveis() -> usize {
     (((PH - CAMPO_H - RODAPE_H - 12.0) / LINHA_H).floor() as usize).max(1)
@@ -1165,6 +1237,9 @@ unsafe fn desenha(rt: &ID2D1RenderTarget, p: &Pal) {
     rt.FillRectangle(&rf(0.0, CAMPO_H, PW, CAMPO_H + 1.0), &br);
     rt.FillRectangle(&rf(0.0, PH - RODAPE_H, PW, PH - RODAPE_H + 1.0), &br);
     let lista = filtrados();
+    let ids: Vec<u64> = lista.iter().map(|it| it.id).collect();
+    (st.sel, st.topo) = segue(&st.vistos, &ids, st.sel, st.topo);
+    st.vistos = ids;
     mostra_sel(lista.len());
     if lista.is_empty() {
         let c = rf(0.0, CAMPO_H, PW, PH - RODAPE_H);
@@ -1235,7 +1310,7 @@ unsafe fn desenha(rt: &ID2D1RenderTarget, p: &Pal) {
     let limpar = tr("Limpar Histórico");
     let lw = ui::text_width(&tf[3], &limpar);
     st.limpar_r = rf(rod.left - 4.0, rod.top + 4.0, rod.left + lw + 4.0, rod.bottom - 4.0);
-    if !ITENS.lock().unwrap().is_empty() {
+    if ITENS.lock().is_ok_and(|v| !v.is_empty()) {
         txt(rt, &limpar, &tf[3], rod, &br, p.texto2);
     }
     let dicas = format!("{} \u{21B5}    {} Ctrl+\u{21B5}    {} Del", tr("Colar"), tr("Copiar"), tr("Apagar"));
@@ -1297,6 +1372,8 @@ fn abre() {
     st.busca.clear();
     st.sel = 0;
     st.topo = 0;
+    st.vistos.clear();
+    st.colando = None;
     st.bmps.clear();
     st.bmp_previa = None;
     st.aberto = true;
@@ -1351,10 +1428,10 @@ fn fecha(volta_foco: bool) {
     st.bmps.clear();
     st.bmp_previa = None;
 }
-fn usa(i: usize, colar: bool) {
-    let lista = filtrados();
-    let Some(it) = lista.get(i).cloned() else { return };
+fn usa(id: u64, colar: bool) {
+    let Some(it) = ITENS.lock().unwrap().iter().find(|x| x.id == id).cloned() else { return };
     let request = RESTORE.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
+    s().colando = Some(request);
     let wnd = s().wnd.0 as isize;
     let sequence = unsafe { GetClipboardSequenceNumber() };
     // Keep at most one active image decode and one pending selection.
@@ -1407,7 +1484,8 @@ impl RestoreRequest {
     }
 }
 
-fn menu_item(x: i32, y: i32, i: Option<usize>) {
+/// `i` é o id do item, não a posição: com o menu aberto a lista pode andar
+fn menu_item(x: i32, y: i32, i: Option<u64>) {
     let st = s();
     let mut itens = Vec::new();
     if i.is_some() {
@@ -1425,12 +1503,12 @@ fn menu_item(x: i32, y: i32, i: Option<usize>) {
         return;
     }
     match (id, i) {
-        (1, Some(i)) => usa(i, true),
-        (2, Some(i)) => usa(i, false),
+        (1 | 2, Some(i)) => {
+            pega_foco(st.wnd); // só cola se o painel ainda estiver na frente
+            usa(i, id == 1);
+        }
         (3, Some(i)) => {
-            if let Some(it) = filtrados().get(i) {
-                apaga(it.id);
-            }
+            apaga(i);
             pinta();
         }
         (4, _) => {
@@ -1446,7 +1524,7 @@ fn linha_em(x: f32, y: f32) -> Option<usize> {
         return None;
     }
     let i = st.topo + ((y - CAMPO_H - 6.0) / LINHA_H).floor() as usize;
-    (i < filtrados().len() && i < st.topo + visiveis()).then_some(i)
+    (i < st.vistos.len() && i < st.topo + visiveis()).then_some(i)
 }
 
 unsafe extern "system" fn proc_(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
@@ -1470,8 +1548,10 @@ unsafe extern "system" fn proc_(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRES
         WM_CP_RESTORED => {
             if st.aberto && RESTORE.load(Ordering::Acquire) == wp.0 as u32 && GetClipboardOwner().ok() == Some(h) {
                 let antes = st.antes;
-                fecha(true);
-                if lp.0 != 0 && !antes.0.is_null() {
+                // antes de fechar: devolver o foco poria na frente o app de que a pessoa acabou de sair
+                let na_frente = GetForegroundWindow() == h;
+                fecha(na_frente);
+                if na_frente && lp.0 != 0 && !antes.0.is_null() {
                     manda_colar(antes, lp.0 as u32, (wp.0 as u32).wrapping_add(1));
                 }
             }
@@ -1516,7 +1596,7 @@ unsafe extern "system" fn proc_(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRES
                 return LRESULT(0);
             }
             let ctrl = GetKeyState(VK_CONTROL.0 as i32) < 0;
-            let n = filtrados().len();
+            let n = st.vistos.len();
             let vk = VIRTUAL_KEY(wp.0 as u16);
             match vk {
                 VK_ESCAPE => {
@@ -1526,6 +1606,7 @@ unsafe extern "system" fn proc_(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRES
                         st.busca.clear();
                         st.sel = 0;
                         st.topo = 0;
+                        st.vistos.clear();
                         pinta();
                     }
                 }
@@ -1557,10 +1638,14 @@ unsafe extern "system" fn proc_(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRES
                     st.sel = n.saturating_sub(1);
                     pinta();
                 }
-                VK_RETURN => usa(st.sel, !ctrl),
+                VK_RETURN => {
+                    if let Some(&id) = st.vistos.get(st.sel) {
+                        usa(id, !ctrl);
+                    }
+                }
                 VK_DELETE => {
-                    if let Some(it) = filtrados().get(st.sel) {
-                        apaga(it.id);
+                    if let Some(&id) = st.vistos.get(st.sel) {
+                        apaga(id);
                     }
                     pinta();
                 }
@@ -1572,6 +1657,7 @@ unsafe extern "system" fn proc_(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRES
                     }
                     st.sel = 0;
                     st.topo = 0;
+                    st.vistos.clear();
                     pinta();
                 }
                 _ => {}
@@ -1590,6 +1676,7 @@ unsafe extern "system" fn proc_(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRES
                         st.busca.push(ch);
                         st.sel = 0;
                         st.topo = 0;
+                        st.vistos.clear();
                         pinta();
                     }
                 }
@@ -1598,7 +1685,7 @@ unsafe extern "system" fn proc_(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRES
         }
         WM_MOUSEWHEEL => {
             let d = ((wp.0 >> 16) & 0xFFFF) as i16 as i32;
-            let n = filtrados().len();
+            let n = st.vistos.len();
             let vis = visiveis();
             if d < 0 {
                 st.topo = (st.topo + 3).min(n.saturating_sub(vis));
@@ -1626,28 +1713,31 @@ unsafe extern "system" fn proc_(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRES
         }
         WM_LBUTTONDBLCLK => {
             let (x, y) = ponto(lp);
-            if let Some(i) = linha_em(x, y) {
-                usa(i, true);
+            if let Some(&id) = linha_em(x, y).and_then(|i| st.vistos.get(i)) {
+                usa(id, true);
             }
             return LRESULT(0);
         }
         WM_RBUTTONUP => {
             let (x, y) = ponto(lp);
             let i = linha_em(x, y);
+            let id = i.and_then(|i| st.vistos.get(i).copied()); // antes de pinta(), que pode renovar a lista
             if let Some(i) = i {
                 st.sel = i;
                 pinta();
             }
             let mut c = POINT::default();
             let _ = GetCursorPos(&mut c);
-            menu_item(c.x, c.y, i);
+            menu_item(c.x, c.y, id);
             return LRESULT(0);
         }
         WM_ACTIVATE => {
             if (wp.0 & 0xFFFF) as u32 == WA_INACTIVE && st.aberto && !st.menu {
                 let clicou = GetAsyncKeyState(VK_LBUTTON.0 as i32) < 0 || GetAsyncKeyState(VK_RBUTTON.0 as i32) < 0;
                 // logo depois de abrir, sem clique: o Windows tirou o foco por conta própria (o Win ainda descendo); pega de volta
-                if !clicou && anim::now() - st.aberto_em < 1200.0 && st.voltas < 3 {
+                // com uma colagem pedida o painel já tinha o foco: quem o tirou foi a pessoa
+                let colando = st.colando == Some(RESTORE.load(Ordering::Acquire));
+                if !clicou && !colando && anim::now() - st.aberto_em < 1200.0 && st.voltas < 3 {
                     st.voltas += 1;
                     SetTimer(h, T_FOCO, 1, None);
                     return LRESULT(0);
