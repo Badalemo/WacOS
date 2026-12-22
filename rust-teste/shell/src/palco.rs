@@ -375,18 +375,16 @@ struct Volta {
 fn diario() -> String {
     format!("{}\\Shell\\palco-estacionadas.txt", std::env::var("APPDATA").unwrap_or_default())
 }
-/// o diário: cada estacionada com a casa e a vaga (para voltar depois de uma queda)
-fn grava() {
+/// o diário: cada estacionada com a casa e a vaga (para voltar depois de uma queda); false = não gravou
+fn grava() -> bool {
     let f = diario();
     let st = s();
     if st.vagas.is_empty() {
         let _ = std::fs::remove_file(&f);
-        return;
+        return true;
     }
     let t: String = st.vagas.iter().map(|(h, v)| format!("{} {} {} {} {}\n", *h as u64, v.casa.left, v.casa.top, v.lugar.x, v.lugar.y)).collect();
-    if std::fs::write(format!("{f}.tmp"), t).is_ok() {
-        let _ = std::fs::rename(format!("{f}.tmp"), &f);
-    }
+    std::fs::write(format!("{f}.tmp"), t).and_then(|_| std::fs::rename(format!("{f}.tmp"), &f)).is_ok()
 }
 /// onde a janela aparece, ou, minimizada, onde ela volta
 fn onde(h: HWND) -> RECT {
@@ -411,9 +409,10 @@ fn por(h: HWND, p: POINT, flags: SET_WINDOW_POS_FLAGS) -> bool {
                 let r = &mut wp.rcNormalPosition;
                 let (dx, dy) = (p.x - r.left, p.y - r.top);
                 *r = RECT { left: r.left + dx, top: r.top + dy, right: r.right + dx, bottom: r.bottom + dy };
-                let _ = SetWindowPlacement(h, &wp);
+                wp.flags |= WPF_ASYNCWINDOWPLACEMENT; // sem esperar o app (travado, segurava o Shell e o vigia)
+                return SetWindowPlacement(h, &wp).is_ok();
             }
-            return true;
+            return false;
         }
         SetWindowPos(h, None, p.x, p.y, 0, 0, flags).is_ok()
     }
@@ -439,10 +438,17 @@ fn vaga_para(casa: &RECT) -> POINT {
     }
 }
 fn estaciona_uma(h: HWND, dono: HWND, casa: RECT, lugar: POINT) -> bool {
-    if unsafe { SetWindowPos(h, None, lugar.x, lugar.y, 0, 0, MOVER) }.is_err() {
+    // o diário antes de mover: se o Shell cair no meio, a janela não fica perdida fora da tela
+    s().vagas.insert(hk(h), Vaga { casa, lugar, dono: hk(dono), em: agora() });
+    let guardada = grava();
+    if !guardada {
+        log!("organizador: o diário não gravou; a janela fica onde está");
+    }
+    if !guardada || unsafe { SetWindowPos(h, None, lugar.x, lugar.y, 0, 0, MOVER) }.is_err() {
+        s().vagas.remove(&hk(h));
+        grava();
         return false;
     }
-    s().vagas.insert(hk(h), Vaga { casa, lugar, dono: hk(dono), em: agora() });
     true
 }
 fn estaciona(h: HWND) -> bool {
@@ -2318,9 +2324,32 @@ pub fn estacionada(h: HWND) -> bool {
 /// o Shell abrindo: as janelas que uma execução anterior deixou estacionadas (o Shell caiu) voltam para casa, pelo
 /// diário. Só as que ainda estão na vaga ou fora da tela (o app pode tê-las trazido sozinho)
 pub fn recupera() {
-    let f = diario();
-    let Ok(t) = std::fs::read_to_string(&f) else { return };
+    let n = recupera_de(std::path::Path::new(&diario()));
+    if n > 0 {
+        log!("organizador: {n} janelas estacionadas por uma execução anterior voltaram para a tela");
+    }
+}
+/// um diário "h casa.left casa.top lugar.x lugar.y" (o daqui e o do Mostrar Mesa); quantas voltaram
+pub fn recupera_de(f: &std::path::Path) -> i32 {
+    // as que o Windows recusou ficam num arquivo à parte (o diário é reescrito a cada janela estacionada): a próxima
+    // partida tenta outra vez
+    let recusadas = f.with_extension("recusadas.txt");
+    // None = existe e não abriu: esse arquivo não é apagado nem reescrito
+    let le = |f: &std::path::Path| match std::fs::read_to_string(f) {
+        Ok(t) => Some(t),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Some(String::new()),
+        Err(_) => None,
+    };
+    let (atuais, antes) = (le(f), le(&recusadas));
+    if atuais.is_none() && antes.as_deref() == Some("") {
+        let _ = std::fs::rename(f, &recusadas); // a próxima janela estacionada reescreveria o diário por cima dele
+    }
+    let t = atuais.clone().unwrap_or_default() + antes.as_deref().unwrap_or_default();
+    if t.is_empty() {
+        return 0;
+    }
     let mut n = 0;
+    let mut ficam = String::new();
     for l in t.lines() {
         let v: Vec<i64> = l.split_whitespace().filter_map(|x| x.parse().ok()).collect();
         if v.len() != 5 {
@@ -2335,16 +2364,28 @@ pub fn recupera() {
             continue;
         }
         let casa = na_mesa(RECT { left: v[1] as i32, top: v[2] as i32, right: v[1] as i32 + (r.right - r.left), bottom: v[2] as i32 + (r.bottom - r.top) });
-        por(h, POINT { x: casa.left, y: casa.top }, VOLTAR);
+        if !por(h, POINT { x: casa.left, y: casa.top }, VOLTAR) {
+            ficam += l;
+            ficam.push('\n');
+            continue;
+        }
         unsafe {
             let _ = RedrawWindow(h, None, None, RDW_INVALIDATE | RDW_ERASE | RDW_FRAME | RDW_ALLCHILDREN);
         }
         n += 1;
     }
-    let _ = std::fs::remove_file(&f);
-    if n > 0 {
-        log!("organizador: {n} janelas estacionadas por uma execução anterior voltaram para a tela");
+    let guardadas = if ficam.is_empty() {
+        if antes.is_some() {
+            let _ = std::fs::remove_file(&recusadas);
+        }
+        true
+    } else {
+        antes.is_some() && std::fs::write(&recusadas, ficam).is_ok()
+    };
+    if guardadas && atuais.is_some() {
+        let _ = std::fs::remove_file(f);
     }
+    n
 }
 
 #[cfg(test)]

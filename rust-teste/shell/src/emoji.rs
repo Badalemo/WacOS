@@ -390,7 +390,8 @@ pub fn abrir() {
         let _ = GetMonitorInfoW(mon, &mut mi);
         let k = ui::scale_mon(mon);
         let (wpx, hpx) = ((W * k).round() as i32, (H * k).round() as i32);
-        let x = (p.x - wpx / 2).clamp(mi.rcWork.left + 4, mi.rcWork.right - wpx - 4);
+        // sem clamp: numa tela mais estreita que o painel (ou sem resposta do monitor) os limites se invertem e ele entra em pânico
+        let x = (p.x - wpx / 2).min(mi.rcWork.right - wpx - 4).max(mi.rcWork.left + 4);
         let mut y = p.y;
         if y + hpx > mi.rcWork.bottom {
             y = (p.y - hpx - 40).max(mi.rcWork.top);

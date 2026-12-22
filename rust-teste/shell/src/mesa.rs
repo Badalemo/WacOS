@@ -43,7 +43,7 @@ use comum::*;
 use crate::widgets;
 use crate::jogo;
 use crate::quicklook;
-use crate::{apps, dock, liquid, log, menubar, shell, ui};
+use crate::{apps, dock, liquid, log, menubar, shell, socorro, ui};
 
 const DESK_CLASS: PCWSTR = w!("SequoiaMesa");
 const CTL_CLASS: PCWSTR = w!("SequoiaMesaControle");
@@ -417,17 +417,66 @@ fn reg_str(root: HKEY, key: &str, name: &str) -> Option<String> {
     unsafe { RegGetValueW(root, pc(&k), pc(&n), RRF_RT_REG_SZ, None, Some(buf.as_mut_ptr() as *mut _), Some(&mut cb)).ok().ok()? };
     Some(from_w(&buf))
 }
+/// o valor Shell do Winlogon; vazio = não existe, None = não deu para ler (não é o mesmo que "mudaram")
+fn winlogon_shell() -> Option<String> {
+    let mut buf = [0u16; 1024];
+    let mut cb = (buf.len() * 2) as u32;
+    let (k, n) = (wz(WINLOGON), wz("Shell"));
+    for _ in 0..4 {
+        let r = unsafe { RegGetValueW(HKEY_CURRENT_USER, pc(&k), pc(&n), RRF_RT_REG_SZ, None, Some(buf.as_mut_ptr() as *mut _), Some(&mut cb)) };
+        if r == ERROR_SUCCESS {
+            return Some(from_w(&buf));
+        }
+        if r == ERROR_FILE_NOT_FOUND {
+            return Some(String::new());
+        }
+        cb = (buf.len() * 2) as u32;
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    None
+}
+fn shell_nosso(s: &str) -> bool {
+    let l = lower(s);
+    l.contains("wacosshell.exe") || l.contains("sequoiashell.exe")
+}
 /// o shell do Windows (Winlogon, valor Shell) é o WacOSShell?
 fn winlogon_is_ours() -> bool {
-    reg_str(HKEY_CURRENT_USER, WINLOGON, "Shell").is_some_and(|s| {
-        let l = lower(&s);
-        l.contains("wacosshell.exe") || l.contains("sequoiashell.exe")
-    })
+    reg_str(HKEY_CURRENT_USER, WINLOGON, "Shell").is_some_and(|s| shell_nosso(&s))
 }
-fn set_winlogon_shell(v: &str) {
+fn set_winlogon_shell(v: &str) -> bool {
     let (k, n, d) = (wz(WINLOGON), wz("Shell"), wz(v));
-    unsafe {
-        let _ = RegSetKeyValueW(HKEY_CURRENT_USER, pc(&k), pc(&n), REG_SZ.0, Some(d.as_ptr() as *const _), (d.len() * 2) as u32);
+    unsafe { RegSetKeyValueW(HKEY_CURRENT_USER, pc(&k), pc(&n), REG_SZ.0, Some(d.as_ptr() as *const _), (d.len() * 2) as u32).is_ok() }
+}
+/// o valor do Winlogon enquanto ele está trocado por explorer.exe: sem isto no disco, uma queda (ou o PC desligando)
+/// nesses segundos deixava o WacOS fora do registro para sempre
+fn winlogon_guardado() -> std::path::PathBuf {
+    data_path("winlogon-shell-antes.txt")
+}
+fn grava_no_disco(f: &std::path::Path, v: &str) -> bool {
+    use std::io::Write;
+    std::fs::File::create(f).and_then(|mut a| a.write_all(v.as_bytes()).and_then(|_| a.sync_all())).is_ok()
+}
+fn devolve_winlogon(saved: &str) -> bool {
+    let Some(atual) = winlogon_shell() else { return false }; // a cópia fica: a próxima partida devolve
+    if !atual.trim().eq_ignore_ascii_case("explorer.exe") {
+        let _ = std::fs::remove_file(winlogon_guardado());
+        return true; // mudaram enquanto isso (o instalador, a pessoa): vale o novo
+    }
+    let ok = set_winlogon_shell(saved) && winlogon_shell().as_deref() == Some(saved);
+    if ok {
+        let _ = std::fs::remove_file(winlogon_guardado());
+    }
+    ok
+}
+/// no começo do Shell: a troca de uma execução anterior ficou pela metade
+pub fn winlogon_recupera() {
+    let Ok(saved) = std::fs::read_to_string(winlogon_guardado()) else { return };
+    let Some(atual) = winlogon_shell() else { return };
+    if atual.trim().eq_ignore_ascii_case("explorer.exe") && !saved.trim().is_empty() {
+        let ok = devolve_winlogon(saved.trim());
+        log!("mesa: Winlogon Shell de uma troca interrompida devolvido ({saved}): {ok}");
+    } else {
+        let _ = std::fs::remove_file(winlogon_guardado()); // já voltou, ou mudaram depois
     }
 }
 fn image_name(pid: u32) -> String {
@@ -488,18 +537,31 @@ fn start_explorer_em(why: &str, fundo: bool) {
     if shell::foto() || !explorer_progman().0.is_null() {
         return;
     }
-    if TROCANDO_SHELL.load(Ordering::SeqCst) {
+    if TROCANDO_SHELL.swap(true, Ordering::SeqCst) {
         return; // outra abertura ainda está esperando a mesa dele
     }
     close_ghost_explorers(0.0, "antes de abrir o Explorador");
-    // com o WacOSShell como shell do Windows, o explorer.exe se abre só como janela de pasta: por alguns segundos o
-    // valor volta a ser explorer.exe (ele confere ao abrir) e depois é devolvido
-    let saved = reg_str(HKEY_CURRENT_USER, WINLOGON, "Shell").unwrap_or_default();
-    let swap = winlogon_is_ours();
-    if swap {
-        set_winlogon_shell("explorer.exe");
-        log!("mesa: Winlogon Shell = explorer.exe por alguns segundos (era {saved})");
+    if !winlogon_is_ours() {
+        abre_explorer_exe(why);
+        TROCANDO_SHELL.store(false, Ordering::SeqCst);
+        return;
     }
+    if fundo {
+        let why = why.to_string();
+        std::thread::spawn(move || abre_e_confere(&why));
+    } else {
+        abre_e_confere(why);
+    }
+}
+/// nos vigias (outro processo): sempre espera e diz se o Explorador virou mesmo a mesa
+pub fn start_explorer_conferido(why: &str) -> bool {
+    if !explorer_progman().0.is_null() {
+        return true;
+    }
+    close_ghost_explorers(0.0, "antes de abrir o Explorador");
+    abre_e_confere(why)
+}
+fn abre_explorer_exe(why: &str) {
     let mut win = [0u16; 260];
     unsafe { GetWindowsDirectoryW(Some(&mut win)) };
     let win = from_w(&win);
@@ -507,26 +569,60 @@ fn start_explorer_em(why: &str, fundo: bool) {
         Ok(_) => log!("mesa: Explorador aberto de novo ({why})"),
         Err(e) => log!("mesa: ERRO abrindo o Explorador ({e})"),
     }
+}
+/// com o WacOSShell como shell do Windows, o explorer.exe se abre só como janela de pasta: por alguns segundos o valor
+/// volta a ser explorer.exe (ele confere ao abrir) e depois é devolvido
+fn abre_e_confere(why: &str) -> bool {
+    let saved = winlogon_shell().unwrap_or_default();
+    let swap = shell_nosso(&saved);
     if swap {
-        let espera = move || {
-            for _ in 0..60 {
-                if !explorer_progman().0.is_null() {
-                    break;
-                }
-                std::thread::sleep(std::time::Duration::from_millis(250));
+        // sem a cópia no disco troca mesmo assim: sem a troca o Explorador não vira a mesa (tela preta no socorro), e o pior
+        // caso (cair nesses segundos) deixa o Explorador registrado, que é o lado seguro
+        let guardado = grava_no_disco(&winlogon_guardado(), &saved);
+        let trocado = set_winlogon_shell("explorer.exe");
+        log!("mesa: Winlogon Shell = explorer.exe por alguns segundos (era {saved}; guardado {guardado}, trocado {trocado})");
+    }
+    let espera = |n: u32, pronto: &dyn Fn() -> bool| {
+        for _ in 0..n {
+            if pronto() {
+                return true;
             }
-            std::thread::sleep(std::time::Duration::from_millis(1500));
-            set_winlogon_shell(&saved);
-            log!("mesa: Winlogon Shell devolvido ({saved}); Explorador {}", if explorer_progman().0.is_null() { "NÃO virou a mesa" } else { "é a mesa" });
-            TROCANDO_SHELL.store(false, Ordering::SeqCst);
-        };
-        TROCANDO_SHELL.store(true, Ordering::SeqCst);
-        if fundo {
-            std::thread::spawn(espera);
-        } else {
-            espera();
+            std::thread::sleep(std::time::Duration::from_millis(250));
+        }
+        pronto()
+    };
+    let mesa = || !explorer_progman().0.is_null();
+    let mut ok = false;
+    for tentativa in 0..2 {
+        if tentativa > 0 {
+            log!("mesa: o Explorador não virou a mesa em 15 s; tentando de novo");
+            close_ghost_explorers(5.0, "não virou a mesa");
+        }
+        abre_explorer_exe(why);
+        ok = espera(60, &mesa);
+        if ok {
+            break;
         }
     }
+    let barra = ok && espera(20, &|| !explorer_tray_of(pid_of(explorer_progman())).0.is_null());
+    std::thread::sleep(std::time::Duration::from_millis(1500));
+    if swap {
+        let devolvido = devolve_winlogon(&saved);
+        log!("mesa: Winlogon Shell devolvido ({saved}): {devolvido}; Explorador {}", if ok { "é a mesa" } else { "NÃO virou a mesa" });
+    }
+    TROCANDO_SHELL.store(false, Ordering::SeqCst);
+    ok && barra
+}
+/// saindo com a troca do Winlogon ainda em curso noutra thread: o processo acabava antes de ela devolver o valor
+fn espera_troca() {
+    for _ in 0..180 {
+        if !TROCANDO_SHELL.load(Ordering::SeqCst) {
+            return;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(250));
+    }
+    log!("mesa: a troca do Winlogon não terminou em 45 s");
+    winlogon_recupera();
 }
 fn call_user32(name: &str, h: HWND) -> bool {
     unsafe {
@@ -571,6 +667,8 @@ pub fn arrastando(on: bool) {
         }
     }
 }
+/// o vigia da mesa avisa aqui que já segue este processo
+static VIGIA_OK: AtomicIsize = AtomicIsize::new(0);
 fn start_watchdog() {
     let st = s();
     unsafe {
@@ -588,10 +686,45 @@ fn start_watchdog() {
             let n = wz(&format!("SequoiaMesaFim-{}", GetCurrentProcessId()));
             st.end_event = CreateEventW(None, true, false, pc(&n)).unwrap_or_default();
         }
-        let exe = std::env::current_exe().map(|p| p.to_string_lossy().into_owned()).unwrap_or_default();
-        use std::os::windows::process::CommandExt;
-        let _ = std::process::Command::new(&exe).arg("--mesa-vigia").arg(GetCurrentProcessId().to_string()).creation_flags(0x0800_0000).spawn();
+        if VIGIA_OK.load(Ordering::Relaxed) == 0 {
+            let n = wz(&format!("SequoiaMesaVigia-{}", GetCurrentProcessId()));
+            if let Ok(h) = CreateEventW(None, true, false, pc(&n)) {
+                VIGIA_OK.store(h.0 as isize, Ordering::Relaxed);
+            }
+        }
+        // sem ele ninguém reergue o Shell: não abriu, ou saiu sem avisar que segue este processo, tenta de novo
+        std::thread::spawn(|| {
+            for _ in 0..12 {
+                if abre_vigia() {
+                    return;
+                }
+                std::thread::sleep(std::time::Duration::from_secs(5));
+            }
+        });
     }
+}
+/// false = não abriu, ou saiu sem avisar em VIGIA_OK
+fn abre_vigia() -> bool {
+    use std::os::windows::process::CommandExt;
+    let exe = std::env::current_exe().unwrap_or_default();
+    let mut c = match std::process::Command::new(exe).arg("--mesa-vigia").arg(std::process::id().to_string()).creation_flags(0x0800_0000).spawn() {
+        Ok(c) => c,
+        Err(e) => {
+            log!("mesa: ERRO abrindo o vigia ({e})");
+            return false;
+        }
+    };
+    let ok = VIGIA_OK.load(Ordering::Relaxed);
+    for _ in 0..60 {
+        if ok == 0 || unsafe { WaitForSingleObject(HANDLE(ok as _), 500) } == WAIT_OBJECT_0 {
+            return true;
+        }
+        if let Ok(Some(s)) = c.try_wait() {
+            log!("mesa: ERRO, o vigia saiu sem seguir o Shell ({s})");
+            return false;
+        }
+    }
+    true // com o PC ocupado ele demora; outro seria um vigia a mais
 }
 // ------------------------------------------------------------------ papel de parede
 #[derive(Clone, Default)]
@@ -602,6 +735,14 @@ struct Wall {
     bg: u32,
 }
 fn read_wall() -> Wall {
+    read_wall_com(|p| std::path::Path::new(p).exists())
+}
+/// O papel existe? Para a thread da interface: responde pela data guardada (data_do_papel, lida em outra thread). Ainda
+/// não lida = sim; quando a leitura chega, load_wallpapers roda de novo com a resposta certa
+fn papel_existe(p: &str) -> bool {
+    !matches!(data_do_papel(p), Some(None))
+}
+fn read_wall_com(existe: impl Fn(&str) -> bool) -> Wall {
     let mut w = Wall { style: 10, ..Default::default() };
     let d = "Control Panel\\Desktop";
     w.path = reg_str(HKEY_CURRENT_USER, d, "WallPaper").unwrap_or_default();
@@ -639,9 +780,9 @@ fn read_wall() -> Wall {
         w.tile = false;
         return w;
     }
-    if w.path.is_empty() || !std::path::Path::new(&w.path).exists() {
+    if !w.path.is_empty() && !existe(&w.path) {
         let t = menubar::known_folder(&FOLDERID_RoamingAppData) + "\\Microsoft\\Windows\\Themes\\TranscodedWallpaper";
-        if !w.path.is_empty() && std::path::Path::new(&t).exists() {
+        if existe(&t) {
             w.path = t;
         }
     }
@@ -1018,14 +1159,14 @@ fn normalize_wall_key(
 }
 
 fn read_wall_effective(prefer_desktop_reg: bool) -> Wall {
-    let mut wl = read_wall();
+    let mut wl = read_wall_com(papel_existe);
     if prefer_desktop_reg && WALL_NOW.lock().unwrap().is_empty() && crate::papel_din::parado().is_none() {
         let desktop_path = s()
             .workspace
             .or_else(crate::espacos::active_id)
             .and_then(|id| crate::espacos::desktop_wallpaper(&id));
         if let Some(p) = desktop_path {
-            if std::path::Path::new(&p).exists() {
+            if papel_existe(&p) {
                 wl.path = p;
             }
         }
@@ -2977,7 +3118,7 @@ fn hide_explorer_icons() -> i32 {
     n
 }
 /// também roda no vigia (outro processo): sem log
-fn restore_explorer_icons() -> i32 {
+pub fn restore_explorer_icons() -> i32 {
     let mut n = 0;
     for_each_explorer_icon_view(|dv| unsafe {
         for w_ in [Some(dv), icon_list(dv)].into_iter().flatten() {
@@ -2986,7 +3127,7 @@ fn restore_explorer_icons() -> i32 {
                 continue;
             }
             let _ = RemovePropW(w_, PROP_ICONES);
-            let _ = ShowWindow(w_, SW_SHOWNA);
+            let _ = ShowWindowAsync(w_, SW_SHOWNA); // sem esperar um Explorador travado
             n += 1;
         }
     });
@@ -3634,8 +3775,9 @@ struct DropState {
 impl DeskDrop {
     /// true se acabou de chamar DragEnter no alvo novo
     fn retarget(&self, keys: MODIFIERKEYS_FLAGS, p: &POINTL, eff: *mut DROPEFFECT) -> bool {
+        // nenhum empréstimo de `inner` atravessa uma chamada COM: ela roda mensagens, e um DragLeave que chegue no meio
+        // pegaria o RefCell ocupado (pânico = o Shell fecha)
         let st = s();
-        let mut d = self.inner.borrow_mut();
         let idx = hit_screen(POINT { x: p.x, y: p.y });
         let want = if idx >= 0 && (st.items[idx as usize].dir || ext_of(&st.items[idx as usize].path) == ".exe") && !(st.drag_src && st.items[idx as usize].sel) {
             idx
@@ -3644,27 +3786,48 @@ impl DeskDrop {
         } else {
             -1
         };
-        if want == d.fwd_idx {
-            return false;
-        }
-        if let Some(f) = d.fwd.take() {
+        // lidos já: durante as chamadas COM a lista de itens pode mudar
+        let (path, disco) = if want >= 0 {
+            let it = &st.items[want as usize];
+            (it.path.clone(), it.disco > 0)
+        } else {
+            (st.user_desk.clone(), false)
+        };
+        let velho = {
+            let mut d = self.inner.borrow_mut();
+            if want == d.fwd_idx {
+                return false;
+            }
+            d.fwd_idx = want;
+            d.fwd.take()
+        };
+        st.drop_hi = want.max(-1);
+        redraw();
+        if let Some(f) = velho {
             unsafe {
                 let _ = f.DragLeave();
             }
         }
-        d.fwd_idx = want;
-        st.drop_hi = want.max(-1);
-        redraw();
         if want == -3 {
             return false;
         }
-        let path = if want >= 0 { st.items[want as usize].path.clone() } else { st.user_desk.clone() };
         // dona livre: a pergunta de substituir não vai para o fundo
-        d.fwd = if want >= 0 && st.items[want as usize].disco > 0 {
+        let novo = if disco {
             disco_obj::<IDropTarget>(&path, &BHID_SFUIObject) // soltar no disco copia para a raiz dele
         } else if want >= 0 { ui_object::<IDropTarget>(dono_operacoes(), &[path]) } else { folder_drop_target(dono_operacoes(), &path) };
+        let obj = {
+            let mut d = self.inner.borrow_mut();
+            if d.fwd_idx != want {
+                // o arrasto saiu (ou mudou de alvo) enquanto o alvo novo era criado
+                drop(d);
+                unsafe { *eff = DROPEFFECT_NONE };
+                return true;
+            }
+            d.fwd = novo.clone();
+            d.obj.clone()
+        };
         unsafe {
-            match (&d.fwd, &d.obj) {
+            match (&novo, &obj) {
                 (Some(f), Some(o)) => {
                     let _ = f.DragEnter(o, keys, *p, eff);
                 }
@@ -3674,48 +3837,59 @@ impl DeskDrop {
         true
     }
     fn clear(&self) {
-        let mut d = self.inner.borrow_mut();
-        d.fwd = None;
-        d.obj = None;
-        d.fwd_idx = -2;
+        // soltos fora do empréstimo: o Release também é uma chamada COM
+        let velhos = {
+            let mut d = self.inner.borrow_mut();
+            d.fwd_idx = -2;
+            (d.fwd.take(), d.obj.take())
+        };
+        drop(velhos);
         s().drop_hi = -1;
         redraw();
     }
 }
 impl IDropTarget_Impl for DeskDrop_Impl {
     fn DragEnter(&self, o: Option<&IDataObject>, keys: MODIFIERKEYS_FLAGS, p: &POINTL, eff: *mut DROPEFFECT) -> Result<()> {
-        {
+        let velhos = {
             let mut d = self.inner.borrow_mut();
-            d.obj = o.cloned();
             d.fwd_idx = -2;
-        }
+            (std::mem::replace(&mut d.obj, o.cloned()), d.fwd.take())
+        };
+        drop(velhos);
         let allowed = unsafe { *eff };
         if !self.retarget(keys, p, eff) && self.inner.borrow().fwd_idx == -3 {
             unsafe { *eff = DROPEFFECT(allowed.0 & DROPEFFECT_MOVE.0) };
         }
-        let d = self.inner.borrow();
-        if let (Some(h), Some(o)) = (&d.helper, o) {
+        let (helper, hwnd) = {
+            let d = self.inner.borrow();
+            (d.helper.clone(), d.hwnd)
+        };
+        if let (Some(h), Some(o)) = (&helper, o) {
             unsafe {
-                let _ = h.DragEnter(d.hwnd, o, &POINT { x: p.x, y: p.y }, *eff);
+                let _ = h.DragEnter(hwnd, o, &POINT { x: p.x, y: p.y }, *eff);
             }
         }
         Ok(())
     }
     fn DragOver(&self, keys: MODIFIERKEYS_FLAGS, p: &POINTL, eff: *mut DROPEFFECT) -> Result<()> {
         let allowed = unsafe { *eff };
-        if !self.retarget(keys, p, eff) {
+        let novo = self.retarget(keys, p, eff);
+        let (idx, fwd, helper) = {
             let d = self.inner.borrow();
+            (d.fwd_idx, d.fwd.clone(), d.helper.clone())
+        };
+        if !novo {
             unsafe {
-                if d.fwd_idx == -3 {
+                if idx == -3 {
                     *eff = DROPEFFECT(allowed.0 & DROPEFFECT_MOVE.0);
-                } else if let Some(f) = &d.fwd {
+                } else if let Some(f) = &fwd {
                     let _ = f.DragOver(keys, *p, eff);
                 } else {
                     *eff = DROPEFFECT_NONE;
                 }
             }
         }
-        if let Some(h) = &self.inner.borrow().helper {
+        if let Some(h) = &helper {
             unsafe {
                 let _ = h.DragOver(&POINT { x: p.x, y: p.y }, *eff);
             }
@@ -3723,18 +3897,19 @@ impl IDropTarget_Impl for DeskDrop_Impl {
         Ok(())
     }
     fn DragLeave(&self) -> Result<()> {
-        {
+        let (fwd, helper) = {
             let d = self.inner.borrow();
-            unsafe {
-                if let Some(f) = &d.fwd {
-                    let _ = f.DragLeave();
-                }
-                if let Some(h) = &d.helper {
-                    let _ = h.DragLeave();
-                }
+            (d.fwd.clone(), d.helper.clone())
+        };
+        self.clear();
+        unsafe {
+            if let Some(f) = &fwd {
+                let _ = f.DragLeave();
+            }
+            if let Some(h) = &helper {
+                let _ = h.DragLeave();
             }
         }
-        self.clear();
         Ok(())
     }
     fn Drop(&self, o: Option<&IDataObject>, keys: MODIFIERKEYS_FLAGS, p: &POINTL, eff: *mut DROPEFFECT) -> Result<()> {
@@ -4871,13 +5046,23 @@ fn tick() {
     if !workspace_transition_deferred() && desk_exists() && now.wrapping_sub(st.last_wall_check) > 1000 {
         // papel de parede trocado sem aviso (o Ajustes troca pelo Explorador): confere o registro
         st.last_wall_check = now;
-        let key = wall_key(&read_wall());
-        if st.last_wall.is_empty() {
-            st.last_wall = key;
-        } else if key != st.last_wall {
-            st.last_wall = key;
-            log!("mesa: papel de parede mudou; recarregando");
-            load_wallpapers();
+        // em outra thread: a data do arquivo, com o papel num disco dormindo ou na rede, travava a interface a cada segundo
+        static LENDO: AtomicBool = AtomicBool::new(false);
+        if !LENDO.swap(true, Ordering::AcqRel) {
+            std::thread::spawn(|| {
+                let key = wall_key(&read_wall());
+                LENDO.store(false, Ordering::Release);
+                shell::na_interface(Box::new(move || {
+                    let st = s();
+                    if st.last_wall.is_empty() {
+                        st.last_wall = key;
+                    } else if key != st.last_wall {
+                        st.last_wall = key;
+                        log!("mesa: papel de parede mudou; recarregando");
+                        load_wallpapers();
+                    }
+                }));
+            });
         }
     }
     if UWP_WANT.load(Ordering::Relaxed) {
@@ -5542,17 +5727,28 @@ pub fn stop(restart_explorer: bool) {
     stop_workspace_watch();
     if !restart_explorer {
         restore_min(); // caiu / fim da sessão: só o que é seguro aqui; o vigia abre o Explorador
+        if TROCANDO_SHELL.load(Ordering::SeqCst) {
+            winlogon_recupera(); // o PC desligando no meio da troca
+        }
         return;
     }
-    if !st.end_event.is_invalid() {
+    // o vigia segue o Shell até o Explorador assumir (uma queda no meio deixava a tela preta); esperar o Explorador segura
+    // esta thread, então ele não conta o tempo como travamento (até 2 min)
+    arrastando(true);
+    leave_shell();
+    destroy_desk();
+    if !st.no_explorer_on_exit {
+        espera_troca(); // no reiniciar, o Shell novo devolve o valor ao abrir
+    }
+    let mut assumiu = true;
+    if was && !st.no_explorer_on_exit && !shell::foto() && unsafe { GetSystemMetrics(SM_SHUTTINGDOWN) } == 0 {
+        assumiu = start_explorer_conferido("Shell saindo") || !explorer_progman().0.is_null();
+    }
+    // sem o Explorador na mesa não avisa: o vigia vê o Shell sair e não deixa a tela preta
+    if assumiu && !st.end_event.is_invalid() {
         unsafe {
             let _ = SetEvent(st.end_event); // saída normal: o vigia não faz nada
         }
-    }
-    leave_shell();
-    destroy_desk();
-    if was && !st.no_explorer_on_exit && unsafe { GetSystemMetrics(SM_SHUTTINGDOWN) } == 0 {
-        start_explorer("Shell saindo");
     }
 }
 pub fn win_key(vk: u16) {
@@ -5585,6 +5781,143 @@ pub fn win_key(vk: u16) {
 }
 pub fn is_windows_shell() -> bool {
     winlogon_is_ours()
+}
+/// O nome de um valor do RunOnce: "!" na frente = só apagar depois que o comando terminar (documentação do Windows)
+fn runonce_adia(nome: &str) -> bool {
+    nome.trim_start_matches('*').starts_with('!')
+}
+/// Apaga o valor só se ele ainda é o que foi lido (um instalador pode ter posto outro com o mesmo nome)
+unsafe fn runonce_apaga(k: HKEY, nome: &[u16], lido: &[u16]) -> bool {
+    let mut data = [0u16; 4097];
+    let mut cb = 8192u32;
+    let r = RegQueryValueExW(k, pc(nome), None, None, Some(data.as_mut_ptr() as *mut u8), Some(&mut cb));
+    r.is_ok() && data[..] == *lido && RegDeleteValueW(k, pc(nome)).is_ok()
+}
+/// Roda os comandos de uma chave RunOnce, cada um uma vez só: o valor é apagado ANTES de rodar, e o que não dá para apagar
+/// (o RunOnce da máquina, sem administrador) não roda, senão voltaria a cada logon. Volta quantos abriram
+unsafe fn roda_runonce(raiz: HKEY, caminho: &str, view: REG_SAM_FLAGS) -> i32 {
+    let mut k = HKEY::default();
+    if RegOpenKeyExW(raiz, pc(&wz(caminho)), 0, KEY_READ | KEY_SET_VALUE | view, &mut k).is_err() {
+        return 0;
+    }
+    // a lista antes: apagar durante a enumeração pula valores
+    let mut lista: Vec<(String, Vec<u16>)> = Vec::new();
+    for i in 0.. {
+        let mut name = [0u16; 16384];
+        let mut nn = name.len() as u32;
+        let mut data = [0u16; 4097]; // um a mais: o texto do registro pode vir sem o zero no fim
+        let mut cb = 8192u32;
+        let mut ty = 0u32;
+        let r = RegEnumValueW(k, i, PWSTR(name.as_mut_ptr()), &mut nn, None, Some(&mut ty), Some(data.as_mut_ptr() as *mut u8), Some(&mut cb));
+        if r == ERROR_MORE_DATA {
+            continue;
+        }
+        if r.is_err() {
+            break;
+        }
+        if ty == REG_SZ.0 || ty == REG_EXPAND_SZ.0 {
+            lista.push((String::from_utf16_lossy(&name[..nn as usize]), data.to_vec()));
+        }
+    }
+    let mut n = 0;
+    for (nome, data) in lista {
+        let nz = wz(&nome);
+        let adia = runonce_adia(&nome);
+        if !adia && !runonce_apaga(k, &nz, &data) {
+            log!("inicialização: RunOnce {nome}: não deu para apagar (sem permissão, ou mudou agora); não roda");
+            continue;
+        }
+        let mut cmd = [0u16; 8192];
+        let len = comum::windows::Win32::System::Environment::ExpandEnvironmentStringsW(PCWSTR(data.as_ptr()), Some(&mut cmd));
+        let si = STARTUPINFOW { cb: std::mem::size_of::<STARTUPINFOW>() as u32, ..Default::default() };
+        let mut pi = PROCESS_INFORMATION::default();
+        if len == 0 || len as usize > cmd.len() || cmd[0] == 0 || CreateProcessW(None, PWSTR(cmd.as_mut_ptr()), None, None, false, PROCESS_CREATION_FLAGS(0), None, None, &si, &mut pi).is_err() {
+            log!("inicialização: ERRO no RunOnce {nome}");
+            continue;
+        }
+        n += 1;
+        let _ = CloseHandle(pi.hThread);
+        if !adia {
+            let _ = CloseHandle(pi.hProcess);
+            continue;
+        }
+        // espera noutra thread: um comando que não termina segurava todos os apps de inicialização
+        let (raiz, processo, caminho) = (raiz.0 as isize, pi.hProcess.0 as isize, wz(caminho));
+        std::thread::spawn(move || {
+            let processo = HANDLE(processo as *mut _);
+            WaitForSingleObject(processo, INFINITE);
+            let _ = CloseHandle(processo);
+            let mut k = HKEY::default();
+            if RegOpenKeyExW(HKEY(raiz as *mut _), pc(&caminho), 0, KEY_READ | KEY_SET_VALUE | view, &mut k).is_ok() {
+                runonce_apaga(k, &nz, &data);
+                let _ = RegCloseKey(k);
+            }
+        });
+    }
+    let _ = RegCloseKey(k);
+    n
+}
+#[cfg(test)]
+mod runonce_testes {
+    use super::*;
+    #[test]
+    fn adia_so_com_exclamacao() {
+        assert!(runonce_adia("!Instalador"));
+        assert!(runonce_adia("*!Instalador"));
+        assert!(!runonce_adia("*Instalador"));
+        assert!(!runonce_adia("Instalador!"));
+    }
+
+    #[test]
+    fn nao_apaga_o_que_mudou() {
+        const CH: &str = "Software\\WacOSTesteRunOnceMudou";
+        unsafe {
+            let mut k = HKEY::default();
+            assert!(RegCreateKeyW(HKEY_CURRENT_USER, pc(&wz(CH)), &mut k).is_ok());
+            let poe = |v: &str| {
+                let v: Vec<u8> = wz(v).iter().flat_map(|c| c.to_le_bytes()).collect();
+                assert!(RegSetValueExW(k, pc(&wz("a")), 0, REG_SZ, Some(&v)).is_ok());
+            };
+            let mut lido = [0u16; 4097];
+            for (d, c) in lido.iter_mut().zip(wz("velho.exe")) {
+                *d = c;
+            }
+            poe("novo.exe");
+            let mudou = runonce_apaga(k, &wz("a"), &lido);
+            poe("velho.exe");
+            let igual = runonce_apaga(k, &wz("a"), &lido);
+            let _ = RegCloseKey(k);
+            let _ = RegDeleteTreeW(HKEY_CURRENT_USER, pc(&wz(CH)));
+            assert_eq!((mudou, igual), (false, true));
+        }
+    }
+    #[test]
+    fn roda_uma_vez_e_apaga() {
+        const CH: &str = "Software\\WacOSTesteRunOnce";
+        unsafe {
+            let _ = RegDeleteTreeW(HKEY_CURRENT_USER, pc(&wz(CH)));
+            let mut k = HKEY::default();
+            assert!(RegCreateKeyW(HKEY_CURRENT_USER, pc(&wz(CH)), &mut k).is_ok());
+            for nome in ["a", "!b"] {
+                let v: Vec<u8> = wz("%ComSpec% /c exit").iter().flat_map(|c| c.to_le_bytes()).collect();
+                assert!(RegSetValueExW(k, pc(&wz(nome)), 0, REG_EXPAND_SZ, Some(&v)).is_ok());
+            }
+            let primeira = roda_runonce(HKEY_CURRENT_USER, CH, REG_SAM_FLAGS(0));
+            // o "!b" sai quando o comando termina (com o PC ocupado, abrir o cmd demora)
+            let mut r = ERROR_SUCCESS;
+            for _ in 0..300 {
+                r = RegQueryValueExW(k, pc(&wz("!b")), None, None, None, None);
+                if r == ERROR_FILE_NOT_FOUND {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(100));
+            }
+            let _ = RegCloseKey(k);
+            let segunda = roda_runonce(HKEY_CURRENT_USER, CH, REG_SAM_FLAGS(0));
+            let _ = RegDeleteTreeW(HKEY_CURRENT_USER, pc(&wz(CH)));
+            assert_eq!((primeira, r, segunda), (2, ERROR_FILE_NOT_FOUND, 0));
+        }
+    }
 }
 /// apps de inicialização: com o WacOSShell como shell do Windows, quem roda Run e as pastas Inicializar é o Shell. Uma
 /// vez por sessão (átomo global), respeitando o que foi desligado no Gerenciador de Tarefas (StartupApproved)
@@ -5629,6 +5962,9 @@ pub fn run_startup_apps() {
             })
         };
         let mut n = 0;
+        let uma_vez = "Software\\Microsoft\\Windows\\CurrentVersion\\RunOnce";
+        n += roda_runonce(HKEY_LOCAL_MACHINE, uma_vez, KEY_WOW64_64KEY);
+        n += roda_runonce(HKEY_LOCAL_MACHINE, uma_vez, KEY_WOW64_32KEY);
         let run = "Software\\Microsoft\\Windows\\CurrentVersion\\Run";
         for (root, view, ap) in [(HKEY_LOCAL_MACHINE, KEY_WOW64_64KEY, "Run"), (HKEY_LOCAL_MACHINE, KEY_WOW64_32KEY, "Run32"), (HKEY_CURRENT_USER, REG_SAM_FLAGS(0), "Run")] {
             let mut k = HKEY::default();
@@ -5684,9 +6020,38 @@ pub fn run_startup_apps() {
                 n += 1;
             }
         }
+        n += roda_runonce(HKEY_CURRENT_USER, uma_vez, REG_SAM_FLAGS(0));
         log!("inicialização: {n} app(s) abertos pelo Shell");
         CoUninitialize();
     });
+}
+/// o minidump de um Shell travado (bin\travou-HHMMSS.dmp), para ver depois onde a interface parou
+fn grava_dump(pid: u32, motivo: &str) {
+    unsafe {
+        use comum::windows::Win32::System::Diagnostics::Debug::{MiniDumpWithThreadInfo, MiniDumpWithUnloadedModules, MiniDumpWriteDump, MINIDUMP_TYPE};
+        let vlog = |t: &str| socorro::vlog("vigia da mesa", t);
+        let dir = parent(&std::env::current_exe().map(|p| p.to_string_lossy().into_owned()).unwrap_or_default()).to_string();
+        if let Ok(rd) = std::fs::read_dir(&dir) {
+            let mut v: Vec<_> = rd.flatten().filter(|e| e.file_name().to_string_lossy().starts_with("travou-")).collect();
+            v.sort_by_key(|e| e.metadata().and_then(|m| m.modified()).ok());
+            while v.len() >= 3 {
+                let _ = std::fs::remove_file(v.remove(0).path());
+            }
+        }
+        let st = GetLocalTime();
+        // (05/12/2026) era "{dir}\travou-": o \t virava um TAB no nome, o CreateFileW falhava calado e nunca saiu um dump
+        let caminho = format!("{dir}\\travou-{:02}{:02}{:02}.dmp", st.wHour, st.wMinute, st.wSecond);
+        let Ok(hp) = OpenProcess(PROCESS_QUERY_INFORMATION | PROCESS_VM_READ, false, pid) else {
+            vlog(&format!("{motivo}: sem acesso ao Shell para gravar o minidump"));
+            return;
+        };
+        if let Ok(hf) = CreateFileW(pc(&wz(&caminho)), FILE_GENERIC_WRITE.0, FILE_SHARE_NONE, None, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, None) {
+            let ok = MiniDumpWriteDump(hp, pid, hf, MINIDUMP_TYPE(MiniDumpWithThreadInfo.0 | MiniDumpWithUnloadedModules.0), None, None, None).is_ok();
+            let _ = CloseHandle(hf);
+            vlog(&format!("{motivo}: {} {caminho}", if ok { "minidump gravado em" } else { "minidump falhou em" }));
+        }
+        let _ = CloseHandle(hp);
+    }
 }
 /// WacOSShell.exe --mesa-vigia <pid>: se o Shell sumir sem sair direito, abre o Explorador; travado, reinicia
 pub fn watchdog(args: &[String]) -> bool {
@@ -5695,14 +6060,19 @@ pub fn watchdog(args: &[String]) -> bool {
     unsafe {
         let proc_ = OpenProcess(PROCESS_SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_TERMINATE, false, pid).or_else(|_| OpenProcess(PROCESS_SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION, false, pid)).unwrap_or_default();
         let ev = OpenEventW(SYNCHRONIZATION_SYNCHRONIZE, false, pc(&wz(&format!("SequoiaMesaFim-{pid}")))).unwrap_or_default();
-        let exe = std::env::current_exe().map(|p| p.to_string_lossy().into_owned()).unwrap_or_default();
-        let log_path = format!("{}\\shell.log", parent(&exe));
-        let vlog = |t: &str| {
-            use std::io::Write;
-            if let Ok(mut f) = std::fs::OpenOptions::new().append(true).create(true).open(&log_path) {
-                let st = GetLocalTime();
-                let _ = writeln!(f, "{:02}:{:02}:{:02} vigia da mesa: {t}", st.wHour, st.wMinute, st.wSecond);
+        const QUEM: &str = "vigia da mesa";
+        let vlog = |t: &str| socorro::vlog(QUEM, t);
+        let dump: std::cell::RefCell<Option<std::thread::JoinHandle<()>>> = std::cell::RefCell::new(None);
+        // o minidump sai noutra thread (com o disco preso ele segurava o vigia): espera um pouco antes de encerrar o Shell
+        let encerra = |codigo: u32| {
+            for _ in 0..30 {
+                if dump.borrow().as_ref().is_none_or(|d| d.is_finished()) {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(100));
             }
+            let _ = TerminateProcess(proc_, codigo);
+            WaitForSingleObject(proc_, 5000) == WAIT_OBJECT_0
         };
         let shell_window = || {
             let mut h = HWND::default();
@@ -5719,31 +6089,19 @@ pub fn watchdog(args: &[String]) -> bool {
         // o mutex de instância única; sem isso o novo saía calado e ficava sem Shell nenhum
         let restart = |why: &str, done: &mut bool| {
             vlog(why);
-            let killed = TerminateProcess(proc_, 1).is_ok();
-            WaitForSingleObject(proc_, 5000);
-            if !killed {
-                vlog("não consegui encerrar o Shell travado");
+            if !encerra(1) && WaitForSingleObject(proc_, 15000) != WAIT_OBJECT_0 {
+                vlog("não consegui encerrar o Shell travado"); // preso no kernel (driver)
+                if let Some(_vez) = socorro::minha_vez(QUEM) {
+                    socorro::devolve_windows(QUEM, "o Shell travou e não encerra", true);
+                    *done = true;
+                }
                 return;
             }
             let _ = SystemParametersInfoW(SPI_SETCURSORS, 0, None, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0)); // o ponteiro pode ter ficado grande
             std::thread::sleep(std::time::Duration::from_millis(500));
-            if std::process::Command::new(&exe).arg("--depois-de").arg(pid.to_string()).current_dir(parent(&exe)).spawn().is_ok() {
-                vlog("Shell aberto de novo");
-            } else {
-                vlog("não consegui abrir o Shell de novo; abrindo o Explorador");
-                start_explorer("vigia: Shell não reabriu");
-            }
+            let _ = UnregisterHotKey(None, 1); // o vigia do Shell novo registra o mesmo atalho, uma vez só
+            socorro::reergue(QUEM, pid);
             *done = true;
-        };
-        let mostra_barras = || {
-            unsafe extern "system" fn cb(h: HWND, _: LPARAM) -> BOOL {
-                let c = class_of(h);
-                if (c == "Shell_TrayWnd" || c == "Shell_SecondaryTrayWnd") && !IsWindowVisible(h).as_bool() {
-                    let _ = ShowWindow(h, SW_SHOWNOACTIVATE);
-                }
-                TRUE
-            }
-            let _ = EnumWindows(Some(cb), LPARAM(0));
         };
         let emergency = |why: &str, done: &mut bool| {
             vlog(why);
@@ -5751,18 +6109,22 @@ pub fn watchdog(args: &[String]) -> bool {
             let mut r = 0usize;
             if !sw.0.is_null() && SendMessageTimeoutW(sw, WM_NULL, WPARAM(0), LPARAM(0), SMTO_ABORTIFHUNG, 1000, Some(&mut r)).0 != 0 {
                 let _ = PostMessageW(sw, WM_HOTKEY, WPARAM(1), LPARAM(0)); // o "sair do Shell"
-                if WaitForSingleObject(proc_, 20000) == WAIT_OBJECT_0 {
+                // com o Winlogon trocado o Shell está esperando o Explorador virar a mesa (até ~37 s): encerrar no meio
+                // deixava o valor trocado
+                let mut fora = WaitForSingleObject(proc_, 20000) == WAIT_OBJECT_0;
+                if !fora && winlogon_guardado().exists() {
+                    fora = WaitForSingleObject(proc_, 25000) == WAIT_OBJECT_0;
+                }
+                // caiu no meio da saída: segue para baixo e abre o Explorador daqui
+                if fora && (WaitForSingleObject(ev, 0) == WAIT_OBJECT_0 || !GetShellWindow().0.is_null()) {
                     vlog("o Shell saiu e devolveu o Explorador");
                     *done = true;
                     return;
                 }
             }
-            let killed = TerminateProcess(proc_, 1).is_ok();
-            WaitForSingleObject(proc_, 5000);
-            vlog(if killed { "o Shell travado foi encerrado; abrindo o Explorador" } else { "não consegui encerrar o Shell; abrindo o Explorador mesmo assim" });
-            std::thread::sleep(std::time::Duration::from_millis(500));
-            start_explorer("emergência");
-            mostra_barras();
+            let morto = encerra(socorro::SAIDA_EMERGENCIA);
+            vlog(if morto { "o Shell travado foi encerrado; abrindo o Explorador" } else { "não consegui encerrar o Shell; abrindo o Explorador mesmo assim" });
+            socorro::devolve_windows(QUEM, "emergência", !morto);
             *done = true;
         };
         let pn = wz(&format!("SequoiaShellPulso-{pid}"));
@@ -5772,33 +6134,16 @@ pub fn watchdog(args: &[String]) -> bool {
         // (01/12/2026: um travamento sem rastro) travado há 4 s: grava um minidump do Shell em bin\travou-HHMMSS.dmp, uma
         // vez por travamento, para ver depois onde a interface parou (cdb -z ... -c "~*kb"). Ficam os 3 mais novos
         let mut despejou = false;
-        let despeja = |motivo: &str| {
-            use comum::windows::Win32::System::Diagnostics::Debug::{MiniDumpWithThreadInfo, MiniDumpWithUnloadedModules, MiniDumpWriteDump, MINIDUMP_TYPE};
-            let dir = parent(&exe);
-            if let Ok(rd) = std::fs::read_dir(&dir) {
-                let mut v: Vec<_> = rd.flatten().filter(|e| e.file_name().to_string_lossy().starts_with("travou-")).collect();
-                v.sort_by_key(|e| e.metadata().and_then(|m| m.modified()).ok());
-                while v.len() >= 3 {
-                    let _ = std::fs::remove_file(v.remove(0).path());
-                }
-            }
-            let st = GetLocalTime();
-            // (05/12/2026) era "{dir}\travou-": o \t virava um TAB no nome, o CreateFileW falhava calado e nunca saiu um dump
-            let caminho = format!("{dir}\\travou-{:02}{:02}{:02}.dmp", st.wHour, st.wMinute, st.wSecond);
-            let Ok(hp) = OpenProcess(PROCESS_QUERY_INFORMATION | PROCESS_VM_READ, false, pid) else {
-                vlog(&format!("{motivo}: sem acesso ao Shell para gravar o minidump"));
-                return;
-            };
-            if let Ok(hf) = CreateFileW(pc(&wz(&caminho)), FILE_GENERIC_WRITE.0, FILE_SHARE_NONE, None, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, None) {
-                let ok = MiniDumpWriteDump(hp, pid, hf, MINIDUMP_TYPE(MiniDumpWithThreadInfo.0 | MiniDumpWithUnloadedModules.0), None, None, None).is_ok();
-                let _ = CloseHandle(hf);
-                vlog(&format!("{motivo}: {} {caminho}", if ok { "minidump gravado em" } else { "minidump falhou em" }));
-            }
-            let _ = CloseHandle(hp);
+        let despeja = |motivo: &'static str| {
+            *dump.borrow_mut() = Some(std::thread::spawn(move || grava_dump(pid, motivo)));
         };
         let (mut pulse_since, mut last_loop) = (GetTickCount(), GetTickCount());
         let mut r: WAIT_EVENT;
         if !proc_.is_invalid() && !ev.is_invalid() {
+            if let Ok(h) = OpenEventW(EVENT_MODIFY_STATE, false, pc(&wz(&format!("SequoiaMesaVigia-{pid}")))) {
+                let _ = SetEvent(h);
+                let _ = CloseHandle(h);
+            }
             let _ = RegisterHotKey(None, 1, MOD_CONTROL | MOD_ALT | MOD_SHIFT | MOD_NOREPEAT, VK_F11.0 as u32);
             let hs = [ev, proc_];
             let mut hung_since = 0u32;
@@ -5864,6 +6209,7 @@ pub fn watchdog(args: &[String]) -> bool {
                     }
                     if v == last_pulse && now.wrapping_sub(pulse_since) > 20000 {
                         restart("o Shell parou (sem pulso há 20 s); reiniciando", &mut done);
+                        pulse_since = GetTickCount(); // não deu para encerrar: tenta de novo só daqui a 20 s
                     }
                     if done {
                         break;
@@ -5886,6 +6232,7 @@ pub fn watchdog(args: &[String]) -> bool {
                 }
                 if GetTickCount().wrapping_sub(hung_since) > 15000 {
                     restart("o Shell não responde há 15 s; reiniciando", &mut done);
+                    hung_since = 0;
                 }
                 if done {
                     break;
@@ -5906,7 +6253,7 @@ pub fn watchdog(args: &[String]) -> bool {
                 } else {
                     vlog("o Shell sumiu sem sair direito");
                 }
-                mostra_barras(); // issue #37: sem barra de tarefas nenhuma
+                socorro::mostra_barras(); // issue #37: sem barra de tarefas nenhuma
                 // os ícones da mesa do Explorador que o Shell escondeu (papel de parede animado) voltam
                 if restore_explorer_icons() > 0 {
                     vlog("ícones da mesa do Explorador devolvidos");
@@ -5921,11 +6268,9 @@ pub fn watchdog(args: &[String]) -> bool {
                     let caiu = (codigo & 0xF000_0000) == 0xC000_0000 || codigo == 3;
                     if lived > 30.0 && (caiu || (winlogon_is_ours() && GetShellWindow().0.is_null())) {
                         vlog("reiniciando o Shell após queda");
-                        if std::process::Command::new(&exe).arg("--depois-de").arg(pid.to_string()).current_dir(parent(&exe)).spawn().is_err() && GetShellWindow().0.is_null() {
-                            start_explorer("vigia: o Shell não reabriu");
-                        }
-                    } else if GetShellWindow().0.is_null() {
-                        start_explorer("vigia: o Shell caiu");
+                        socorro::reergue(QUEM, pid);
+                    } else if let Some(_vez) = socorro::minha_vez(QUEM) {
+                        socorro::devolve_windows(QUEM, "o Shell caiu", false);
                     }
                 }
             }
@@ -5962,13 +6307,24 @@ pub fn vigia_partida_inicia() {
         let _ = std::process::Command::new(&exe).arg("--vigia-partida").arg(pid.to_string()).creation_flags(0x0800_0000).spawn();
     }
 }
-/// fim da partida (o vigia da mesa já está de pé): o vigia da partida sai
+/// fim da partida: o vigia da partida sai quando o da mesa avisa que já segue este processo. Sem aviso sai do mesmo jeito
+/// antes dos 2 min dele: a partida acabou, ele não pode encerrar um Shell que funciona
 pub fn vigia_partida_pronta() {
-    unsafe {
+    let fim = || unsafe {
         if let Ok(h) = OpenEventW(EVENT_MODIFY_STATE, false, pc(&nome_pronta(GetCurrentProcessId()))) {
             let _ = SetEvent(h);
             let _ = CloseHandle(h);
         }
+    };
+    let r = std::thread::Builder::new().spawn(move || {
+        let v = VIGIA_OK.load(Ordering::Relaxed);
+        if v != 0 {
+            unsafe { WaitForSingleObject(HANDLE(v as _), 30_000) };
+        }
+        fim();
+    });
+    if r.is_err() {
+        fim();
     }
 }
 /// WacOSShell.exe --vigia-partida <pid>: o Shell saiu antes de ficar pronto, ou ficou 2 min sem ficar pronto, e não há
@@ -5979,27 +6335,22 @@ pub fn vigia_partida(args: &[String]) -> bool {
     unsafe {
         let Ok(proc_) = OpenProcess(PROCESS_SYNCHRONIZE | PROCESS_TERMINATE, false, pid) else { return true };
         let pronta = OpenEventW(SYNCHRONIZATION_SYNCHRONIZE, false, pc(&nome_pronta(pid))).unwrap_or_default();
-        let exe = std::env::current_exe().map(|p| p.to_string_lossy().into_owned()).unwrap_or_default();
-        let log_path = format!("{}\\shell.log", parent(&exe));
-        let vlog = |t: &str| {
-            use std::io::Write;
-            if let Ok(mut f) = std::fs::OpenOptions::new().append(true).create(true).open(&log_path) {
-                let st = GetLocalTime();
-                let _ = writeln!(f, "{:02}:{:02}:{:02} vigia da partida: {t}", st.wHour, st.wMinute, st.wSecond);
-            }
-        };
+        let vlog = |t: &str| socorro::vlog("vigia da partida", t);
         let r = if pronta.is_invalid() { WaitForSingleObject(proc_, 120_000) } else { WaitForMultipleObjects(&[pronta, proc_], false, 120_000) };
         let saiu = if pronta.is_invalid() { r == WAIT_OBJECT_0 } else { r.0 == WAIT_OBJECT_0.0 + 1 };
         let pronto = !pronta.is_invalid() && r == WAIT_OBJECT_0;
-        if !pronto && GetSystemMetrics(SM_SHUTTINGDOWN) == 0 && explorer_progman().0.is_null() {
+        // a vez antes de encerrar: o vigia da mesa também vê o Shell sumir, e um reabria enquanto o outro devolvia o Windows
+        let vez = if !pronto && GetSystemMetrics(SM_SHUTTINGDOWN) == 0 && explorer_progman().0.is_null() { socorro::minha_vez("vigia da partida") } else { None };
+        if vez.is_some() {
+            let mut morto = true;
             if saiu {
                 vlog("o Shell saiu antes de terminar a partida; abrindo o Explorador");
             } else {
                 vlog("o Shell não terminou a partida em 2 min; encerrando e abrindo o Explorador");
                 let _ = TerminateProcess(proc_, 1);
-                WaitForSingleObject(proc_, 5000);
+                morto = WaitForSingleObject(proc_, 5000) == WAIT_OBJECT_0;
             }
-            start_explorer("vigia da partida");
+            socorro::devolve_windows("vigia da partida", "o Shell não terminou a partida", !morto);
         }
         for h in [pronta, proc_] {
             if !h.is_invalid() {

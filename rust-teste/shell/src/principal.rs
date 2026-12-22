@@ -301,6 +301,8 @@ struct Kb {
 }
 static KB: Global<Option<Kb>> = Global::new(None);
 static REINICIO_PENDENTE: AtomicBool = AtomicBool::new(false);
+/// o Shell novo do Reiniciar (o vigia da troca o acompanha)
+static NOVO_PID: AtomicU32 = AtomicU32::new(0);
 fn kb() -> &'static mut Kb {
     KB.get().get_or_insert_with(Kb::default)
 }
@@ -1001,7 +1003,7 @@ fn poe_gancho() {
     }
 }
 /// a janela da frente é de um processo elevado (o gancho de um Shell sem elevação não recebe as teclas dela: UIPI)
-fn frente_elevada() -> core::result::Result<Option<String>, i32> {
+pub fn frente_elevada() -> core::result::Result<Option<String>, i32> {
     unsafe {
         let mut pid = 0u32;
         GetWindowThreadProcessId(GetForegroundWindow(), Some(&mut pid));
@@ -1555,6 +1557,12 @@ fn ocultar_automatico_off() {
     }
     if shell::setting("barra_windows_ocultar_antes", "").is_empty() {
         shell::set_setting("barra_windows_ocultar_antes", &st.to_string());
+        if !shell::espera_ajustes() {
+            // no disco antes de mudar o Windows: uma queda aqui perdia o valor de antes
+            log!("barra do Windows: o ajustes.txt não gravou; ocultar automaticamente fica como está");
+            shell::set_setting("barra_windows_ocultar_antes", "");
+            return;
+        }
     }
     estado_da_barra(true, st & !(ABS_AUTOHIDE as usize));
     log!("barra do Windows: ocultar automaticamente desligado enquanto o Shell roda (estado {st})");
@@ -1564,9 +1572,30 @@ fn ocultar_automatico_restore() {
     if before.is_empty() {
         return;
     }
-    estado_da_barra(true, before.parse().unwrap_or(0));
+    let antes = before.parse().unwrap_or(0);
+    estado_da_barra(true, antes);
+    if (estado_da_barra(false, 0) ^ antes) & ABS_AUTOHIDE as usize != 0 {
+        log!("barra do Windows: ocultar automaticamente ainda não voltou (sem Explorador?); fica guardado");
+        return;
+    }
     shell::set_setting("barra_windows_ocultar_antes", "");
     log!("barra do Windows: ocultar automaticamente devolvido (estado {before})");
+}
+/// a barra do Windows está em "ocultar automaticamente"? (não desconta a área de trabalho)
+pub fn barra_do_windows_some_sozinha() -> bool {
+    estado_da_barra(false, 0) & ABS_AUTOHIDE as usize != 0
+}
+/// false = o valor de antes não chegou ao disco: não é para mudar o Windows
+fn guarda_barra_dos_monitores(had: Option<u32>) -> bool {
+    if shell::setting("barra_windows_monitores_antes", "").is_empty() {
+        shell::set_setting("barra_windows_monitores_antes", &had.map(|v| v.to_string()).unwrap_or_else(|| "x".into()));
+        if !shell::espera_ajustes() {
+            log!("registro: o ajustes.txt não gravou; MMTaskbarEnabled fica como está");
+            shell::set_setting("barra_windows_monitores_antes", "");
+            return false;
+        }
+    }
+    true
 }
 fn reg_dword(key: &str, name: &str) -> Option<u32> {
     let mut v = 0u32;
@@ -1587,10 +1616,7 @@ fn secondary_taskbars_off() {
     if had == Some(0) {
         return;
     }
-    if shell::setting("barra_windows_monitores_antes", "").is_empty() {
-        shell::set_setting("barra_windows_monitores_antes", &had.map(|v| v.to_string()).unwrap_or_else(|| "x".into()));
-    }
-    if set_reg_dword(MM_KEY, "MMTaskbarEnabled", 0) {
+    if guarda_barra_dos_monitores(had) && set_reg_dword(MM_KEY, "MMTaskbarEnabled", 0) {
         log!("registro: MMTaskbarEnabled = 0 (antes: {:?}) - barra do Windows só no monitor principal", had);
         tell_explorer_tray();
     }
@@ -1603,27 +1629,27 @@ fn secondary_taskbars_on() {
     if had == Some(1) {
         return;
     }
-    if shell::setting("barra_windows_monitores_antes", "").is_empty() {
-        shell::set_setting("barra_windows_monitores_antes", &had.map(|v| v.to_string()).unwrap_or_else(|| "x".into()));
-    }
-    if set_reg_dword(MM_KEY, "MMTaskbarEnabled", 1) {
+    if guarda_barra_dos_monitores(had) && set_reg_dword(MM_KEY, "MMTaskbarEnabled", 1) {
         log!("registro: MMTaskbarEnabled = 1 (antes: {:?}) - barra do Windows nos outros monitores (GitHub #14)", had);
         tell_explorer_tray();
     }
 }
-fn secondary_taskbars_restore() {
+pub fn secondary_taskbars_restore() {
     ocultar_automatico_restore();
     let before = shell::setting("barra_windows_monitores_antes", "");
     if before.is_empty() {
         return;
     }
-    if before == "x" {
+    let ok = if before == "x" {
         let (k, n) = (wz(MM_KEY), wz("MMTaskbarEnabled"));
-        unsafe {
-            let _ = RegDeleteKeyValueW(HKEY_CURRENT_USER, pc(&k), pc(&n));
-        }
+        let r = unsafe { RegDeleteKeyValueW(HKEY_CURRENT_USER, pc(&k), pc(&n)) };
+        r.is_ok() || r == ERROR_FILE_NOT_FOUND
     } else {
-        set_reg_dword(MM_KEY, "MMTaskbarEnabled", before.parse().unwrap_or(1));
+        set_reg_dword(MM_KEY, "MMTaskbarEnabled", before.parse().unwrap_or(1))
+    };
+    if !ok {
+        log!("registro: MMTaskbarEnabled não voltou; o valor de antes ({before}) fica guardado");
+        return;
     }
     shell::set_setting("barra_windows_monitores_antes", "");
     log!("registro: MMTaskbarEnabled devolvido ({before})");
@@ -2744,8 +2770,9 @@ unsafe extern "system" fn msg_proc(h: HWND, m: u32, w_: WPARAM, l: LPARAM) -> LR
             }
         };
         // A instância nova espera este PID e o mutex; só confirmamos a saída após ela sobreviver à janela de falha inicial.
-        match std::process::Command::new(&exe).arg("--depois-de").arg(GetCurrentProcessId().to_string()).current_dir(shell::dir()).spawn() {
+        match std::process::Command::new(&exe).arg("--depois-de").arg(GetCurrentProcessId().to_string()).arg("--vigiado").current_dir(shell::dir()).spawn() {
             Ok(mut child) => {
+                NOVO_PID.store(child.id(), Ordering::Release);
                 let janela = h.0 as isize;
                 let pronto = reg_msg("ShellReiniciarConfirmado");
                 std::thread::spawn(move || {
@@ -2784,6 +2811,21 @@ unsafe extern "system" fn msg_proc(h: HWND, m: u32, w_: WPARAM, l: LPARAM) -> LR
     if m == reg_msg("ShellReiniciarConfirmado") {
         if !REINICIO_PENDENTE.load(Ordering::Acquire) {
             return LRESULT(0);
+        }
+        // o vigia deste Shell sai com ele: outro acompanha o novo até a interface responder
+        if let Ok(exe) = std::env::current_exe() {
+            use std::os::windows::process::CommandExt;
+            let r = std::process::Command::new(&exe).arg("--vigia-troca").arg(NOVO_PID.load(Ordering::Acquire).to_string()).arg(GetCurrentProcessId().to_string()).creation_flags(0x0800_0000).spawn();
+            if let Err(e) = r {
+                // o Shell novo abriu com --vigiado: sem este vigia ninguém cuidaria da partida dele. Fica o atual
+                log!("reiniciar: sem o vigia da troca ({e}); mantendo o Shell atual");
+                if let Ok(p) = OpenProcess(PROCESS_TERMINATE, false, NOVO_PID.load(Ordering::Acquire)) {
+                    let _ = TerminateProcess(p, 0);
+                    let _ = CloseHandle(p);
+                }
+                REINICIO_PENDENTE.store(false, Ordering::Release);
+                return LRESULT(0);
+            }
         }
         mesa::no_explorer_on_exit();
         tray::sem_aviso_ao_sair();
@@ -3456,7 +3498,7 @@ pub fn rodar(args: &[String]) -> i32 {
                 }
             }
         }
-        if bloqueio::watchdog(args) || mesa::watchdog(args) || mesa::vigia_partida(args) || vigia_teclado(args) {
+        if bloqueio::watchdog(args) || mesa::watchdog(args) || mesa::vigia_partida(args) || crate::socorro::vigia_troca(args) || vigia_teclado(args) {
             return 0;
         }
         if relancar_como_admin(args) {
@@ -3467,8 +3509,21 @@ pub fn rodar(args: &[String]) -> i32 {
             // reinício: o Shell antigo ainda não largou: espera ele sair (até 60 s)
             let r = if args.iter().any(|a| a == "--depois-de") { WaitForSingleObject(single, 60000) } else { WAIT_TIMEOUT };
             if r != WAIT_OBJECT_0 && r != WAIT_ABANDONED {
+                let vivo = FindWindowW(w!("ShellMensagens"), None).is_ok_and(|h| shell::responde(h, 2000));
+                if r == WAIT_TIMEOUT && args.iter().any(|a| a == "--depois-de") && !vivo {
+                    // o Shell velho não larga o mutex e não responde: com --vigiado quem decide é o vigia
+                    if !args.iter().any(|a| a == "--vigiado") {
+                        mesa::start_explorer_conferido("o Shell antigo não saiu");
+                    }
+                    return 1;
+                }
                 return 0;
             }
+        }
+        // já aqui, antes de qualquer coisa que possa falhar: tela preta se a partida não chegar ao vigia da mesa
+        mesa::winlogon_recupera();
+        if !args.iter().any(|a| a == "--vigiado") {
+            mesa::vigia_partida_inicia();
         }
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
         let hi: HINSTANCE = GetModuleHandleW(None).map(|m| HINSTANCE(m.0)).unwrap_or_default();
@@ -3478,7 +3533,7 @@ pub fn rodar(args: &[String]) -> i32 {
         let _ = std::fs::rename(format!("{dir}\\shell.log"), format!("{dir}\\shell-anterior.log"));
         shell::log_abrir(&format!("{dir}\\shell.log"));
         log!("Shell iniciando (porte em Rust)");
-        mesa::vigia_partida_inicia(); // tela preta se a partida falhar antes do vigia da mesa
+
         let _ = OleInitialize(None);
         if !ui::init() {
             log!("erro: Direct2D/DirectWrite");
@@ -3583,6 +3638,7 @@ pub fn rodar(args: &[String]) -> i32 {
         }
         genio::create(hi);
         palco::recupera();
+        crate::revelar::recupera();
         if !so_dock {
             palco::sync();
             widgets::create(hi);

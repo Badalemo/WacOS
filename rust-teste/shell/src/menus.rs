@@ -1196,9 +1196,9 @@ fn open_level(native: HWND, menu: HMENU, nr: RECT) {
                 // o pai está fora da tela: o nativo vem para perto do nosso
                 let mut pr = RECT::default();
                 let _ = GetWindowRect(p.wnd, &mut pr);
-                let _ = SetWindowPos(native, HWND_TOPMOST, pr.right - 4, pr.top, 0, 0, SWP_NOSIZE | SWP_NOACTIVATE);
+                let _ = SetWindowPos(native, HWND_TOPMOST, pr.right - 4, pr.top, 0, 0, SWP_NOSIZE | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS);
             } else {
-                let _ = SetWindowPos(native, None, nr.left, nr.top, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+                let _ = SetWindowPos(native, None, nr.left, nr.top, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS);
             }
             show_native(native);
             return;
@@ -1242,7 +1242,7 @@ fn open_level(native: HWND, menu: HMENU, nr: RECT) {
             y = mi.rcWork.top + (4.0 * l.scale) as i32;
         }
         // tira o nativo da tela (continua aberto, recebendo o teclado); programa elevado: fica o nativo
-        if SetWindowPos(native, None, -32000, -32000, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE).is_err() {
+        if SetWindowPos(native, None, -32000, -32000, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS).is_err() {
             show_native(native);
             return;
         }
@@ -1417,7 +1417,8 @@ unsafe extern "system" fn on_menu(_: HWINEVENTHOOK, ev: u32, h: HWND, _: i32, _:
                 let (ww, hh) = (nr.right - nr.left, nr.bottom - nr.top);
                 nr = RECT { left: ox, top: oy, right: ox + ww, bottom: oy + hh };
             }
-            let moved = SetWindowPos(h, None, -32000, -32000, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE).is_ok();
+            // assíncrono: o menu é de outro processo, e um programa travado segurava aqui a thread da interface inteira
+            let moved = SetWindowPos(h, None, -32000, -32000, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS).is_ok();
             let mut r = 0usize;
             let ok = SendMessageTimeoutW(h, MN_GETHMENU, WPARAM(0), LPARAM(0), SMTO_ABORTIFHUNG, 600, Some(&mut r)).0 != 0;
             let menu = HMENU(r as *mut _);
@@ -1429,9 +1430,9 @@ unsafe extern "system" fn on_menu(_: HWINEVENTHOOK, ev: u32, h: HWND, _: i32, _:
                 if let Some(p) = st.levels.last() {
                     let mut pr = RECT::default();
                     let _ = GetWindowRect(p.wnd, &mut pr);
-                    let _ = SetWindowPos(h, HWND_TOPMOST, pr.right - 4, pr.top, 0, 0, SWP_NOSIZE | SWP_NOACTIVATE);
+                    let _ = SetWindowPos(h, HWND_TOPMOST, pr.right - 4, pr.top, 0, 0, SWP_NOSIZE | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS);
                 } else if moved {
-                    let _ = SetWindowPos(h, None, nr.left, nr.top, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+                    let _ = SetWindowPos(h, None, nr.left, nr.top, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS);
                 }
                 show_native(h);
                 return;

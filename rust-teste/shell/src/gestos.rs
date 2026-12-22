@@ -894,6 +894,11 @@ pub fn sync() {
         }
     }
 }
+/// no vigia (outro processo), com o Shell já morto: só os valores guardados em disco
+pub fn devolve_do_disco() {
+    devolve_gesto_do_windows();
+    devolve_gesto_4_do_windows();
+}
 /// o Shell vai fechar: o gesto do Windows volta (o Shell sem rodar não pode deixar o touchpad sem gesto nenhum)
 pub fn sair() {
     update_native_gestures(Some((false, false)), None);

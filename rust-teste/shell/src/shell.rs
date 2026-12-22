@@ -255,11 +255,11 @@ fn compatibility_matches_executable_not_substrings() {
 fn settings_path() -> std::path::PathBuf {
     data_path("ajustes.txt")
 }
-/// espera a gravação na fila (até 3 s)
-pub fn espera_ajustes() {
+/// espera a gravação na fila (até 3 s); false = ainda não está no disco
+pub fn espera_ajustes() -> bool {
     let g = GRAV.lock().unwrap();
     GRAV_CV.notify_all(); // interrupt retry backoff before a flush
-    let _ = GRAV_CV.wait_timeout_while(g, std::time::Duration::from_secs(3), |g| g.mapa.is_some() || g.writing.is_some());
+    GRAV_CV.wait_timeout_while(g, std::time::Duration::from_secs(3), |g| g.mapa.is_some() || g.writing.is_some()).is_ok_and(|r| !r.1.timed_out())
 }
 /// o valor vale na hora; o arquivo segue logo depois, numa thread (várias mudanças seguidas viram uma gravação só)
 pub fn set_setting(key: &str, value: &str) {
@@ -379,11 +379,34 @@ pub fn nossa(h: HWND) -> bool {
 /// tira a janela de minimizada (numa de administrador o ShowWindow de fora é recusado; o WM_SYSCOMMAND passa)
 pub fn restaurar(h: HWND) {
     unsafe {
-        let _ = ShowWindow(h, SW_RESTORE);
+        let mut pid = 0;
+        GetWindowThreadProcessId(h, Some(&mut pid));
+        if pid == GetCurrentProcessId() {
+            let _ = ShowWindow(h, SW_RESTORE);
+        } else {
+            // de outro programa: sem esperar. O ShowWindow só volta quando o dono da janela responde, e um app ocupado
+            // parava o Shell inteiro até o vigia o reiniciar (travou-120046, no gênio)
+            if ShowWindowAsync(h, SW_RESTORE).as_bool() {
+                // o foco vem logo depois e é melhor que já a ache restaurada: uma espera curta, e não mais que isso. Sem
+                // o SC_RESTORE abaixo: chegando depois do pedido, ele tirava a janela do maximizado
+                for _ in 0..16 {
+                    if !IsIconic(h).as_bool() {
+                        break;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+                return;
+            }
+        }
         if IsIconic(h).as_bool() {
             let _ = PostMessageW(h, WM_SYSCOMMAND, WPARAM(SC_RESTORE as usize), LPARAM(0));
         }
     }
+}
+/// a janela de outro programa responde em até `ms`? Perguntar antes de uma chamada que espera por ela (SetWindowPos e
+/// ShowWindow sem ASYNC): um app travado não pode segurar a thread da interface
+pub fn responde(h: HWND, ms: u32) -> bool {
+    unsafe { !IsHungAppWindow(h).as_bool() && SendMessageTimeoutW(h, WM_NULL, WPARAM(0), LPARAM(0), SMTO_ABORTIFHUNG, ms, None).0 != 0 }
 }
 /// marca das teclas que nós mesmos injetamos
 pub const KEY_MARK: usize = 0x5348_4C4C;

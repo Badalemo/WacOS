@@ -300,6 +300,9 @@ fn side_correction(want: RECT, frame: RECT, mon: RECT, work: RECT, win_work: REC
     None
 }
 fn place(h: HWND, want: RECT) {
+    if !crate::shell::responde(h, 300) {
+        return; // app travado: restaurar e medir esperaria por ele, com o Shell parado junto
+    }
     unsafe {
         if IsZoomed(h).as_bool() {
             let _ = ShowWindow(h, SW_RESTORE);
@@ -563,7 +566,7 @@ pub fn proxima_tela(h: HWND) {
         TRUE
     }
     unsafe {
-        if h.0.is_null() || !IsWindow(h).as_bool() {
+        if h.0.is_null() || !IsWindow(h).as_bool() || !crate::shell::responde(h, 300) {
             return;
         }
         let mut mons: Vec<HMONITOR> = Vec::new();

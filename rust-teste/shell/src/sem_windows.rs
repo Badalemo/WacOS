@@ -42,7 +42,7 @@ pub fn esconder() -> bool {
 fn aplica(lista: &[Reg], on: bool) -> bool {
     let get = |k: &str| shell::setting(k, "");
     let mut set = |k: &str, v: &str| shell::set_setting(k, v);
-    let m = tw::aplicar(lista, on, &get, &mut set);
+    let m = tw::aplicar(lista, on, &get, &mut set, &shell::espera_ajustes);
     for l in &m {
         log!("sem_windows: {l}");
     }

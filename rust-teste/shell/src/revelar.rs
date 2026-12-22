@@ -434,6 +434,17 @@ fn hide_overlay() {
     clear_thumbs();
     free_photos();
 }
+const DIARIO: &str = "revelar-janelas.txt";
+fn esquece_diario() {
+    let _ = std::fs::remove_file(comum::data_path(DIARIO));
+}
+/// uma execução anterior caiu com a mesa à mostra: as janelas que ficaram na borda voltam
+pub fn recupera() {
+    let n = crate::palco::recupera_de(&comum::data_path(DIARIO));
+    if n > 0 {
+        log!("revelar: {n} janelas que ficaram na borda voltaram");
+    }
+}
 /// as janelas de verdade: uma por vez e sem esperar (uma travada não segura as outras)
 fn move_real(k: f32) {
     for m in s().moved.iter_mut() {
@@ -451,7 +462,7 @@ fn move_real(k: f32) {
                     let dx = r.left - m.to.left;
                     wp.rcNormalPosition.left += dx;
                     wp.rcNormalPosition.right += dx;
-                    wp.flags = WINDOWPLACEMENT_FLAGS(0);
+                    wp.flags = WPF_ASYNCWINDOWPLACEMENT;
                     wp.showCmd = SW_SHOWMINNOACTIVE.0 as u32;
                     let _ = SetWindowPlacement(h, &wp);
                 }
@@ -512,6 +523,7 @@ fn step() {
         st.phase = Phase::Idle;
         ui::frame_clock(st.wnd, WM_RV_FRAME, false);
         if back {
+            esquece_diario();
             st.revealed = false;
             mesa::settings_changed();
             if let Some(f) = st.moved.first() {
@@ -585,6 +597,11 @@ fn reveal(via_atalho: bool) {
     }
     if st.moved.is_empty() {
         return;
+    }
+    // antes de mover: se o Shell cair com a mesa à mostra, a próxima partida (ou o vigia) traz as janelas de volta
+    let t: String = st.moved.iter().map(|m| format!("{} {} {} {} {}\n", m.h as u64, m.from.left, m.from.top, m.to.left, m.to.top)).collect();
+    if let Err(e) = std::fs::write(comum::data_path(DIARIO), t) {
+        log!("revelar: o diário não gravou ({e})"); // segue: as janelas ficam com a beirada à vista
     }
     st.via_atalho = via_atalho;
     st.revealed = true;
@@ -839,12 +856,13 @@ pub fn stop() {
             let h = HWND(m.h as *mut _);
             unsafe {
                 if IsWindow(h).as_bool() {
-                    let _ = SetWindowPos(h, None, m.from.left, m.from.top, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+                    let _ = SetWindowPos(h, None, m.from.left, m.from.top, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS);
                 }
             }
         }
         st.moved.clear();
         st.revealed = false;
+        esquece_diario();
     }
     let t = HOOK_THREAD.load(Ordering::Relaxed);
     if t != 0 {

@@ -1332,7 +1332,7 @@ unsafe fn draw(dc: &ID2D1DeviceContext, k: f32) {
                             let r = desk_thumb_rect(dw.desk_idx, k);
                             let ttw = st.tf_title.as_ref().map(|tf| ui::text_width(tf, &dw.title)).unwrap_or(0.0);
                             let pw = (ttw + 22.0).clamp(90.0, 260.0);
-                            let cx = ((r.left + r.right) / 2.0).clamp(pw / 2.0 + 8.0, wd - pw / 2.0 - 8.0);
+                            let cx = ((r.left + r.right) / 2.0).min(wd - pw / 2.0 - 8.0).max(pw / 2.0 + 8.0);
                             let pill = rf(cx - pw / 2.0, r.bottom + 32.0, cx + pw / 2.0, r.bottom + 54.0);
                             br.SetColor(&col(0.10, 0.11, 0.13, 0.88 * a));
                             dc.FillRoundedRectangle(&rr(pill, 7.0, 7.0), &br);

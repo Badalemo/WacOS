@@ -935,7 +935,7 @@ fn close_everything() -> bool {
     if running("WacOSShell.exe") {
         status(&t("Fechando o WacOS…", "Quitting WacOS…"));
         if !help.is_empty() {
-            if !helper_finished(&help, "--sair", 20000, true) {
+            if !helper_finished(&help, "--sair", 70000, true) {
                 return false;
             }
         }

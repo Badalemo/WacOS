@@ -907,7 +907,7 @@ unsafe fn px_memoria(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, r: Rect
             } else if pf[i].x >= cx && pf[i].x + 9.0 + lw < r.right {
                 text(dc, br, &tx, &f.small, rf(pf[i].x + 9.0, pf[i].y - 7.0, pf[i].x + 9.0 + lw, pf[i].y + 7.0), cor_l);
             } else {
-                let x0 = (pf[i].x - lw / 2.0).clamp(r.left, r.right - lw);
+                let x0 = (pf[i].x - lw / 2.0).min(r.right - lw).max(r.left);
                 text(dc, br, &tx, &f.small_c, rf(x0, pf[i].y + 7.0, x0 + lw, pf[i].y + 21.0), cor_l);
             }
         }
@@ -937,8 +937,9 @@ unsafe fn px_memoria(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, r: Rect
         let (_, th) = medir(&mem_texto(&mem[i]), &tf, cw - 24.0);
         let ch = th + 44.0;
         let x = if pf[i].x < cx { pf[i].x + 16.0 } else { pf[i].x - 16.0 - cw };
-        let x = x.clamp(r.left, r.right - cw);
-        let y = (pf[i].y - ch / 2.0).clamp(r.top, r.bottom - ch);
+        // sem clamp: um texto mais alto que a área inverte os limites, e o clamp entra em pânico
+        let x = x.min(r.right - cw).max(r.left);
+        let y = (pf[i].y - ch / 2.0).min(r.bottom - ch).max(r.top);
         let e = surge(K_BOLHA ^ 0xC0DE ^ ((i as u64) << 24));
         let mut old = Default::default();
         dc.GetTransform(&mut old);

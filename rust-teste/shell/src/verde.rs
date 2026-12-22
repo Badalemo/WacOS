@@ -50,6 +50,9 @@ fn visible(h: HWND) -> (RECT, RECT) {
     (vis, wr)
 }
 fn place(h: HWND, want: RECT) {
+    if !crate::shell::responde(h, 300) {
+        return; // app travado: restaurar e medir esperaria por ele, com o Shell parado junto
+    }
     unsafe {
         if IsZoomed(h).as_bool() {
             let _ = ShowWindow(h, SW_RESTORE);
@@ -626,7 +629,7 @@ fn executar(target: HWND, id: i32) {
             }
             40 => {
                 // Tela Inteira
-                let _ = ShowWindow(target, SW_MAXIMIZE);
+                let _ = ShowWindowAsync(target, SW_MAXIMIZE);
                 let _ = SetForegroundWindow(target);
             }
             41 => place(target, rc(mi.rcMonitor.left, a.top, cx, a.bottom)), // Esquerda da Tela

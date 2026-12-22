@@ -1662,7 +1662,10 @@ fn cat_rects(g: &Geo) -> Vec<RectF> {
 unsafe fn draw_backdrop(dc: &ID2D1DeviceContext, path: &str, wpx: f32, hpx: f32) {
     let mut base = Default::default();
     dc.GetTransform(&mut base);
-    dc.FillRectangle(&rf(0.0, 0.0, wpx, hpx), &dc.CreateSolidColorBrush(&col(0.08, 0.12, 0.28, 1.0), None).unwrap()); // sem papel: o azul do vídeo
+    // sem papel: o azul do vídeo (sem o pincel, que falha com o dispositivo gráfico caído, o quadro se perde e pronto)
+    if let Ok(azul) = dc.CreateSolidColorBrush(&col(0.08, 0.12, 0.28, 1.0), None) {
+        dc.FillRectangle(&rf(0.0, 0.0, wpx, hpx), &azul);
+    }
     let img = if path.is_empty() { None } else { ui::load_photo(path, 2560) };
     if let Some(i) = img {
         if let Some(src) = ui::bitmap(&dc.cast().unwrap(), i.w, i.h, &i.px) {

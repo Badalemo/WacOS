@@ -310,6 +310,7 @@ pub fn free(s: &mut Surface) {
 }
 // ---------------------------------------------------------------------------
 // GPU: um dispositivo para o processo todo; cada janela tem sua swap chain na composição
+#[derive(Clone)]
 struct Gpu {
     d3d: ID3D11Device,
     dxgi: IDXGIDevice,
@@ -438,11 +439,52 @@ pub struct GpuSurface {
     /// System 1: o alvo de verdade enquanto o quadro é desenhado à parte (comum::tema::um_bit_comeca)
     pub alvo_1bit: Option<ID2D1Image>,
 }
-unsafe fn bind_back(s: &mut GpuSurface, dc: &ID2D1DeviceContext) {
-    let Some(sw) = &s.swap else { return };
-    let Ok(surf) = sw.GetBuffer::<IDXGISurface>(0) else { return };
+unsafe fn bind_back(s: &mut GpuSurface, dc: &ID2D1DeviceContext) -> Result<()> {
+    s.back = None;
+    let Some(sw) = &s.swap else { return Err(E_FAIL.into()) };
+    let surf = sw.GetBuffer::<IDXGISurface>(0)?;
     let props = D2D1_BITMAP_PROPERTIES1 { pixelFormat: D2D1_PIXEL_FORMAT { format: DXGI_FORMAT_B8G8R8A8_UNORM, alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED }, dpiX: 96.0, dpiY: 96.0, bitmapOptions: D2D1_BITMAP_OPTIONS_TARGET | D2D1_BITMAP_OPTIONS_CANNOT_DRAW, colorContext: std::mem::ManuallyDrop::new(None) };
-    s.back = dc.CreateBitmapFromDxgiSurface(&surf, Some(&props)).ok();
+    s.back = Some(dc.CreateBitmapFromDxgiSurface(&surf, Some(&props))?);
+    Ok(())
+}
+/// a swap chain desta superfície no dispositivo `g`; o alvo e o visual da janela são aproveitados se já existem
+unsafe fn cria_swap(s: &mut GpuSurface, g: &Gpu, w: i32, h: i32) -> Result<()> {
+    s.back = None;
+    s.swap = None;
+    let fac: IDXGIFactory2 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0))?;
+    let d = DXGI_SWAP_CHAIN_DESC1 {
+        Width: w as u32,
+        Height: h as u32,
+        Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+        BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
+        BufferCount: 2,
+        Scaling: DXGI_SCALING_STRETCH,
+        SwapEffect: DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL,
+        AlphaMode: DXGI_ALPHA_MODE_PREMULTIPLIED,
+        ..Default::default()
+    };
+    let sw = fac.CreateSwapChainForComposition(&g.d3d, &d, None)?;
+    if s.target.is_none() || s.visual.is_none() {
+        s.visual = None;
+        s.target = None;
+        let target = g.dcomp.CreateTargetForHwnd(s.hwnd, true)?;
+        let visual = g.dcomp.CreateVisual()?;
+        target.SetRoot(&visual)?;
+        s.target = Some(target);
+        s.visual = Some(visual);
+    }
+    if let Some(v) = &s.visual {
+        v.SetContent(&sw)?;
+    }
+    g.dcomp.Commit()?;
+    s.swap = Some(sw);
+    bind_back(s, &g.dc)
+}
+/// o erro é do dispositivo gráfico (e não só desta janela)?
+fn dispositivo_caiu(codigo: u32) -> bool {
+    // DEVICE_REMOVED, DEVICE_HUNG, DEVICE_RESET, DRIVER_INTERNAL_ERROR, D2DERR_RECREATE_TARGET
+    matches!(codigo, 0x887A_0005 | 0x887A_0006 | 0x887A_0007 | 0x887A_0020 | 0x8899_000C)
 }
 /// já limpo e com BeginDraw
 pub fn gpu_begin(s: &mut GpuSurface, w: i32, h: i32, scale: f32) -> Option<ID2D1DeviceContext> {
@@ -455,7 +497,8 @@ pub fn gpu_begin(s: &mut GpuSurface, w: i32, h: i32, scale: f32) -> Option<ID2D1
             return Some(f.dc.clone());
         }
         diag::quadro_comeca();
-        let g = gpu_init()?;
+        // cópia (só AddRef): uma falha abaixo pode recriar o dispositivo, que troca o que está em GPU
+        let g = gpu_init()?.clone();
         let ger = GPU_GER.load(Ordering::Relaxed);
         if s.ger != ger {
             // o dispositivo foi recriado: a swap chain, o alvo e o bitmap pertencem ao morto
@@ -465,58 +508,56 @@ pub fn gpu_begin(s: &mut GpuSurface, w: i32, h: i32, scale: f32) -> Option<ID2D1
             s.back = None;
             s.ger = ger;
         }
-        if s.swap.is_none() {
-            let fac: IDXGIFactory2 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)).ok()?;
-            let d = DXGI_SWAP_CHAIN_DESC1 {
-                Width: w as u32,
-                Height: h as u32,
-                Format: DXGI_FORMAT_B8G8R8A8_UNORM,
-                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
-                BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
-                BufferCount: 2,
-                Scaling: DXGI_SCALING_STRETCH,
-                SwapEffect: DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL,
-                AlphaMode: DXGI_ALPHA_MODE_PREMULTIPLIED,
-                ..Default::default()
-            };
-            let sw = match fac.CreateSwapChainForComposition(&g.d3d, &d, None) {
-                Ok(sw) => sw,
-                Err(e) => {
-                    log!("erro: swap chain {:08X}", e.code().0 as u32);
-                    return None;
-                }
-            };
-            let target = g.dcomp.CreateTargetForHwnd(s.hwnd, true).ok()?;
-            let visual = g.dcomp.CreateVisual().ok()?;
-            let _ = visual.SetContent(&sw);
-            let _ = target.SetRoot(&visual);
-            let _ = g.dcomp.Commit();
-            s.swap = Some(sw);
-            s.target = Some(target);
-            s.visual = Some(visual);
-            s.w = w;
-            s.h = h;
-            bind_back(s, &g.dc);
-        } else if s.w != w || s.h != h {
+        let pronta = if s.swap.is_none() {
+            cria_swap(s, &g, w, h)
+        } else if s.w != w || s.h != h || s.back.is_none() {
             g.dc.SetTarget(None);
             s.back = None;
-            if let Some(sw) = &s.swap {
-                let _ = sw.ResizeBuffers(2, w as u32, h as u32, DXGI_FORMAT_UNKNOWN, DXGI_SWAP_CHAIN_FLAG(0));
-            }
-            s.w = w;
-            s.h = h;
-            bind_back(s, &g.dc);
+            let mudou = match &s.swap {
+                Some(sw) => sw.ResizeBuffers(2, w as u32, h as u32, DXGI_FORMAT_UNKNOWN, DXGI_SWAP_CHAIN_FLAG(0)),
+                None => Ok(()),
+            };
+            // não mudou de tamanho: uma swap chain nova na mesma janela (com o dispositivo caído, esta também falha)
+            mudou.and_then(|_| bind_back(s, &g.dc)).or_else(|_| cria_swap(s, &g, w, h))
+        } else {
+            Ok(())
+        };
+        if let Err(e) = pronta {
+            falha_ao_comecar(s, &g, &e);
+            return None;
         }
-        match &s.back {
-            Some(b) => g.dc.SetTarget(b),
-            None => g.dc.SetTarget(None),
-        }
+        s.w = w;
+        s.h = h;
+        let Some(b) = &s.back else { return None };
+        g.dc.SetTarget(b);
         g.dc.SetDpi(96.0 * scale, 96.0 * scale);
         g.dc.BeginDraw();
         g.dc.SetTransform(&mat::ident());
         g.dc.Clear(Some(&col(0.0, 0.0, 0.0, 0.0)));
         s.alvo_1bit = comum::tema::um_bit_comeca(&g.dc);
         Some(g.dc.clone())
+    }
+}
+/// A superfície não conseguiu nem começar o quadro. Com o dispositivo caído conta como quadro perdido (é o que leva a
+/// recriar); um erro só desta janela (já destruída, por exemplo) fica nela e no registro: a próxima tentativa cria tudo
+fn falha_ao_comecar(s: &mut GpuSurface, g: &Gpu, e: &Error) {
+    s.back = None;
+    s.swap = None;
+    s.visual = None;
+    s.target = None;
+    let codigo = e.code().0 as u32;
+    if dispositivo_caiu(codigo) || unsafe { g.d3d.GetDeviceRemovedReason() }.is_err() {
+        if conta_quadro(s, Err(e.clone())) {
+            abortar_sem_desenho(s);
+        }
+        return;
+    }
+    static ULT: AtomicU32 = AtomicU32::new(0);
+    let agora = unsafe { GetTickCount() } | 1;
+    let antes = ULT.load(Ordering::Relaxed);
+    if antes == 0 || agora.wrapping_sub(antes) > 5000 {
+        ULT.store(agora, Ordering::Relaxed);
+        log!("erro: superfície da janela {:X} {:08X}", s.hwnd.0 as usize, codigo);
     }
 }
 /// gpu_end avisando o DWM de que só `sujo` (px do buffer) mudou: o quadro inteiro foi desenhado (o buffer continua
@@ -530,21 +571,42 @@ pub fn gpu_end_sujo(s: &mut GpuSurface, sujo: Option<RECT>) {
     if r.right <= r.left || r.bottom <= r.top || foto().is_some() {
         return gpu_end(s);
     }
+    termina_quadro(s, Some(r));
+}
+/// EndDraw, Present e soltar o alvo, nesta ordem, e só então a contagem: ela pode recriar o dispositivo, e trocá-lo com o
+/// quadro pela metade deixava o resto desta função mexendo no que já tinha sido solto
+fn termina_quadro(s: &mut GpuSurface, sujo: Option<RECT>) {
     unsafe {
-        let Some(g) = GPU.get().as_ref() else { return };
+        let Some(dc) = GPU.get().as_ref().map(|g| g.dc.clone()) else { return };
         if let Some(v) = s.alvo_1bit.take() {
-            comum::tema::um_bit_termina(&g.dc, v);
+            comum::tema::um_bit_termina(&dc, v);
         }
-        // a mesma contagem do gpu_end: sem ela, a Ilha (a única que usa este caminho) ficava em erro para sempre
-        // depois de uma queda do dispositivo, sem recriar nem cair no abort
-        let caiu = conta_end_draw(s, g.dc.EndDraw(None, None));
+        let mut res = dc.EndDraw(None, None);
+        let mut hr = HRESULT(0);
         if let Some(sw) = &s.swap {
-            let p = DXGI_PRESENT_PARAMETERS { DirtyRectsCount: 1, pDirtyRects: &mut r, pScrollRect: std::ptr::null_mut(), pScrollOffset: std::ptr::null_mut() };
-            if sw.Present1(0, DXGI_PRESENT(0), &p).is_err() {
-                let _ = sw.Present(0, DXGI_PRESENT(0));
+            hr = match sujo {
+                Some(mut r) => {
+                    let p = DXGI_PRESENT_PARAMETERS { DirtyRectsCount: 1, pDirtyRects: &mut r, pScrollRect: std::ptr::null_mut(), pScrollOffset: std::ptr::null_mut() };
+                    let hr = sw.Present1(0, DXGI_PRESENT(0), &p);
+                    if hr.is_err() { sw.Present(0, DXGI_PRESENT(0)) } else { hr }
+                }
+                None => sw.Present(0, DXGI_PRESENT(0)),
+            };
+        }
+        dc.SetTarget(None);
+        if hr.is_err() && res.is_ok() {
+            let codigo = hr.0 as u32;
+            if dispositivo_caiu(codigo) {
+                // o EndDraw deu certo, mas o quadro não chegou à tela: conta como perdido
+                res = Err(hr.into());
+            } else {
+                // só esta swap chain: o próximo quadro cria outra
+                log!("erro: Present {codigo:08X}; swap chain nova no próximo quadro");
+                s.back = None;
+                s.swap = None;
             }
         }
-        g.dc.SetTarget(None);
+        let caiu = conta_quadro(s, res);
         ULTIMO_DESENHO.store(GetTickCount() | 1, Ordering::Relaxed);
         diag::quadro_termina(s.hwnd);
         if caiu {
@@ -605,28 +667,8 @@ pub fn gpu_end(s: &mut GpuSurface) {
             f.dc.SetTransform(&mat::ident());
             return;
         }
-        let Some(g) = GPU.get().as_ref() else { return };
-        if let Some(v) = s.alvo_1bit.take() {
-            comum::tema::um_bit_termina(&g.dc, v);
-        }
-        let caiu = conta_end_draw(s, g.dc.EndDraw(None, None));
-        if let Some(sw) = &s.swap {
-            let hr = sw.Present(0, DXGI_PRESENT(0));
-            if hr.is_err() {
-                let codigo = hr.0 as u32;
-                if codigo == 0x887A_0005 || codigo == 0x887A_0007 {
-                    // DEVICE_REMOVED / DEVICE_RESET: o EndDraw seguinte falha; só o registro vale aqui
-                    log!("erro: Present {:08X} (dispositivo gráfico)", codigo);
-                }
-            }
-        }
-        g.dc.SetTarget(None);
-        ULTIMO_DESENHO.store(GetTickCount() | 1, Ordering::Relaxed);
-        diag::quadro_termina(s.hwnd);
-        if caiu {
-            abortar_sem_desenho(s);
-        }
     }
+    termina_quadro(s, None);
 }
 /// apaga a imagem guardada pela janela (apresenta um quadro transparente). Para os painéis que se escondem: ao
 /// reaparecerem, o DWM pode mostrar por um quadro a última imagem apresentada antes de receber a nova
@@ -639,9 +681,9 @@ pub fn gpu_limpa(s: &mut GpuSurface) {
         gpu_end(s);
     }
 }
-/// O resultado do EndDraw de uma superfície (gpu_end e gpu_end_sujo): um erro isolado só é anotado; no 3º quadro
+/// O resultado de um quadro de uma superfície (EndDraw e Present, ou a falha ao começar): um erro isolado só é anotado; no 3º quadro
 /// seguido (e no 10º) o dispositivo é recriado; true = 30 seguidos, o Shell tem de sair (abortar_sem_desenho)
-fn conta_end_draw(s: &mut GpuSurface, res: Result<()>) -> bool {
+fn conta_quadro(s: &mut GpuSurface, res: Result<()>) -> bool {
     let Err(e) = res else {
         GPU_FALHAS.store(0, Ordering::Relaxed);
         s.falhas = 0;
@@ -650,7 +692,7 @@ fn conta_end_draw(s: &mut GpuSurface, res: Result<()>) -> bool {
     let codigo = e.code().0 as u32;
     let n = GPU_FALHAS.fetch_add(1, Ordering::Relaxed) + 1;
     if n == 1 || s.falhas == 0 {
-        log!("erro: EndDraw {:08X}", codigo);
+        log!("erro: quadro perdido {:08X}", codigo);
     }
     s.falhas += 1;
     if n == 3 || n == 10 || s.falhas == 3 || s.falhas == 10 {

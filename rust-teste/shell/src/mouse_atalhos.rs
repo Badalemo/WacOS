@@ -52,6 +52,30 @@ static HOOK: AtomicIsize = AtomicIsize::new(0);
 static HOOK_TID: AtomicU32 = AtomicU32::new(0);
 static HOOK_WANT: AtomicBool = AtomicBool::new(false);
 static HOOK_STARTING: AtomicBool = AtomicBool::new(false);
+/// GetTickCount da última vez que o gancho rodou
+static HOOK_VISTO: AtomicU32 = AtomicU32::new(0);
+const CONFERE_MS: u32 = 5000;
+/// O Windows tira o gancho de mouse que demora (LowLevelHooksTimeout) sem avisar ninguém, e os atalhos paravam até
+/// reiniciar o Shell. A cada CONFERE_MS a thread do gancho compara: o ponteiro andou e o gancho não viu nada. Um programa
+/// pode mover o ponteiro sozinho (SetCursorPos não passa pelo gancho), então só depois de 3 vezes seguidas ele é reposto
+#[derive(Default)]
+struct VigiaGancho {
+    faltas: u32,
+}
+impl VigiaGancho {
+    fn morto(&mut self, andou: bool, viu: bool) -> bool {
+        if viu {
+            self.faltas = 0;
+        } else if andou {
+            self.faltas += 1;
+        }
+        if self.faltas < 3 {
+            return false;
+        }
+        self.faltas = 0;
+        true
+    }
+}
 static PAUSED: AtomicBool = AtomicBool::new(false);
 static WHEEL_SMOOTH_ON: AtomicBool = AtomicBool::new(false);
 static DOCK_CLOSE: AtomicBool = AtomicBool::new(false);
@@ -130,6 +154,7 @@ fn is_middle_close_surface(pt: POINT) -> bool {
 }
 
 unsafe extern "system" fn mouse_hook(code: i32, w_: WPARAM, l: LPARAM) -> LRESULT {
+    HOOK_VISTO.store(comum::windows::Win32::System::SystemInformation::GetTickCount(), Ordering::Relaxed);
     let hk = HHOOK(HOOK.load(Ordering::Relaxed) as *mut _);
     if code != HC_ACTION as i32 || PAUSED.load(Ordering::Relaxed) {
         return CallNextHookEx(hk, code, w_, l);
@@ -211,7 +236,27 @@ fn ensure_hook(need: bool) {
                 let hk = SetWindowsHookExW(WH_MOUSE_LL, Some(mouse_hook), hmod, 0).unwrap_or_default();
                 HOOK.store(hk.0 as isize, Ordering::Release);
                 let mut msg = MSG::default();
-                while HOOK_WANT.load(Ordering::Acquire) && GetMessageW(&mut msg, None, 0, 0).as_bool() {}
+                let timer = SetTimer(None, 0, CONFERE_MS, None);
+                let mut vigia = VigiaGancho::default();
+                let mut antes = POINT::default();
+                let _ = GetCursorPos(&mut antes);
+                while HOOK_WANT.load(Ordering::Acquire) && GetMessageW(&mut msg, None, 0, 0).as_bool() {
+                    if msg.message != WM_TIMER {
+                        continue;
+                    }
+                    let mut p = antes;
+                    let _ = GetCursorPos(&mut p);
+                    let andou = (p.x, p.y) != (antes.x, antes.y);
+                    antes = p;
+                    let agora = comum::windows::Win32::System::SystemInformation::GetTickCount();
+                    let viu = agora.wrapping_sub(HOOK_VISTO.load(Ordering::Relaxed)) <= CONFERE_MS + 500;
+                    // com uma janela de administrador na frente o Windows não passa o mouse dela ao gancho: não é falta
+                    if vigia.morto(andou && !matches!(crate::principal::frente_elevada(), Ok(Some(_))), viu) {
+                        std::thread::spawn(|| log!("mouse_atalhos: o gancho parou de receber o mouse; posto de novo"));
+                        break;
+                    }
+                }
+                let _ = KillTimer(None, timer);
                 let old = HHOOK(HOOK.swap(0, Ordering::AcqRel) as *mut _);
                 if !old.is_invalid() {
                     let _ = UnhookWindowsHookEx(old);
@@ -347,6 +392,19 @@ pub fn stop() {
 #[cfg(test)]
 mod mouse_atalhos_tests {
     use super::*;
+
+    #[test]
+    fn gancho_so_e_reposto_depois_de_tres_faltas_seguidas() {
+        let mut v = VigiaGancho::default();
+        assert!(!v.morto(true, false));
+        assert!(!v.morto(true, false));
+        assert!(!v.morto(true, true)); // viu: está vivo, recomeça
+        assert!(!v.morto(true, false));
+        assert!(!v.morto(false, false)); // mouse parado não conta
+        assert!(!v.morto(true, false));
+        assert!(v.morto(true, false));
+        assert!(!v.morto(true, false)); // acabou de ser posto
+    }
 
     #[test]
     fn smooth_wheel_accumulator_conserves_exact_delta() {

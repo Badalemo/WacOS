@@ -204,6 +204,8 @@ pub mod rg {
         preto: AtomicI32,
         /// intervalo mínimo entre quadros pedido à captura, ms
         ritmo: AtomicI32,
+        /// já há um pedido de ritmo cheio na fila da thread do ritmo (ver ritmo_cheio)
+        pedindo: AtomicBool,
         retry_at: AtomicU64,
         /// último quadro que mudou atrás de alguma peça
         toque_at: AtomicU64,
@@ -223,17 +225,49 @@ pub mod rg {
         }
         /// volta ao ritmo cheio já (sem esperar o próximo quadro, que no ritmo de "fora das peças" demora até 250 ms):
         /// a janela vai aparecer atrás do vidro agora (veio para a frente, ou o seletor do Alt+Tab vai abrir em cima)
-        fn ritmo_cheio(&self) {
+        ///
+        /// A chamada sai numa thread à parte. O SetMinUpdateInterval segura uma trava da sessão enquanto fala com o DWM;
+        /// na thread da interface (STA) essa espera despacha mensagens, um evento de janela no meio (o Alt+Tab) voltava
+        /// aqui para a mesma sessão, e o Shell esperava para sempre por uma trava que ele mesmo segurava (travou-202159)
+        fn ritmo_cheio(self: &Arc<Self>) {
             self.toque_at.store(tick64(), Ordering::Relaxed);
             self.relevant.store(true, Ordering::Relaxed);
             let ms = if crate::leve::economia() && !SEM_RITMO.load(Ordering::Relaxed) { 33 } else { 0 };
+            if self.ritmo.load(Ordering::Relaxed) == ms || tick64() < self.retry_at.load(Ordering::Relaxed) || self.pedindo.swap(true, Ordering::AcqRel) {
+                return;
+            }
+            static FILA: std::sync::OnceLock<std::sync::mpsc::Sender<(Weak<WinCap>, i32)>> = std::sync::OnceLock::new();
+            let fila = FILA.get_or_init(|| {
+                let (tx, rx) = std::sync::mpsc::channel::<(Weak<WinCap>, i32)>();
+                std::thread::spawn(move || {
+                    unsafe {
+                        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+                    }
+                    while let Ok((c, ms)) = rx.recv() {
+                        if let Some(c) = c.upgrade() {
+                            c.pedindo.store(false, Ordering::Release);
+                            c.aplica_ritmo(ms);
+                        }
+                    }
+                });
+                tx
+            });
+            if fila.send((Arc::downgrade(self), ms)).is_err() {
+                self.pedindo.store(false, Ordering::Release);
+            }
+        }
+        /// só fora da thread da interface (ver ritmo_cheio)
+        fn aplica_ritmo(&self, ms: i32) {
             if self.ritmo.load(Ordering::Relaxed) == ms {
                 return;
             }
-            let s = self.m.lock().unwrap().session.clone(); // a chamada fica fora da trava (como no FrameArrived)
+            let s = self.m.lock().unwrap().session.clone(); // a chamada fica fora da trava
             if let Some(s) = s {
-                let _ = s.SetMinUpdateInterval(TimeSpan { Duration: ms as i64 * 10_000 });
-                self.ritmo.store(ms, Ordering::Relaxed);
+                if s.SetMinUpdateInterval(TimeSpan { Duration: ms as i64 * 10_000 }).is_ok() {
+                    self.ritmo.store(ms, Ordering::Relaxed);
+                } else {
+                    self.retry_at.store(tick64() + 5000, Ordering::Relaxed);
+                }
             }
         }
         /// fecha numa thread à parte: o Close da sessão espera uma trava interna da captura do Windows e, com o
@@ -760,6 +794,7 @@ pub mod rg {
                 mesa,
                 preto: AtomicI32::new(-1),
                 ritmo: AtomicI32::new(0),
+                pedindo: AtomicBool::new(false),
                 retry_at: AtomicU64::new(0),
                 toque_at: AtomicU64::new(tick64()),
                 uso: Arc::new(Mutex::new(())),
@@ -805,14 +840,7 @@ pub mod rg {
                     if ms == c.ritmo.load(Ordering::Relaxed) || tick64() < c.retry_at.load(Ordering::Relaxed) {
                         return;
                     }
-                    let s = c.m.lock().unwrap().session.clone(); // a chamada fica fora da trava
-                    if let Some(s) = s {
-                        if s.SetMinUpdateInterval(TimeSpan { Duration: ms as i64 * 10_000 }).is_ok() {
-                            c.ritmo.store(ms, Ordering::Relaxed);
-                        } else {
-                            c.retry_at.store(tick64() + 5000, Ordering::Relaxed);
-                        }
-                    }
+                    c.aplica_ritmo(ms);
                 };
                 let agora = tick64();
                 let relevant = c.relevant.load(Ordering::Relaxed);

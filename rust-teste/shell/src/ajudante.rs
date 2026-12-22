@@ -18,7 +18,7 @@ fn sair() -> i32 {
         GetWindowThreadProcessId(h, Some(&mut pid));
         let ph = OpenProcess(PROCESS_SYNCHRONIZE, false, pid).ok();
         let _ = PostMessageW(h, WM_HOTKEY, WPARAM(1), LPARAM(0)); // o mesmo do atalho "sair do Shell"
-        let r = ph.map(|p| WaitForSingleObject(p, 20000)).unwrap_or(WAIT_FAILED);
+        let r = ph.map(|p| WaitForSingleObject(p, 45000)).unwrap_or(WAIT_FAILED); // ele espera o Explorador virar a mesa
         if let Some(p) = ph {
             let _ = CloseHandle(p);
         }

@@ -2921,12 +2921,12 @@ fn run(id: i32, app: Option<&mut App>) {
                 if !fg.0.is_null() {
                     let mut r = RECT::default();
                     crate::genio::on_min_rect(fg, &mut r);
-                    let _ = ShowWindow(fg, SW_MINIMIZE);
+                    let _ = ShowWindowAsync(fg, SW_MINIMIZE);
                 }
             }
             1201 => {
                 if !fg.0.is_null() {
-                    let _ = ShowWindow(fg, if IsZoomed(fg).as_bool() { SW_RESTORE } else { SW_MAXIMIZE });
+                    let _ = ShowWindowAsync(fg, if IsZoomed(fg).as_bool() { SW_RESTORE } else { SW_MAXIMIZE });
                 }
             }
             1202 => {

@@ -10400,6 +10400,7 @@ pub fn reload() {
     }
     let was = st.on;
     st.on = shell::setting("ilha", "0") == "1" && !crate::liquid::system1_ajuste(); // System 1: sem a Ilha (nada moderno)
+    LIGADA.store(st.on, Ordering::Relaxed);
     vidro().on = shell::setting("ilha_vidro", "0") == "1"; // issue #468
     if vidro().on {
         if let Ok(hi) = unsafe { comum::windows::Win32::System::LibraryLoader::GetModuleHandleW(None) } {
@@ -10413,6 +10414,7 @@ pub fn reload() {
         // a IA (desligada por padrão; precisa de um serviço escolhido em Apple Intelligence e Siri)
         let a = ia();
         a.on = shell::setting("ilha_ia", "0") == "1";
+        IA_LIGADA.store(a.on, Ordering::Relaxed);
         a.voz = shell::setting("ilha_ia_voz", "1") != "0";
         a.palavra = shell::setting("ilha_ia_palavra", "0") == "1";
         // o nome que a pessoa escolheu para chamar a IA (Ajustes: "Nome do assistente"); padrão "Hey Siri"
@@ -10776,8 +10778,11 @@ pub fn brilho(pct: i32) {
 pub fn botao_mouse(down: bool, p: POINT) {
     post(WM_IL_BOTAO, down as usize, ((p.y as u16 as isize) << 16) | p.x as u16 as isize);
 }
+/// cópias de `s().on` e `ia().on` para o gancho do teclado, que roda em outra thread e não pode ler o estado da Ilha
+static LIGADA: AtomicBool = AtomicBool::new(false);
+static IA_LIGADA: AtomicBool = AtomicBool::new(false);
 pub fn caps_lock() {
-    if s().on {
+    if on() {
         post(WM_IL_CAPS, 0, 0);
     }
 }
@@ -10809,11 +10814,11 @@ pub fn aviso(texto: &str) {
     show_hud(Hud::Aviso, 1400);
 }
 pub fn on() -> bool {
-    s().on
+    LIGADA.load(Ordering::Relaxed)
 }
 /// a IA da Ilha (ajuste ilha_ia): Win+J chama; ouve, responde em voz alta e faz as ações permitidas
 pub fn ia_on() -> bool {
-    ia().on
+    IA_LIGADA.load(Ordering::Relaxed)
 }
 /// qualquer thread: abre a escuta (de novo enquanto ouve: desiste)
 pub fn assistente() {
@@ -10893,6 +10898,7 @@ pub fn foto(tela_w: f32, estilo: &str, modo: &str) {
     st.theme = theme_now();
     make_fonts();
     st.on = true;
+    LIGADA.store(true, Ordering::Relaxed);
     // "notch+vidro": a foto com o fundo de vidro (ilha_vidro=1)
     let (estilo, com_vidro) = match estilo.split_once('+') {
         Some((e, "vidro")) => (e, true),
