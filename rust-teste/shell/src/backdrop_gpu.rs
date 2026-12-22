@@ -96,11 +96,12 @@ float3 fundo(float2 q) { return T0.SampleLevel(S0, clamp(q / c.z, 0.5, d.zw - 0.
 // c = (deslocamento do recorte x, y, ds, lupa); d = (1/larg, 1/alt, larg válida, alt válida) do fundo desfocado
 // e = (px, ganho do brilho, clarear, faixa do brilho); f = (luz x, luz y, teto da lupa, mistura da curva)
 // g = (luma mínima, luma máxima da curva, 0, 0): a receita dockLight/dockDark do macOS 26 (CoreMaterial)
-// h = (estilo lente líquida, brilho interno, linha escura da borda, luz de fora na beirada): vidro_lente=1, o material
+// h = (estilo lente líquida, x da célula, linha escura da borda, y da célula): a célula é o canto da peça no alvo (0, 0
+//     fora da folha de lentes dos ícones); vidro_lente=1, o material
 //     do rust-glass (MasterKPG, MIT/Apache): arco-íris contínuo, borda com a cor do corpo e o fio com a cor do conteúdo
 float3 vibra(float3 c, float s) { float l = dot(c, float3(0.299, 0.587, 0.114)); return max(lerp(l.xxx, c, s), 0); }
 float4 ps_vidro(V i) : SV_Target {
-    float2 p = i.pos.xy;
+    float2 p = i.pos.xy - h.yw;
     float2 hs = a.xy * 0.5;
     float r = min(a.z, min(hs.x, hs.y));
     float2 cp = p - hs;
@@ -213,8 +214,8 @@ float4 ps_vidro(V i) : SV_Target {
         cb: Option<ID3D11Buffer>,
         /// a textura da tela (rg.tex) e a vista dela; refeita quando o rg recria a textura
         tela: Option<(ID3D11Texture2D, ID3D11ShaderResourceView)>,
-        /// 0 e 1: o fundo reduzido e desfocado (vai e volta); 2: a peça pronta (com o bitmap do D2D); 3: a lente de um
-        /// ícone desenhada na janela dos ícones (lentes_na_ui)
+        /// 0 e 1: o fundo reduzido e desfocado (vai e volta); 2: a peça pronta (com o bitmap do D2D); 3: a folha
+        /// com as lentes dos ícones do quadro, uma célula para cada (lentes_na_ui)
         alvos: [Option<Alvo>; 4],
         dev: Option<ID3D11Device>,
         snmax: f32,
@@ -343,12 +344,16 @@ float4 ps_vidro(V i) : SV_Target {
         Ok(g.alvos[i].as_ref().unwrap())
     }
     unsafe fn passada(ctx: &ID3D11DeviceContext, ps: &ID3D11PixelShader, src: &ID3D11ShaderResourceView, dst: &Alvo, w: u32, h: u32, k: &[[f32; 4]; 8]) {
+        passada_em(ctx, ps, src, dst, [0, 0, w, h], k);
+    }
+    /// a passada só no retângulo [x, y, w, h] do alvo
+    unsafe fn passada_em(ctx: &ID3D11DeviceContext, ps: &ID3D11PixelShader, src: &ID3D11ShaderResourceView, dst: &Alvo, [x, y, w, h]: [u32; 4], k: &[[f32; 4]; 8]) {
         let g = G.get().as_ref().unwrap();
         ctx.OMSetRenderTargets(Some(&[None]), None); // a entrada pode ter sido o alvo da passada anterior
         ctx.UpdateSubresource(g.cb.as_ref().unwrap(), 0, None, k.as_ptr() as *const _, 0, 0);
         ctx.PSSetShaderResources(0, Some(&[Some(src.clone())]));
         ctx.OMSetRenderTargets(Some(&[Some(dst.rtv.clone())]), None);
-        ctx.RSSetViewports(Some(&[D3D11_VIEWPORT { TopLeftX: 0.0, TopLeftY: 0.0, Width: w as f32, Height: h as f32, MinDepth: 0.0, MaxDepth: 1.0 }]));
+        ctx.RSSetViewports(Some(&[D3D11_VIEWPORT { TopLeftX: x as f32, TopLeftY: y as f32, Width: w as f32, Height: h as f32, MinDepth: 0.0, MaxDepth: 1.0 }]));
         ctx.PSSetShader(ps, None);
         ctx.Draw(3, 0);
         ctx.PSSetShaderResources(0, Some(&[None]));
@@ -441,7 +446,7 @@ float4 ps_vidro(V i) : SV_Target {
         // máximo. 50 % (o padrão) é o material inteiro; 0 deixa um quarto dele (como o véu branco do vidro comum)
         let mk = (2.0 * crate::backdrop::current().tint_k).clamp(0.25, 1.0);
         let (sat, clarear, lmin, lmax) = (1.0 + (sat - 1.0) * mk, clarear * mk, lmin * mk, 1.0 + (lmax - 1.0) * mk);
-        [[w, h, rad, q.bezel], [q.dmax, snmax, q.kk, sat], [dx, dy, ds, q.lupa], inv, [px, ganho, clarear, faixa], [-1.0, -1.0, q.lupa_teto, curva], [lmin, lmax, if icone { 1.0 } else { 0.0 }, 5.0], q.lente]
+        [[w, h, rad, q.bezel], [q.dmax, snmax, q.kk, sat], [dx, dy, ds, q.lupa], inv, [px, ganho, clarear, faixa], [-1.0, -1.0, q.lupa_teto, curva], [lmin, lmax, if icone { 1.0 } else { 0.0 }, 5.0], [q.lente[0], 0.0, q.lente[2], 0.0]]
     }
     /// o desfoque guardado no alvo 0 para as lentes_na_ui deste quadro: a textura da tela, o sigma, o recorte (px da
     /// tela montada), a redução e o inv do alvo. Qualquer outro desfoque (o vidro de trás) o apaga
@@ -461,7 +466,32 @@ float4 ps_vidro(V i) : SV_Target {
     pub fn lentes_quadro(area: Option<[f32; 4]>) {
         *BLUR_UI.get() = None;
         *AREA_UI.get() = area;
+        *FOLHA.get() = Folha::NOVA;
     }
+    /// Onde entra a próxima lente na folha do quadro (alvo 3): prateleiras da esquerda para a direita. O D2D guarda os
+    /// desenhos até o EndDraw; com cada lente numa célula própria nenhuma passada reescreve o que ele ainda vai ler, e o
+    /// Flush por ícone (que parava o Dock ao passar o mouse) deixa de ser preciso
+    #[derive(Clone, Copy)]
+    struct Folha {
+        x: u32,
+        y: u32,
+        alto: u32,
+    }
+    const FOLHA_W: u32 = 2048;
+    const FOLHA_H: u32 = 4096;
+    impl Folha {
+        const NOVA: Folha = Folha { x: 0, y: 0, alto: 0 };
+        /// o canto de uma célula w x h; None = a folha encheu
+        fn por(&mut self, w: u32, h: u32) -> Option<(u32, u32)> {
+            let (x, y, alto) = if self.x > 0 && self.x + w > FOLHA_W { (0, self.y + self.alto, 0) } else { (self.x, self.y, self.alto) };
+            if y > 0 && y + h > FOLHA_H {
+                return None;
+            }
+            *self = Folha { x: x + w, y, alto: alto.max(h) };
+            Some((x, y))
+        }
+    }
+    static FOLHA: Global<Folha> = Global::new(Folha::NOVA);
     /// a lente de um ícone de vidro desenhada na própria janela dos ícones (lentes_na_ui)
     pub struct LenteUi {
         /// onde fica no dc (DIPs do dc)
@@ -534,15 +564,27 @@ float4 ps_vidro(V i) : SV_Target {
             };
             for (l, q) in lentes.iter().zip(&qs) {
                 let (wc, hc) = (l.w.ceil().max(1.0) as u32, l.h.ceil().max(1.0) as u32);
-                alvo(&d3d, 3, wc, hc, false)?;
+                // 1 px transparente em volta: o filtro linear não puxa a lente vizinha
+                let (cw, ch) = (wc + 2, hc + 2);
+                let (x, y) = match FOLHA.get().por(cw, ch) {
+                    Some(c) => c,
+                    None => {
+                        // encheu: entrega as lentes já desenhadas antes de reescrever a folha
+                        dc.Flush(None, None)?;
+                        *FOLHA.get() = Folha::NOVA;
+                        FOLHA.get().por(cw, ch).ok_or(Error::from(E_FAIL))?
+                    }
+                };
+                alvo(&d3d, 3, (x + cw).max(FOLHA_W), (y + ch).max(512), false)?;
                 let bmp = bitmap_ui(3, dc)?;
                 let g = G.get().as_ref().ok_or(Error::from(E_FAIL))?;
                 let (a0, out) = (g.alvos[0].as_ref().ok_or(Error::from(E_FAIL))?, g.alvos[3].as_ref().ok_or(Error::from(E_FAIL))?);
-                passada(&ctx, g.vidro.as_ref().unwrap(), &a0.srv, out, wc, hc, &constantes_vidro(l.w, l.h, l.rad, px, q, l.sx - x0, l.sy - y0, ds, inv, false, g.snmax));
+                let mut c = constantes_vidro(l.w, l.h, l.rad, px, q, l.sx - x0, l.sy - y0, ds, inv, false, g.snmax);
+                let (fx, fy) = ((x + 1) as f32, (y + 1) as f32);
+                (c[7][1], c[7][3]) = (fx, fy);
+                passada_em(&ctx, g.vidro.as_ref().unwrap(), &a0.srv, out, [x, y, cw, ch], &c);
                 ctx.OMSetRenderTargets(Some(&[None]), None);
-                dc.DrawBitmap(&bmp, Some(&l.dest), 1.0, D2D1_INTERPOLATION_MODE_LINEAR, Some(&rf(0.0, 0.0, l.w, l.h)), None);
-                // a próxima lente reescreve a mesma textura: entrega esta já
-                dc.Flush(None, None)?;
+                dc.DrawBitmap(&bmp, Some(&l.dest), 1.0, D2D1_INTERPOLATION_MODE_LINEAR, Some(&rf(fx, fy, fx + l.w, fy + l.h)), None);
             }
             Ok(())
         })();
@@ -639,6 +681,109 @@ float4 ps_vidro(V i) : SV_Target {
             Err(e) => {
                 desistir("desenhar a peça", &e);
                 false
+            }
+        }
+    }
+
+    #[cfg(test)]
+    mod folha_tests {
+        use super::*;
+
+        #[test]
+        fn cells_never_overlap_and_a_full_sheet_asks_for_a_flush() {
+            let mut f = Folha::NOVA;
+            let mut v: Vec<[u32; 4]> = Vec::new();
+            // tamanhos da ampliação: cada ícone com o seu
+            for i in 0..60u32 {
+                let (w, h) = (70 + (i * 37) % 90, 70 + (i * 53) % 90);
+                let (x, y) = f.por(w, h).expect("cabe");
+                assert!(x + w <= FOLHA_W && y + h <= FOLHA_H);
+                for o in &v {
+                    assert!(x >= o[0] + o[2] || o[0] >= x + w || y >= o[1] + o[3] || o[1] >= y + h, "{:?} sobre {o:?}", [x, y, w, h]);
+                }
+                v.push([x, y, w, h]);
+            }
+            while f.por(300, 300).is_some() {}
+            f = Folha::NOVA;
+            assert_eq!(f.por(300, 300), Some((0, 0)));
+            // maior que a folha: ainda entra, sozinha
+            f = Folha::NOVA;
+            assert_eq!(f.por(FOLHA_W + 8, FOLHA_H + 8), Some((0, 0)));
+        }
+
+        /// precisa de placa de vídeo e troca o estado global do vidro: rode sozinho
+        /// (cargo test -p wacos-shell icon_lens_sheet -- --ignored --nocapture)
+        #[test]
+        #[ignore]
+        fn icon_lens_sheet_draws_the_same_pixels_as_one_flush_per_icon() {
+            unsafe {
+                let d3d = comum::gpu::criar_na_tela().expect("d3d11");
+                let ctx = d3d.GetImmediateContext().unwrap();
+                let (tw, th, ow, oh) = (2560u32, 1440u32, 1600u32, 200u32);
+                let px: Vec<u32> = (0..tw * th).map(|i| { let (x, y) = (i % tw, i / tw); 0xFF000000 | ((x * 7 + y * 3) % 256) << 16 | ((x / 9 * 40 + y) % 256) << 8 | (y * 5 % 256) }).collect();
+                let textura = |w: u32, h: u32, usage, bind: u32, cpu: u32, ini: Option<&[u32]>| {
+                    let d = D3D11_TEXTURE2D_DESC { Width: w, Height: h, MipLevels: 1, ArraySize: 1, Format: DXGI_FORMAT_B8G8R8A8_UNORM, SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 }, Usage: usage, BindFlags: bind, CPUAccessFlags: cpu, ..Default::default() };
+                    let sub = ini.map(|p| D3D11_SUBRESOURCE_DATA { pSysMem: p.as_ptr() as *const _, SysMemPitch: w * 4, SysMemSlicePitch: 0 });
+                    let mut t = None;
+                    d3d.CreateTexture2D(&d, sub.as_ref().map(|s| s as *const _), Some(&mut t)).unwrap();
+                    t.unwrap()
+                };
+                let rt_srv = (D3D11_BIND_SHADER_RESOURCE.0 | D3D11_BIND_RENDER_TARGET.0) as u32;
+                let tela = textura(tw, th, D3D11_USAGE_DEFAULT, rt_srv, 0, Some(&px));
+                let saida = textura(ow, oh, D3D11_USAGE_DEFAULT, rt_srv, 0, None);
+                let volta = textura(ow, oh, D3D11_USAGE_STAGING, 0, D3D11_CPU_ACCESS_READ.0 as u32, None);
+                let dxgi: IDXGIDevice = d3d.cast().unwrap();
+                let dc = D2D1CreateDevice(&dxgi, None).unwrap().CreateDeviceContext(D2D1_DEVICE_CONTEXT_OPTIONS_NONE).unwrap();
+                let bp = D2D1_BITMAP_PROPERTIES1 { pixelFormat: D2D1_PIXEL_FORMAT { format: DXGI_FORMAT_B8G8R8A8_UNORM, alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED }, dpiX: 96.0, dpiY: 96.0, bitmapOptions: D2D1_BITMAP_OPTIONS_TARGET, colorContext: std::mem::ManuallyDrop::new(None) };
+                dc.SetTarget(&dc.CreateBitmapFromDxgiSurface(&saida.cast::<IDXGISurface>().unwrap(), Some(&bp)).unwrap());
+                let r = rg();
+                (r.d3d, r.ctx, r.tex, r.tex_w, r.tex_h, r.active) = (Some(d3d.clone()), Some(ctx.clone()), Some(tela), tw, th, true);
+                STYLE.get().gpu = true;
+                STYLE.get().real = true;
+                assert!(ligado());
+                let lentes: Vec<LenteUi> = (0..18)
+                    .map(|i| {
+                        let (x, w) = (10.0 + i as f32 * 86.0, 60.0 + (i % 5) as f32 * 5.3);
+                        LenteUi { dest: rf(x, 20.0, x + w, 20.0 + w), sx: 300.0 + x, sy: 1200.0, w, h: w, rad: w * 0.225 }
+                    })
+                    .collect();
+                let mut quadro = |por_icone: bool| {
+                    dc.BeginDraw();
+                    dc.Clear(None);
+                    lentes_quadro(Some([300.0, 1190.0, 1900.0, 1400.0]));
+                    for l in &lentes {
+                        assert!(lentes_na_ui(&dc, std::slice::from_ref(l), 1.5, false));
+                        if por_icone {
+                            dc.Flush(None, None).unwrap();
+                            *FOLHA.get() = Folha::NOVA;
+                        }
+                    }
+                    dc.EndDraw(None, None).unwrap();
+                };
+                let ler = || {
+                    ctx.CopyResource(&volta, &saida);
+                    let mut m = D3D11_MAPPED_SUBRESOURCE::default();
+                    ctx.Map(&volta, 0, D3D11_MAP_READ, 0, Some(&mut m)).unwrap();
+                    let v: Vec<u8> = (0..oh).flat_map(|y| std::slice::from_raw_parts((m.pData as *const u8).add((y * m.RowPitch) as usize), ow as usize * 4).to_vec()).collect();
+                    ctx.Unmap(&volta, 0);
+                    v
+                };
+                quadro(true);
+                let antes = ler();
+                quadro(false);
+                let agora = ler();
+                assert!(antes.iter().any(|&b| b != 0), "nada desenhado");
+                let pior = antes.iter().zip(&agora).map(|(a, b)| a.abs_diff(*b)).max().unwrap();
+                assert!(pior <= 1, "diferença de {pior}");
+                for modo in [true, false, true, false] {
+                    let t = std::time::Instant::now();
+                    for _ in 0..200 {
+                        quadro(modo);
+                    }
+                    let cpu = t.elapsed().as_secs_f64() * 5.0;
+                    ler();
+                    println!("{}: {cpu:.2} ms de CPU, {:.2} ms com a GPU, por quadro", if modo { "flush por ícone" } else { "folha" }, t.elapsed().as_secs_f64() * 5.0);
+                }
             }
         }
     }

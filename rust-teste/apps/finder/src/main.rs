@@ -132,6 +132,9 @@ struct Tema {
     system1: bool,
     folder: i32,
     accent: String,
+    /// Golden Gate: a barra lateral no vidro do Dock; None: a cor sólida (finder_vidro_dock=0 ou
+    /// Reduzir transparência)
+    vidro_dock: Option<comum::tahoe::DockVidro>,
     lido: u32,
 }
 static TEMA: Global<Option<Tema>> = Global::new(None);
@@ -142,7 +145,8 @@ fn ler_tema(m: &BTreeMap<String, String>) -> Tema {
     let v = |k: &str| m.get(k).map(String::as_str).unwrap_or("");
     let liquid = v("liquid_glass") == "1";
     let system1 = !liquid && v("system1") == "1";
-    Tema { liquid, golden: liquid && v("golden_gate") == "1", leopard: !liquid && !system1 && v("leopard") == "1", system1, folder: v("cor_pastas").parse().unwrap_or(-1), accent: v("destaque").to_string(), lido: unsafe { GetTickCount() } }
+    let vidro_dock = (v("finder_vidro_dock") != "0" && v("reduzir_transparencia") != "1").then(|| comum::tahoe::DockVidro::ler(m, s().dark));
+    Tema { liquid, golden: liquid && v("golden_gate") == "1", leopard: !liquid && !system1 && v("leopard") == "1", system1, folder: v("cor_pastas").parse().unwrap_or(-1), accent: v("destaque").to_string(), vidro_dock, lido: unsafe { GetTickCount() } }
 }
 fn tema() -> &'static Tema {
     let t = TEMA.get();
@@ -572,9 +576,13 @@ unsafe fn render_gfx(dc: &ID2D1DeviceContext) -> Result<()> {
     let win_clip = comum::tahoe::push_window_clip(dc, w_, h, win_r); // raio 0 (sem recorte): false
     if golden() {
         pal.bar = pal.content;
-        comum::tahoe::set_panel(hw, rf(0.0, 0.0, 0.0, 0.0), 0.0);
-        b.SetColor(&if dark { rgb(43, 41, 40, 1.0) } else { rgb(237, 237, 236, 1.0) });
-        rt.FillRectangle(&rf(0.0, 0.0, sw, h), &b);
+        // a mesma cor do Dock: o vidro da Composição aparece onde o D2D fica transparente
+        let vidro = tema().vidro_dock.is_some_and(|v| comum::tahoe::set_dock_sidebar(hw, sw, h, win_r, comum::tahoe::dock_tint(dark, &v)));
+        if !vidro {
+            comum::tahoe::set_panel(hw, rf(0.0, 0.0, 0.0, 0.0), 0.0);
+            b.SetColor(&if dark { rgb(43, 41, 40, 1.0) } else { rgb(237, 237, 236, 1.0) });
+            rt.FillRectangle(&rf(0.0, 0.0, sw, h), &b);
+        }
         b.SetColor(&pal.content);
         rt.FillRectangle(&rf(sw, 0.0, w_, h), &b);
     } else if tahoe {
@@ -1462,7 +1470,8 @@ unsafe extern "system" fn wnd_proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRE
             }
             if w.0 != SIZE_MINIMIZED as usize {
                 graficos::redimensionar(loword(l.0 as usize), hiword(l.0 as usize));
-                if s().tahoe && GFX.get().is_some() {
+                // no Golden Gate com o vidro do Dock, a tinta é a do desenho: a do Tahoe piscaria ao redimensionar
+                if s().tahoe && GFX.get().is_some() && !(golden() && tema().vidro_dock.is_some()) {
                     comum::tahoe::size(h, s().dark, reduzir_transparencia());
                 }
                 if let Some(rt) = &s().rt {
@@ -2495,6 +2504,13 @@ unsafe fn on_timer(h: HWND, id: usize) {
                 s().pack_bmps.clear();
                 apply_window_theme();
                 lateral::build_sidebar();
+                invalidate();
+            }
+            // Golden Gate, Reduzir transparência ou a cor do Dock: a tinta do vidro acompanha
+            static VIDRO: Global<Option<(bool, Option<comum::tahoe::DockVidro>)>> = Global::new(None);
+            let vidro = (golden(), tema().vidro_dock);
+            if VIDRO.get().replace(vidro).is_some_and(|antes| antes != vidro) {
+                apply_window_theme();
                 invalidate();
             }
         }

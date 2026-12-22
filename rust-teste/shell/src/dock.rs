@@ -4663,9 +4663,19 @@ unsafe fn icons_proc_v(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT {
         WM_DOCKLENTES => {
             backdrop::lentes_aviso_lido();
             // este quadro veio do vidro montado de novo (um app mudando atrás do Dock): o custo entra no ritmo sob carga
+            // com o relógio de quadros ligado (o mouse passando pelo Dock) o próximo quadro já lê o vidro novo: pintar aqui
+            // também dobrava o trabalho e atrasava a ampliação
             let t0 = std::time::Instant::now();
-            paint();
-            backdrop::lentes_custo(t0.elapsed().as_secs_f64() * 1000.0);
+            let pintou = std::cell::Cell::new(false);
+            each(|| {
+                if !ui::frame_clock_on(d().icons, WM_DOCKFRAME) {
+                    paint_v();
+                    pintou.set(true);
+                }
+            });
+            if pintou.get() {
+                backdrop::lentes_custo(t0.elapsed().as_secs_f64() * 1000.0);
+            }
             return LRESULT(0);
         }
         WM_TIMER if w.0 == TIMER_DISPLAYS => {

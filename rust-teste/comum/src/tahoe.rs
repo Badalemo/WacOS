@@ -454,6 +454,73 @@ pub fn set_panel(h: HWND, r: RectF, radius: f32) {
     let rr_ = radius * k * 0.5; // menor que o canto contínuo (D2D): o vidro sempre cobre a curva toda
     let _ = g.SetCornerRadius(Vector2 { X: rr_, Y: rr_ });
 }
+/// Os ajustes que mudam a cor do vidro do Dock
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub struct DockVidro {
+    /// vidro_tinta, 0 a 1
+    pub tinta: f32,
+    /// liquid_estilo=tingido
+    pub tingido: bool,
+    /// dock_cor (clara, escura ou destaque) em RGB; None: automática
+    pub cor: Option<[f32; 3]>,
+    /// dock_opacidade, 0 a 1; None: a de fábrica
+    pub opacidade: Option<f32>,
+}
+impl DockVidro {
+    pub fn ler(m: &std::collections::BTreeMap<String, String>, dark: bool) -> DockVidro {
+        let v = |k: &str| m.get(k).map(String::as_str).unwrap_or("");
+        let cor = match v("dock_cor") {
+            "clara" => Some([0.97, 0.97, 0.98]),
+            "escura" => Some([0.10, 0.10, 0.11]),
+            "destaque" => {
+                let c = crate::accent_rgb(v("destaque"), dark, true).unwrap_or(0x007AFF);
+                Some([16, 8, 0].map(|d| ((c >> d) & 255) as f32 / 255.0))
+            }
+            _ => None,
+        };
+        let opacidade = v("dock_opacidade").parse::<f32>().ok().filter(|o| *o >= 0.0).map(|o| (o / 100.0).min(1.0));
+        DockVidro { tinta: v("vidro_tinta").parse().unwrap_or(0.5), tingido: v("liquid_estilo") == "tingido", cor, opacidade }
+    }
+}
+/// A cor do vidro do Dock (backdrop_gpu.rs e glass_tint, no Shell) numa tinta só, para pôr sobre o fundo desfocado de
+/// `frost`: a curva de luma do material (metade da mistura), a tinta cinza de 39 % e o véu branco de 5 %. Com
+/// texto por cima a tinta tem o mesmo mínimo das peças com texto do Shell.
+pub fn dock_tint(dark: bool, v: &DockVidro) -> Cor {
+    let k = v.tinta.clamp(0.0, 1.0);
+    let mk = (2.0 * k).clamp(0.25, 1.0);
+    let (lmin, lmax) = if dark { (0.08, 0.65) } else { (0.23, 0.78) };
+    let (lmin, lmax) = (lmin * mk, 1.0 + (lmax - 1.0) * mk);
+    let cor = v.cor.unwrap_or(if dark { [0.28, 0.28, 0.29] } else { [0.56, 0.56, 0.57] });
+    let base = v.opacidade.unwrap_or(0.39);
+    let mut a = if k < 0.5 { base * 2.0 * k } else { base + (1.0 - base) * (k - 0.5) * 1.4 };
+    if v.tingido {
+        a += (1.0 - a) * 0.25;
+    }
+    let a = a.max(base * (0.70 + 0.6 * k).min(1.0)).min(1.0);
+    let veu = 0.05 * (2.0 * k).min(1.0);
+    // cada passo é fundo * passa + soma
+    let curva = 1.0 + (lmax - lmin - 1.0) * 0.5;
+    let passa = curva * (1.0 - a) * (1.0 - veu);
+    let soma = |c: f32| (lmin * 0.5 * (1.0 - a) + c * a) * (1.0 - veu) + veu;
+    let al = 1.0 - passa;
+    col(soma(cor[0]) / al, soma(cor[1]) / al, soma(cor[2]) / al, al)
+}
+/// Barra lateral do Golden Gate com o vidro do Dock: vai de ponta a ponta na altura e para em `largura` (DIPs), com os
+/// cantos da janela. false: sem o vidro da Composição (quem chama pinta a cor sólida).
+pub fn set_dock_sidebar(h: HWND, largura: f32, altura: f32, raio: f32, tint: Cor) -> bool {
+    let Some(w) = est().wins.get(&(h.0 as isize)) else { return false };
+    let k = unsafe { GetDpiForWindow(h) } as f32 / 96.0;
+    let _ = w.tint.SetColor(ucol(tint));
+    // os cantos da direita ficam por baixo do conteúdo opaco; sem o 1 px para fora do set_panel, que aqui apareceria
+    // no canto da janela
+    let sobra = if largura > 0.0 { raio } else { 0.0 };
+    let _ = w.geo.SetOffset(Vector2 { X: 0.0, Y: 0.0 });
+    let _ = w.geo.SetSize(Vector2 { X: (largura + sobra) * k, Y: if largura > 0.0 { altura * k } else { 0.0 } });
+    // o canto da janela é contínuo e corta um pouco mais que o arco: 0,4 a mais no raio e o vidro não passa dele
+    let r = if raio > 0.0 { (raio + 0.4) * k } else { 0.0 };
+    let _ = w.geo.SetCornerRadius(Vector2 { X: r, Y: r });
+    true
+}
 /// cantos das janelas: 26 pt no Tahoe, 16 pt no Golden Gate
 pub fn window_r(golden: bool) -> f32 {
     if golden {
@@ -1010,6 +1077,58 @@ impl Offscreen {
             }
             let _ = self.copia.Unmap();
             Some(out)
+        }
+    }
+}
+
+#[cfg(test)]
+mod dock_tint_tests {
+    use super::*;
+
+    /// o que o Shell faz com um cinza `b` atrás do Dock, passo a passo (vidro_tinta 0,5)
+    fn dock(b: f32, dark: bool, a: f32) -> f32 {
+        let (lmin, lmax, c) = if dark { (0.08, 0.65, 0.28) } else { (0.23, 0.78, 0.56) };
+        let v = b + ((lmin + (lmax - lmin) * b) - b) * 0.5;
+        let v = v * (1.0 - a) + c * a;
+        v * 0.95 + 0.05
+    }
+
+    #[test]
+    fn one_tint_gives_the_same_grey_as_the_dock_glass() {
+        for dark in [true, false] {
+            for tingido in [true, false] {
+                let a = if tingido { 0.39 + 0.61 * 0.25 } else { 0.39 };
+                let t = dock_tint(dark, &DockVidro { tinta: 0.5, tingido, cor: None, opacidade: None });
+                for b in [0.0, 0.2, 0.5, 0.8, 1.0] {
+                    let v = b * (1.0 - t.a) + t.r * t.a;
+                    assert!((v - dock(b, dark, a)).abs() < 1e-4, "{dark} {tingido} {b}: {v}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn dock_color_and_opacity_settings_are_followed() {
+        let m = |s: &[(&str, &str)]| s.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
+        let v = DockVidro::ler(&m(&[]), true);
+        assert_eq!(v, DockVidro { tinta: 0.5, tingido: false, cor: None, opacidade: None });
+        let v = DockVidro::ler(&m(&[("dock_cor", "clara"), ("dock_opacidade", "80"), ("liquid_estilo", "tingido")]), true);
+        assert_eq!((v.cor, v.opacidade, v.tingido), (Some([0.97, 0.97, 0.98]), Some(0.8), true));
+        let normal = dock_tint(true, &DockVidro::ler(&m(&[]), true));
+        assert!(dock_tint(true, &v).a > normal.a && dock_tint(true, &v).r > normal.r);
+        assert_eq!(DockVidro::ler(&m(&[("dock_opacidade", "-1")]), true).opacidade, None);
+    }
+
+    #[test]
+    fn tint_stays_valid_and_closes_as_the_slider_goes_up() {
+        for dark in [true, false] {
+            let mut antes = 0.0;
+            for i in 0..=20 {
+                let t = dock_tint(dark, &DockVidro { tinta: i as f32 / 20.0, tingido: true, cor: None, opacidade: None });
+                assert!((0.0..=1.0).contains(&t.a) && (0.0..=1.0).contains(&t.r) && (0.0..=1.0).contains(&t.b));
+                assert!(t.a >= antes - 1e-6 && t.a > 0.25);
+                antes = t.a;
+            }
         }
     }
 }

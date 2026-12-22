@@ -1234,6 +1234,11 @@ fn light_frame_step_uses_the_target_refresh_rate() {
     }
 }
 
+/// o relógio de quadros `msg` de `hwnd` está ligado (o próximo quadro já vem)
+pub fn frame_clock_on(hwnd: HWND, msg: u32) -> bool {
+    find_clock(hwnd, msg).is_some_and(|c| c.on.load(Ordering::Acquire))
+}
+
 /// quadros no ritmo do monitor: enquanto `on`, manda `msg` para `hwnd` a cada atualização da tela
 pub fn frame_clock(hwnd: HWND, msg: u32, on: bool) {
     if em_foto() || hwnd.0.is_null() {
