@@ -234,6 +234,7 @@ fn place_thumbs(k: f32) {
 struct Cp {
     ct: IDCompositionTarget,
     root: IDCompositionVisual,
+    photos: Vec<crate::fotojanela::Gpu>,
     desk: Vec<IDCompositionVisual>,
     /// alinhado com `moved`
     win: Vec<Option<IDCompositionVisual>>,
@@ -251,6 +252,7 @@ fn free_photos() {
                 let _ = c.Commit();
             }
         }
+        cp.photos.clear();
     }
 }
 fn comp_init() -> bool {
@@ -264,7 +266,7 @@ fn comp_init() -> bool {
             let root = cd.CreateVisual()?;
             root.SetBitmapInterpolationMode(DCOMPOSITION_BITMAP_INTERPOLATION_MODE_LINEAR)?;
             ct.SetRoot(&root)?;
-            Ok(Cp { ct, root, desk: Vec::new(), win: Vec::new() })
+            Ok(Cp { ct, root, photos: Vec::new(), desk: Vec::new(), win: Vec::new() })
         })()
     };
     match r {
@@ -303,7 +305,7 @@ fn comp_show(desk: &[HWND], k: f32) -> bool {
     }
     let t0 = anim::now();
     let got = crate::fotojanela::windows(&hs, &srcs, 150);
-    if got.len() != hs.len() || got.iter().any(|g| g.surf.is_none()) {
+    if got.iter().any(|g| g.surf.is_none()) {
         log!("revelar: sem foto de uma janela; quadro a quadro");
         return false;
     }
@@ -333,6 +335,7 @@ fn comp_show(desk: &[HWND], k: f32) -> bool {
         }
         let _ = cd.Commit();
     }
+    cp.photos = got;
     log!("revelar: {} fotos em {:.1} ms", hs.len(), anim::now() - t0);
     true
 }

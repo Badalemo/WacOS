@@ -77,6 +77,21 @@ mod capture_tests {
     }
 
     #[test]
+    fn surfaces_share_the_pool_budget_until_the_last_copy_drops() {
+        static BYTES: AtomicUsize = AtomicUsize::new(0);
+        let pixels = pixel_count(3840, 2160).unwrap();
+        let pools = Reservation::take(&BYTES, 16 * pixels * 8, MAX_POOL_BYTES).unwrap();
+        assert!(Gpu::reserve_in(&BYTES, 3840, 2160).is_none());
+        drop(pools);
+        let photo = Gpu::reserve_in(&BYTES, 3840, 2160).unwrap();
+        let copy = photo.clone();
+        drop(photo);
+        assert_eq!(BYTES.load(Ordering::Relaxed), pixels * 4);
+        drop(copy);
+        assert_eq!(BYTES.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
     fn rejects_empty_inverted_and_oversized_capture_frames() {
         let src = RECT { left: -20, top: 0, right: 800, bottom: 600 };
         assert!(crop(src, -1, 600).is_none());
@@ -283,10 +298,22 @@ pub struct Live {
     // Dropping the senders tells each worker to close its own session.
     shutdown: Vec<std::sync::mpsc::Sender<()>>,
 }
+#[derive(Clone, Default)]
 pub struct Gpu {
     pub surf: Option<IDCompositionSurface>,
     pub w: u32,
     pub h: u32,
+    _memory: Option<Arc<Reservation<'static>>>,
+}
+impl Gpu {
+    pub fn reserve(w: u32, h: u32) -> Option<Self> {
+        Self::reserve_in(&POOL_BYTES, w, h)
+    }
+    fn reserve_in(bytes: &'static AtomicUsize, w: u32, h: u32) -> Option<Self> {
+        let pixels = pixel_count(w as i32, h as i32)?;
+        let memory = Reservation::take(bytes, pixels * 4, MAX_POOL_BYTES)?;
+        Some(Self { surf: None, w, h, _memory: Some(Arc::new(memory)) })
+    }
 }
 static DEV: Global<Option<IDirect3DDevice>> = Global::new(None);
 fn dev() -> Option<IDirect3DDevice> {
@@ -397,7 +424,7 @@ pub fn start(hs: &[HWND], srcs: &[RECT]) -> Option<Live> {
 }
 pub fn grab(live: Option<&Live>, timeout_ms: u32) -> Vec<Gpu> {
     let Some(live) = live else { return Vec::new() };
-    let mut out: Vec<Gpu> = live.caps.iter().map(|_| Gpu { surf: None, w: 0, h: 0 }).collect();
+    let mut out: Vec<Gpu> = live.caps.iter().map(|_| Gpu::default()).collect();
     let (Some(d3d), Some(cd)) = (ui::d3d(), ui::comp()) else { return out };
     unsafe {
         let evs: Vec<HANDLE> = live.caps.iter().filter(|c| c.ev != 0).map(|c| HANDLE(c.ev as *mut _)).collect();
@@ -432,6 +459,7 @@ pub fn grab(live: Option<&Live>, timeout_ms: u32) -> Vec<Gpu> {
                         right: s.right.saturating_sub(dx), bottom: s.bottom.saturating_sub(dy) };
                 }
                 let Some((s, w, hh)) = crop(s, fw, fh) else { return Ok(None) };
+                let Some(mut g) = Gpu::reserve(w, hh) else { return Ok(None) };
                 let surf = cd.CreateSurface(w, hh, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_ALPHA_MODE_PREMULTIPLIED)?;
                 let mut off = POINT::default();
                 let dst: ID3D11Texture2D = surf.BeginDraw(None, &mut off)?;
@@ -439,7 +467,8 @@ pub fn grab(live: Option<&Live>, timeout_ms: u32) -> Vec<Gpu> {
                 ctx.CopySubresourceRegion(&dst, 0, off.x as u32, off.y as u32, 0, &tex, 0, Some(&bx));
                 drop(dst);
                 surf.EndDraw()?;
-                Ok(Some(Gpu { surf: Some(surf), w, h: hh }))
+                g.surf = Some(surf);
+                Ok(Some(g))
             })();
             if let Ok(Some(g)) = r {
                 out[i] = g;
@@ -454,12 +483,12 @@ pub fn stop(live: Live) {
 /// tudo de uma vez: abre, fotografa e fecha
 pub fn windows(hs: &[HWND], srcs: &[RECT], timeout_ms: u32) -> Vec<Gpu> {
     let t0 = anim::now();
-    let Some(live) = start(hs, srcs) else { return hs.iter().map(|_| Gpu { surf: None, w: 0, h: 0 }).collect() };
+    let Some(live) = start(hs, srcs) else { return hs.iter().map(|_| Gpu::default()).collect() };
     let t1 = anim::now();
     let mut out = grab(Some(&live), timeout_ms);
     let t2 = anim::now();
     stop(live);
-    out.resize_with(hs.len(), || Gpu { surf: None, w: 0, h: 0 });
+    out.resize_with(hs.len(), Gpu::default);
     log!("foto (GPU): {} janelas, abrir capturas {:.1} ms, fotos {:.1} ms", hs.len(), t1 - t0, t2 - t1);
     out
 }

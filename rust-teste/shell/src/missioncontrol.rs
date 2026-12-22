@@ -62,7 +62,7 @@ struct Win {
     to: RectF,
     title: String,
     // compositor: a foto da janela
-    snap: Option<IDCompositionSurface>,
+    snap: Option<fotojanela::Gpu>,
     sv: Option<IDCompositionVisual>,
     ss: Option<IDCompositionScaleTransform>,
     sw: u32,
@@ -1547,8 +1547,8 @@ fn free_snap(w: &mut Win) {
     w.snap = None;
 }
 /// a foto (superfície pronta) entra no visual da janela
-fn attach_snap(w: &mut Win, surf: Option<IDCompositionSurface>, sw: u32, sh: u32) -> bool {
-    let Some(surf) = surf else { return false };
+fn attach_snap(w: &mut Win, g: fotojanela::Gpu) -> bool {
+    let Some(surf) = &g.surf else { return false };
     let Some(cd) = s().cd.clone() else { return false };
     unsafe {
         if w.sv.is_none() {
@@ -1558,26 +1558,27 @@ fn attach_snap(w: &mut Win, surf: Option<IDCompositionSurface>, sw: u32, sh: u32
             w.ss = cd.CreateScaleTransform().ok();
         }
         let (Some(sv), Some(ss)) = (&w.sv, &w.ss) else { return false };
-        let _ = sv.SetContent(&surf);
+        let _ = sv.SetContent(surf);
         let _ = ss.SetCenterX2(0.0);
         let _ = ss.SetCenterY2(0.0);
         let _ = sv.SetTransform(ss);
     }
-    w.snap = Some(surf);
-    w.sw = sw;
-    w.sh = sh;
+    w.sw = g.w;
+    w.sh = g.h;
+    w.snap = Some(g);
     true
 }
 fn snap_win(w: &mut Win) -> bool {
     let dpi = unsafe { GetDpiForWindow(w.h) }.max(96);
     let corner = if unsafe { IsZoomed(w.h) }.as_bool() { 0.0 } else { 8.0 * dpi as f32 / 96.0 };
     let Some((px, sw, sh)) = fotojanela::window(w.h, w.src, corner) else { return false };
-    let surf = ui::comp_surface(sw as i32, sh as i32, &|dc| unsafe {
+    let Some(mut g) = fotojanela::Gpu::reserve(sw, sh) else { return false };
+    g.surf = ui::comp_surface(sw as i32, sh as i32, &|dc| unsafe {
         if let Some(b) = ui::bitmap(&dc.cast().unwrap(), sw, sh, &px) {
             dc.DrawBitmap(&b, Some(&rf(0.0, 0.0, sw as f32, sh as f32)), 1.0, D2D1_INTERPOLATION_MODE_LINEAR, None, None);
         }
     });
-    attach_snap(w, surf, sw, sh)
+    attach_snap(w, g)
 }
 // Se a captura atrasar, continue a animação com as miniaturas vivas.
 // Verifique antes de cada foto: o tempo da anterior também entra na conta.
@@ -1585,6 +1586,12 @@ fn should_try_cpu_fallback(elapsed_ms: f64, total_wins: usize) -> bool {
     elapsed_ms < 16.0 && total_wins <= 4
 }
 
+fn stop_live(st: &mut S) {
+    if let Some(l) = st.live.take() {
+        fotojanela::stop(l);
+    }
+    st.live_hs.clear();
+}
 fn snap_all() -> bool {
     let st = s();
     let t0 = anim::now();
@@ -1594,6 +1601,10 @@ fn snap_all() -> bool {
     if st.live.is_none() {
         st.live = fotojanela::start(&hs, &srcs);
         st.live_hs = hs.clone();
+    }
+    // Ao fechar, as fotos da abertura já saíram do compositor.
+    for w in &mut st.wins {
+        free_snap(w);
     }
     let got = fotojanela::grab(st.live.as_ref(), 24);
     // na ordem de agora (a escolhida pode ter ido para cima)
@@ -1609,13 +1620,17 @@ fn snap_all() -> bool {
     let mut by_gpu = 0;
     for i in 0..st.wins.len() {
         if let Some(g) = gpu[i].take() {
-            if g.surf.is_some() && attach_snap(&mut st.wins[i], g.surf, g.w, g.h) {
+            if attach_snap(&mut st.wins[i], g) {
                 by_gpu += 1;
                 continue;
             }
         }
         if !should_try_cpu_fallback(anim::now() - t0, st.wins.len()) || !snap_win(&mut st.wins[i]) {
             log!("mission control: sem foto de \"{}\"; quadro a quadro", st.wins[i].title);
+            stop_live(st);
+            for w in &mut st.wins {
+                free_snap(w);
+            }
             return false;
         }
     }
@@ -1920,10 +1935,7 @@ fn finish() {
         }
     }
     st.comp_anim = false;
-    if let Some(l) = st.live.take() {
-        fotojanela::stop(l);
-        st.live_hs.clear();
-    }
+    stop_live(st);
     for w in st.wins.iter_mut() {
         unregister(w);
         free_snap(w);
@@ -3326,9 +3338,6 @@ fn toggle_on_monitor(mon: RECT) {
         comp_wall(&path);
         st.comp = snap_all();
         if !st.comp {
-            for w in st.wins.iter_mut() {
-                free_snap(w);
-            }
             comp_reset(0.0);
             ensure_wall_cached(st, &path);
         }
