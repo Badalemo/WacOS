@@ -76,7 +76,7 @@ struct S {
     /// threads entregues ao host de 32 bits
     hooks32: HashSet<u32>,
     helper: Option<HelperQueue>,
-    takeover: Option<(HANDLE, std::time::Instant)>,
+    takeover: Option<HANDLE>,
     /// thread -> quando nasceu (o Windows reaproveita os números de thread)
     nasc: HashMap<u32, u64>,
     proc_ok: HashMap<u32, Permissao>,
@@ -472,6 +472,7 @@ fn host32() -> Option<HWND> {
 enum HelperOutcome {
     Done(u32),
     Stale,
+    Deferred,
     TimedOut,
 }
 
@@ -485,6 +486,9 @@ struct HelperRequest {
     source: &'static str,
 }
 impl HelperRequest {
+    fn key(&self) -> (u32, u64, isize, isize) {
+        (self.tid, self.born, self.window, self.host)
+    }
     fn current(&self) -> bool {
         self.born != 0 && unsafe { GetWindowThreadProcessId(HWND(self.window as *mut _), None) } == self.tid
             && nasc_thread(self.tid) == self.born
@@ -510,7 +514,7 @@ impl HelperRequest {
 // The UI owns all registration state. Dropping a queue invalidates its results
 // and cancels requests that have not started yet.
 struct HelperQueue {
-    pending: HashSet<u32>,
+    pending: HashSet<(u32, u64, isize, isize)>,
     send: std::sync::mpsc::SyncSender<HelperRequest>,
     results: std::sync::mpsc::Receiver<(HelperRequest, HelperOutcome)>,
     cancelled: std::sync::Arc<std::sync::atomic::AtomicBool>,
@@ -524,6 +528,7 @@ impl Drop for HelperQueue {
 }
 impl HelperQueue {
     const MAX_PENDING: usize = 128;
+    const MAX_PER_THREAD: usize = 4;
     const MAX_CONSECUTIVE_TIMEOUTS: u8 = 3;
     const COOLDOWN: std::time::Duration = std::time::Duration::from_secs(5);
 
@@ -542,12 +547,12 @@ impl HelperQueue {
                         timeouts = timeouts.saturating_add(1);
                         if timeouts >= Self::MAX_CONSECUTIVE_TIMEOUTS {
                             while let Ok(dropped) = requests.try_recv() {
-                                let _ = reply.send((dropped, HelperOutcome::Stale));
+                                let _ = reply.send((dropped, HelperOutcome::Deferred));
                             }
                         }
                     }
                     HelperOutcome::Done(_) => timeouts = 0,
-                    HelperOutcome::Stale => {}
+                    HelperOutcome::Stale | HelperOutcome::Deferred => {}
                 }
                 if reply.send((req, outcome)).is_err() { break; }
             }
@@ -569,14 +574,16 @@ impl HelperQueue {
             self.cooldown_until = None;
             self.consecutive_timeouts = 0;
         }
-        if self.pending.contains(&req.tid) { return true; }
+        if self.pending.contains(&req.key()) { return true; }
+        // Um programa com muitas janelas na mesma thread não ocupa a fila toda: o resto volta pelo adiar().
+        if self.pending.iter().filter(|k| k.0 == req.tid).count() >= Self::MAX_PER_THREAD { return false; }
         if self.pending.len() >= Self::MAX_PENDING || self.send.try_send(req).is_err() { return false; }
-        self.pending.insert(req.tid);
+        self.pending.insert(req.key());
         true
     }
     fn next(&mut self) -> Option<(HelperRequest, HelperOutcome)> {
         let (req, outcome) = self.results.try_recv().ok()?;
-        self.pending.remove(&req.tid);
+        self.pending.remove(&req.key());
         match outcome {
             HelperOutcome::Done(_) => {
                 self.consecutive_timeouts = 0;
@@ -588,10 +595,18 @@ impl HelperQueue {
                     self.cooldown_until = Some(std::time::Instant::now() + Self::COOLDOWN);
                 }
             }
-            HelperOutcome::Stale => {}
+            HelperOutcome::Stale | HelperOutcome::Deferred => {}
         }
         Some((req, outcome))
     }
+}
+
+#[test]
+fn helper_distinguishes_windows_on_the_same_thread() {
+    let splash = HelperRequest { host: 1, window: 2, tid: 3, born: 4, source: "create" };
+    let main = HelperRequest { window: 5, ..splash };
+    assert_ne!(splash.key(), main.key());
+    assert_eq!(main.key(), HelperRequest { source: "show", ..main }.key());
 }
 
 #[test]
@@ -778,13 +793,13 @@ fn helper_needs_tick(st: &S) -> bool {
     st.takeover.is_some() || st.helper.as_ref().is_some_and(|q| !q.pending.is_empty())
 }
 
-fn ensure_helper_timer() {
+fn ensure_helper_timer() -> bool {
     if HELPER_TIMER.load(std::sync::atomic::Ordering::Relaxed) == 0 {
         let t = unsafe { SetTimer(None, 0, 50, Some(helper_timer_proc)) };
-        if t != 0 {
-            HELPER_TIMER.store(t, std::sync::atomic::Ordering::Relaxed);
-        }
+        if t == 0 { return false; }
+        HELPER_TIMER.store(t, std::sync::atomic::Ordering::Relaxed);
     }
+    true
 }
 
 fn cancel_helper_timer() {
@@ -799,9 +814,9 @@ unsafe extern "system" fn helper_timer_proc(_: HWND, _: u32, _: usize, _: u32) {
 }
 
 pub(crate) fn helper_tick() {
-    if let Some((process, started)) = s().takeover {
+    if let Some(process) = s().takeover {
         let status = unsafe { WaitForSingleObject(process, 0) };
-        if status == WAIT_TIMEOUT && started.elapsed().as_secs() < 3 { return; }
+        if status == WAIT_TIMEOUT { return; }
         s().takeover = None;
         unsafe { let _ = CloseHandle(process); }
         if status == WAIT_OBJECT_0 {
@@ -815,7 +830,14 @@ pub(crate) fn helper_tick() {
         return;
     }
     while let Some((req, outcome)) = s().helper.as_mut().and_then(HelperQueue::next) {
-        let HelperOutcome::Done(err) = outcome else { continue };
+        let err = match outcome {
+            HelperOutcome::Done(err) => err,
+            HelperOutcome::Stale => continue,
+            HelperOutcome::TimedOut | HelperOutcome::Deferred => {
+                if req.current() { adiar(HWND(req.window as *mut _)); }
+                continue;
+            }
+        };
         if !req.current() { continue; }
         if err != 0 {
             gancho_falhou(req.tid, err, req.source, true);
@@ -922,7 +944,7 @@ static ADIADAS: std::sync::Mutex<Vec<isize>> = std::sync::Mutex::new(Vec::new())
 static ADIADAS_TIMER: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 fn adiar(h: HWND) {
     let mut v = ADIADAS.lock().unwrap_or_else(|e| e.into_inner());
-    if !v.contains(&(h.0 as isize)) && v.len() < 256 {
+    if !v.contains(&(h.0 as isize)) && v.len() < 4096 {
         v.push(h.0 as isize);
     }
     if ADIADAS_TIMER.load(std::sync::atomic::Ordering::Relaxed) == 0 {
@@ -1229,11 +1251,11 @@ pub fn start() {
             GetWindowThreadProcessId(only, Some(&mut pid));
             if pid != GetCurrentProcessId() {
                 let Ok(ph) = OpenProcess(PROCESS_SYNCHRONIZE, false, pid) else { return };
-                if PostMessageW(only, WM_CLOSE, WPARAM(0), LPARAM(0)).is_ok() {
-                    st.takeover = Some((ph, std::time::Instant::now()));
-                    ensure_helper_timer();
+                if ensure_helper_timer() && PostMessageW(only, WM_CLOSE, WPARAM(0), LPARAM(0)).is_ok() {
+                    st.takeover = Some(ph);
                 } else {
                     let _ = CloseHandle(ph);
+                    if !helper_needs_tick(st) { cancel_helper_timer(); }
                 }
                 return;
             }
@@ -1435,7 +1457,7 @@ pub fn stop() {
     let st = s();
     st.parado = true;
     st.helper = None;
-    if let Some((ph, _)) = st.takeover.take() {
+    if let Some(ph) = st.takeover.take() {
         unsafe { let _ = CloseHandle(ph); }
     }
     cancel_helper_timer();
