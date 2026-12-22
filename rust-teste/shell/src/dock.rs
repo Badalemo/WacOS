@@ -2044,6 +2044,10 @@ fn animating() -> bool {
 /// de sempre (sem as animações líquidas, sem o vidro real ou com o shader recusado)
 /// quantas vezes a janela do vidro do Dock mudou de lugar ou tamanho (o resumo de 10 s do vidro real)
 pub static VIDRO_TROCAS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// issue #1093: a janela do vidro é maior que o Dock (dock_liq_margem) e engolia os cliques dos outros programas nessa
+/// margem. Os cliques do Dock são da janela dos ícones, que cobre o fundo todo: a do vidro deixa todos passarem. Para
+/// outro processo só passa com os dois estilos juntos (nem WS_EX_TRANSPARENT sozinho nem HTTRANSPARENT bastam)
+const VIDRO_SEM_CLIQUE: WINDOW_EX_STYLE = WINDOW_EX_STYLE(WS_EX_LAYERED.0 | WS_EX_TRANSPARENT.0);
 fn dock_liq_margem(k: f32) -> i32 {
     if !comum::liquido::ligado() || !backdrop::real() || comum::liquido_gpu::falhou() {
         return 0;
@@ -2188,7 +2192,7 @@ unsafe fn tenta_vidro(st: &mut D) {
     st.vidro_tentado = agora.max(1);
     let hi = HINSTANCE(GetWindowLongPtrW(st.icons, GWLP_HINSTANCE) as *mut _);
     let ex = WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_NOREDIRECTIONBITMAP;
-    let Ok(nb) = CreateWindowExW(ex, w!("ShellDockFundo"), w!(""), WS_POPUP, 0, 0, 10, 10, None, None, hi, None) else { return };
+    let Ok(nb) = CreateWindowExW(ex | VIDRO_SEM_CLIQUE, w!("ShellDockFundo"), w!(""), WS_POPUP, 0, 0, 10, 10, None, None, hi, None) else { return };
     if !backdrop::attach(nb) {
         let _ = DestroyWindow(nb);
         return;
@@ -4874,7 +4878,7 @@ unsafe fn create_windows(hi: HINSTANCE) -> bool {
         let ex = WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE;
         st.icons = CreateWindowExW(ex | WS_EX_NOREDIRECTIONBITMAP, w!("ShellDock"), w!("Dock"), WS_POPUP, 0, 0, 10, 10, None, None, hi, None).unwrap_or_default();
         // fundo: vidro da Composição (curva suave de qualquer raio); se não der, o acrílico antigo
-        st.back = CreateWindowExW(ex | WS_EX_NOREDIRECTIONBITMAP, w!("ShellDockFundo"), w!(""), WS_POPUP, 0, 0, 10, 10, None, None, hi, None).unwrap_or_default();
+        st.back = CreateWindowExW(ex | WS_EX_NOREDIRECTIONBITMAP | VIDRO_SEM_CLIQUE, w!("ShellDockFundo"), w!(""), WS_POPUP, 0, 0, 10, 10, None, None, hi, None).unwrap_or_default();
         st.glass = !st.back.0.is_null() && backdrop::attach(st.back);
         if !st.glass {
             if !st.back.0.is_null() {
