@@ -2281,9 +2281,11 @@ fn telas_cheias_lembradas() -> Vec<isize> {
     FS_JANELAS.lock().map(|l| l.clone()).unwrap_or_default()
 }
 /// atualiza a lista com a janela da frente (`fg`, 0 = nenhuma). Sai quem deixou a tela cheia e quem tinha a tela cheia
-/// no monitor onde outra janela veio para a frente
-fn telas_cheias(lista: &mut Vec<isize>, fg: isize, cheia: impl Fn(isize) -> bool, mon: impl Fn(isize) -> isize) {
-    let mut ocupados: Vec<isize> = if fg != 0 { vec![mon(fg)] } else { Vec::new() };
+/// no monitor onde outra janela de app veio para a frente. Janelas do próprio Shell (Dock, barra) não derrubam a tela
+/// cheia do monitor onde receberam o foco (#1246)
+fn telas_cheias(lista: &mut Vec<isize>, fg: isize, cheia: impl Fn(isize) -> bool, mon: impl Fn(isize) -> isize, eh_shell: impl Fn(isize) -> bool) {
+    let fg_app = fg != 0 && !eh_shell(fg);
+    let mut ocupados: Vec<isize> = if fg_app { vec![mon(fg)] } else { Vec::new() };
     let mut fica = Vec::new();
     for &h in lista.iter().rev() {
         if h != fg && cheia(h) && !ocupados.contains(&mon(h)) {
@@ -2292,7 +2294,7 @@ fn telas_cheias(lista: &mut Vec<isize>, fg: isize, cheia: impl Fn(isize) -> bool
         }
     }
     fica.reverse();
-    if fg != 0 && cheia(fg) {
+    if fg_app && cheia(fg) {
         fica.push(fg);
     }
     *lista = fica;
@@ -2305,6 +2307,9 @@ fn monitor_de(h: isize) -> isize {
 }
 fn ainda_cheia(h: isize) -> bool {
     unsafe { IsWindow(janela(h)).as_bool() && is_fullscreen(janela(h)) }
+}
+fn eh_shell(h: isize) -> bool {
+    apps::is_shell_window(janela(h))
 }
 /// um app em tela cheia na frente (em algum monitor)
 pub fn tela_cheia() -> bool {
@@ -2323,7 +2328,7 @@ pub(crate) fn check_fullscreen() {
         if locked {
             lista.clear(); // a lista guardada fica: a do outro monitor continua lembrada depois de destravar
         } else {
-            telas_cheias(&mut lista, fg.0 as isize, ainda_cheia, monitor_de);
+            telas_cheias(&mut lista, fg.0 as isize, ainda_cheia, monitor_de, eh_shell);
             if let Ok(mut l) = FS_JANELAS.lock() {
                 l.clone_from(&lista);
             }
@@ -3984,7 +3989,7 @@ mod testes_tela_cheia {
 
     // janelas 1 e 2 no monitor 10, janela 3 no monitor 20
     fn rodar(lista: &mut Vec<isize>, fg: isize, cheias: &[isize]) {
-        telas_cheias(lista, fg, |h| cheias.contains(&h), |h| if h == 3 { 20 } else { 10 });
+        telas_cheias(lista, fg, |h| cheias.contains(&h), |h| if h == 3 { 20 } else { 10 }, |_| false);
     }
 
     #[test]
@@ -4011,5 +4016,13 @@ mod testes_tela_cheia {
         assert_eq!(l, [3]);
         rodar(&mut l, 3, &[]); // saiu da tela cheia
         assert!(l.is_empty());
+    }
+
+    #[test]
+    fn foco_no_shell_mantem_a_tela_cheia_no_mesmo_monitor() {
+        let mut l = vec![3, 1];
+        // janela 99 é do próprio Shell (ex.: Dock) no monitor 10
+        telas_cheias(&mut l, 99, |h| h == 1 || h == 3 || h == 99, |h| if h == 3 { 20 } else { 10 }, |h| h == 99);
+        assert_eq!(l, [3, 1]);
     }
 }
