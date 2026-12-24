@@ -10757,7 +10757,7 @@ pub fn notificacao(app: &str, titulo: &str, texto: &str, clique: Option<Box<dyn 
     } else {
         app.to_string()
     };
-    px_toca("Pop"); // ilha_sons
+    // issue #1080: o Windows já toca o som da notificação e os avisos do WacOS já chamam shell::sound("notificacao")
     show_peek(Peek { title, sub, glyph: 0xEA8F, color: WHITE, click: clique, ..Default::default() }, 4500);
     true
 }
