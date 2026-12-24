@@ -103,6 +103,10 @@ fn allowed() -> bool {
     if !shell_rodando() {
         return false;
     }
+    // issue #1083: com "Abrir pastas no Finder" desligado, o diálogo original volta nos apps também
+    if comum::ajustes::setting("finder_padrao", "1") == "0" {
+        return false;
+    }
     // Adobe Illustrator (issue #486): o Salvar Como abria as duas janelas, a do Windows e o Finder; fica a original
     if exe == "illustrator.exe" {
         return false;
