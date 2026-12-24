@@ -2561,12 +2561,17 @@ pub fn pasta_do_pacote(familia: &str) -> Option<String> {
         Some(from_w(&p))
     }
 }
+fn logo_do_manifesto_attr<'a>(man: &'a str, app_id: &str) -> Option<&'a str> {
+    // o Square44x44Logo da <Application Id="..."> deste app (ou o primeiro do manifesto); o Id pode vir em minúsculas (#1271)
+    let man_low = man.to_ascii_lowercase();
+    let alvo = format!("id=\"{}\"", app_id.to_ascii_lowercase());
+    let bloco = man_low.find(&alvo).map(|i| &man[i..]).unwrap_or(man);
+    let k = bloco.to_ascii_lowercase().find("square44x44logo=\"")? + "square44x44logo=\"".len();
+    Some(&bloco[k..k + bloco[k..].find('"')?])
+}
 fn logo_do_manifesto(man: &str, app_id: &str, dir: &str, px: i32) -> Option<Img> {
     let dir = dir.to_string();
-    // o Square44x44Logo da <Application Id="..."> deste app (ou o primeiro do manifesto)
-    let bloco = man.find(&format!("Id=\"{app_id}\"")).map(|i| &man[i..]).unwrap_or(&man);
-    let k = bloco.find("Square44x44Logo=\"")? + "Square44x44Logo=\"".len();
-    let logo = &bloco[k..k + bloco[k..].find('"')?];
+    let logo = logo_do_manifesto_attr(man, app_id)?;
     let (pasta, nome) = match logo.rfind(['\\', '/']) {
         Some(i) => (format!("{dir}\\{}", &logo[..i].replace('/', "\\")), &logo[i + 1..]),
         None => (dir.clone(), logo),
@@ -3547,5 +3552,14 @@ mod normalize_tests {
         normalize_mac_icon(&mut img);
         let (_, y0, _, y1) = solid_bbox(&img);
         assert!(y0 <= 4 && y1 >= 251, "y0={y0}, y1={y1}");
+    }
+
+    #[test]
+    fn logo_do_manifesto_ignora_maiusculas_no_app_id() {
+        let man = r#"<Applications>
+            <Application Id="First.App"><uap:VisualElements Square44x44Logo="Assets\First.png" /></Application>
+            <Application Id="Microsoft.Windows.ImmersiveControlPanel"><uap:VisualElements Square44x44Logo="Assets\Settings.png" /></Application>
+        </Applications>"#;
+        assert_eq!(logo_do_manifesto_attr(man, "microsoft.windows.immersivecontrolpanel"), Some(r"Assets\Settings.png"));
     }
 }

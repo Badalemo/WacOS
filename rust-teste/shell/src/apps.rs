@@ -1907,10 +1907,17 @@ fn ensure_icon_agora(a: &mut App, px: i32) {
         (a.iw, a.ih, a.icon, a.mac) = (i.w, i.h, i.px, false);
         return;
     }
+    let aumid_af = a.id.strip_prefix("aumid:").filter(|x| !x.is_empty()).map(|x| format!("shell:AppsFolder\\{x}"));
     let img = ui::shell_image(&a.launch, px, true)
         .or_else(|| ui::shell_image(&a.launch, px, false))
+        .or_else(|| {
+            // issue #1271: atalho quebrado ou incompleto com id "aumid:" tenta shell:AppsFolder\<aumid>
+            let af = aumid_af.as_deref().filter(|af| !a.launch.eq_ignore_ascii_case(af))?;
+            ui::shell_image(af, px, true).or_else(|| ui::shell_image(af, px, false))
+        })
         .or_else(|| if app_da_web(&a.id, &a.exe) { a.wins.iter().find_map(|w| crate::espacos::icon_px(w.hwnd)) } else { None })
-        .or_else(|| if a.exe.is_empty() { None } else { ui::shell_image(&a.exe, px, true).or_else(|| ui::shell_image(&a.exe, px, false)) });
+        .or_else(|| if a.exe.is_empty() { None } else { ui::shell_image(&a.exe, px, true).or_else(|| ui::shell_image(&a.exe, px, false)) })
+        .or_else(|| a.wins.iter().find_map(|w| crate::espacos::icon_px(w.hwnd)));
     if let Some(mut i) = img {
         ui::trim_to_square(&mut i);
         (a.iw, a.ih, a.icon) = (i.w, i.h, i.px);
