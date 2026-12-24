@@ -24,14 +24,13 @@ use comum::windows::Win32::Graphics::Dxgi::IDXGIDevice3;
 use comum::windows::Win32::Graphics::Gdi::*;
 use comum::windows::Win32::Media::Audio::*;
 use comum::windows::Win32::System::Com::*;
-use comum::windows::Win32::System::Diagnostics::ToolHelp::*;
 use comum::windows::Win32::System::SystemInformation::GetTickCount;
 use comum::windows::Win32::System::Threading::*;
 use comum::windows::Win32::UI::Accessibility::*;
 use comum::windows::Win32::UI::WindowsAndMessaging::*;
 use comum::*;
 
-use crate::{log, shell, ui};
+use crate::{janelas, log, shell, ui};
 
 const T_MEM: usize = 0x4D454D;
 const NAP_AFTER: u32 = 30000; // escondido há 30 s
@@ -83,7 +82,7 @@ fn s() -> &'static mut S {
 fn exe_of(pid: u32) -> String {
     unsafe {
         let Ok(h) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) else { return String::new() };
-        let mut p = [0u16; 260];
+        let mut p = [0u16; 520];
         let mut n = p.len() as u32;
         let ok = QueryFullProcessImageNameW(h, PROCESS_NAME_WIN32, PWSTR(p.as_mut_ptr()), &mut n).is_ok();
         let _ = CloseHandle(h);
@@ -449,29 +448,47 @@ enum NapUpdate {
     Windows(WindowSnapshot),
     Audio(HashSet<u32>),
 }
-fn collect_proc_exes(app_pids: &HashSet<u32>) -> HashMap<u32, String> {
-    let mut all: Vec<(u32, String)> = Vec::new();
-    let mut app_exes: HashSet<String> = HashSet::new();
+/// quando o processo começou (0 = não deu para ler): o Windows reusa os PIDs
+fn criado_em(pid: u32) -> u64 {
     unsafe {
-        let Ok(snap) = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) else { return HashMap::new() };
-        let mut pe = PROCESSENTRY32W { dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32, ..Default::default() };
-        let mut ok = Process32FirstW(snap, &mut pe).is_ok();
-        while ok {
-            let n = pe.szExeFile.iter().position(|&c| c == 0).unwrap_or(pe.szExeFile.len());
-            let exe = String::from_utf16_lossy(&pe.szExeFile[..n]).to_lowercase();
-            if !exe.is_empty() && !excluded(&exe) {
-                if app_pids.contains(&pe.th32ProcessID) {
-                    app_exes.insert(exe.clone());
-                }
-                all.push((pe.th32ProcessID, exe));
-            }
-            ok = Process32NextW(snap, &mut pe).is_ok();
-        }
-        let _ = CloseHandle(snap);
+        let Ok(h) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) else { return 0 };
+        let mut t = [FILETIME::default(); 4];
+        let [criado, saiu, nucleo, usuario] = &mut t;
+        let ok = GetProcessTimes(h, criado, saiu, nucleo, usuario).is_ok();
+        let _ = CloseHandle(h);
+        if ok { (t[0].dwHighDateTime as u64) << 32 | t[0].dwLowDateTime as u64 } else { 0 }
     }
-    all.into_iter().filter(|(_, exe)| app_exes.contains(exe)).collect()
 }
-fn scan_windows() -> WindowSnapshot {
+/// O nome de cada processo, guardado entre as leituras: só os novos são perguntados. Um retrato do toolhelp a cada
+/// leitura custava ~40 ms com centenas de processos.
+#[derive(Default)]
+struct Nomes(HashMap<u32, (u64, String)>);
+impl Nomes {
+    fn le(pid: u32) -> (u64, String) {
+        (criado_em(pid), exe_of(pid))
+    }
+    /// os processos dos programas que têm janela, com os subprocessos sem janela de mesmo nome
+    fn dos_apps(&mut self, app_pids: &HashSet<u32>) -> HashMap<u32, String> {
+        let Some(pids) = janelas::pids_abertos() else { return HashMap::new() };
+        self.0.retain(|pid, _| pids.binary_search(pid).is_ok());
+        for pid in pids {
+            self.0.entry(pid).or_insert_with(|| Self::le(pid));
+        }
+        let exes: HashSet<String> = app_pids.iter().filter_map(|p| self.0.get(p)).map(|(_, exe)| exe.clone()).filter(|exe| !exe.is_empty() && !excluded(exe)).collect();
+        let mut out = HashMap::new();
+        for (&pid, guardado) in self.0.iter_mut().filter(|(_, (_, exe))| exes.contains(exe)) {
+            // o PID pode ser de outro programa agora: a soneca não pode cair nele
+            if criado_em(pid) != guardado.0 {
+                *guardado = Self::le(pid);
+            }
+            if exes.contains(&guardado.1) {
+                out.insert(pid, guardado.1.clone());
+            }
+        }
+        out
+    }
+}
+fn scan_windows(nomes: &mut Nomes) -> WindowSnapshot {
     let mut sc = unsafe {
         let (x, y) = (GetSystemMetrics(SM_XVIRTUALSCREEN), GetSystemMetrics(SM_YVIRTUALSCREEN));
         Scan { any: HashSet::new(), visible: HashSet::new(), covered: CreateRectRgn(0, 0, 0, 0), desk: RECT { left: x, top: y, right: x + GetSystemMetrics(SM_CXVIRTUALSCREEN), bottom: y + GetSystemMetrics(SM_CYVIRTUALSCREEN) }, me: GetCurrentProcessId() }
@@ -482,7 +499,7 @@ fn scan_windows() -> WindowSnapshot {
     }
     let mut foreground = 0u32;
     unsafe { GetWindowThreadProcessId(GetForegroundWindow(), Some(&mut foreground)) };
-    let proc_exes = collect_proc_exes(&sc.any);
+    let proc_exes = nomes.dos_apps(&sc.any);
     WindowSnapshot { any: sc.any, visible: sc.visible, foreground, proc_exes }
 }
 /// 4 s entre as leituras, num sono só (antes eram 40 de 100 ms: ~20 despertares por segundo com o Shell parado). O
@@ -503,9 +520,10 @@ fn start_nap_workers(st: &mut S) {
     let scan_stop = stop.clone();
     let scan_tx = tx.clone();
     std::thread::spawn(move || {
+        let mut nomes = Nomes::default();
         while !scan_stop.load(Ordering::Relaxed) {
             if nap_on() {
-                let _ = scan_tx.try_send(NapUpdate::Windows(scan_windows())); // app_nap=0: nada a varrer
+                let _ = scan_tx.try_send(NapUpdate::Windows(scan_windows(&mut nomes))); // app_nap=0: nada a varrer
             }
             if wait_worker(&scan_stop) {
                 break;
@@ -810,4 +828,31 @@ pub fn level() -> i32 {
 }
 pub fn napping(pid: u32) -> bool {
     s().procs.get(&pid).is_some_and(|n| n.napped)
+}
+
+#[cfg(test)]
+mod testes {
+    use super::*;
+
+    #[test]
+    fn nomes_guardados_acompanham_os_processos() {
+        let abre = || std::process::Command::new("ping.exe").args(["-n", "30", "127.0.0.1"]).stdout(std::process::Stdio::null()).spawn().unwrap();
+        let (mut a, mut b) = (abre(), abre());
+        let mut nomes = Nomes::default();
+        // só `a` tem janela: `b`, do mesmo programa, vem junto; este teste, de outro programa, não
+        let apps = HashSet::from([a.id()]);
+        let antes = nomes.dos_apps(&apps);
+        // um PID reusado: o que estava guardado era de outro processo
+        nomes.0.insert(std::process::id(), (1, "ping.exe".into()));
+        let reusado = nomes.dos_apps(&apps);
+        let _ = (b.kill(), b.wait());
+        let pid_b = b.id();
+        drop(b); // com o processo ainda aberto por nós, o PID continuaria na lista
+        let depois = nomes.dos_apps(&apps);
+        let _ = (a.kill(), a.wait());
+        assert_eq!(antes.get(&a.id()).map(String::as_str), Some("ping.exe"));
+        assert!(antes.contains_key(&pid_b) && !antes.contains_key(&std::process::id()));
+        assert!(!reusado.contains_key(&std::process::id()));
+        assert!(depois.contains_key(&a.id()) && !depois.contains_key(&pid_b));
+    }
 }

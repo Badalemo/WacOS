@@ -1,8 +1,9 @@
 //! "X fechou inesperadamente." no lugar do "X parou de funcionar" do Windows (crash_mac, padrão ligado; pedido de
 //! 18/12/2026). O sem_windows.rs grava Windows Error Reporting\DontShowUI=1 (só HKCU), e o Windows não mostra mais a
 //! janela dele. O Windows continua rodando o WerFault.exe para cada programa que cai ("WerFault.exe -u -p <pid> -s
-//! <n>"): uma thread olha a lista de processos (toolhelp, a cada 1,5 s, só com o ajuste ligado), lê a linha de comando
-//! de cada WerFault novo e acha o processo que caiu (ainda vivo enquanto o WerFault o examina). Só programas com
+//! <n>"): uma thread olha a lista de PIDs (a cada 1,5 s, só com o ajuste ligado) e só pergunta o nome dos processos
+//! novos: um retrato do toolhelp com centenas de processos custava ~40 ms por volta. Lê a linha de comando de cada
+//! WerFault novo e acha o processo que caiu (ainda vivo enquanto o WerFault o examina). Só programas com
 //! janela visível (um serviço ou um ajudante de fundo que cai não incomoda ninguém, como no Mac). O alerta do Mac
 //! (alertas::escolher) tem Reabrir (o botão azul: abre o .exe de novo), Ignorar e Relatar… (o relatório do Windows,
 //! Report.wer, no nosso TextEdit; sem ele, nada).
@@ -10,7 +11,6 @@
 //! ligado). Pega a falha quando o WerFault não roda ou some antes da volta da lista; aí o processo já morreu, então
 //! vale o .exe de interface gráfica (subsistema do PE = 2) no lugar da janela visível. O mesmo pid só é visto uma vez
 //! pelos dois caminhos (CONSIDERADOS).
-use std::collections::HashSet;
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
 use std::sync::Mutex;
@@ -18,14 +18,13 @@ use std::time::Instant;
 
 use comum::windows::core::*;
 use comum::windows::Win32::Foundation::*;
-use comum::windows::Win32::System::Diagnostics::ToolHelp::*;
 use comum::windows::Win32::System::EventLog::*;
 use comum::windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
 use comum::windows::Win32::System::Threading::*;
 use comum::windows::Win32::UI::WindowsAndMessaging::*;
 use comum::*;
 
-use crate::{alertas, apps, log, sem_windows, shell};
+use crate::{alertas, apps, janelas, log, sem_windows, shell};
 
 static RODANDO: AtomicBool = AtomicBool::new(false);
 /// a assinatura do evento 1000 (0 = nenhuma)
@@ -97,22 +96,12 @@ fn tem_janela_visivel(pid: u32) -> bool {
     }
     b.achou
 }
-fn werfaults() -> Vec<u32> {
-    let mut v = Vec::new();
-    unsafe {
-        let Ok(snap) = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) else { return v };
-        let mut pe = PROCESSENTRY32W { dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32, ..Default::default() };
-        let mut ok = Process32FirstW(snap, &mut pe).is_ok();
-        while ok {
-            let n = pe.szExeFile.iter().position(|&c| c == 0).unwrap_or(pe.szExeFile.len());
-            if String::from_utf16_lossy(&pe.szExeFile[..n]).eq_ignore_ascii_case("WerFault.exe") {
-                v.push(pe.th32ProcessID);
-            }
-            ok = Process32NextW(snap, &mut pe).is_ok();
-        }
-        let _ = CloseHandle(snap);
-    }
-    v
+/// os que estão em `agora` e não estavam em `antes` (as duas em ordem crescente)
+fn pids_novos(antes: &[u32], agora: &[u32]) -> Vec<u32> {
+    agora.iter().copied().filter(|p| antes.binary_search(p).is_err()).collect()
+}
+fn e_werfault(exe: &str) -> bool {
+    exe.rsplit('\\').next().is_some_and(|n| n.eq_ignore_ascii_case("WerFault.exe"))
 }
 /// o Report.wer mais novo deste .exe (o Windows o grava em ReportQueue ou ReportArchive alguns segundos depois)
 fn relatorio(exe: &str) -> Option<std::path::PathBuf> {
@@ -164,15 +153,13 @@ fn alerta(exe: String, nome: String) {
 }
 fn vigia() {
     let meu = std::process::id();
-    let mut vistos: HashSet<u32> = werfaults().into_iter().collect(); // os de antes de o Shell abrir não contam
+    let mut vistos = janelas::pids_abertos().unwrap_or_default(); // os de antes de o Shell abrir não contam
     while sem_windows::crash_ligado() && !shell::foto() {
         std::thread::sleep(std::time::Duration::from_millis(1500));
-        let agora = werfaults();
-        vistos.retain(|p| agora.contains(p));
-        for wf in agora {
-            if !vistos.insert(wf) {
-                continue;
-            }
+        let Some(agora) = janelas::pids_abertos() else { continue };
+        let novos = pids_novos(&vistos, &agora);
+        vistos = agora;
+        for wf in novos.into_iter().filter(|&p| e_werfault(&apps::exe_of_pid(p))) {
             let Some(cmd) = linha_de_comando(wf) else { continue };
             let Some(pid) = pid_da_falha(&cmd) else { continue };
             if pid == meu || !primeira_vez(pid) {
@@ -315,7 +302,7 @@ pub fn sync() {
 
 #[cfg(test)]
 mod testes {
-    use super::{dado_do_evento, pid_da_falha, pid_do_evento, wacos_fora_da_instalacao};
+    use super::{dado_do_evento, e_werfault, pid_da_falha, pid_do_evento, pids_novos, wacos_fora_da_instalacao};
 
     #[test]
     fn build_de_teste_do_wacos() {
@@ -335,6 +322,30 @@ mod testes {
         assert_eq!(pid_do_evento("4242"), Some(4242));
         assert_eq!(pid_do_evento("0x0"), None);
         assert_eq!(dado_do_evento(xml, "Nada"), None);
+    }
+
+    #[test]
+    fn so_os_processos_novos() {
+        assert_eq!(pids_novos(&[4, 8, 100], &[4, 8, 12, 100, 200]), [12, 200]);
+        assert!(pids_novos(&[4, 8, 100], &[4, 100]).is_empty());
+        // saiu e, numa volta depois, o mesmo PID voltou: conta de novo
+        assert_eq!(pids_novos(&[4, 100], &[4, 8, 100]), [8]);
+        assert!(e_werfault("C:\\Windows\\SysWOW64\\werfault.exe"));
+        assert!(!e_werfault("C:\\Windows\\System32\\WerFaultSecure.exe"));
+        assert!(!e_werfault(""));
+    }
+
+    /// o caminho inteiro da vigia: um processo aberto agora aparece entre os novos, com o nome certo
+    #[test]
+    fn acha_um_processo_que_acabou_de_abrir() {
+        let antes = crate::janelas::pids_abertos().unwrap();
+        let mut filho = std::process::Command::new("ping.exe").args(["-n", "30", "127.0.0.1"]).stdout(std::process::Stdio::null()).spawn().unwrap();
+        let novos = pids_novos(&antes, &crate::janelas::pids_abertos().unwrap());
+        let exe = crate::apps::exe_of_pid(filho.id()).to_lowercase();
+        let _ = filho.kill();
+        let _ = filho.wait();
+        assert!(novos.contains(&filho.id()));
+        assert!(exe.ends_with("\\ping.exe"), "{exe}");
     }
 
     #[test]

@@ -409,27 +409,34 @@ fn class_of(h: HWND) -> String {
     String::from_utf16_lossy(&c[..n.max(0) as usize])
 }
 
-// Uma lista de PIDs evita abrir cada processo na thread da interface. Um buffer
-// cheio pode estar truncado. Nesse caso nunca descarte decisões com base nele.
-fn limpar_permissoes(cache: &mut HashMap<u32, Permissao>) {
+/// Os PIDs de todos os processos, em ordem crescente, sem abrir nenhum (bem mais barato que um retrato do toolhelp).
+/// Um buffer cheio pode estar truncado: nesse caso, e numa falha, None.
+pub(crate) fn pids_abertos() -> Option<Vec<u32>> {
     use comum::windows::Win32::System::ProcessStatus::EnumProcesses;
     let mut pids = vec![0u32; 1024];
     loop {
         let mut usados = 0;
         let bytes = std::mem::size_of_val(pids.as_slice()) as u32;
         if unsafe { EnumProcesses(pids.as_mut_ptr(), bytes, &mut usados) }.is_err() || usados == 0 {
-            return;
+            return None;
         }
         if usados < bytes {
             pids.truncate(usados as usize / std::mem::size_of::<u32>());
             break;
         }
         if pids.len() >= 65536 {
-            return;
+            return None;
         }
         pids.resize(pids.len() * 2, 0);
     }
     pids.sort_unstable();
+    Some(pids)
+}
+
+// Uma lista de PIDs evita abrir cada processo na thread da interface. Sem a lista
+// inteira nunca descarte decisões com base nela.
+fn limpar_permissoes(cache: &mut HashMap<u32, Permissao>) {
+    let Some(pids) = pids_abertos() else { return };
     // Se o Windows reusou um PID, allowed ainda confere a hora de criação.
     cache.retain(|pid, _| pids.binary_search(pid).is_ok());
     if cache.capacity() > 4 * cache.len().max(32) {
