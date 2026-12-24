@@ -1688,3 +1688,5 @@
 { L"Ctrl+V cola · Enter abre · Del tira · arraste para fora|Ctrl+V pastes · Enter opens · Del removes · drag out", L"Ctrl+V — вставить · Enter — открыть · Del — убрать · перетащите наружу" },
 { L"processos|processes", L"процессы" },
 { L"Enter de novo para encerrar todos|Press Enter again to kill all", L"Нажмите Enter ещё раз, чтобы завершить все" },
+{ L"Liquid Glass leve", L"Облегчённое Liquid Glass" },
+{ L"No Modo leve, o vidro mostra e dobra o que está atrás, como o vidro real. Quem desenha é o Windows, então quase não usa o processador; usa um pouco mais a placa de vídeo do que o vidro fosco.", L"В облегчённом режиме стекло показывает и преломляет то, что находится за ним, как настоящее стекло. Его рисует Windows, поэтому процессор почти не используется, а видеокарта нагружается немного больше, чем с матовым стеклом." },

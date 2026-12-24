@@ -1684,3 +1684,5 @@
 { L"Ctrl+V cola · Enter abre · Del tira · arraste para fora|Ctrl+V pastes · Enter opens · Del removes · drag out", L"Ctrl+V 붙여넣기 · Enter 열기 · Del 제거 · 밖으로 드래그" },
 { L"processos|processes", L"프로세스" },
 { L"Enter de novo para encerrar todos|Press Enter again to kill all", L"모두 종료하려면 Enter를 다시 누르기" },
+{ L"Liquid Glass leve", L"가벼운 Liquid Glass" },
+{ L"No Modo leve, o vidro mostra e dobra o que está atrás, como o vidro real. Quem desenha é o Windows, então quase não usa o processador; usa um pouco mais a placa de vídeo do que o vidro fosco.", L"라이트 모드에서 유리가 실제 유리처럼 뒤에 있는 내용을 보여 주고 굴절시킵니다. Windows가 그리기 때문에 프로세서를 거의 사용하지 않으며, 그래픽 카드는 불투명 유리보다 조금 더 사용합니다." },

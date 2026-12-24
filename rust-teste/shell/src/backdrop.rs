@@ -22,13 +22,18 @@ use comum::windows::Win32::System::WinRT::Composition::*;
 use comum::windows::Win32::System::WinRT::Graphics::Direct2D::*;
 use comum::windows::Win32::System::WinRT::*;
 use comum::windows::Win32::UI::HiDpi::GetDpiForWindow;
-use comum::windows::Win32::UI::WindowsAndMessaging::PostMessageW;
+use comum::windows::Win32::System::Threading::GetCurrentProcessId;
+use comum::windows::Win32::UI::Accessibility::{SetWinEventHook, HWINEVENTHOOK};
+use comum::windows::Win32::UI::WindowsAndMessaging::{
+    GetAncestor, PostMessageW, CHILDID_SELF, EVENT_OBJECT_CLOAKED, EVENT_OBJECT_DESTROY, EVENT_OBJECT_HIDE, EVENT_OBJECT_LOCATIONCHANGE, EVENT_OBJECT_REORDER, EVENT_OBJECT_SHOW, EVENT_OBJECT_UNCLOAKED, EVENT_SYSTEM_FOREGROUND, GA_ROOT, OBJID_WINDOW,
+    WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS,
+};
 use comum::windows::UI::Color;
 use comum::windows::UI::Composition::Desktop::DesktopWindowTarget;
 use comum::windows::UI::Composition::*;
 use comum::*;
 
-use crate::{log, shell, ui};
+use crate::{lente_dwm, log, shell, ui};
 
 /// Transparência e Efeitos (Ajustes do Sistema): Liquid Glass, reduzir transparência, tinta do vidro
 #[derive(Clone, Copy)]
@@ -55,10 +60,12 @@ pub struct Style {
     pub gpu: bool,
     /// vidro_fosco (opcional): vidro fosco mais suave com saturação e brilho ajustados para Claro/Escuro
     pub frosted: bool,
+    /// vidro_leve (opcional, só com o modo leve ligado): o Liquid Glass desenhado pelo DWM, sem captura (lente_dwm.rs)
+    pub lente: bool,
 }
 impl Default for Style {
     fn default() -> Self {
-        Style { liquid: false, golden: false, leopard: false, system1: false, tinted: false, refraction: 0.6, reduce: false, tint_k: 0.5, real: false, gpu: false, frosted: false }
+        Style { liquid: false, golden: false, leopard: false, system1: false, tinted: false, refraction: 0.6, reduce: false, tint_k: 0.5, real: false, gpu: false, frosted: false, lente: false }
     }
 }
 /// peça de vidro (px, nas coordenadas da janela); goo: a cápsula `cap` unida aos círculos `circ` (o Spotlight)
@@ -88,7 +95,7 @@ pub enum Camada {
     /// uma lente sobre o que já está desenhado na peça (o botão do slider segurado)
     Lente(comum::liquido::Vidro),
 }
-static STYLE: Global<Style> = Global::new(Style { liquid: false, golden: false, leopard: false, system1: false, tinted: false, refraction: 0.6, reduce: false, tint_k: 0.5, real: false, gpu: false, frosted: false });
+static STYLE: Global<Style> = Global::new(Style { liquid: false, golden: false, leopard: false, system1: false, tinted: false, refraction: 0.6, reduce: false, tint_k: 0.5, real: false, gpu: false, frosted: false, lente: false });
 /// a opacidade da tinta dos menus de contexto conforme Ajustes > Transparência e Efeitos (backdrop.cpp, mg.alpha)
 fn menu_alpha(a: f32) -> f32 {
     let st = *STYLE.get();
@@ -116,6 +123,14 @@ pub fn liquid() -> bool {
 /// vidro real ativo (captura das janelas + refração: backdrop_rg.rs)
 pub fn real() -> bool {
     STYLE.get().real && rg::active()
+}
+/// o Liquid Glass do modo leve (lente_dwm.rs) está em uso
+pub fn lente() -> bool {
+    STYLE.get().lente
+}
+/// o vidro refrata e já desenha o próprio contorno: o real (captura) ou o do modo leve
+pub fn refrata() -> bool {
+    real() || lente()
 }
 /// vidro real ativo no monitor desta janela? Fora do monitor da montagem a peça fica no fosco (issue #538)
 pub fn real_em(h: HWND) -> bool {
@@ -187,6 +202,10 @@ fn sat_fx(src: IGraphicsEffectSource, sat: f32) -> Result<IGraphicsEffect> {
 struct Entry {
     hwnd: HWND,
     target: Option<DesktopWindowTarget>,
+    /// o vidro é a lente do modo leve: o alvo dela fica embaixo e este passa para o de cima da janela
+    lente: bool,
+    /// opacidade, escala e centro pedidos por último (ou o fim da animação): a lente que entra depois nasce igual
+    movimento: [f32; 4],
     root: ContainerVisual,
     blur: SpriteVisual,
     tint: SpriteVisual,
@@ -516,6 +535,123 @@ fn pecas_sem_real(e: &mut Entry, ativo: bool) -> Result<()> {
     }
     e.blur.SetIsVisible(false) // o fosco da janela inteira some
 }
+/// troca o alvo da janela entre o de baixo (o normal) e o de cima (a lente fica no de baixo)
+fn alvo(e: &mut Entry, em_cima: bool) -> Result<()> {
+    let interop: ICompositorDesktopInterop = st().comp.clone().ok_or(Error::from(E_FAIL))?.cast()?;
+    if let Some(t) = e.target.take() {
+        t.SetRoot(None)?;
+        t.Close()?; // só um alvo por janela em cada lugar
+    }
+    let t = unsafe { interop.CreateDesktopWindowTarget(e.hwnd, em_cima)? };
+    t.SetRoot(&e.root)?;
+    e.target = Some(t);
+    Ok(())
+}
+/// As peças desta janela para a lente do modo leve. None = alguma não dá (a gota do Spotlight): fica o fosco. O material
+/// segue o do vidro real (rg::vidro_automatico): THICK nos painéis, REGULAR nos controles e barras
+fn pecas_da_lente(e: &Entry, px: f32) -> Option<Vec<lente_dwm::Peca>> {
+    use comum::liquido::{tinta_vidro, Material};
+    let tinta = tinta_vidro();
+    let escuro = ui::dark() as u32 as f32;
+    let peca = |r: RectF, raio: f32, m: Option<(Material, f32)>| {
+        let (w, h) = (r.right - r.left, r.bottom - r.top);
+        let (m, d) = m.unwrap_or((if w.min(h) >= 100.0 * px { Material::THICK } else { Material::REGULAR }, escuro));
+        lente_dwm::Peca { x: r.left, y: r.top, w, h, raio, otica: lente_dwm::Otica::de(&m, d, tinta) }
+    };
+    let mut v = Vec::with_capacity(e.pieces.len().max(1));
+    if e.pieces.is_empty() {
+        v.push(peca(rf(0.0, 0.0, e.w, e.h), e.radius, None));
+    }
+    for p in &e.pieces {
+        if p.goo {
+            return None;
+        }
+        let material = match p.camadas.first() {
+            Some(Camada::Vidro(g, _)) if g.presence <= 0.001 => continue,
+            Some(Camada::Vidro(g, _)) if g.n > 1 => return None,
+            Some(Camada::Vidro(g, _)) => Some((g.material, g.darkness)),
+            _ => None,
+        };
+        let p = no_lugar_do_vidro(p, px);
+        v.push(peca(p.r, p.radius, material));
+    }
+    v.retain(|p| p.w >= 4.0 && p.h >= 4.0);
+    Some(v)
+}
+/// o vidro desta janela pela lente do modo leve. false = não deu
+fn com_lente(e: &mut Entry) -> Result<bool> {
+    let px = (unsafe { GetDpiForWindow(e.hwnd) } as f32 / 96.0).max(0.5);
+    let Some(pecas) = pecas_da_lente(e, px) else { return Ok(false) };
+    if !lente_dwm::disponivel() {
+        return Ok(false);
+    }
+    if !e.lente {
+        alvo(e, true)?;
+        e.lente = true;
+    }
+    let nova = !lente_dwm::tem(e.hwnd);
+    if !lente_dwm::por(e.hwnd, &pecas, px) {
+        return Ok(false);
+    }
+    if nova {
+        let [opac, escala, cx, cy] = e.movimento;
+        lente_dwm::fade(e.hwnd, opac, escala, cx, cy);
+    }
+    ganchos_lente();
+    // o vidro, a cor e o fio de luz são da lente; aqui fica só o conteúdo
+    e.blur.SetIsVisible(false)?;
+    e.tint_brush.SetColor(ucol(0.0, 0.0, 0.0, 0.0))?;
+    if let Some(x) = &e.sheen {
+        x.SetIsVisible(false)?;
+    }
+    if let Some(x) = &e.rim {
+        x.SetIsVisible(false)?;
+    }
+    Ok(true)
+}
+fn sem_lente(e: &mut Entry) -> Result<()> {
+    if !e.lente {
+        return Ok(());
+    }
+    e.lente = false;
+    lente_dwm::tirar(e.hwnd);
+    alvo(e, false)
+}
+unsafe extern "system" fn evento_lente(_: HWINEVENTHOOK, ev: u32, h: HWND, obj: i32, child: i32, _: u32, _: u32) {
+    if !lente() || h.0.is_null() || !lente_dwm::alguma() {
+        return;
+    }
+    if ev != EVENT_SYSTEM_FOREGROUND && (obj != OBJID_WINDOW.0 || child != CHILDID_SELF as i32 || (GetAncestor(h, GA_ROOT) != h && !lente_dwm::espelhada(h))) {
+        return;
+    }
+    lente_dwm::evento(ev, h, if crate::leve::economia() { 33 } else { 16 });
+}
+/// das janelas do próprio Shell só interessam as de vidro (o Dock escondendo, um painel deslizando)
+unsafe extern "system" fn evento_lente_nosso(g: HWINEVENTHOOK, ev: u32, h: HWND, obj: i32, child: i32, a: u32, b: u32) {
+    if entry(h).is_some_and(|e| e.lente) {
+        evento_lente(g, ev, h, obj, child, a, b);
+    }
+}
+/// os avisos do Windows que mexem no espelho da lente, ligados quando a primeira peça a usa
+fn ganchos_lente() {
+    static LIGADOS: std::sync::Once = std::sync::Once::new();
+    LIGADOS.call_once(|| {
+        *lente_dwm::AO_CAIR.get() = Some(|| {
+            lente_dwm::reiniciar();
+            reload();
+        });
+        unsafe {
+            let fora = WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS;
+            SetWinEventHook(EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND, None, Some(evento_lente), 0, 0, WINEVENT_OUTOFCONTEXT);
+            SetWinEventHook(EVENT_OBJECT_DESTROY, EVENT_OBJECT_REORDER, None, Some(evento_lente), 0, 0, fora);
+            SetWinEventHook(EVENT_OBJECT_CLOAKED, EVENT_OBJECT_UNCLOAKED, None, Some(evento_lente), 0, 0, fora);
+            let eu = GetCurrentProcessId();
+            SetWinEventHook(EVENT_OBJECT_SHOW, EVENT_OBJECT_HIDE, None, Some(evento_lente_nosso), eu, 0, WINEVENT_OUTOFCONTEXT);
+            SetWinEventHook(EVENT_OBJECT_LOCATIONCHANGE, EVENT_OBJECT_LOCATIONCHANGE, None, Some(evento_lente_nosso), eu, 0, WINEVENT_OUTOFCONTEXT);
+        }
+        crate::jogo::gancho_posicao(evento_lente, WINEVENT_OUTOFCONTEXT | shell::sem_proprio()); // sai no modo jogo
+    });
+}
 fn apply(e: &mut Entry) -> Result<()> {
     if !e.has_set {
         return Ok(());
@@ -535,6 +671,9 @@ fn apply(e: &mut Entry) -> Result<()> {
     e.tint_brush.SetColor(ucol(t.r, t.g, t.b, t.a))?;
     let liq = s.liquid && !s.reduce;
     pecas_sem_real(e, false)?;
+    if !(liq && s.lente) {
+        sem_lente(e)?;
+    }
     if !liq {
         set_liquid_visible(e, false)?;
         rg::use_(e, false);
@@ -549,6 +688,12 @@ fn apply(e: &mut Entry) -> Result<()> {
     set_liquid_visible(e, true)?;
     // vidro real (captura + refração) quando ligado; senão fica o fosco do make_frost
     rg::use_(e, s.real && !e.menu_frost);
+    if s.lente {
+        if com_lente(e)? {
+            return Ok(());
+        }
+        sem_lente(e)?;
+    }
     if !e.pieces.is_empty() {
         // várias peças: a tinta e o contorno são de cada peça (desenhados por quem pediu)
         e.tint_brush.SetColor(ucol(0.0, 0.0, 0.0, 0.0))?;
@@ -675,6 +820,10 @@ pub fn sem_transparencia_windows() -> bool {
 }
 pub fn restart() {
     rg::reiniciar();
+    for e in st().entries.values_mut() {
+        let _ = sem_lente(e);
+    }
+    lente_dwm::reiniciar();
     reload();
 }
 pub fn reload() {
@@ -728,11 +877,17 @@ pub fn reload() {
     }
     if crate::leve::ativo() && !(manter_vidro_economia() && shell::setting("modo_leve", "auto") != "1") {
         s.real = false; // modo leve: sem o vidro real (com o vidro mantido na economia, só o modo leve forçado tira)
+        // vidro_leve: no lugar do fosco, o Liquid Glass desenhado pelo DWM (não sem a transparência do Windows: aí é a cor
+        // sólida, e nem no modo jogo)
+        s.lente = s.liquid && !s.reduce && set("vidro_leve", "0") == "1" && !SEM_TRANSP.load(std::sync::atomic::Ordering::Relaxed) && !crate::jogo::vidro_pausado();
+        if s.lente && st().comp.is_some() {
+            s.lente = lente_dwm::disponivel();
+        }
     }
     {
         // issue #31: diz quem segurou o vidro real
         static ULTIMO: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(-1);
-        let motivo = if !pedido || s.real {
+        let motivo = if !pedido || s.real || s.lente {
             0
         } else if rg::sem_captura() {
             1
@@ -766,7 +921,7 @@ pub fn reload() {
             log!("vidro: erro ao reaplicar ({:08X} {})", x.code().0 as u32, x.message());
         }
     }
-    log!("vidro: liquid={} estilo={} refração={:.2} reduzir={} tinta={:.2} real={} gpu={} fosco={} ({} janelas)", s.liquid as i32, if s.tinted { "tingido" } else { "nítido" }, s.refraction, s.reduce as i32, s.tint_k, s.real as i32, s.gpu as i32, s.frosted as i32, st().entries.len());
+    log!("vidro: liquid={} estilo={} refração={:.2} reduzir={} tinta={:.2} real={} gpu={} leve={} fosco={} ({} janelas)", s.liquid as i32, if s.tinted { "tingido" } else { "nítido" }, s.refraction, s.reduce as i32, s.tint_k, s.real as i32, s.gpu as i32, s.lente as i32, s.frosted as i32, st().entries.len());
 }
 /// opacidade da tinta conforme os ajustes
 pub fn adjust_alpha(mut a: f32) -> f32 {
@@ -834,6 +989,8 @@ pub fn attach(h: HWND) -> bool {
         let e = Entry {
             hwnd: h,
             target: Some(target),
+            lente: false,
+            movimento: [1.0, 1.0, 0.0, 0.0],
             root,
             blur,
             tint,
@@ -874,6 +1031,9 @@ pub fn attach(h: HWND) -> bool {
             ws_glass_cache: Vec::new(),
         };
         s.entries.insert(h.0 as isize, e);
+        if STYLE.get().lente && !lente_dwm::disponivel() {
+            STYLE.get().lente = false; // este Windows não aceita a receita: o fosco de sempre
+        }
         if STYLE.get().real && !rg::active() {
             rg::set_active(true); // o ajuste foi lido antes do primeiro vidro existir
         }
@@ -886,6 +1046,7 @@ pub fn attach(h: HWND) -> bool {
 }
 /// a janela vai ser destruída: solta o vidro dela
 pub fn detach(h: HWND) {
+    lente_dwm::tirar(h);
     st().entries.remove(&(h.0 as isize));
 }
 fn entry(h: HWND) -> Option<&'static mut Entry> {
@@ -996,6 +1157,10 @@ pub fn fade(h: HWND, opacity: f32, scale: f32, cx: f32, cy: f32) {
     let _ = e.root.SetOpacity(opacity.clamp(0.0, 1.0));
     let _ = e.root.SetCenterPoint(Vector3 { X: cx, Y: cy, Z: 0.0 });
     let _ = e.root.SetScale(Vector3 { X: scale, Y: scale, Z: 1.0 });
+    e.movimento = [opacity, scale, cx, cy];
+    if e.lente {
+        lente_dwm::fade(h, opacity, scale, cx, cy);
+    }
 }
 fn ms(v: f32) -> TimeSpan {
     TimeSpan { Duration: (v.max(1.0) * 10_000.0) as i64 }
@@ -1024,6 +1189,10 @@ pub fn fade_anim(h: HWND, cx: f32, cy: f32, escala: &[f32], opac: &[f32], passo_
         e.root.StartAnimation(&HSTRING::from("Opacity"), &o)?;
         e.root.StartAnimation(&HSTRING::from("Scale"), &sv)
     })();
+    e.movimento = [*opac.last().unwrap(), *escala.last().unwrap(), cx, cy];
+    if e.lente {
+        lente_dwm::fade_anim(h, cx, cy, escala, opac, passo_ms);
+    }
     if r.is_err() {
         fade(h, *opac.last().unwrap(), *escala.last().unwrap(), cx, cy);
     }
@@ -1038,6 +1207,10 @@ pub fn fade_out_anim(h: HWND, ms_: i32) {
         a.SetDuration(ms(ms_ as f32))?;
         e.root.StartAnimation(&HSTRING::from("Opacity"), &a)
     })();
+    e.movimento[0] = 0.0;
+    if e.lente {
+        lente_dwm::fade_out_anim(h, ms_);
+    }
     if r.is_err() {
         let _ = e.root.SetOpacity(0.0);
     }
@@ -1057,6 +1230,9 @@ pub fn set(h: HWND, w: f32, hgt: f32, radius: f32, tint: Cor) {
         // vidro real: redesenha sempre com o fundo atual (o seletor do Alt+Tab reabre no mesmo lugar)
         if e.real {
             rg::redraw_se_mudou(e);
+        }
+        if e.lente {
+            lente_dwm::seguir(h);
         }
         return;
     }
@@ -1166,6 +1342,9 @@ pub fn set_pieces(h: HWND, w: f32, hgt: f32, pieces: &[Piece], tint: Cor, min_fr
         }
         if e.real {
             rg::redraw_se_mudou(e); // o Central, o Spotlight e a Ilha chamam a cada quadro da animação
+        }
+        if e.lente {
+            lente_dwm::seguir(h);
         }
         return;
     }

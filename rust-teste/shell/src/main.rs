@@ -98,6 +98,7 @@ mod cantos;
 mod cantos_tela; // cantos arredondados na tela (Discord), cantos_tela
 mod central;
 mod composicao;
+mod lente_dwm; // o Liquid Glass do Modo leve pelo DWM, sem captura (vidro_leve=1)
 mod leve;
 mod ia_uso; // o uso do Claude Code e do Codex na barra de menus (barra_ia=1)
 mod ia_painel; // o painel aberto pelo item de IA da barra de menus

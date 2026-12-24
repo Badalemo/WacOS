@@ -1927,3 +1927,5 @@
 { L"Ctrl+V cola · Enter abre · Del tira · arraste para fora|Ctrl+V pastes · Enter opens · Del removes · drag out", L"Ctrl+V للصق · Enter للفتح · Del للإزالة · اسحب للخارج" },
 { L"processos|processes", L"عمليات" },
 { L"Enter de novo para encerrar todos|Press Enter again to kill all", L"اضغط Enter مرة أخرى لإنهاء الكل" },
+{ L"Liquid Glass leve", L"Liquid Glass خفيف" },
+{ L"No Modo leve, o vidro mostra e dobra o que está atrás, como o vidro real. Quem desenha é o Windows, então quase não usa o processador; usa um pouco mais a placa de vídeo do que o vidro fosco.", L"في الوضع الخفيف، يُظهر الزجاج ما خلفه ويكسره مثل الزجاج الحقيقي. يتولى Windows الرسم، لذا لا يكاد يستخدم المعالج، ويستخدم بطاقة الرسومات أكثر قليلًا من الزجاج الضبابي." },

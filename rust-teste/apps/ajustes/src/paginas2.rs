@@ -239,7 +239,7 @@ pub fn transparencia_efeitos() -> Page {
             ));
         }
     }
-    if liquid && !reduce && leve_on {
+    if liquid && !reduce && leve_on && setting("vidro_leve", "0") != "1" {
         p.groups.push(g(vec![mat, lg, real, gpu, lente, liquidas, onde_liq.clone(), alttab_liq.clone(), sem_liq.clone(), vel_anim.clone(), note("O Modo leve está ligado e deixa o vidro fosco. Para usar o vidro real, mude o Modo leve para Desligado, em Desempenho, mais abaixo."), frosted, refr, fio, redo], "Vidro", sub));
     } else if reduce {
         // issue #140: as opções de vidro ficam cinza; aqui diz por quê
@@ -280,7 +280,10 @@ pub fn transparencia_efeitos() -> Page {
     // issue #541: o vidro some na Economia de Energia do Windows; o vidro real do Liquid Glass pode continuar
     let mut eco = toggle("Manter o vidro na Economia de Energia", is1("vidro_economia", "0"), flag_set("vidro_economia"), "Com o Liquid Glass, o vidro continua transparente na bateria e com a Economia de Energia do Windows ligada, em vez da cor sólida. Gasta um pouco mais de bateria.");
     eco.enabled = liquid && !reduce;
-    p.groups.push(g(vec![leve, note("Menos vidro e animações a 60 quadros por segundo, para PCs com vídeo integrado ou pouca memória. No Automático, liga na bateria e em PCs com até 8 GB de memória ou 4 núcleos."), eco], "Desempenho", ""));
+    // vidro_leve (lente_dwm.rs no Shell): no modo leve, o Liquid Glass desenhado pelo DWM no lugar do vidro fosco
+    let mut vidro_leve = toggle("Liquid Glass leve", is1("vidro_leve", "0"), flag_set_rb("vidro_leve"), "No Modo leve, o vidro mostra e dobra o que está atrás, como o vidro real. Quem desenha é o Windows, então quase não usa o processador; usa um pouco mais a placa de vídeo do que o vidro fosco.");
+    vidro_leve.enabled = liquid && !reduce;
+    p.groups.push(g(vec![leve, note("Menos vidro e animações a 60 quadros por segundo, para PCs com vídeo integrado ou pouca memória. No Automático, liga na bateria e em PCs com até 8 GB de memória ou 4 núcleos."), vidro_leve, eco], "Desempenho", ""));
     p
 }
 pub fn shell_msg_window() -> Option<HWND> {

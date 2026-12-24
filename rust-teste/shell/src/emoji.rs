@@ -298,7 +298,7 @@ fn paint() {
                 br.SetColor(&tinta().0);
                 dc.FillRoundedRectangle(&rr(rf(0.0, 0.0, W, H), r_, r_), &br);
             }
-            if !backdrop::liquid() || !backdrop::real() {
+            if !backdrop::liquid() || !backdrop::refrata() {
                 if liquid::on() {
                     liquid::rim0(&rt, rf(0.0, 0.0, W, H), r_, ui::dark());
                 } else {

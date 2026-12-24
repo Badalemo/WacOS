@@ -1684,3 +1684,5 @@
 { L"Ctrl+V cola · Enter abre · Del tira · arraste para fora|Ctrl+V pastes · Enter opens · Del removes · drag out", L"Ctrl+V wkleja · Enter otwiera · Del usuwa · przeciągnij na zewnątrz" },
 { L"processos|processes", L"procesy" },
 { L"Enter de novo para encerrar todos|Press Enter again to kill all", L"Naciśnij Enter ponownie, aby zakończyć wszystkie" },
+{ L"Liquid Glass leve", L"Lekkie Liquid Glass" },
+{ L"No Modo leve, o vidro mostra e dobra o que está atrás, como o vidro real. Quem desenha é o Windows, então quase não usa o processador; usa um pouco mais a placa de vídeo do que o vidro fosco.", L"W trybie lekkim szkło pokazuje i załamuje to, co jest za nim, jak prawdziwe szkło. Rysuje je system Windows, więc prawie nie obciąża procesora; używa karty graficznej trochę bardziej niż szkło matowe." },

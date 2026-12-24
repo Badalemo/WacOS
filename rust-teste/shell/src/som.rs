@@ -830,7 +830,7 @@ pub(crate) fn glass_shape(g: &Glass, wpx: i32, hpx: i32, rpx: f32, tint: Cor, op
     if !g.glass {
         return;
     }
-    if liquid::on() && backdrop::real() {
+    if liquid::on() && backdrop::refrata() {
         backdrop::set_pieces(g.back, wpx as f32, hpx as f32, &[backdrop::Piece { r: rf(0.0, 0.0, wpx as f32, hpx as f32), radius: rpx, ..Default::default() }], tint, 16.0);
     } else {
         backdrop::set(g.back, wpx as f32, hpx as f32, rpx, tint);

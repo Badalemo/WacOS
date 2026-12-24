@@ -1585,3 +1585,5 @@
 { L"Texto Detectado", L"Detected Text" },
 { L"Adicionar Divisória", L"Add Divider" },
 { L"Remover Divisória", L"Remove Divider" },
+{ L"Liquid Glass leve", L"Lightweight Liquid Glass" },
+{ L"No Modo leve, o vidro mostra e dobra o que está atrás, como o vidro real. Quem desenha é o Windows, então quase não usa o processador; usa um pouco mais a placa de vídeo do que o vidro fosco.", L"In Lite mode, the glass shows and bends what is behind it, like real glass. Windows does the drawing, so it uses almost no processor time; it uses the graphics card a little more than frosted glass." },

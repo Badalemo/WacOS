@@ -771,7 +771,7 @@ fn paint() {
             if st.foto {
                 backdrop::foto_vidro_piso(&dc, rf(0.0, 0.0, W, h), r_, tinta().0);
             }
-            if !backdrop::liquid() || !backdrop::real() {
+            if !backdrop::liquid() || !backdrop::refrata() {
                 if liquid::on() {
                     liquid::rim0(&rt, rf(0.0, 0.0, W, h), r_, ui::dark());
                 } else {

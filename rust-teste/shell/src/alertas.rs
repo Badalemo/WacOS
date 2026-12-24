@@ -970,7 +970,7 @@ fn paint() {
         if leo() {
             paint_leopard(&dc, &br, h, r_);
         } else {
-            if !backdrop::liquid() || !backdrop::real() {
+            if !backdrop::liquid() || !backdrop::refrata() {
                 // com o vidro real o próprio vidro desenha o contorno
                 if liquid::on() {
                     liquid::rim0(&rt, rf(0.0, 0.0, aw(), h), r_, ui::dark());

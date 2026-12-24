@@ -3763,3 +3763,5 @@
 { L"Ctrl+V cola · Enter abre · Del tira · arraste para fora|Ctrl+V pastes · Enter opens · Del removes · drag out", L"Ctrl+V 貼上 · Enter 打開 · Del 移除 · 拖出" },
 { L"processos|processes", L"個程序" },
 { L"Enter de novo para encerrar todos|Press Enter again to kill all", L"再按一次 Enter 以全部結束" },
+{ L"Liquid Glass leve", L"輕量 Liquid Glass" },
+{ L"No Modo leve, o vidro mostra e dobra o que está atrás, como o vidro real. Quem desenha é o Windows, então quase não usa o processador; usa um pouco mais a placa de vídeo do que o vidro fosco.", L"在輕量模式下，玻璃會像真實玻璃一樣顯示並折射後面的內容。由 Windows 負責繪製，幾乎不佔用處理器；顯示卡用量比磨砂玻璃略高。" },

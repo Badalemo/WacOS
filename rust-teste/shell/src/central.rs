@@ -3321,7 +3321,7 @@ fn paint_tahoe() {
     if cs.foto.is_some() {
         return;
     }
-    let real = backdrop::real();
+    let real = backdrop::refrata();
     tglass_end(mo.fade, !real);
     veil_opacity(mo.fade);
     let (cx, cy) = (wpx as f32 * 0.80, 0.0);
@@ -3408,7 +3408,7 @@ unsafe fn paint_tahoe_on(dc: &ID2D1DeviceContext, k: f32, w_: f32, fade: f32, pi
     };
     let tint = tahoe_tint();
     let blue = ui::destaque_ou(col(0.04, 0.52, 1.0, 1.0));
-    let real = backdrop::real();
+    let real = backdrop::refrata();
     let grow = press_grow();
     let em_foto = cs.foto.is_some();
     let (tf_bold, tf_small, tf_tile) = (cs.tf_bold.clone().unwrap(), cs.tf_small.clone().unwrap(), cs.tf_tile.clone().unwrap());

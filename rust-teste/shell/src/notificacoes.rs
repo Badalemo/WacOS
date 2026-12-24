@@ -3666,7 +3666,7 @@ pub fn create(hi: HINSTANCE) -> bool {
             return false;
         }
         WND.store(st.wnd.0 as isize, Ordering::Relaxed);
-        st.real = backdrop::liquid() && backdrop::real() && backdrop::attach(st.back); // issue #51
+        st.real = backdrop::liquid() && backdrop::refrata() && backdrop::attach(st.back); // issue #51
         if !st.real {
             st.has_glass = glass_init(st.back, false);
         }

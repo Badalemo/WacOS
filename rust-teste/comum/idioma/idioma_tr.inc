@@ -2233,3 +2233,5 @@
 { L"Notas da versão|Release notes", L"Sürüm notları" },
 { L"Adicionar Divisória", L"Ayırıcı Ekle" },
 { L"Remover Divisória", L"Ayırıcıyı Kaldır" },
+{ L"Liquid Glass leve", L"Hafif Liquid Glass" },
+{ L"No Modo leve, o vidro mostra e dobra o que está atrás, como o vidro real. Quem desenha é o Windows, então quase não usa o processador; usa um pouco mais a placa de vídeo do que o vidro fosco.", L"Hafif modda cam, gerçek cam gibi arkasındakini gösterir ve büker. Çizimi Windows yapar, bu yüzden işlemciyi neredeyse hiç kullanmaz; ekran kartını buzlu camdan biraz daha fazla kullanır." },

@@ -1624,3 +1624,5 @@
 { L"Ctrl+V cola · Enter abre · Del tira · arraste para fora|Ctrl+V pastes · Enter opens · Del removes · drag out", L"Ctrl+V để dán · Enter để mở · Del để gỡ · kéo ra ngoài" },
 { L"processos|processes", L"tiến trình" },
 { L"Enter de novo para encerrar todos|Press Enter again to kill all", L"Nhấn Enter lần nữa để buộc thoát tất cả" },
+{ L"Liquid Glass leve", L"Liquid Glass nhẹ" },
+{ L"No Modo leve, o vidro mostra e dobra o que está atrás, como o vidro real. Quem desenha é o Windows, então quase não usa o processador; usa um pouco mais a placa de vídeo do que o vidro fosco.", L"Trong Chế độ nhẹ, kính hiển thị và bẻ cong những gì ở phía sau, giống như kính thật. Windows đảm nhận việc vẽ nên hầu như không dùng bộ xử lý; dùng card đồ họa nhiều hơn kính mờ một chút." },

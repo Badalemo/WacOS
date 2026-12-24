@@ -1589,3 +1589,5 @@
 { L"Ctrl+V cola · Enter abre · Del tira · arraste para fora|Ctrl+V pastes · Enter opens · Del removes · drag out", L"Ctrl+V でペースト · Enter で開く · Del で削除 · 外へドラッグ" },
 { L"processos|processes", L"プロセス" },
 { L"Enter de novo para encerrar todos|Press Enter again to kill all", L"もう一度 Enter ですべて終了" },
+{ L"Liquid Glass leve", L"軽量 Liquid Glass" },
+{ L"No Modo leve, o vidro mostra e dobra o que está atrás, como o vidro real. Quem desenha é o Windows, então quase não usa o processador; usa um pouco mais a placa de vídeo do que o vidro fosco.", L"軽量モードでも、リアルガラスのように背後のものが透けて屈折して見えます。描画は Windows が行うため、プロセッサはほとんど使いません。グラフィックスの使用量はすりガラスより少し増えます。" },
