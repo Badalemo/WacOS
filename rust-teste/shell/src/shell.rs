@@ -234,6 +234,11 @@ fn display_filter_matches_only_whole_device_names() {
 pub fn setting(key: &str, def: &str) -> String {
     SETTINGS.read().unwrap().get(key).cloned().unwrap_or_else(|| def.to_string())
 }
+/// só nos testes: muda um ajuste na memória, sem tocar no ajustes.txt
+#[cfg(test)]
+pub fn setting_no_teste(key: &str, val: &str) {
+    SETTINGS.write().unwrap().insert(key.to_string(), val.to_string());
+}
 pub fn app_matches(list: &str, path: &str) -> bool {
     let name = path.rsplit(['\\', '/']).next().unwrap_or("").to_lowercase();
     !name.is_empty() && list.split('|').any(|item| item == name)

@@ -2754,6 +2754,10 @@ pub fn is_hidden(h: HWND) -> bool {
     }
     true
 }
+/// remove o estado "oculto pelo Ocultar" quando a janela é restaurada por fora
+pub fn unhide(h: HWND) {
+    s().hidden.remove(&(h.0 as isize));
+}
 /// traz todas as janelas para frente (ou abre)
 /// apps de conversa que "fecham" para a bandeja e aceitam várias instâncias: sem janela visível, o .exe de novo abre um
 /// segundo app ("já conectado"); a janela que já existe volta pelo ícone da bandeja (tray::abrir_pelo_icone)

@@ -54,6 +54,8 @@ static HOOK_WANT: AtomicBool = AtomicBool::new(false);
 static HOOK_STARTING: AtomicBool = AtomicBool::new(false);
 static PAUSED: AtomicBool = AtomicBool::new(false);
 static WHEEL_SMOOTH_ON: AtomicBool = AtomicBool::new(false);
+static DOCK_CLOSE: AtomicBool = AtomicBool::new(false);
+static MC_CLOSE: AtomicBool = AtomicBool::new(false);
 static MOUSE_ACT_MEIO: AtomicU32 = AtomicU32::new(0);
 static MOUSE_ACT_X1: AtomicU32 = AtomicU32::new(0);
 static MOUSE_ACT_X2: AtomicU32 = AtomicU32::new(0);
@@ -105,6 +107,28 @@ fn is_modern_scroll_window(pt: POINT) -> bool {
     }
 }
 
+fn is_middle_close_surface(pt: POINT) -> bool {
+    unsafe {
+        let h = WindowFromPoint(pt);
+        if h.0.is_null() {
+            return false;
+        }
+        let root = GetAncestor(h, GA_ROOT);
+        for w in [h, root] {
+            if w.0.is_null() {
+                continue;
+            }
+            let cls = shell::class_name(w);
+            match cls.as_str() {
+                "ShellDock" | "ShellDockFundo" | "ShellDockMinimizadas" | "WacOSDockPrevia" => return DOCK_CLOSE.load(Ordering::Relaxed),
+                "ShellMissionControl" | "ShellMissionControlFechar" => return MC_CLOSE.load(Ordering::Relaxed),
+                _ => {}
+            }
+        }
+        false
+    }
+}
+
 unsafe extern "system" fn mouse_hook(code: i32, w_: WPARAM, l: LPARAM) -> LRESULT {
     let hk = HHOOK(HOOK.load(Ordering::Relaxed) as *mut _);
     if code != HC_ACTION as i32 || PAUSED.load(Ordering::Relaxed) {
@@ -123,7 +147,7 @@ unsafe extern "system" fn mouse_hook(code: i32, w_: WPARAM, l: LPARAM) -> LRESUL
     match msg {
         WM_MBUTTONDOWN => {
             let act = MOUSE_ACT_MEIO.load(Ordering::Relaxed);
-            if act != 0 && !wnd.0.is_null() {
+            if act != 0 && !wnd.0.is_null() && !is_middle_close_surface(ms.pt) {
                 EAT_MASK.fetch_or(1, Ordering::Relaxed);
                 let _ = PostMessageW(wnd, WM_MOUSE_ACT, WPARAM(act as usize), LPARAM(0));
                 return LRESULT(1);
@@ -260,6 +284,8 @@ pub fn reload() {
     let m_x2 = act_code(&shell::setting("mouse_botao_x2", "nada"));
     let smooth = shell::setting("rolagem_suave_win32", "0") == "1";
 
+    DOCK_CLOSE.store(crate::dock::middle_click_closes_one(), Ordering::Relaxed);
+    MC_CLOSE.store(shell::setting(comum::ajustes::MISSION_CONTROL_MIDDLE_CLOSE, "0") == "1", Ordering::Relaxed);
     MOUSE_ACT_MEIO.store(m_meio, Ordering::Relaxed);
     MOUSE_ACT_X1.store(m_x1, Ordering::Relaxed);
     MOUSE_ACT_X2.store(m_x2, Ordering::Relaxed);

@@ -49,6 +49,8 @@ const WM_MOUSELEAVE_: u32 = 0x02A3;
 #[derive(Clone, Default)]
 struct Win {
     h: HWND,
+    /// minimizada (mostrada com miniatura em cache do DWM ou cartão com título)
+    minimized: bool,
     /// PR #355: minimizada ou noutra Mesa (sem miniatura viva): um cartão com o título
     placeholder: bool,
     th: isize,
@@ -398,6 +400,46 @@ fn efb(h: HWND) -> Option<RECT> {
         .filter(|_| r.right > r.left && r.bottom > r.top)
         .map(|_| r)
 }
+pub(crate) fn minimized_screen_rect(normal: RECT, flags: u32, mon_rect: RECT, work_rect: RECT) -> RECT {
+    if flags & WPF_RESTORETOMAXIMIZED.0 != 0 {
+        return work_rect;
+    }
+    let (dx, dy) = (work_rect.left - mon_rect.left, work_rect.top - mon_rect.top);
+    RECT {
+        left: normal.left + dx,
+        top: normal.top + dy,
+        right: normal.right + dx,
+        bottom: normal.bottom + dy,
+    }
+}
+fn minimized_window_rect(h: HWND) -> Option<RECT> {
+    if let Some(r) = crate::genio::remembered_rect(h) {
+        return Some(r);
+    }
+    unsafe {
+        let mut wp = WINDOWPLACEMENT { length: std::mem::size_of::<WINDOWPLACEMENT>() as u32, ..Default::default() };
+        GetWindowPlacement(h, &mut wp).ok()?;
+        let hm = MonitorFromRect(&wp.rcNormalPosition, MONITOR_DEFAULTTONEAREST);
+        let mut mi = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
+        if !GetMonitorInfoW(hm, &mut mi).as_bool() {
+            return Some(wp.rcNormalPosition);
+        }
+        Some(minimized_screen_rect(wp.rcNormalPosition, wp.flags.0, mi.rcMonitor, mi.rcWork))
+    }
+}
+pub(crate) fn win_thumb_opacity(minimized: bool, picked: bool, closing: bool, p: f32) -> u8 {
+    if !minimized {
+        return 255;
+    }
+    let u = p.clamp(0.0, 1.0);
+    if !closing {
+        (255.0 * u).round() as u8
+    } else if picked {
+        255
+    } else {
+        (255.0 * (1.0 - u)).round() as u8
+    }
+}
 fn is_window_candidate(h: HWND, allow_shell_cloak: bool, allow_iconic: bool) -> Option<(RECT, u32)> {
     is_window_candidate_on(h, &s().mon, allow_shell_cloak, allow_iconic)
 }
@@ -434,14 +476,15 @@ fn is_window_candidate_on(h: HWND, mon: &RECT, allow_shell_cloak: bool, allow_ic
             return None;
         }
         if IsIconic(h).as_bool() {
-            let mut p = WINDOWPLACEMENT { length: std::mem::size_of::<WINDOWPLACEMENT>() as u32, ..Default::default() };
-            if GetWindowPlacement(h, &mut p).is_err() {
+            // minimizada: conta no monitor de onde ela estava (sem vazar de outras Mesas)
+            let r = minimized_window_rect(h)?;
+            if r.right - r.left < 60 || r.bottom - r.top < 40 {
                 return None;
             }
-            if MonitorFromRect(&p.rcNormalPosition, MONITOR_DEFAULTTONEAREST) != MonitorFromRect(mon, MONITOR_DEFAULTTONEAREST) {
+            if MonitorFromRect(&r, MONITOR_DEFAULTTONEAREST) != MonitorFromRect(mon, MONITOR_DEFAULTTONEAREST) {
                 return None;
             }
-            return Some((p.rcNormalPosition, cloaked));
+            return Some((r, cloaked));
         }
         let r = efb(h).unwrap_or_else(|| {
             let mut r = RECT::default();
@@ -455,9 +498,9 @@ fn is_window_candidate_on(h: HWND, mon: &RECT, allow_shell_cloak: bool, allow_ic
         IntersectRect(&mut x, &r, mon).as_bool().then_some((r, cloaked))
     }
 }
-fn wanted(h: HWND, mon: &RECT, app: Option<&str>, vdm: Option<&IVirtualDesktopManager>) -> bool {
+fn wanted(h: HWND, mon: &RECT, app: Option<&str>, show_minimized: bool, vdm: Option<&IVirtualDesktopManager>) -> bool {
     let expose = app.is_some();
-    let Some((_, _)) = is_window_candidate_on(h, mon, expose, expose) else {
+    let Some((_, _)) = is_window_candidate_on(h, mon, expose, expose || show_minimized) else {
         return false;
     };
     if let Some(id) = app {
@@ -472,12 +515,13 @@ fn wanted(h: HWND, mon: &RECT, app: Option<&str>, vdm: Option<&IVirtualDesktopMa
 }
 fn overview_windows(mon: &RECT, app: Option<&str>) -> Vec<HWND> {
     let st = s();
+    let show_minimized = shell::setting(comum::ajustes::MISSION_CONTROL_SHOW_MINIMIZED, "0") == "1";
     let vdm = if app.is_some() { None } else { ensure_vdm(st) };
     let mut windows = Vec::new();
     unsafe {
         let mut h = GetTopWindow(None).unwrap_or_default();
         while !h.0.is_null() {
-            if wanted(h, mon, app, vdm.as_ref()) {
+            if wanted(h, mon, app, show_minimized, vdm.as_ref()) {
                 windows.push(h);
             }
             h = GetWindow(h, GW_HWNDNEXT).unwrap_or_default();
@@ -688,14 +732,30 @@ fn make_windows(hs: &[HWND]) -> Vec<Win> {
             w.title = String::from_utf16_lossy(&t[..n.max(0) as usize]);
             let mut cloaked = 0u32;
             let _ = DwmGetWindowAttribute(h, DWMWA_CLOAKED, &mut cloaked as *mut _ as *mut _, 4);
-            w.placeholder = IsIconic(h).as_bool() || cloaked != 0;
-            if w.placeholder {
-                let mut p = WINDOWPLACEMENT { length: std::mem::size_of::<WINDOWPLACEMENT>() as u32, ..Default::default() };
-                if GetWindowPlacement(h, &mut p).is_ok() {
-                    w.frame = p.rcNormalPosition;
-                }
+            let iconic = IsIconic(h).as_bool();
+            w.minimized = iconic;
+            if iconic || cloaked != 0 {
+                w.frame = minimized_window_rect(h).unwrap_or(w.frame);
                 if w.frame.right - w.frame.left < 60 || w.frame.bottom - w.frame.top < 40 {
                     w.frame = RECT { left: st.mon.left, top: st.mon.top, right: st.mon.left + 640, bottom: st.mon.top + 400 };
+                }
+                if iconic && cloaked == 0 {
+                    match DwmRegisterThumbnail(st.wnd, h) {
+                        Ok(th) => {
+                            let sz = DwmQueryThumbnailSourceSize(th).unwrap_or_default();
+                            if sz.cx >= 60 && sz.cy >= 40 {
+                                w.th = th;
+                                w.src = RECT { left: 0, top: 0, right: sz.cx, bottom: sz.cy };
+                                w.placeholder = false;
+                            } else {
+                                let _ = DwmUnregisterThumbnail(th);
+                                w.placeholder = true;
+                            }
+                        }
+                        Err(_) => w.placeholder = true,
+                    }
+                } else {
+                    w.placeholder = true;
                 }
             } else {
                 match DwmRegisterThumbnail(st.wnd, h) {
@@ -703,7 +763,7 @@ fn make_windows(hs: &[HWND]) -> Vec<Win> {
                     Err(_) => w.placeholder = true,
                 }
             }
-            if bar() && !w.placeholder {
+            if bar() && !w.placeholder && !w.minimized {
                 w.mini = DwmRegisterThumbnail(st.wnd, h).unwrap_or(0);
             }
             log!("mission control: janela \"{}\" ({}) {}x{} ex={:08X}", w.title, class_of(h), w.frame.right - w.frame.left, w.frame.bottom - w.frame.top, GetWindowLongW(h, GWL_EXSTYLE) as u32);
@@ -722,18 +782,20 @@ fn bar_height_px(b: f32) -> f32 {
 }
 /// Área disponível para as janelas, descontando a barra de Mesas e o Dock.
 fn layout(b: f32) {
-    layout_windows(&mut s().wins, b);
+    let st = s();
+    layout_windows(&mut st.wins, b, st.mon);
 }
-fn layout_windows(wins: &mut [Win], b: f32) {
+fn layout_windows(wins: &mut [Win], b: f32, mon: RECT) {
     let n = wins.len();
     if n == 0 {
         return;
     }
     let k_ = sc();
     let top = bar_height_px(b) + 14.0 * k_;
-    // o Dock embaixo tira espaço de baixo; à esquerda ou à direita, daquele lado
+    // o Dock embaixo tira espaço de baixo; à esquerda ou à direita, daquele lado (só se há Dock visível neste monitor)
+    let dock_here = dock::has_on_monitor(unsafe { MonitorFromRect(&mon, MONITOR_DEFAULTTONEAREST) });
     let dpos = dock::posicao();
-    let rh = dock::reserved_height() as f32;
+    let rh = if dock_here { dock::reserved_height() as f32 } else { 0.0 };
     let (dock_b, dock_l, dock_r) = (if dpos == 0 { rh } else { 0.0 }, if dpos == 1 { rh } else { 0.0 }, if dpos == 2 { rh } else { 0.0 });
     let bottom = hh() - dock_b - 18.0 * k_;
     let mut area = rf(dock_l + 28.0 * k_, top, ww() - dock_r - 28.0 * k_, bottom);
@@ -742,7 +804,7 @@ fn layout_windows(wins: &mut [Win], b: f32) {
         area.left = dock_l + 20.0 * k_;
         area.right = ww() - dock_r - 20.0 * k_;
         area.top = top.max(80.0 * k_);
-        area.bottom = hh() - if dpos == 0 { 104.0 * k_ } else { 24.0 * k_ };
+        area.bottom = hh() - if dock_here && dpos == 0 { 104.0 * k_ } else { 24.0 * k_ };
     }
     let frames: Vec<_> = wins.iter().map(|w| w.frame).collect();
     for (window, target) in wins.iter_mut().zip(overview_targets(&frames, area, 34.0 * k_)) {
@@ -951,6 +1013,7 @@ fn update_thumbs() {
         }
     }
     let main_op = if st.dragging && st.drag_desk_win.is_some() && st.drop_target == DropTarget::Desk(st.cur) { 215 } else { 255 };
+    let p = progress();
     // "Animações líquidas": a janela apertada incha e estica para o dedo (PressEffect do rust-glass na miniatura)
     let liq = comum::liquido::em_tudo() && !st.dragging && !st.closing;
     for (i, w) in st.wins.iter().enumerate() {
@@ -958,8 +1021,12 @@ fn update_thumbs() {
         if liq {
             dst = toque_janela(i as i32 == st.hover, i, dst, st.wnd);
         }
+        if w.th == 0 {
+            continue;
+        }
+        let op = ((win_thumb_opacity(w.minimized, w.h == st.pick, st.closing, p) as u16 * main_op as u16) / 255) as u8;
         unsafe {
-            let _ = DwmUpdateThumbnailProperties(w.th, &thumb_props(dst, w.src, !st.comp_anim, main_op));
+            let _ = DwmUpdateThumbnailProperties(w.th, &thumb_props(dst, w.src, !st.comp_anim && op > 0, op));
         }
     }
 }
@@ -1087,7 +1154,7 @@ unsafe fn text(dc: &ID2D1DeviceContext, t: &str, tf: &Option<IDWriteTextFormat>,
 }
 unsafe fn draw_preview(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, w: &Win, r: RectF, title: bool) {
     let tf = &s().tf_title;
-    if w.placeholder || IsIconic(w.h).as_bool() {
+    if w.placeholder {
         let dark = ui::dark();
         br.SetColor(&if dark { col(0.12, 0.13, 0.15, 0.98) } else { col(0.92, 0.93, 0.95, 0.98) });
         dc.FillRoundedRectangle(&rr(r, 10.0, 10.0), br);
@@ -1325,7 +1392,7 @@ unsafe fn draw(dc: &ID2D1DeviceContext, k: f32) {
         draw_preview(dc, &br, w, dips(current(w)), title);
     }
     // janela sob o mouse: contorno azul e o título embaixo
-    let hover_card = st.hover >= 0 && (st.hover as usize) < st.wins.len() && { let w = &st.wins[st.hover as usize]; w.placeholder || IsIconic(w.h).as_bool() };
+    let hover_card = st.hover >= 0 && (st.hover as usize) < st.wins.len() && st.wins[st.hover as usize].placeholder;
     if hover_card && !st.closing && !st.comp_anim {
         let c = current(&st.wins[st.hover as usize]);
         br.SetColor(&ui::destaque_ou(col(0.04, 0.52, 1.0, 1.0)));
@@ -1353,7 +1420,8 @@ unsafe fn draw(dc: &ID2D1DeviceContext, k: f32) {
             let tww = (ttw + 24.0).min(d.right - d.left + 80.0);
             let cx = (d.left + d.right) / 2.0;
             let mut tr_ = rf(cx - tww / 2.0, d.bottom + 10.0, cx + tww / 2.0, d.bottom + 36.0);
-            if tr_.bottom > hd - if dock::posicao() == 0 { dock::reserved_height() as f32 } else { 0.0 } / k {
+            let dock_here = dock::has_on_monitor(MonitorFromRect(&st.mon, MONITOR_DEFAULTTONEAREST));
+            if tr_.bottom > hd - if dock_here && dock::posicao() == 0 { dock::reserved_height() as f32 } else { 0.0 } / k {
                 tr_.top = d.bottom - 34.0;
                 tr_.bottom = d.bottom - 8.0;
             }
@@ -1899,12 +1967,17 @@ fn finish() {
                 crate::sombras::prepare_workspace_switch();
                 switched_by_expose = crate::mesas::switch_to_window(pick);
             }
+            apps::unhide(pick);
             let mut restored_by_genie = false;
-            if IsIconic(pick).as_bool() {
+            let minimized = IsIconic(pick).as_bool();
+            if minimized {
                 restored_by_genie = crate::genio::restore_auto(pick);
                 if !restored_by_genie {
                     let _ = ShowWindowAsync(pick, SW_RESTORE);
                 }
+            }
+            if minimized && !restored_by_genie && apps::refresh() {
+                dock::update();
             }
             if !restored_by_genie && GetForegroundWindow() != pick {
                 shell::traz_pra_frente(pick);
@@ -2045,11 +2118,10 @@ fn place_x() {
         let _ = SetWindowPos(st.x_wnd, HWND_TOPMOST, x, y, n, n, SWP_NOACTIVATE | SWP_SHOWWINDOW);
     }
 }
-/// clicou no X: pede para a janela fechar e ela sai do Mission Control (as outras se rearrumam). Se ela não fechar
-/// (pergunta se quer salvar), o Mission Control fecha com ela na frente para responder.
-fn close_hovered() {
+/// clicou no X (ou botão do meio): pede para a janela fechar e ela sai do Mission Control (as outras se rearrumam).
+/// Se ela não fechar (pergunta se quer salvar), o Mission Control fecha com ela na frente para responder.
+fn close_win(t: HWND) {
     let st = s();
-    let t = st.x_for;
     if t.0.is_null() || st.closing {
         return;
     }
@@ -2078,6 +2150,9 @@ fn close_hovered() {
         SetTimer(st.wnd, T_XCHECK, 500, None);
     }
 }
+fn close_hovered() {
+    close_win(s().x_for);
+}
 unsafe extern "system" fn x_proc(h: HWND, m: u32, w_: WPARAM, l: LPARAM) -> LRESULT {
     let st = s();
     match m {
@@ -2099,6 +2174,12 @@ unsafe extern "system" fn x_proc(h: HWND, m: u32, w_: WPARAM, l: LPARAM) -> LRES
         WM_LBUTTONDOWN => LRESULT(0),
         WM_LBUTTONUP => {
             close_hovered();
+            LRESULT(0)
+        }
+        WM_MBUTTONUP => {
+            if middle_click_closes_windows() {
+                close_hovered();
+            }
             LRESULT(0)
         }
         WM_SETCURSOR => {
@@ -2598,6 +2679,15 @@ unsafe extern "system" fn proc_(h: HWND, m: u32, w_: WPARAM, l: LPARAM) -> LRESU
             close(HWND::default());
             LRESULT(0)
         }
+        WM_MBUTTONUP => {
+            if !st.closing && !st.comp_anim && middle_click_closes_windows() {
+                let hit = hit_window(px_of(l));
+                if hit >= 0 {
+                    close_win(st.wins[hit as usize].h);
+                }
+            }
+            LRESULT(0)
+        }
         WM_KEYDOWN => {
             if w_.0 as u16 == VK_ESCAPE.0 {
                 close(HWND::default());
@@ -2657,6 +2747,9 @@ unsafe extern "system" fn proc_(h: HWND, m: u32, w_: WPARAM, l: LPARAM) -> LRESU
         WM_MOUSEACTIVATE => LRESULT(MA_ACTIVATE as isize),
         _ => DefWindowProcW(h, m, w_, l),
     }
+}
+fn middle_click_closes_windows() -> bool {
+    shell::setting(comum::ajustes::MISSION_CONTROL_MIDDLE_CLOSE, "0") == "1"
 }
 /// o monitor de onde o Mission Control foi chamado (o do ponteiro, como no Mac), com o primário de reserva
 pub(crate) fn primary_mon() -> RECT {
@@ -3066,7 +3159,7 @@ pub fn expose_begin(mon: RECT, dx: f32) {
     st.hover = -1;
     place_x();
     let mut wins = make_windows(&hs);
-    layout_windows(&mut wins, 0.0);
+    layout_windows(&mut wins, 0.0, mon);
     for w in &mut wins {
         w.from = w.to;
     }
@@ -3290,8 +3383,8 @@ fn toggle_on_monitor(mon: RECT) {
     }
     collect();
     collect_desk_wins();
-    // PR #355: com cartões (ou no Exposé do app) fica o desenho comum, sem o compositor
-    let tem_cartoes = st.wins.iter().any(|w| w.placeholder);
+    // PR #355: com cartões ou minimizadas (ou no Exposé do app) fica o desenho comum, sem o compositor
+    let tem_cartoes = st.wins.iter().any(|w| w.placeholder || w.minimized);
     st.comp = !tem_cartoes && !app_expose() && shell::setting("mc_motor", "composicao") == "composicao" && comp_init();
     if !st.comp {
         if st.cd.is_some() && st.cwins.is_some() {
@@ -3551,5 +3644,44 @@ mod missioncontrol_tests {
         let first = calc_desk_thumb_rect(0, 8, 900.0, 1600.0);
         let last = calc_desk_thumb_rect(7, 8, 900.0, 1600.0);
         assert!(first.left >= 0.0 && last.right <= 900.0 - 50.0, "strip must stay inside narrow screen");
+    }
+
+    #[test]
+    fn minimized_screen_rect_handles_work_offset_and_maximized_restore() {
+        let mon = RECT { left: 0, top: 0, right: 1920, bottom: 1080 };
+        let work = RECT { left: 0, top: 32, right: 1920, bottom: 1080 };
+        let norm = RECT { left: 100, top: 100, right: 900, bottom: 700 };
+        assert_eq!(
+            minimized_screen_rect(norm, 0, mon, work),
+            RECT { left: 100, top: 132, right: 900, bottom: 732 }
+        );
+
+        let mon2 = RECT { left: 1920, top: 0, right: 3840, bottom: 1080 };
+        let work2 = RECT { left: 1920, top: 32, right: 3840, bottom: 1040 };
+        let norm2 = RECT { left: 2000, top: 50, right: 2800, bottom: 650 };
+        assert_eq!(
+            minimized_screen_rect(norm2, 0, mon2, work2),
+            RECT { left: 2000, top: 82, right: 2800, bottom: 682 }
+        );
+
+        assert_eq!(
+            minimized_screen_rect(norm2, WPF_RESTORETOMAXIMIZED.0, mon2, work2),
+            work2
+        );
+    }
+
+    #[test]
+    fn win_thumb_opacity_handles_non_minimized_open_and_close() {
+        assert_eq!(win_thumb_opacity(false, false, false, 0.0), 255);
+        assert_eq!(win_thumb_opacity(false, false, true, 0.9), 255);
+
+        assert_eq!(win_thumb_opacity(true, false, false, 0.0), 0);
+        assert_eq!(win_thumb_opacity(true, false, false, 0.5), 128);
+        assert_eq!(win_thumb_opacity(true, false, false, 1.0), 255);
+
+        assert_eq!(win_thumb_opacity(true, true, true, 0.8), 255);
+        assert_eq!(win_thumb_opacity(true, false, true, 0.0), 255);
+        assert_eq!(win_thumb_opacity(true, false, true, 0.5), 128);
+        assert_eq!(win_thumb_opacity(true, false, true, 1.0), 0);
     }
 }

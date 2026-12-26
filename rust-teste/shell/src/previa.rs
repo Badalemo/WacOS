@@ -58,6 +58,8 @@ struct S {
     rastreando: bool,
     /// o ponteiro sobre o botão de fechar da miniatura em `hover`
     x_hover: bool,
+    /// aberta manualmente pelo botão do meio no Dock (mostra mesmo com `dock_previa` desligado)
+    manual: bool,
     /// as janelas que mandamos fechar há pouco (e quando): o Dock ainda as lista até o app fechar de fato
     fechadas: Vec<(HWND, u64)>,
 }
@@ -103,6 +105,45 @@ pub fn fechando() -> bool {
 /// ligado nos Ajustes (Mesa e Dock > Prévia das janelas)
 pub fn ligado() -> bool {
     shell::setting("dock_previa", "0") == "1"
+}
+fn limpa_fechadas(st: &mut S) {
+    let agora = agora_ms();
+    st.fechadas.retain(|f| agora.saturating_sub(f.1) < 2000);
+}
+pub fn marcar_fechada(h: HWND) {
+    let st = s();
+    limpa_fechadas(st);
+    if !st.fechadas.iter().any(|f| f.0 == h) {
+        st.fechadas.push((h, agora_ms()));
+    }
+}
+pub fn esta_fechada(h: HWND) -> bool {
+    let st = s();
+    limpa_fechadas(st);
+    st.fechadas.iter().any(|f| f.0 == h)
+}
+pub fn aberta_para(wins: &[(HWND, String)]) -> bool {
+    let st = s();
+    st.aberto && !wins.is_empty() && st.wins.iter().map(|w| w.0).eq(wins.iter().map(|w| w.0))
+}
+/// abre na hora (ex.: botão do meio num app com várias janelas), mesmo com `dock_previa` desligado
+pub fn abrir_agora(wins: Vec<(HWND, String)>, anchor: POINT, pos: i32, sc: f32) {
+    let st = s();
+    limpa_fechadas(st);
+    let wins: Vec<(HWND, String)> = wins.into_iter().filter(|w| !st.fechadas.iter().any(|f| f.0 == w.0)).collect();
+    if wins.is_empty() || !cria() {
+        return;
+    }
+    unsafe {
+        let _ = KillTimer(st.wnd, T_ABRE);
+        let _ = KillTimer(st.wnd, T_FECHA);
+    }
+    st.quer = wins.into_iter().take(MAX_JANELAS).collect();
+    st.anchor = anchor;
+    st.pos = pos;
+    st.sc = if sc > 0.0 { sc } else { 1.0 };
+    st.manual = true;
+    mostra();
 }
 
 fn cria() -> bool {
@@ -173,7 +214,11 @@ pub fn quer(wins: Vec<(HWND, String)>, anchor: POINT, pos: i32, sc: f32) {
     st.sc = sc;
     unsafe {
         if st.aberto {
-            mostra(); // já aberto: o do vizinho na hora, como no Mac
+            if st.manual {
+                SetTimer(st.wnd, T_ABRE, atraso().max(250), None);
+            } else {
+                mostra(); // já aberto: o do vizinho na hora, como no Mac
+            }
         } else {
             SetTimer(st.wnd, T_ABRE, atraso(), None);
         }
@@ -190,7 +235,8 @@ pub fn solta() {
         let _ = KillTimer(st.wnd, T_ABRE);
         if st.aberto && !st.fechando {
             st.fechando = true;
-            SetTimer(st.wnd, T_FECHA, 350, None);
+            let delay = if st.manual { 650 } else { 350 };
+            SetTimer(st.wnd, T_FECHA, delay, None);
         }
     }
 }
@@ -204,6 +250,7 @@ pub fn esconde() {
     st.quer.clear();
     st.aberto = false;
     st.fechando = false;
+    st.manual = false;
     st.hover = -1;
     unsafe {
         let _ = KillTimer(st.wnd, T_ABRE);
@@ -263,6 +310,7 @@ pub fn esconde_ja() {
     st.cells.clear();
     st.aberto = false;
     st.fechando = false;
+    st.manual = false;
     st.hover = -1;
     st.rastreando = false;
     st.alfa = 0.0;
@@ -523,9 +571,10 @@ fn fecha(i: usize) {
 fn ativa(i: usize) {
     let Some((h, _)) = s().wins.get(i).cloned() else { return };
     esconde();
+    crate::apps::unhide(h);
     unsafe {
         if IsIconic(h).as_bool() {
-            let _ = ShowWindowAsync(h, SW_RESTORE);
+            shell::restaurar(h);
         }
     }
     shell::traz_pra_frente(h);
@@ -582,6 +631,7 @@ unsafe extern "system" fn proc_(h: HWND, m: u32, w_: WPARAM, l: LPARAM) -> LRESU
         WM_MOUSEMOVE => {
             let _ = KillTimer(h, T_FECHA);
             st.fechando = false;
+            st.manual = false;
             if !st.rastreando {
                 let mut tme = TRACKMOUSEEVENT { cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32, dwFlags: TME_LEAVE, hwndTrack: h, dwHoverTime: 0 };
                 let _ = TrackMouseEvent(&mut tme);
@@ -623,6 +673,17 @@ unsafe extern "system" fn proc_(h: HWND, m: u32, w_: WPARAM, l: LPARAM) -> LRESU
             }
             return LRESULT(0);
         }
+        WM_MBUTTONUP => {
+            if !crate::dock::middle_click_closes_one() {
+                return LRESULT(0);
+            }
+            let (x, y) = ((l.0 & 0xFFFF) as i16 as i32, ((l.0 >> 16) & 0xFFFF) as i16 as i32);
+            let i = if no_fechar(x, y) { st.hover } else { hit(x, y) };
+            if i >= 0 {
+                fecha(i as usize);
+            }
+            return LRESULT(0);
+        }
         WM_PAINT => {
             let mut ps = PAINTSTRUCT::default();
             BeginPaint(h, &mut ps);
@@ -634,4 +695,42 @@ unsafe extern "system" fn proc_(h: HWND, m: u32, w_: WPARAM, l: LPARAM) -> LRESU
         _ => {}
     }
     DefWindowProcW(h, m, w_, l)
+}
+
+#[cfg(test)]
+mod testes {
+    use super::*;
+
+    /// com as duas opções do Dock ligadas, o botão do meio na prévia fecha a janela (fechar o app é só no ícone)
+    #[test]
+    fn botao_do_meio_na_previa_fecha_a_janela() {
+        let opcoes = |fecha_app: &str, fecha_janela: &str| {
+            shell::setting_no_teste("dock_meio_fecha", fecha_app);
+            shell::setting_no_teste(comum::ajustes::DOCK_MIDDLE_CLOSE_WINDOW, fecha_janela);
+        };
+        let clique = || unsafe {
+            let alvo = CreateWindowExW(WINDOW_EX_STYLE(0), w!("STATIC"), w!(""), WS_POPUP, 0, 0, 10, 10, None, None, None, None).unwrap();
+            let st = s();
+            st.hover = -1;
+            st.wins = vec![(alvo, String::new())];
+            st.cells = vec![RECT { left: 0, top: 0, right: 100, bottom: 100 }];
+            proc_(HWND::default(), WM_MBUTTONUP, WPARAM(0), LPARAM(50 << 16 | 50));
+            let mut m = MSG::default();
+            let fechou = PeekMessageW(&mut m, alvo, WM_CLOSE, WM_CLOSE, PM_REMOVE).as_bool();
+            let _ = DestroyWindow(alvo);
+            st.wins.clear();
+            st.cells.clear();
+            st.fechadas.clear();
+            fechou
+        };
+        opcoes("1", "1");
+        let com_as_duas = clique();
+        opcoes("0", "1");
+        let so_janela = clique();
+        opcoes("1", "0");
+        let so_app = clique();
+        opcoes("0", "0");
+        assert!(com_as_duas && so_janela);
+        assert!(!so_app);
+    }
 }
