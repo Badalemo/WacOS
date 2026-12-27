@@ -1385,12 +1385,25 @@ fn extract_mvod_m3u8(html: &str) -> Option<String> {
     let me = mk + html[mk..].find(".m3u8")? + 5;
     Some(html[mk..me].to_string())
 }
-fn query_itunes_art(term: &str, primary_artist: &str) -> Option<(u32, u32, Vec<u8>)> {
+// A busca também tenta melhorar uma miniatura válida do app. A ordem dos
+// resultados não garante que sejam da mesma faixa ou da mesma edição.
+fn escolhe_capa<'a>(songs: &'a [ItunesSong], title: &str, primary_artist: &str, album: &str) -> Option<&'a ItunesSong> {
+    let title = norm_words(title);
+    let artist = norm_words(primary_artist);
+    let album = norm_words(album);
+    if title.is_empty() {
+        return None;
+    }
+    songs.iter().find(|s| {
+        !s.artwork_100.is_empty()
+            && norm_words(&s.track) == title
+            && (artist.is_empty() || norm_words(&primary_artist_str(&s.artist)) == artist)
+            && (album.is_empty() || norm_words(&s.collection) == album)
+    })
+}
+fn query_itunes_art(term: &str, title: &str, primary_artist: &str, album: &str) -> Option<(u32, u32, Vec<u8>)> {
     let songs = query_itunes_songs(term, 4);
-    let pick = songs
-        .iter()
-        .find(|s| !s.artwork_100.is_empty() && artists_match(primary_artist, primary_artist, &s.artist))
-        .or_else(|| songs.iter().find(|s| !s.artwork_100.is_empty()))?;
+    let pick = escolhe_capa(&songs, title, primary_artist, album)?;
     let url = pick.artwork_100.replace("100x100bb", "600x600bb");
     decode_bytes(&http_get(&url)?)
 }
@@ -1575,24 +1588,27 @@ fn fetch_apple_motion_mp4(titulo: &str, artista: &str, album: &str) -> Option<St
     }
     Some(dest.to_string_lossy().into_owned())
 }
-fn capa_da_internet(titulo: &str, artista: &str) -> Option<(u32, u32, Vec<u8>)> {
-    let (clean_t, base_t, clean_a, primary, _) = clean_track_artist_for_lookup(titulo, artista, "");
+fn capa_da_internet(titulo: &str, artista: &str, album: &str, upgrade: bool) -> Option<(u32, u32, Vec<u8>)> {
+    let (clean_t, base_t, clean_a, primary, _) = clean_track_artist_for_lookup(titulo, artista, album);
+    if upgrade && primary.is_empty() {
+        return None;
+    }
     if !primary.is_empty() {
-        if let Some(res) = query_itunes_art(&format!("{primary} {clean_t}"), &primary) {
+        if let Some(res) = query_itunes_art(&format!("{primary} {clean_t}"), &clean_t, &primary, album) {
             return Some(res);
         }
         if base_t != clean_t && !base_t.is_empty() {
-            if let Some(res) = query_itunes_art(&format!("{primary} {base_t}"), &primary) {
+            if let Some(res) = query_itunes_art(&format!("{primary} {base_t}"), &clean_t, &primary, album) {
                 return Some(res);
             }
         }
     }
     if norm_words(&clean_a) != norm_words(&primary) && !clean_a.is_empty() {
-        if let Some(res) = query_itunes_art(&format!("{clean_a} {clean_t}"), &primary) {
+        if let Some(res) = query_itunes_art(&format!("{clean_a} {clean_t}"), &clean_t, &primary, album) {
             return Some(res);
         }
     }
-    query_itunes_art(clean_t.trim(), &primary)
+    query_itunes_art(clean_t.trim(), &clean_t, &primary, album)
 }
 /// GitHub #197: espera um pedido WinRT da mídia no máximo `ms`. O .get() esperava para sempre por um app que não
 /// responde (a thread da mídia parava e a ilha ficava presa no estado antigo); passado o prazo, o pedido é cancelado
@@ -1838,8 +1854,9 @@ fn read_session(ses: &GlobalSystemMediaTransportControlsSession, cmds: Vec<(i32,
     if out.has && settled {
         *last_key = key.clone(); // só trava a faixa com a capa resolvida
         if let Some((ht, ha, orig_hash, orig_w, orig_h)) = hi_upgrade {
+            let album = out.album.clone();
             std::thread::spawn(move || {
-                let net = capa_da_internet(&ht, &ha);
+                let net = capa_da_internet(&ht, &ha, &album, orig_hash != 0);
                 if orig_hash == 0 {
                     log!("ilha: '{ht}' sem capa do app; {}", if net.is_some() { "capa da internet" } else { "nem na internet" });
                 }
@@ -11157,5 +11174,43 @@ mod capas_tests {
             guarda_capa(&format!("b{i}"), img(3));
         }
         assert!(capa_guardada("a").is_none());
+    }
+}
+
+#[cfg(test)]
+mod escolha_capa_tests {
+    use super::{escolhe_capa, ItunesSong};
+
+    fn song(track: &str, artist: &str, collection: &str) -> ItunesSong {
+        ItunesSong {
+            track: track.into(),
+            artist: artist.into(),
+            collection: collection.into(),
+            collection_url: String::new(),
+            artwork_100: "cover".into(),
+        }
+    }
+
+    #[test]
+    fn pula_outra_faixa_e_outra_edicao_do_mesmo_artista() {
+        let songs = [song("Sul", "Lua", "Dia"), song("Norte", "Lua", "Ao vivo"), song("Norte", "Lua", "Dia")];
+        let pick = escolhe_capa(&songs, "NORTE", "lua", "dia").unwrap();
+        assert_eq!((pick.track.as_str(), pick.collection.as_str()), ("Norte", "Dia"));
+    }
+
+    #[test]
+    fn sem_correspondencia_nao_substitui_a_capa_do_app() {
+        let songs = [song("Norte", "Lua Azul", "Dia"), song("Norte (Live)", "Lua", "Dia")];
+        assert!(escolhe_capa(&songs, "Norte", "Lua", "Dia").is_none());
+        assert!(escolhe_capa(&songs, "Norte", "Sol", "").is_none());
+    }
+
+    #[test]
+    fn aceita_metadados_parciais_e_ignora_resultado_sem_imagem() {
+        let mut songs = [song("北方", "月", "白天"), song("北方", "月", "夜晚")];
+        songs[0].artwork_100.clear();
+        assert_eq!(escolhe_capa(&songs, "北方", "月", "").unwrap().collection, "夜晚");
+        assert!(escolhe_capa(&songs, "北方", "", "").is_some());
+        assert!(escolhe_capa(&songs, "", "", "").is_none());
     }
 }
