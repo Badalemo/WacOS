@@ -542,7 +542,7 @@ fn bin(op: &str, x: f64, y: f64) -> f64 {
         }
         "^" => x.powf(y),
         "√" => yroot(x, y),
-        "log" => x.ln() / y.ln(),
+        "log" if x.is_finite() && x > 0.0 && y.is_finite() && y > 0.0 && y != 1.0 => x.ln() / y.ln(),
         _ => f64::NAN,
     }
 }
@@ -614,7 +614,7 @@ impl<'a> Parser<'a> {
                 v: match k {
                     TK::Pow => x.v.powf(y.v),
                     TK::YRoot => yroot(x.v, y.v),
-                    _ => x.v.ln() / y.v.ln(),
+                    _ => bin("log", x.v, y.v),
                 },
                 pct: false,
             };
@@ -3817,6 +3817,20 @@ mod testes {
             baselines: HashMap::new(),
             foto_size: Some((1.0, 1.0)),
         });
+    }
+    #[test]
+    fn logarithm_checks_domain_in_both_modes() {
+        let log_y = |x, base| {
+            eval(vec![tk(TK::Val, "", x, false), tk(TK::LogY, "", 0.0, false), tk(TK::Val, "", base, false)]).unwrap()
+        };
+        for (x, base) in [(8.0, 0.0), (8.0, -0.0), (8.0, 1.0), (8.0, -2.0), (0.0, 2.0), (-1.0, 2.0), (8.0, f64::INFINITY)] {
+            assert!(log_y(x, base).is_nan(), "expression: log base {base} of {x}");
+            assert!(bin("log", x, base).is_nan(), "RPN: log base {base} of {x}");
+        }
+        for (x, base, expected) in [(8.0, 2.0, 3.0), (8.0, 0.5, -3.0), (1.0, 10.0, 0.0)] {
+            assert!((log_y(x, base) - expected).abs() < 1e-12);
+            assert!((bin("log", x, base) - expected).abs() < 1e-12);
+        }
     }
     #[test]
     fn roots_and_factorials_respect_numeric_limits() {
