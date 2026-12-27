@@ -2016,6 +2016,15 @@ fn window_over_dock() -> bool {
         c.hit
     }
 }
+/// há outro monitor encostado na borda do Dock, na altura do ponteiro?
+fn monitor_depois_da_borda(c: POINT, mon: &RECT) -> bool {
+    let fora = match pos() {
+        1 => POINT { x: mon.left - 1, y: c.y },
+        2 => POINT { x: mon.right, y: c.y },
+        _ => POINT { x: c.x, y: mon.bottom },
+    };
+    unsafe { !MonitorFromPoint(fora, MONITOR_DEFAULTTONULL).is_invalid() }
+}
 /// esconder agora? sempre (ocultação comum) ou só com janela por cima (inteligente); o mouse na borda mostra
 fn want_hidden() -> bool {
     let mut c = POINT::default();
@@ -2031,7 +2040,11 @@ fn want_hidden() -> bool {
         _ => mon.bottom - 1 - c.y,
     };
     let bg = d().bg;
-    let near_edge = along && dist >= 0 && (dist <= 1 || (d().reveal > 0.5 && dist < ((bg.bottom - bg.top + 30.0) * k) as i32));
+    // com outro monitor logo depois da borda o ponteiro não para nela, passa direto: ali a área que chama o Dock vai até
+    // a barrinha (10 pt); o monitor só é procurado com o ponteiro já nessa faixa
+    let na_faixa = along && (0..(10.0 * k).round() as i32).contains(&dist);
+    let chama = dist <= 1 || (na_faixa && monitor_depois_da_borda(c, &mon));
+    let near_edge = along && dist >= 0 && (chama || (d().reveal > 0.5 && dist < ((bg.bottom - bg.top + 30.0) * k) as i32));
     let now = unsafe { GetTickCount() };
     if d().smart && now.wrapping_sub(d().cover_at) >= 100 {
         d().cover_at = now;
