@@ -173,6 +173,7 @@ pub fn copy_file_atomic(src: &Path, dst: &Path, replace: bool, cancel: &AtomicBo
         return Err(io::Error::new(io::ErrorKind::AlreadyExists, "destination exists"));
     }
     let mask = tags::read(&src.to_string_lossy());
+    let origin = crate::zipar::read_origin_mark(src);
     if exists && replace {
         let parent = dst.parent().ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "no parent"))?;
         let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
@@ -183,6 +184,9 @@ pub fn copy_file_atomic(src: &Path, dst: &Path, replace: bool, cancel: &AtomicBo
         }
         if mask != 0 {
             let _ = tags::write(&tmp.to_string_lossy(), mask);
+        }
+        if let Some(origin) = &origin {
+            crate::zipar::write_origin_mark(&tmp, origin);
         }
         let a = HSTRING::from(tmp.to_string_lossy().as_ref());
         let b = HSTRING::from(dst.to_string_lossy().as_ref());
@@ -196,6 +200,9 @@ pub fn copy_file_atomic(src: &Path, dst: &Path, replace: bool, cancel: &AtomicBo
     stream_copy_with_cancel(src, dst, cancel, on_bytes)?;
     if mask != 0 {
         let _ = tags::write(&dst.to_string_lossy(), mask);
+    }
+    if let Some(origin) = &origin {
+        crate::zipar::write_origin_mark(dst, origin);
     }
     Ok(())
 }
@@ -670,6 +677,29 @@ mod tests {
         assert_eq!(undo_batch_copy(&created), 1);
         assert!(!copy_path.exists());
         assert!(f1.exists());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn copy_file_atomic_preserves_zone_identifier() {
+        let root = temp_dir("zone");
+        let src = root.join("downloaded.exe");
+        let dst = root.join("copied.exe");
+        let existing = root.join("existing.exe");
+        fs::write(&src, b"new-bin").unwrap();
+        fs::write(&existing, b"old-bin").unwrap();
+
+        let mark = b"[ZoneTransfer]\r\nZoneId=3\r\n";
+        crate::zipar::write_origin_mark(&src, mark);
+
+        let cancel = AtomicBool::new(false);
+        copy_file_atomic(&src, &dst, false, &cancel, &mut |_| {}).unwrap();
+        assert_eq!(crate::zipar::read_origin_mark(&dst).as_deref(), Some(mark.as_slice()));
+
+        copy_file_atomic(&src, &existing, true, &cancel, &mut |_| {}).unwrap();
+        assert_eq!(fs::read(&existing).unwrap(), b"new-bin");
+        assert_eq!(crate::zipar::read_origin_mark(&existing).as_deref(), Some(mark.as_slice()));
+
         let _ = fs::remove_dir_all(&root);
     }
 }

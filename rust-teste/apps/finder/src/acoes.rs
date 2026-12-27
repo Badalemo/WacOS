@@ -372,7 +372,13 @@ fn extract_next_to(z: &str, always_folder: bool) -> Option<String> {
                 eprintln!("finder: expandir pelo zip falhou ({e}); tenta o tar.exe");
                 let _ = std::fs::remove_dir_all(&tmp);
                 std::fs::create_dir(&tmp).ok()?;
-                run_hidden(&format!("\"{sys}\\tar.exe\" -x -f \"{z}\" -C \"{tmp}\""))
+                let rc = run_hidden(&format!("\"{sys}\\tar.exe\" -x -f \"{z}\" -C \"{tmp}\""));
+                if rc == 0 {
+                    if let Some(origin) = crate::zipar::read_origin_mark(std::path::Path::new(z)) {
+                        crate::zipar::apply_origin_mark_recursive(std::path::Path::new(&tmp), &origin);
+                    }
+                }
+                rc
             }
         };
         let itens: Vec<std::fs::DirEntry> = std::fs::read_dir(&tmp).map(|r| r.flatten().collect()).unwrap_or_default();
