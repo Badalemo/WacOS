@@ -407,6 +407,60 @@ struct Kb {
     /// combinação do Windows). Sem o Win descendo no Windows, não há Iniciar para abrir no soltar
     win_segurado: bool,
 }
+/// issue #1395: no modo "Só Dock e barra de menus" o gancho deixa as combinações do Windows passarem, mas o
+/// Win+Espaço continua sendo o Spotlight (é o atalho padrão mostrado nos Ajustes). O Win desce para o Windows
+/// (o Iniciar sozinho continua dele), o Espaço é engolido e, no soltar do Win, a tecla muda vai antes do Win
+/// injetado para o Windows não ver um toque sozinho no Iniciar.
+#[derive(Default)]
+struct DockSpot {
+    win_down: bool,
+    win_vk: u32,
+    used: bool,
+    space_held: bool,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DockSpotPasso {
+    Passa,
+    Dispara,
+    Engole,
+    SoltaWin(u32),
+}
+impl DockSpot {
+    fn tecla(&mut self, vk: u32, down: bool, alt: bool, ctrl: bool, shift: bool) -> DockSpotPasso {
+        if vk == VK_LWIN.0 as u32 || vk == VK_RWIN.0 as u32 {
+            if down {
+                if !self.win_down {
+                    *self = DockSpot { win_down: true, win_vk: vk, ..Default::default() };
+                }
+                return DockSpotPasso::Passa;
+            }
+            if self.win_down {
+                self.win_down = false;
+                if self.used {
+                    self.used = false;
+                    return DockSpotPasso::SoltaWin(self.win_vk);
+                }
+            }
+            return DockSpotPasso::Passa;
+        }
+        if vk == VK_SPACE.0 as u32 {
+            if down && self.win_down && !alt && !ctrl && !shift {
+                if !self.space_held {
+                    self.space_held = true;
+                    self.used = true;
+                    return DockSpotPasso::Dispara;
+                }
+                return DockSpotPasso::Engole;
+            }
+            if !down && self.space_held {
+                self.space_held = false;
+                return DockSpotPasso::Engole;
+            }
+        }
+        DockSpotPasso::Passa
+    }
+}
+static DOCK_SPOT: Global<DockSpot> = Global::new(DockSpot { win_down: false, win_vk: 0, used: false, space_held: false });
 static KB: Global<Option<Kb>> = Global::new(None);
 static REINICIO_PENDENTE: AtomicBool = AtomicBool::new(false);
 fn kb() -> &'static mut Kb {
@@ -551,13 +605,44 @@ unsafe extern "system" fn key_hook(code: i32, w: WPARAM, l: LPARAM) -> LRESULT {
         ALT_TAB.store(false, Ordering::Relaxed);
         return next();
     }
+    let full = FULL_HOOK.load(Ordering::Relaxed);
+    // issue #1395: no modo "Só Dock e barra de menus" o gancho deixa o Windows tratar as combinações dele, mas o
+    // Win+Espaço do Spotlight continua nosso (o Ajustes mostra Win+Espaço como o atalho padrão também nesse modo).
+    if !ours
+        && !full
+        && !TECLA_F13.load(Ordering::Relaxed)
+        && shell::so_dock()
+        && SPOT_ATALHO.load(Ordering::Relaxed) == 0
+        && !crate::teclas::trocada("spotlight")
+    {
+        let st = DOCK_SPOT.get();
+        let tecla_win = |v: u32| v == VK_LWIN.0 as u32 || v == VK_RWIN.0 as u32;
+        if st.win_down && !tecla_win(vk) && !down_now(VK_LWIN) && !down_now(VK_RWIN) {
+            st.win_down = false; // o soltar do Win não chegou (UAC, Ctrl+Alt+Del)
+            st.used = false;
+        }
+        let alt = k.flags.0 & LLKHF_ALTDOWN.0 != 0 || down_now(VK_MENU);
+        match st.tecla(vk, down, alt, down_now(VK_CONTROL), down_now(VK_SHIFT)) {
+            DockSpotPasso::Dispara => {
+                post(WM_APP_SPOTLIGHT, 0, 0);
+                return LRESULT(1);
+            }
+            DockSpotPasso::Engole => return LRESULT(1),
+            DockSpotPasso::SoltaWin(w) => {
+                inject(0xE8, false);
+                inject(0xE8, true);
+                inject(w, true);
+                return LRESULT(1);
+            }
+            DockSpotPasso::Passa => {}
+        }
+    }
     // Substituições de Texto (text_replacement=1): o separador que fecha um atalho é engolido e volta depois do texto
     if crate::substituir::ligado() && crate::substituir::tecla(k, vk, down, st.win_down) {
         return LRESULT(1);
     }
     // a tecla Windows deixada para o Windows (tecla_windows_launchpad=0) não leva junto o Alt+Tab do Mac (o seletor do
     // Windows aparecia e parecia o WacOS falhando)
-    let full = FULL_HOOK.load(Ordering::Relaxed);
     if ours || (!full && !ALT_TAB_SEMPRE.load(Ordering::Relaxed)) {
         return next();
     }
@@ -2631,7 +2716,8 @@ static ULT: Global<Option<Ultimos>> = Global::new(None);
 /// o Ajustes do Sistema gravou ajustes.txt
 #[allow(clippy::too_many_arguments)]
 fn key_thread_needed(so_dock: bool, seletor_mac: bool, full_hook: bool, volume_keys: bool, swap_left_mods: bool, mac_space_keys: bool, spot_atalho: i32, custom_shortcuts: bool, bloqueio_on: bool, substituicoes: bool) -> bool {
-    (!so_dock && seletor_mac) || full_hook || volume_keys || swap_left_mods || mac_space_keys || spot_atalho != 0 || custom_shortcuts || (!so_dock && bloqueio_on) || substituicoes
+    // issue #1395: no modo só Dock o gancho precisa ficar de pé para o Win+Espaço do Spotlight (o resto passa ao Windows)
+    (!so_dock && seletor_mac) || full_hook || so_dock || volume_keys || swap_left_mods || mac_space_keys || spot_atalho != 0 || custom_shortcuts || (!so_dock && bloqueio_on) || substituicoes
 }
 fn refresh_keyboard_flags(so_dock: bool) {
     FULL_HOOK.store(!so_dock && shell::setting("tecla_windows_launchpad", "1") == "1", Ordering::Relaxed);
@@ -3921,6 +4007,40 @@ mod tests {
     use super::{key_thread_needed, visao_pedida};
 
     #[test]
+    fn dock_mode_win_space_opens_spotlight_and_keeps_windows_shortcuts() {
+        use super::{DockSpot, DockSpotPasso};
+        let (win, space, e) = (0x5Bu32, 0x20u32, 'E' as u32);
+        let mut d = DockSpot::default();
+        // Win+Espaço: dispara no aperto, engole a repetição e o soltar do Espaço; no soltar do Win, a tecla muda
+        // antes do Win injetado (para o Iniciar não abrir)
+        assert_eq!(d.tecla(win, true, false, false, false), DockSpotPasso::Passa);
+        assert_eq!(d.tecla(space, true, false, false, false), DockSpotPasso::Dispara);
+        assert_eq!(d.tecla(space, true, false, false, false), DockSpotPasso::Engole);
+        assert_eq!(d.tecla(space, false, false, false, false), DockSpotPasso::Engole);
+        assert_eq!(d.tecla(win, false, false, false, false), DockSpotPasso::SoltaWin(win));
+        // depois do combo, um Espaço normal e o Win sozinho continuam do Windows
+        assert_eq!(d.tecla(space, true, false, false, false), DockSpotPasso::Passa);
+        assert_eq!(d.tecla(space, false, false, false, false), DockSpotPasso::Passa);
+        assert_eq!(d.tecla(win, true, false, false, false), DockSpotPasso::Passa);
+        assert_eq!(d.tecla(win, false, false, false, false), DockSpotPasso::Passa);
+        // combinações do Windows (Win+E) passam inteiras, sem tecla muda no soltar
+        assert_eq!(d.tecla(win, true, false, false, false), DockSpotPasso::Passa);
+        assert_eq!(d.tecla(e, true, false, false, false), DockSpotPasso::Passa);
+        assert_eq!(d.tecla(e, false, false, false, false), DockSpotPasso::Passa);
+        assert_eq!(d.tecla(win, false, false, false, false), DockSpotPasso::Passa);
+        // Win+Ctrl+Espaço não é o atalho do Spotlight e passa inteiro para o Windows
+        assert_eq!(d.tecla(win, true, false, false, false), DockSpotPasso::Passa);
+        assert_eq!(d.tecla(space, true, false, true, false), DockSpotPasso::Passa);
+        assert_eq!(d.tecla(space, false, false, true, false), DockSpotPasso::Passa);
+        assert_eq!(d.tecla(win, false, false, false, false), DockSpotPasso::Passa);
+        // soltar o Win antes do Espaço continua engolindo o soltar do Espaço (o combo usou o Win)
+        assert_eq!(d.tecla(win, true, false, false, false), DockSpotPasso::Passa);
+        assert_eq!(d.tecla(space, true, false, false, false), DockSpotPasso::Dispara);
+        assert_eq!(d.tecla(win, false, false, false, false), DockSpotPasso::SoltaWin(win));
+        assert_eq!(d.tecla(space, false, false, false, false), DockSpotPasso::Engole);
+    }
+
+    #[test]
     fn win_tab_devolvido_ao_windows_deixa_a_visao_de_tarefas_aberta() {
         assert!(!visao_pedida(0, 500)); // nunca pedida: o gesto continua abrindo o Mission Control
         assert!(visao_pedida(10_000, 10_300));
@@ -3962,7 +4082,8 @@ mod tests {
 
     #[test]
     fn key_thread_stays_needed_for_custom_shortcuts_and_spotlight_hotkey() {
-        assert!(!key_thread_needed(true, false, false, false, false, false, 0, false, false, false));
+        assert!(!key_thread_needed(false, false, false, false, false, false, 0, false, false, false));
+        assert!(key_thread_needed(true, false, false, false, false, false, 0, false, false, false)); // Win+Espaço no modo só Dock
         assert!(key_thread_needed(true, false, false, false, false, false, 1, false, false, false));
         assert!(key_thread_needed(true, false, false, false, false, false, 0, true, false, false));
         assert!(key_thread_needed(false, false, true, false, false, false, 0, false, false, false));
