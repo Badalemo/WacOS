@@ -4491,6 +4491,10 @@ unsafe fn icons_proc_v(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT {
                             }
                         }
                     }
+                    let repassado = w.0 == crate::mouse_atalhos::MEIO_REPASSADO;
+                    if repassado && !middle_click_closes_windows() {
+                        return LRESULT(0); // veio de um programa sem administrador: só fecha, nunca abre um app
+                    }
                     if middle_click_closes_windows() {
                         let (app_name, wins): (String, Vec<(HWND, String)>) = {
                             let Some(a) = apps::list().get(it.app as usize) else { return LRESULT(0) };
