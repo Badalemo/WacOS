@@ -364,6 +364,18 @@ mod tests {
     }
 
     #[test]
+    fn captioned_maximized_with_bottom_gap_moves_to_work_area() {
+        let mon = super::RECT { left: 0, top: 0, right: 1920, bottom: 1080 };
+        let wa = super::RECT { left: 0, top: 28, right: 1920, bottom: 1008 };
+        let short = super::RECT { left: 0, top: 28, right: 1920, bottom: 960 };
+        // Plain bottom gap (e.g. window sized to a smaller prior work area)
+        assert_eq!(super::decide_maximized_action(false, short, short, wa, mon, 10), super::MaxAction::MoveToWorkArea);
+        // Bottom gap paired with custom-chrome top overhang moves instead of clipping
+        let short_top = super::RECT { top: 20, ..short };
+        assert_eq!(super::decide_maximized_action(false, short_top, short, wa, mon, 10), super::MaxAction::MoveToWorkArea);
+    }
+
+    #[test]
     fn captioned_borderless_fullscreen_game_is_never_moved() {
         // Discord: jogo sem borda com WS_CAPTION e a moldura tirada pelo próprio jogo, maximizado no monitor inteiro
         let mon = super::RECT { left: 0, top: 0, right: 1920, bottom: 1080 };
@@ -587,8 +599,9 @@ fn decide_maximized_action(sem_titulo: bool, cliente: RECT, fb: RECT, wa: RECT, 
         return MaxAction::Ignore;
     }
     // Captioned maximized window whose DWM frame protrudes outside the work area
-    // (e.g. Qt window reset to full monitor rect on Win+L unlock, #641): move it back to wa.
-    if fb.top < wa.top - borda || fb.bottom > wa.bottom + borda {
+    // (e.g. Qt window reset to full monitor rect on Win+L unlock, #641) or stops
+    // short of wa.bottom leaving a bottom gap: move it back to wa via SetWindowPos.
+    if fb.top < wa.top - borda || fb.bottom > wa.bottom + borda || fb.bottom < wa.bottom - borda {
         return MaxAction::MoveToWorkArea;
     }
     // Frame fits wa, but client area still paints above wa.top / fb.top (custom-chrome meeting bar): clip.
