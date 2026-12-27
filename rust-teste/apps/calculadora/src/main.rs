@@ -400,6 +400,11 @@ fn format_num(v: f64, sig: i32) -> String {
 fn plain_num(v: f64) -> String {
     format_num_g(v, 15, false).replace('−', "-")
 }
+// A mantissa cheia ainda precisa aceitar os dígitos do expoente.
+fn parte_em_edicao(s: &str) -> &str {
+    s.split_once('e').map_or(s, |(_, exponent)| exponent)
+}
+
 fn parse_f(s: &str) -> f64 {
     let s = s.trim_end_matches(['e', '-', '.']);
     s.parse().unwrap_or(0.0)
@@ -1594,7 +1599,7 @@ fn std_press(id: i32) {
         let d = char::from_digit(id as u32, 10).unwrap();
         let t = &mut a().toks;
         if let Some(b) = t.last_mut().filter(|b| b.k == TK::Num) {
-            if b.s.chars().filter(|c| c.is_ascii_digit()).count() >= 16 {
+            if parte_em_edicao(&b.s).chars().filter(|c| c.is_ascii_digit()).count() >= 16 {
                 return;
             }
             if b.s == "0" {
@@ -1886,7 +1891,7 @@ fn rpn_press(id: i32) {
             if !a.entry.is_empty() && !a.entry.contains('e') {
                 a.entry.push('e');
             }
-        } else if a.entry.len() < 18 {
+        } else if parte_em_edicao(&a.entry).len() < 18 {
             if a.entry == "0" {
                 a.entry.clear();
             }
@@ -3862,6 +3867,17 @@ mod testes {
             assert_eq!(calc(expr), expected, "{expr}");
             assert_eq!(eval(a().done_expr.clone()), Some(expected), "{expr}");
         }
+        for rpn in [false, true] {
+            for expr in ["1.234567890123456e12", "1234567890123456e123", "123456789012345e23"] {
+                main_estado();
+                a().rpn = rpn;
+                paste_text(expr);
+                assert_eq!(current_value(), expr.parse::<f64>().unwrap(), "{expr}, RPN={rpn}");
+            }
+        }
+        main_estado();
+        paste_text("1.234567890123456e-12");
+        assert_eq!(current_value(), 1.234567890123456e-12);
         for (decimal, group, expr, expected) in [
             (',', '.', "10.25*4", 41.0), ('.', ',', "3,14", 3.14),
             (',', '.', "1.500", 1500.0), ('.', ',', "1.500", 1.5),
