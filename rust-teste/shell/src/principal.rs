@@ -1967,9 +1967,27 @@ pub fn work_area_for(hm: HMONITOR) -> RECT {
         want
     }
 }
+/// MyDockFinder não registra AppBar de topo para a barra de menus: depois de cada SPI_SETWORKAREA
+/// do WacOS, o Explorador renegocia o Dock e devolve top=0, disparando outro WM_SETTINGCHANGE.
+/// Só com o MyDockFinder rodando: uma vez escrita esta área, se o Explorador apenas devolver a borda
+/// de cima, não reescrevemos — o limites continua mantendo as janelas maximizadas abaixo da barra.
+/// Sem MyDockFinder nada muda (issues #1, #62, #654, #662, #663).
+static MDF_AREA_ESCRITA: Global<Vec<(isize, RECT)>> = Global::new(Vec::new());
+fn mdf_top_reversion(last: Option<&RECT>, cur: RECT, want: RECT) -> bool {
+    last == Some(&want)
+        && cur.top < want.top
+        && cur.left == want.left
+        && cur.right == want.right
+        && cur.bottom == want.bottom
+}
+
 pub fn apply_work_area() {
     if QUITTING.load(Ordering::Relaxed) || shell::foto() {
         return;
+    }
+    let mydock = crate::mydockfinder::running();
+    if !mydock && !MDF_AREA_ESCRITA.get().is_empty() {
+        MDF_AREA_ESCRITA.get().clear();
     }
     let mut changed = false;
     unsafe extern "system" fn cb(hm: HMONITOR, _: HDC, _: *mut RECT, l: LPARAM) -> BOOL {
@@ -1986,10 +2004,25 @@ pub fn apply_work_area() {
             }
             return TRUE;
         }
+        if crate::mydockfinder::running() {
+            let last = MDF_AREA_ESCRITA.get().iter().find(|a| a.0 == hm.0 as isize).map(|a| a.1);
+            if mdf_top_reversion(last.as_ref(), cur, want) {
+                log!("área de trabalho: oscilação do topo com MyDockFinder (estava {},{}-{},{}; quer {},{}-{},{}; sem reescrever)", cur.left, cur.top, cur.right, cur.bottom, want.left, want.top, want.right, want.bottom);
+                return TRUE;
+            }
+        }
         log!("área de trabalho estava {},{}-{},{}; agora {},{}-{},{}", cur.left, cur.top, cur.right, cur.bottom, want.left, want.top, want.right, want.bottom);
         // sem SPIF_SENDCHANGE: o aviso geral fazia o Explorador recalcular e desfazer
         let ok = SystemParametersInfoW(SPI_SETWORKAREA, 0, Some(&mut want as *mut _ as *mut _), SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0));
         if ok.is_ok() {
+            if crate::mydockfinder::running() {
+                let v = MDF_AREA_ESCRITA.get();
+                if let Some(e) = v.iter_mut().find(|a| a.0 == hm.0 as isize) {
+                    e.1 = want;
+                } else {
+                    v.push((hm.0 as isize, want));
+                }
+            }
             if stable {
                 remember_work(hm, want);
             }
@@ -2908,22 +2941,36 @@ unsafe extern "system" fn msg_proc(h: HWND, m: u32, w_: WPARAM, l: LPARAM) -> LR
         crate::limites::reconferir_todas();
     }
     if m == WM_SETTINGCHANGE && w_.0 == SPI_SETWORKAREA.0 as usize && !QUITTING.load(Ordering::Relaxed) {
-        // outro programa devolveu a área de trabalho para a tela inteira: reaplica a nossa NA HORA (issue #1), no
-        // máximo 8 por segundo; a briga (3 ou mais em 1 s) desliga o ocultar automático da barra do Windows (issue #62)
-        static WIN: AtomicU32 = AtomicU32::new(0);
-        static N: AtomicI32 = AtomicI32::new(0);
-        let now = GetTickCount();
-        if now.wrapping_sub(WIN.load(Ordering::Relaxed)) > 1000 {
-            WIN.store(now, Ordering::Relaxed);
-            N.store(0, Ordering::Relaxed);
-        }
-        let n = N.fetch_add(1, Ordering::Relaxed) + 1;
-        if n <= 8 {
-            apply_work_area();
-            crate::limites::reconferir_todas(); // as janelas que o Windows pôs debaixo da barra nessa hora voltam
-        }
-        if n == 3 {
-            ocultar_automatico_off();
+        if crate::mydockfinder::running() {
+            // MyDockFinder negocia o AppBar em rajada: reaplicar na hora (8/s + ocultar automático)
+            // realimentava a oscilação do topo. Só uma conferência depois da negociação assentar.
+            // O MyDockFinder cuida do estado da barra do Windows; não a alteramos aqui.
+            unsafe extern "system" fn settled(h: HWND, _: u32, id: usize, _: u32) {
+                let _ = KillTimer(h, id);
+                if !QUITTING.load(Ordering::Relaxed) {
+                    apply_work_area();
+                    crate::limites::reconferir_todas();
+                }
+            }
+            unsafe { SetTimer(h, 0x182, 150, Some(settled)); }
+        } else {
+            // outro programa devolveu a área de trabalho para a tela inteira: reaplica a nossa NA HORA (issue #1), no
+            // máximo 8 por segundo; a briga (3 ou mais em 1 s) desliga o ocultar automático da barra do Windows (issue #62)
+            static WIN: AtomicU32 = AtomicU32::new(0);
+            static N: AtomicI32 = AtomicI32::new(0);
+            let now = GetTickCount();
+            if now.wrapping_sub(WIN.load(Ordering::Relaxed)) > 1000 {
+                WIN.store(now, Ordering::Relaxed);
+                N.store(0, Ordering::Relaxed);
+            }
+            let n = N.fetch_add(1, Ordering::Relaxed) + 1;
+            if n <= 8 {
+                apply_work_area();
+                crate::limites::reconferir_todas(); // as janelas que o Windows pôs debaixo da barra nessa hora voltam
+            }
+            if n == 3 {
+                ocultar_automatico_off();
+            }
         }
     }
     let reload = reg_msg("ShellAjustesMudaram");
@@ -4094,5 +4141,16 @@ mod testes_tela_cheia {
         assert!(ajuste_sensivel(" ilha_ia_agente "));
         assert!(ajuste_sensivel("Atualiza_Url"));
         assert!(!ajuste_sensivel("tema"));
+    }
+
+    #[test]
+    fn mydockfinder_top_reversion_stops_the_work_area_loop() {
+        let want = RECT { left: 0, top: 45, right: 2560, bottom: 1493 };
+        let reverted = RECT { top: 0, ..want };
+        assert!(mdf_top_reversion(Some(&want), reverted, want));
+        assert!(!mdf_top_reversion(None, reverted, want));
+        // mudança real na borda inferior do Dock ainda deve ser aplicada
+        let dock_changed = RECT { bottom: 1528, ..reverted };
+        assert!(!mdf_top_reversion(Some(&want), dock_changed, want));
     }
 }
