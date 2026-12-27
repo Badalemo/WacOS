@@ -2581,9 +2581,13 @@ fn since() -> f32 {
 /// a ponta recua (40 ms); em ~100 ms são quatro contas grudadas, com 65 % da altura; o fio solta da cápsula em ~170 ms,
 /// as contas se separam em ~200-240 ms e param em ~300 ms, sem quicar. Sem espera no começo: as da direita atrasam
 /// um pouco, o que afina a cauda para a ponta
+/// vidro real no monitor onde o Spotlight está? Nos outros monitores o vidro dele é o fosco, mesmo com o ajuste ligado
+fn real_aqui() -> bool {
+    backdrop::real_em(s().back)
+}
 /// "Animações líquidas" com o vidro real: os círculos são as gotas do SplitButton do rust-glass
 fn liq_gotas() -> bool {
-    comum::liquido::ligado() && liquid::on() && !liquid::leopard() && backdrop::real()
+    comum::liquido::ligado() && liquid::on() && !liquid::leopard() && real_aqui()
 }
 /// a mola das gotas do SplitButton também nos temas sem o vidro (só o movimento; os círculos continuam os do tema)
 fn mola_gotas() -> bool {
@@ -2897,11 +2901,11 @@ pub fn paint() {
     let tint = tahoe_tint();
     let pw = if liquid::on() { pill_w().max(st.w.min(st.pill)) } else { st.w };
     let compact_ = liquid::on() && morph_t() < 0.995;
-    let real = backdrop::real();
-    let goo = compact_ && real && goo_animating() && (1.0 - morph_t()) > 0.04;
+    let real = real_aqui();
+    let goo = compact_ && goo_animating() && (1.0 - morph_t()) > 0.04;
     let fpw_key = if liquid::golden() && (real || !compact_) { st.w.min(GG_BAR_W) } else { pw };
     let bkey = BackdropKey {
-        mode: if compact_ && real { 1 } else if liquid::golden() && (real || !compact_) { 2 } else if liquid::on() && real { 3 } else { 4 },
+        mode: if compact_ { if real { 1 } else { 5 } } else if liquid::golden() && (real || !compact_) { 2 } else if liquid::on() && real { 3 } else { 4 },
         w: (st.w * k).to_bits(),
         h: (h * k).to_bits(),
         pw: (pw * k).to_bits(),
@@ -2912,12 +2916,14 @@ pub fn paint() {
     };
     if goo || LAST_BACKDROP.get().as_ref() != Some(&bkey) {
         *LAST_BACKDROP.get() = if goo { None } else { Some(bkey) };
-        if compact_ && real {
+        if compact_ {
+            // issue #1419: com ou sem o vidro real. Sem ele o vidro era só a cápsula, e o recorte dela apagava os quatro
+            // círculos (fundo, contorno e símbolo); o fosco não tem a gosma: cada círculo é uma peça também em movimento
             let cw = cap_end(pw);
             let ca = 1.0 - morph_t();
             let cdx = pw - pill_w();
             let mut pcs = Vec::new();
-            if comum::liquido::ligado() && !liquid::leopard() {
+            if real && comum::liquido::ligado() && !liquid::leopard() {
                 // "Animações líquidas": a cápsula e os quatro círculos são um vidro só do rust-glass (SplitButton): as
                 // formas se fundem por mínimo suave como gotas; a atração só existe enquanto elas se mexem
                 use comum::liquido::{Corner, Material, Vidro};
@@ -2940,7 +2946,7 @@ pub fn paint() {
                 }
                 v.fuse = 22.0 * comum::liquido::smoothstep(0.0, 0.25, lead) * (1.0 - comum::liquido::smoothstep(0.55, 0.96, tail));
                 pcs.push(backdrop::Piece { r: rf(0.0, 0.0, st.w * k, h * k), radius: h / 2.0 * k, camadas: vec![backdrop::Camada::Vidro(v, 0)], ..Default::default() });
-            } else if goo_animating() && ca > 0.04 {
+            } else if real && goo_animating() && ca > 0.04 {
                 let mut g = backdrop::Piece { r: rf(0.0, 0.0, st.w * k, h * k), radius: h / 2.0 * k, goo: true, cap: rf(0.0, 0.0, cw * k, h * k), cap_r: h / 2.0 * k, broken: st.broken, ..Default::default() };
                 for i in 0..4 {
                     let c = circle_now(i, cdx);
@@ -3011,6 +3017,12 @@ unsafe fn paint_on(dc: &ID2D1DeviceContext, in_glass: bool, fade: f32, scale: f3
         } else {
             let pw = if liquid::on() { pill_w().max(w_.min(st.pill)) } else { w_ };
             backdrop::foto_vidro(dc, rf(0.0, 0.0, pw, h), spot_r(h), tint);
+            if liquid::on() && morph_t() < 0.995 && st.reveal {
+                for i in 0..4 {
+                    let c = circle_now(i, pw - pill_w());
+                    backdrop::foto_vidro(dc, c, (c.bottom - c.top) / 2.0, tint);
+                }
+            }
         }
     }
     let r_ = spot_r(h);
@@ -3043,7 +3055,7 @@ unsafe fn paint_on(dc: &ID2D1DeviceContext, in_glass: bool, fade: f32, scale: f3
                 pr = c.radiusX;
             }
             if let Some(g) = vidro::gosma(ui::d2d(), rf(0.0, 0.0, ce, h), h / 2.0, &cs, st.broken) {
-                if !backdrop::real() {
+                if !real_aqui() {
                     br.SetColor(&col(1.0, 1.0, 1.0, if dark { 0.10 } else { 0.40 }));
                     dc.FillGeometry(&g, &br, None);
                 }
@@ -3063,9 +3075,6 @@ unsafe fn paint_on(dc: &ID2D1DeviceContext, in_glass: bool, fade: f32, scale: f3
                 let c = circle_now(i, cdx);
                 let cr = (c.bottom - c.top) / 2.0;
                 if !goo_animating() && !liq_borda {
-                    if !backdrop::real() {
-                        liquid::tile(&rt, c, cr, dark, 1.4);
-                    }
                     let hov = inside(&c, st.sp_hover);
                     let (lpx, lpy) = if st.sp_luz.x >= 0.0 { (st.sp_luz.x, st.sp_luz.y) } else { (st.sp_hover.x, st.sp_hover.y) };
                     let (lx, ly) = if hov { (((lpx - c.left) / (c.right - c.left)).clamp(0.0, 1.0), ((lpy - c.top) / (c.bottom - c.top)).clamp(0.0, 1.0)) } else { (-1.0, -1.0) };
@@ -3080,7 +3089,7 @@ unsafe fn paint_on(dc: &ID2D1DeviceContext, in_glass: bool, fade: f32, scale: f3
             dc.PopLayer();
         }
     } else if liquid::on() {
-        if (!backdrop::liquid() || backdrop::real()) && !gg {
+        if (!backdrop::liquid() || real_aqui()) && !gg {
             liquid::rim0(&rt, rf(0.0, 0.0, w_, h), r_, dark);
         }
     } else {
