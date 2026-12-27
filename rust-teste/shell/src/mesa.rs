@@ -2230,7 +2230,7 @@ pub fn nome_na_mesa(path: &str, fname: &str) -> String {
                         NOMES.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(HashMap::new).insert(caminho, n);
                     }
                 }
-                post_ctl(WM_MS_CHANGED);
+                refaz_mesa();
             });
         }
     }
@@ -2269,6 +2269,12 @@ fn assinatura_pastas() -> u64 {
         }
     }
     assinatura_entradas(entradas)
+}
+/// chegou algo que a assinatura das pastas não vê (os nomes de exibição, a lista de discos): a mesa se refaz mesmo com
+/// as pastas iguais. Sem isto os atalhos ficavam com o ".lnk" no nome desde a abertura até outra coisa refazer a mesa
+fn refaz_mesa() {
+    PASTAS_VISTAS.store(0, Ordering::Relaxed);
+    post_ctl(WM_MS_CHANGED);
 }
 fn reload_se_mudou() {
     let agora = assinatura_pastas();
@@ -2376,7 +2382,7 @@ fn reload() {
             std::thread::spawn(|| {
                 ler_discos();
                 LENDO.store(false, Ordering::SeqCst);
-                post_ctl(WM_MS_CHANGED);
+                refaz_mesa();
             });
         }
     }
