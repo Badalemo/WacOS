@@ -1894,6 +1894,13 @@ fn rpn_press(id: i32) {
         }
         return;
     }
+    // O sinal logo após EE pertence ao expoente, sem consumir a pilha.
+    if matches!(id, K_ADD | K_SUB) && a().entering && a().entry.ends_with('e') {
+        if id == K_SUB {
+            a().entry.push('-');
+        }
+        return;
+    }
     let binf = |op: &str| {
         commit();
         let s = &mut a().stack;
@@ -3875,6 +3882,16 @@ mod testes {
             assert_eq!(current_value(), expected, "{expr}");
             paste_text("+1..2");
             assert_eq!(current_value(), expected, "{expr}");
+        }
+        for (expr, expected) in [("2.5e-2", 0.025), ("3E+2", 300.0), ("4E−1", 0.4), ("5e2", 500.0)] {
+            main_estado();
+            a().rpn = true;
+            a().stack.push(7.0);
+            paste_text(expr);
+            assert_eq!(current_value(), expected, "{expr}");
+            assert_eq!(a().stack, [7.0], "{expr}");
+            press(K_SUB);
+            assert_eq!(a().stack, [7.0 - expected], "{expr}");
         }
         assert_eq!(calc("2^10="), 1024.0);
         assert_eq!(calc("5!="), 120.0);
