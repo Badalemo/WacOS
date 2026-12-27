@@ -2244,44 +2244,107 @@ pub fn toggle_hidden() {
     reload();
 }
 static PASTAS_VISTAS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-const ATRIBUTOS_DA_MESA: u32 = FILE_ATTRIBUTE_HIDDEN.0 | FILE_ATTRIBUTE_SYSTEM.0 | FILE_ATTRIBUTE_DIRECTORY.0;
-pub fn assinatura_entradas(mut entradas: Vec<(usize, String, u32, u64)>) -> u64 {
+const OCULTO_SISTEMA: u32 = FILE_ATTRIBUTE_HIDDEN.0 | FILE_ATTRIBUTE_SYSTEM.0;
+const ATRIBUTOS_DA_MESA: u32 = OCULTO_SISTEMA | FILE_ATTRIBUTE_DIRECTORY.0;
+type EntradaMesa = (usize, String, u32, u64);
+
+// Alguns provedores enumeram pastas virtuais apenas como DIRECTORY. A consulta
+// pelo caminho traz HIDDEN e SYSTEM. Não abrir a pasta nem percorrer seu conteúdo.
+fn atributos_da_pasta(listado: u32, local: bool, consultar: impl FnOnce() -> u32) -> u32 {
+    if !local
+        || listado & FILE_ATTRIBUTE_DIRECTORY.0 == 0
+        || listado & FILE_ATTRIBUTE_REPARSE_POINT.0 != 0
+        || listado & OCULTO_SISTEMA == OCULTO_SISTEMA
+    {
+        return listado;
+    }
+    let atual = consultar();
+    if atual == INVALID_FILE_ATTRIBUTES || atual & FILE_ATTRIBUTE_DIRECTORY.0 == 0 {
+        return listado;
+    }
+    listado | (atual & OCULTO_SISTEMA)
+}
+
+// None: não exibir. Some(true): exibir esmaecido ao mostrar ocultos.
+fn visibilidade_na_mesa(nome: &str, at: u32, mostrar_ocultos: bool) -> Option<bool> {
+    let oculto = at & OCULTO_SISTEMA != 0 || nome.starts_with('.');
+    if at & OCULTO_SISTEMA == OCULTO_SISTEMA || (oculto && !mostrar_ocultos) {
+        return None;
+    }
+    Some(oculto)
+}
+fn assinatura_entradas(entradas: &mut [EntradaMesa]) -> u64 {
     use std::hash::{Hash, Hasher};
     entradas.sort();
     let mut h = std::collections::hash_map::DefaultHasher::new();
-    for (pasta, nome, atributos, mtime) in &entradas {
+    for (pasta, nome, atributos, mtime) in entradas.iter() {
         (pasta, nome, atributos & ATRIBUTOS_DA_MESA, mtime).hash(&mut h);
     }
     h.finish() | 1
 }
-fn assinatura_pastas() -> u64 {
+fn entradas_da_mesa(dirs: &[String; 2]) -> Vec<EntradaMesa> {
     use std::os::windows::fs::MetadataExt;
-    let st = s();
     let mut entradas = Vec::new();
-    for (i, dir) in [&st.user_desk, &st.public_desk].into_iter().enumerate() {
+    for (i, dir) in dirs.iter().enumerate() {
         if dir.is_empty() {
             continue;
         }
         let Ok(rd) = std::fs::read_dir(dir) else { continue };
+        let local = !unsafe { PathIsNetworkPathW(pc(&wz(dir))).as_bool() };
         for e in rd.flatten() {
             let Ok(md) = e.metadata() else { continue };
-            entradas.push((i, e.file_name().to_string_lossy().into_owned(), md.file_attributes(), md.last_write_time()));
+            let nome = e.file_name().to_string_lossy().into_owned();
+            let at = atributos_da_pasta(md.file_attributes(), local, || unsafe {
+                GetFileAttributesW(pc(&wz(&format!("{dir}\\{nome}"))))
+            });
+            entradas.push((i, nome, at, md.last_write_time()));
         }
     }
-    assinatura_entradas(entradas)
+    entradas
 }
 fn reload_se_mudou() {
-    let agora = assinatura_pastas();
-    if PASTAS_VISTAS.load(Ordering::Relaxed) == agora && !DISCOS_SUJO.load(Ordering::Relaxed) && s().rename_after.is_empty() {
-        return;
-    }
-    reload();
+    reload_mesa(false);
 }
 #[cfg(test)]
 mod assinatura_tests {
     use super::*;
 
-    fn base() -> Vec<(usize, String, u32, u64)> {
+    #[test]
+    fn pasta_virtual_protegida_nao_aparece_nem_ao_mostrar_ocultos() {
+        let dir = FILE_ATTRIBUTE_DIRECTORY.0;
+        let protegido = atributos_da_pasta(dir, true, || dir | OCULTO_SISTEMA | FILE_ATTRIBUTE_NOT_CONTENT_INDEXED.0);
+        assert_eq!(protegido, dir | OCULTO_SISTEMA);
+        for mostrar in [false, true] {
+            assert_eq!(visibilidade_na_mesa("Pasta", protegido, mostrar), None);
+            assert_eq!(visibilidade_na_mesa("Pasta", dir, mostrar), Some(false));
+        }
+        let mut a = [(1, "Pasta".into(), dir, 1)];
+        let mut b = [(1, "Pasta".into(), protegido, 1)];
+        assert_ne!(assinatura_entradas(&mut a), assinatura_entradas(&mut b));
+    }
+
+    #[test]
+    fn preserva_ocultos_comuns_e_atributos_da_listagem() {
+        let dir = FILE_ATTRIBUTE_DIRECTORY.0;
+        let hidden = FILE_ATTRIBUTE_HIDDEN.0;
+        for (nome, at) in [(".pasta", dir), ("Pasta", dir | hidden), ("Arquivo", FILE_ATTRIBUTE_SYSTEM.0)] {
+            assert_eq!(visibilidade_na_mesa(nome, at, false), None);
+            assert_eq!(visibilidade_na_mesa(nome, at, true), Some(true));
+        }
+        assert_eq!(atributos_da_pasta(dir | hidden, true, || dir), dir | hidden);
+        assert_eq!(atributos_da_pasta(dir, true, || INVALID_FILE_ATTRIBUTES), dir);
+        assert_eq!(atributos_da_pasta(dir, true, || OCULTO_SISTEMA), dir);
+    }
+
+    #[test]
+    fn nao_consulta_arquivos_rede_links_ou_pastas_ja_protegidas() {
+        let dir = FILE_ATTRIBUTE_DIRECTORY.0;
+        for (at, local) in [(FILE_ATTRIBUTE_ARCHIVE.0, true), (dir, false), (dir | FILE_ATTRIBUTE_REPARSE_POINT.0, true), (dir | OCULTO_SISTEMA, true)] {
+            assert_eq!(atributos_da_pasta(at, local, || panic!("consulta desnecessária")), at);
+        }
+    }
+
+    fn base() -> Vec<EntradaMesa> {
         vec![(0, "a.lnk".into(), 0x20, 100), (0, "Pasta".into(), 0x10, 200), (1, "b.lnk".into(), 0x20, 300)]
     }
 
@@ -2290,12 +2353,12 @@ mod assinatura_tests {
         let mut outra = base();
         outra.reverse();
         outra[0].2 |= 0x0040_0000 | 0x0008_0000;
-        assert_eq!(assinatura_entradas(base()), assinatura_entradas(outra));
+        assert_eq!(assinatura_entradas(&mut base()), assinatura_entradas(&mut outra));
     }
 
     #[test]
     fn muda_com_nome_data_oculto_ou_pasta() {
-        let a = assinatura_entradas(base());
+        let a = assinatura_entradas(&mut base());
         let mut renomeado = base();
         renomeado[0].1 = "c.lnk".into();
         let mut gravado = base();
@@ -2306,63 +2369,58 @@ mod assinatura_tests {
         movido[0].0 = 1;
         let mut a_mais = base();
         a_mais.push((0, "novo.txt".into(), 0x20, 1));
-        for outra in [renomeado, gravado, oculto, movido, a_mais] {
-            assert_ne!(a, assinatura_entradas(outra));
+        for mut outra in [renomeado, gravado, oculto, movido, a_mais] {
+            assert_ne!(a, assinatura_entradas(&mut outra));
         }
-        assert_ne!(assinatura_entradas(Vec::new()), 0);
+        assert_ne!(assinatura_entradas(&mut []), 0);
     }
 }
 fn reload() {
+    reload_mesa(true);
+}
+fn reload_mesa(forcar: bool) {
     if primary().is_none() {
         return;
     }
-    PASTAS_VISTAS.store(assinatura_pastas(), Ordering::Relaxed);
+    let st = s();
+    let dirs = [st.user_desk.clone(), st.public_desk.clone()];
+    // A assinatura e os ícones usam os mesmos atributos, sem repetir a leitura.
+    let mut entradas = entradas_da_mesa(&dirs);
+    let agora = assinatura_entradas(&mut entradas);
+    if !forcar && PASTAS_VISTAS.load(Ordering::Relaxed) == agora && !DISCOS_SUJO.load(Ordering::Relaxed) && s().rename_after.is_empty() {
+        return;
+    }
+    PASTAS_VISTAS.store(agora, Ordering::Relaxed);
     ler_medidas();
     let st = s();
     let show_hid = show_hidden();
     let mut old: HashMap<String, Item> = st.items.drain(..).map(|i| (i.key.clone(), i)).collect();
-    for dir in [st.user_desk.clone(), st.public_desk.clone()] {
-        if dir.is_empty() {
-            continue;
-        }
-        let Ok(rd) = std::fs::read_dir(&dir) else { continue };
-        for e in rd.flatten() {
-            let Ok(md) = e.metadata() else { continue };
-            use std::os::windows::fs::MetadataExt;
-            let at = md.file_attributes();
-            let fname = e.file_name().to_string_lossy().into_owned();
-            let hidden = at & (FILE_ATTRIBUTE_HIDDEN.0 | FILE_ATTRIBUTE_SYSTEM.0) != 0 || fname.starts_with('.');
-            if !show_hid {
-                if hidden {
-                    continue;
-                }
-            } else if at & FILE_ATTRIBUTE_HIDDEN.0 != 0 && at & FILE_ATTRIBUTE_SYSTEM.0 != 0 {
-                continue;
-            }
-            let path = format!("{dir}\\{fname}");
-            let mut it = Item { key: lower(&path), dir: md.is_dir(), hidden, mtime: md.last_write_time(), col: -1, row: -1, kind: -1, ..Default::default() };
-            it.name = nome_na_mesa(&path, &fname);
-            it.path = path;
-            // o item renomeado agora há pouco herda a miniatura do antigo (sem ela, a prévia sumia até recarregar)
-            let chave = if old.contains_key(&it.key) {
-                it.key.clone()
+    for (i, fname, at, mtime) in entradas {
+        let Some(hidden) = visibilidade_na_mesa(&fname, at, show_hid) else { continue };
+        let path = format!("{}\\{fname}", dirs[i]);
+        let dir = at & FILE_ATTRIBUTE_DIRECTORY.0 != 0;
+        let mut it = Item { key: lower(&path), dir, hidden, mtime, col: -1, row: -1, kind: -1, ..Default::default() };
+        it.name = nome_na_mesa(&path, &fname);
+        it.path = path;
+        // o item renomeado agora há pouco herda a miniatura do antigo (sem ela, a prévia sumia até recarregar)
+        let chave = if old.contains_key(&it.key) {
+            it.key.clone()
+        } else {
+            RENOMEIO.lock().unwrap().as_ref().filter(|(_, n)| *n == it.key).map(|(a, _)| a.clone()).unwrap_or_default()
+        };
+        if let Some(o) = old.get_mut(&chave) {
+            // o deslocamento livre (Ordenar Por > Nenhum) vem junto: sem ele, o arrange via ox = oy = 0, achava a casa
+            // ocupada, mandava o ícone para a primeira livre (todos numa coluna, parecendo pilhas) e gravava assim
+            (it.col, it.row, it.ox, it.oy, it.sel, it.loading) = (o.col, o.row, o.ox, o.oy, o.sel, o.loading);
+            if o.mtime == it.mtime {
+                it.px = std::mem::take(&mut o.px);
+                (it.iw, it.ih) = (o.iw, o.ih);
+                it.bmp = o.bmp.take();
             } else {
-                RENOMEIO.lock().unwrap().as_ref().filter(|(_, n)| *n == it.key).map(|(a, _)| a.clone()).unwrap_or_default()
-            };
-            if let Some(o) = old.get_mut(&chave) {
-                // o deslocamento livre (Ordenar Por > Nenhum) vem junto: sem ele, o arrange via ox = oy = 0, achava a casa
-                // ocupada, mandava o ícone para a primeira livre (todos numa coluna, parecendo pilhas) e gravava assim
-                (it.col, it.row, it.ox, it.oy, it.sel, it.loading) = (o.col, o.row, o.ox, o.oy, o.sel, o.loading);
-                if o.mtime == it.mtime {
-                    it.px = std::mem::take(&mut o.px);
-                    (it.iw, it.ih) = (o.iw, o.ih);
-                    it.bmp = o.bmp.take();
-                } else {
-                    it.loading = false;
-                }
+                it.loading = false;
             }
-            st.items.push(it);
         }
+        st.items.push(it);
     }
     st.items.sort_by(|a, b| unsafe { StrCmpLogicalW(pc(&wz(&a.name)), pc(&wz(&b.name))) }.cmp(&0));
     // GitHub #10: os discos na frente (sem lugar guardado, ficam no topo da grade da direita, como no Mac)
