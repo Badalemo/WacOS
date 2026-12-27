@@ -52,7 +52,7 @@ if ($Atualizar -and -not (Test-Path (Join-Path $dest 'bin\WacOSShell.exe')) -and
 }
 $apps = 'WacOSFinder','WacOSSettings','WacOSActivityMonitor','WacOSTerminal','WacOSCalculator','WacOSNotes','WacOSScreenshot','WacOSWindow32Host',
         'WacOSPreview','WacOSReminders','WacOSCalendar','WacOSTextEdit','WacOSClock','WacOSWeather','WacOSContacts','WacOSPhotos',
-        'WacOSTimeMachine','WacOSMusic','WacOSQuickTime','WacOSForceQuit','WacOSMaps','WacOSAppStore','WacOSArchiveUtility','WacOSSafari',
+        'WacOSTimeMachine','WacOSMusic','WacOSQuickTime','WacOSForceQuit','WacOSMaps','WacOSAppStore','WacOSArchiveUtility','WacOSSafari','WacOSPhotoBooth',
         'SequoiaFinder','SequoiaSettings','SequoiaActivityMonitor','SequoiaTerminal','SequoiaCalculator','SequoiaNotes','SequoiaScreenshot','SequoiaWindow32Host'
 # Never discard unsaved work. A background update must not close documents
 # or shut down the shell while waiting for the user to answer a save prompt.
@@ -95,6 +95,9 @@ function Ajudante([string[]]$lista) {
     return $null
 }
 $ajudante = Ajudante @((Join-Path $src '..\bin\WacOSShell.exe'), (Join-Path $src 'bin\WacOSShell.exe'), (Join-Path $dest 'bin\WacOSShell.exe'))
+$barrasAbertas = $false
+$restartNeeded = $false
+try {
 if (Get-Process WacOSShell, SequoiaShell -ErrorAction SilentlyContinue) {
     if (-not $Atualizar -and -not (Pergunta 'O WacOS está aberto. Fechar para instalar a versão nova?')) { exit }
     if ($Atualizar) { Write-Host 'Fechando o WacOS para atualizar (ele abre de novo no fim)...' }
@@ -236,7 +239,7 @@ $catalogo = @(
     'WacOSCalendar|Calendar', 'WacOSTextEdit|TextEdit', 'WacOSClock|Clock', 'WacOSWeather|Weather', 'WacOSContacts|Contacts',
     'WacOSPhotos|Photos', 'WacOSTimeMachine|Time Machine', 'WacOSMusic|Music', 'WacOSQuickTime|QuickTime Player',
     'WacOSForceQuit|Force Quit Applications', 'WacOSArchiveUtility|Archive Utility',
-    'WacOSMaps|Maps', 'WacOSAppStore|App Store', 'WacOSSafari|Safari'
+    'WacOSMaps|Maps', 'WacOSAppStore|App Store', 'WacOSSafari|Safari', 'WacOSPhotoBooth|Photo Booth'
 ) | ForEach-Object { $p = $_ -split '\|'; [pscustomobject]@{ Exe = $p[0]; Nome = $p[1] } } | Where-Object { Test-Path (Join-Path $dest "bin\$($_.Exe).exe") }
 if (-not $Atualizar -and -not $Silencioso) {
     Write-Host ""
@@ -308,12 +311,32 @@ if ($Atualizar) {  # só os arquivos; o resto (ajustes, fontes, cursor, atalho, 
         if ($cmdAtual -and $cmdAtual -like "*$dest\bin\*" -and (Test-Path $scr)) { & $scr -Exe (Join-Path $dest "bin\$($r[2])") | Out-Null }
     }
     Anota 'atualização concluída'
-    if ($barrasAbertas) { Start-Process (Join-Path $dest 'bin\WacOSTitleBars.exe') -WorkingDirectory (Join-Path $dest 'bin') }
+    # WacOSTitleBars restarted in finally block below
     $exe = Join-Path $dest 'bin\WacOSShell.exe'
-    if ($shellAberto) { Start-Process $exe -WorkingDirectory (Split-Path $exe); Write-Host "`nAtualizado. O WacOS abriu de novo." }
+    if ($shellAberto) { Write-Host "`nAtualizado. O WacOS abriu de novo." }
     elseif ($Silencioso) { Write-Host "`nAtualizado." }
     else { Write-Host "`nAtualizado."; if (Pergunta 'Abrir o WacOS agora?') { Start-Process $exe -WorkingDirectory (Split-Path $exe) } }
-    exit 0
+    exit 0 # finally restarts Shell/TitleBars
+}
+
+} catch {
+    $restartNeeded = $true
+    throw
+} finally {
+    if ($Atualizar -or $restartNeeded) {
+        if ($barrasAbertas -and -not (Get-Process WacOSTitleBars -ErrorAction SilentlyContinue)) {
+            $tbExe = Join-Path $dest 'bin\WacOSTitleBars.exe'
+            if (Test-Path -LiteralPath $tbExe) {
+                try { Start-Process $tbExe -WorkingDirectory (Join-Path $dest 'bin') } catch { }
+            }
+        }
+        if ($shellAberto -and -not (Get-Process WacOSShell, SequoiaShell -ErrorAction SilentlyContinue)) {
+            $shExe = Join-Path $dest 'bin\WacOSShell.exe'
+            if (Test-Path -LiteralPath $shExe) {
+                try { Start-Process $shExe -WorkingDirectory (Join-Path $dest 'bin') } catch { }
+            }
+        }
+    }
 }
 
 # 1c. O que é da Apple e não vem no pacote do GitHub (fontes SF, sons de alerta, cursor): baixado aqui, no próprio
