@@ -894,6 +894,36 @@ fn hash_art(px: &[u8]) -> u64 {
     }
     h
 }
+fn chave_midia(out: &Media) -> String {
+    format!("{}\x1f{}\x1f{}\x1f{}", out.title, out.artist, out.album, out.aumid)
+}
+
+#[cfg(test)]
+mod chave_midia_tests {
+    use super::{chave_midia, Media};
+
+    #[test]
+    fn mesma_faixa_em_outro_album_precisa_de_nova_capa() {
+        let mut md = Media { title: "Luz".into(), artist: "Sul".into(), aumid: "app".into(), ..Media::default() };
+        let sem_album = chave_midia(&md);
+        md.album = "Dia".into();
+        let dia = chave_midia(&md);
+        assert_ne!(sem_album, dia);
+        md.album = "Noite".into();
+        assert_ne!(dia, chave_midia(&md));
+    }
+
+    #[test]
+    fn a_capa_pertence_ao_app_e_nao_a_posicao() {
+        let mut md = Media { title: "Luz".into(), artist: "Sul".into(), album: "Dia".into(), aumid: "app".into(), ..Media::default() };
+        let key = chave_midia(&md);
+        md.pos = 42.0;
+        md.playing = true;
+        assert_eq!(key, chave_midia(&md));
+        md.aumid = "outro".into();
+        assert_ne!(key, chave_midia(&md));
+    }
+}
 /// as últimas capas lidas, pela faixa e pelo app. Ao trocar entre dois apps com mídia, a capa de quem volta aparece na
 /// hora, sem esperar o app nem a internet outra vez
 static CAPAS: Mutex<VecDeque<(String, ui::Img)>> = Mutex::new(VecDeque::new());
@@ -1662,7 +1692,7 @@ fn read_session(ses: &GlobalSystemMediaTransportControlsSession, cmds: Vec<(i32,
             pos += age;
         }
     }
-    let key = format!("{}\x1f{}\x1f{}", out.title, out.artist, out.aumid);
+    let key = chave_midia(&out);
     let new_track = key != *last_key;
     let agora = anim::now();
     if out.len <= 1.0 {
@@ -1757,6 +1787,7 @@ fn read_session(ses: &GlobalSystemMediaTransportControlsSession, cmds: Vec<(i32,
         if m.md.title != out.title
             || m.md.artist != out.artist
             || m.md.album != out.album
+            || m.md.aumid != out.aumid
             || (!out.has && !m.md.anim_mp4.is_empty())
         {
             anim_track_changed = out.has && !out.title.trim().is_empty();
@@ -1797,6 +1828,7 @@ fn read_session(ses: &GlobalSystemMediaTransportControlsSession, cmds: Vec<(i32,
             let at = out.title.clone();
             let aa = out.artist.clone();
             let aal = out.album.clone();
+            let anim_key = key.clone();
             std::thread::spawn(move || {
                 static ANIM_CACHE: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<String, Option<String>>>> = std::sync::OnceLock::new();
                 let ck = format!("{}|{}|{}", at.trim().to_lowercase(), aa.trim().to_lowercase(), aal.trim().to_lowercase());
@@ -1822,7 +1854,7 @@ fn read_session(ses: &GlobalSystemMediaTransportControlsSession, cmds: Vec<(i32,
                 if let Some(mp4) = res {
                     let mut ok = false;
                     with_m(|m| {
-                        if m.md.has && m.md.title == at && m.md.artist == aa {
+                        if m.md.has && chave_midia(&m.md) == anim_key {
                             m.md.anim_mp4 = mp4;
                             m.md.anim_gen = m.md.anim_gen.wrapping_add(1);
                             ok = true;
@@ -1849,10 +1881,11 @@ fn read_session(ses: &GlobalSystemMediaTransportControlsSession, cmds: Vec<(i32,
                         ui::downscale(&mut hi, 600);
                         let hi_hash = hash_art(&hi.px);
                         let hi_tint = art_tint(&hi.px);
-                        guarda_capa(&key, hi.clone());
                         let mut upgraded = false;
                         with_m(|m| {
-                            if m.md.has && m.md.title == ht && m.md.artist == ha && m.art_hash == orig_hash {
+                            if m.md.has && m.art_hash == orig_hash && chave_midia(&m.md) == key {
+                                // Uma resposta atrasada também não deve sobrescrever o cache.
+                                guarda_capa(&key, hi.clone());
                                 m.md.tint = hi_tint;
                                 m.md.aw = hi.w;
                                 m.md.ah = hi.h;
