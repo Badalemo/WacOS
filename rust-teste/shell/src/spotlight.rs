@@ -658,10 +658,6 @@ fn free_height() -> f32 {
 pub fn fold(t: &str) -> String {
     smart::fold(t)
 }
-/// 0 = não casa. Começo do nome > começo de uma palavra > CamelCase > acrônimo > múltiplos termos > subcadeia > erro de 1 letra
-fn score(name: &str, q: &str) -> i32 {
-    smart::smart_score(name, q)
-}
 fn eh_win(target: &str) -> bool {
     target.starts_with(WIN_PREFIXO)
 }
@@ -1143,6 +1139,7 @@ fn search_files(gen: i32, q: String) {
         }
         return;
     }
+    let mut scorer = smart::Scorer::new(&fq);
     if !shell::foto() {
         // índice ainda sendo feito: o do Windows Search
         let sql = format!("SELECT TOP 60 System.ItemUrl, System.ItemNameDisplay FROM SystemIndex WHERE System.FileName LIKE '%{}%' AND System.FileExtension <> '.lnk' ORDER BY System.DateModified DESC", comum::ado::like_escape(&q));
@@ -1153,7 +1150,7 @@ fn search_files(gen: i32, q: String) {
                 if let Ok(md) = std::fs::metadata(p) {
                     let name = p.rsplit('\\').next().unwrap_or(p).to_string();
                     let detail = p.rsplit_once('\\').map(|x| x.0.to_string()).unwrap_or_default();
-                    achou.push(Res { kind: kind_of(p, md.is_dir()), score: score(&name, &fq), name, target: p.to_string(), detail });
+                    achou.push(Res { kind: kind_of(p, md.is_dir()), score: scorer.score(&name), name, target: p.to_string(), detail });
                 }
             }
             gen == GEN.load(Ordering::Relaxed)
@@ -1183,7 +1180,7 @@ fn search_files(gen: i32, q: String) {
             }
             let is_dir = e.file_type().map(|t| t.is_dir()).unwrap_or(false);
             let path = format!("{d}\\{name}");
-            let sc = score(&name, &fq);
+            let sc = scorer.score(&name);
             if sc > 0 && !name.to_lowercase().ends_with(".lnk") {
                 out.push(Res { kind: kind_of(&path, is_dir), name, target: path.clone(), detail: d.clone(), score: sc });
             }
@@ -2124,10 +2121,12 @@ fn rebuild() {
         }
         return;
     }
+    let mut scorer = smart::Scorer::new(&q);
+    let query_len = q.chars().count();
     let mut apps_r: Vec<Res> = Vec::new();
     with_dados(|d| {
         for a in &d.apps {
-            let mut sc = score(&a.name, &q);
+            let mut sc = scorer.score(&a.name);
             if !a.words.is_empty() && sc < 95 {
                 // apelido: "settings" acha o Ajustes do Sistema
                 let pos = a.words.match_indices(q.as_str()).map(|m| m.0).find(|&p| p == 0 || a.words.as_bytes()[p - 1] == b' ');
@@ -2146,27 +2145,27 @@ fn rebuild() {
     });
     let mut set_r: Vec<Res> = Vec::new();
     for (name, words, id) in SETTINGS {
-        let mut sc = score(&tr(name), &q);
+        let mut sc = scorer.score(&tr(name));
         if sc == 0 {
-            sc = score(name, &q);
+            sc = scorer.score(name);
         }
-        if sc == 0 && q.chars().count() >= 3 && fold(words).contains(&q) {
+        if sc == 0 && query_len >= 3 && fold(words).contains(&q) {
             sc = 40;
         }
         if sc > 0 {
             set_r.push(res(Kind::Setting, &tr(name), id, "", sc));
         }
     }
-    if q.chars().count() >= 2 {
+    if query_len >= 2 {
         // ajustes e ferramentas do Windows; o que já é um app com esse nome não repete
         let ja_app: BTreeSet<String> = apps_r.iter().map(|a| fold(&a.name)).collect();
         with_dados(|d| {
             for w in &d.win_items {
-                let mut sc = score(&w.pt, &q).max(score(&w.en, &q));
+                let mut sc = scorer.score(&w.pt).max(scorer.score(&w.en));
                 if sc < 55 && palavras_casam(&w.busca, &q) {
                     sc = 55;
                 }
-                if sc == 0 || (q.chars().count() < 3 && sc < 70) {
+                if sc == 0 || (query_len < 3 && sc < 70) {
                     continue;
                 }
                 if ja_app.contains(&fold(&w.en)) || ja_app.contains(&fold(&w.pt)) {
