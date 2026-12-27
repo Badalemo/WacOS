@@ -1117,7 +1117,12 @@ fn scan_wall(dir: &std::path::Path, depth: i32, r: &mut Vec<String>) {
         }
         let ext = p.extension().map(|x| x.to_string_lossy().to_lowercase()).unwrap_or_default();
         if ["jpg", "jpeg", "png"].contains(&ext.as_str()) && md.len() > 100 * 1024 {
-            r.push(p.to_string_lossy().to_string());
+            // A pasta do papel atual também pode estar na varredura do Windows ou de Imagens.
+            // Guarde a primeira ocorrência para não repetir a seleção nem gastar o limite de 120.
+            let path = p.to_string_lossy();
+            if !r.iter().any(|s| s.eq_ignore_ascii_case(&path)) {
+                r.push(path.into_owned());
+            }
         }
     }
 }
@@ -1145,11 +1150,31 @@ pub fn wallpaper_choices(cur: &str) -> Vec<String> {
         }
     }
     r.sort();
-    r.dedup_by(|a, b| a.eq_ignore_ascii_case(b));
     let mut win = [0u16; 260];
     let n = unsafe { GetWindowsDirectoryW(Some(&mut win)) } as usize;
     scan_wall(&std::path::Path::new(&String::from_utf16_lossy(&win[..n])).join("Web\\Wallpaper"), 1, &mut r);
     r
+}
+#[test]
+fn wallpaper_scan_keeps_first_path_across_overlapping_folders() {
+    let root = std::env::temp_dir().join(format!("wacos-wallpaper-{}", std::process::id()));
+    let current = root.join("Windows");
+    let other = root.join("Spotlight");
+    std::fs::create_dir(&root).unwrap();
+    std::fs::create_dir(&current).unwrap();
+    std::fs::create_dir(&other).unwrap();
+    for dir in [&current, &other] {
+        let file = std::fs::File::create(dir.join("img0.jpg")).unwrap();
+        file.set_len(101 * 1024).unwrap();
+    }
+
+    let first = current.join("IMG0.JPG").to_string_lossy().into_owned();
+    let mut paths = vec![first.clone()];
+    scan_wall(&current, 0, &mut paths);
+    scan_wall(&root, 1, &mut paths);
+    std::fs::remove_dir_all(&root).unwrap();
+
+    assert_eq!(paths, vec![first, other.join("img0.jpg").to_string_lossy().into_owned()]);
 }
 pub fn known_folder(id: &GUID) -> Option<String> {
     unsafe {
