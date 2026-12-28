@@ -338,31 +338,32 @@ fn rotulo_sistema(id: u32) -> Option<(String, &'static str)> {
     };
     Some((comum::idioma::tr_pick(pt_, en), atalho))
 }
-fn read_items(l: &mut Level) {
-    l.items.clear();
+fn read_items(menu: HMENU) -> Vec<Item> {
+    let mut items = Vec::<Item>::new();
     unsafe {
-        let n = GetMenuItemCount(l.menu);
+        let n = GetMenuItemCount(menu);
         // o menu do sistema: todos os comandos de janela que ele sempre tem (os IDs SC_*), não só um parecido
         let sistema = {
-            let ids: Vec<u32> = (0..n.max(0)).map(|k| GetMenuItemID(l.menu, k)).collect();
+            let ids: Vec<u32> = (0..n.max(0)).map(|k| GetMenuItemID(menu, k)).collect();
             [SC_MOVE, SC_MINIMIZE, SC_CLOSE].iter().all(|c| ids.iter().any(|&i| i & 0xFFF0 == *c && i != u32::MAX))
         };
         for k in 0..n.max(0) as u32 {
             let mut buf = [0u16; 512];
             let mut mi = MENUITEMINFOW { cbSize: std::mem::size_of::<MENUITEMINFOW>() as u32, fMask: MIIM_FTYPE | MIIM_STATE | MIIM_SUBMENU | MIIM_STRING | MIIM_ID, dwTypeData: PWSTR(buf.as_mut_ptr()), cch: 511, ..Default::default() };
-            if GetMenuItemInfoW(l.menu, k, true, &mut mi).is_err() {
-                continue;
+            if GetMenuItemInfoW(menu, k, true, &mut mi).is_err() {
+                return Vec::new();
             }
             let mut it = Item { pos: k, ..Default::default() };
             if mi.fType.0 & MFT_SEPARATOR.0 != 0 {
-                if l.items.last().is_none_or(|x| x.sep) {
+                if items.last().is_none_or(|x| x.sep) {
                     continue; // sem separadores repetidos
                 }
                 it.sep = true;
             } else {
                 let t = from_w(&buf);
-                if t.is_empty() {
-                    continue; // desenhado pelo próprio programa, sem texto: fica de fora
+                // Uma lista parcial perde comandos do aplicativo. Devolva o popup inteiro.
+                if t.is_empty() || mi.fType.0 & MFT_OWNERDRAW.0 != 0 {
+                    return Vec::new();
                 }
                 (it.label, it.shortcut) = clean(&t);
                 if let Some((rot, atalho)) = rotulo_sistema(mi.wID).filter(|_| sistema && mi.hSubMenu.is_invalid()) {
@@ -376,13 +377,28 @@ fn read_items(l: &mut Level) {
                 it.radio = mi.fType.0 & MFT_RADIOCHECK.0 != 0;
                 it.sub = !mi.hSubMenu.is_invalid();
             }
-            l.items.push(it);
+            items.push(it);
         }
     }
-    while l.items.last().is_some_and(|x| x.sep) {
-        l.items.pop();
+    while items.last().is_some_and(|x| x.sep) {
+        items.pop();
+    }
+    items
+}
+
+#[test]
+fn popup_misto_fica_nativo() {
+    unsafe {
+        let menu = CreatePopupMenu().unwrap();
+        AppendMenuW(menu, MF_STRING, 1, w!("Arquivo")).unwrap();
+        assert_eq!(read_items(menu).len(), 1);
+        AppendMenuW(menu, MF_OWNERDRAW, 2, None).unwrap();
+        let nativo = read_items(menu).is_empty();
+        DestroyMenu(menu).unwrap();
+        assert!(nativo);
     }
 }
+
 fn formats() -> (IDWriteTextFormat, IDWriteTextFormat) {
     let st = s();
     if st.tf_icon.is_none() {
@@ -1198,7 +1214,7 @@ fn open_level(native: HWND, menu: HMENU, nr: RECT) {
     st.last_native = native;
     st.next_id += 1;
     let mut l = Box::new(Level { id: st.next_id, native, menu, wnd: HWND::default(), back: HWND::default(), s: ui::GpuSurface::default(), glass: false, clipped: false, items: Vec::new(), hover: -1, w: 0.0, h: 0.0, text_l: TEXTL, view: 0.0, scroll: 0.0, scale: 1.0, liq: false, surgir: Default::default(), rel: Default::default(), morf: false, origem: rf(0.0, 0.0, 0.0, 0.0), hov: Vec::new(), hov_rel: Default::default() });
-    read_items(&mut l);
+    l.items = read_items(menu);
     unsafe {
         if l.items.is_empty() || shell::native_for(native, "native_menu_apps") {
             log!("menu: usando o menu nativo ({} itens)", GetMenuItemCount(menu));
@@ -1261,6 +1277,7 @@ fn open_level(native: HWND, menu: HMENU, nr: RECT) {
             show_native(native);
             return;
         }
+        start_hooks();
         // duas janelas: atrás o vidro (do Shell: recorte arredondado liso de 12; sem ele, o acrílico do Windows), na frente
         // o menu desenhado na GPU
         let hi = shell::inst();
@@ -1366,6 +1383,10 @@ unsafe extern "system" fn on_create(_: HWINEVENTHOOK, _: u32, h: HWND, obj: i32,
     if String::from_utf16_lossy(&c[..n.max(0) as usize]) != "#32768" {
         return;
     }
+    // O evento de criação pode chegar depois da devolução do menu ao aplicativo.
+    if !GetPropW(h, w!("ShellMenuLivre")).0.is_null() {
+        return;
+    }
     let ex = GetWindowLongPtrW(h, GWL_EXSTYLE);
     if ex & WS_EX_LAYERED.0 as isize == 0 {
         SetWindowLongPtrW(h, GWL_EXSTYLE, ex | WS_EX_LAYERED.0 as isize);
@@ -1453,7 +1474,6 @@ unsafe extern "system" fn on_menu(_: HWINEVENTHOOK, ev: u32, h: HWND, _: i32, _:
                 show_native(h);
                 return;
             }
-            start_hooks();
             open_level(h, menu, nr);
         }
         EVENT_SYSTEM_MENUPOPUPEND => {
