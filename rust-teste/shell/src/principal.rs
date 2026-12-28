@@ -3651,6 +3651,30 @@ fn relancar_como_admin(args: &[String]) -> bool {
     }
     false
 }
+unsafe fn confirmar_reinicio(janela: HWND, pid: u32) {
+    let mut dono = 0;
+    if GetWindowThreadProcessId(janela, Some(&mut dono)) != 0 && dono == pid {
+        let _ = PostMessageW(janela, reg_msg("ShellReiniciarConfirmado"), WPARAM(0), LPARAM(0));
+    }
+}
+
+#[test]
+fn confirma_reinicio_so_para_a_janela_do_processo_esperado() {
+    unsafe {
+        let hi = HINSTANCE(GetModuleHandleW(None).unwrap().0);
+        let janela = CreateWindowExW(WINDOW_EX_STYLE(0), w!("STATIC"), w!(""), WINDOW_STYLE(0), 0, 0, 0, 0, HWND_MESSAGE, None, hi, None).unwrap();
+        let pronto = reg_msg("ShellReiniciarConfirmado");
+        let mut msg = MSG::default();
+        let pid = GetCurrentProcessId();
+        confirmar_reinicio(janela, pid.wrapping_add(1));
+        let errado = PeekMessageW(&mut msg, janela, pronto, pronto, PM_REMOVE).as_bool();
+        confirmar_reinicio(janela, pid);
+        let certo = PeekMessageW(&mut msg, janela, pronto, pronto, PM_REMOVE).as_bool();
+        DestroyWindow(janela).unwrap();
+        assert!(!errado && certo);
+    }
+}
+
 /// o Shell de verdade: janelas, ganchos, barra do Windows escondida e o laço de mensagens. Nunca roda no modo foto.
 pub fn rodar(args: &[String]) -> i32 {
     if migrar::trocar_pelo_novo() {
@@ -3663,11 +3687,7 @@ pub fn rodar(args: &[String]) -> i32 {
                 if let Ok(old) = OpenProcess(PROCESS_SYNCHRONIZE, false, pid) {
                     // Confirme apenas ao Shell cujo processo vamos aguardar.
                     if let Ok(janela) = FindWindowW(w!("ShellMensagens"), None) {
-                        let mut dono = 0;
-                        GetWindowThreadProcessId(janela, Some(&mut dono));
-                        if dono == pid {
-                            let _ = PostMessageW(janela, reg_msg("ShellReiniciarConfirmado"), WPARAM(0), LPARAM(0));
-                        }
+                        confirmar_reinicio(janela, pid);
                     }
                     WaitForSingleObject(old, 20000);
                     let _ = CloseHandle(old);
