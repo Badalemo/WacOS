@@ -2040,6 +2040,8 @@ struct Disco {
 }
 static DISCOS: Mutex<Vec<Disco>> = Mutex::new(Vec::new());
 static DISCOS_SUJO: AtomicBool = AtomicBool::new(true);
+// O fim da leitura não altera a assinatura das pastas. Só a interface consome o resultado.
+static DISCOS_PRONTOS: AtomicBool = AtomicBool::new(false);
 static DISCOS_MASCARA: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 static DISCOS_AJ: AtomicI32 = AtomicI32::new(-1);
 /// bit 1: discos internos, bit 2: externos
@@ -2073,9 +2075,23 @@ fn disco_na_usb(raiz: &str) -> bool {
         out[10] != 0 || matches!(bus, 4 | 7 | 0xC | 0xD) // 1394, USB, SD, MMC
     }
 }
+fn mostrar_disco(aj: i32, tipo: u8) -> bool {
+    aj & (if tipo == 1 { 1 } else { 2 }) != 0
+}
+#[cfg(test)]
+mod discos_tests {
+    use super::*;
+
+    #[test]
+    fn filtra_lista_anterior_ao_trocar_ajustes() {
+        for (aj, esperados) in [(0, vec![]), (1, vec![1]), (2, vec![2, 3]), (3, vec![1, 2, 3])] {
+            let visiveis: Vec<_> = [1, 2, 3].into_iter().filter(|&tipo| mostrar_disco(aj, tipo)).collect();
+            assert_eq!(visiveis, esperados);
+        }
+    }
+}
 /// relê os discos montados (só os tipos ligados nos Ajustes; leitor de cartão ou de CD vazio não entra)
-fn ler_discos() {
-    let aj = discos_aj();
+fn ler_discos(aj: i32) {
     let mut v = Vec::new();
     unsafe {
         let mascara = GetLogicalDrives();
@@ -2097,7 +2113,7 @@ fn ler_discos() {
                     5 => 3, // DRIVE_CDROM
                     _ => continue, // rede, RAM disk, sem raiz
                 };
-                if (tipo == 1 && aj & 1 == 0) || (tipo != 1 && aj & 2 == 0) {
+                if !mostrar_disco(aj, tipo) {
                     continue;
                 }
                 let mut rotulo = [0u16; 261];
@@ -2112,7 +2128,7 @@ fn ler_discos() {
         }
     }
     *DISCOS.lock().unwrap() = v;
-    DISCOS_SUJO.store(false, Ordering::Relaxed);
+    DISCOS_PRONTOS.store(true, Ordering::Release);
 }
 /// um disco entrou ou saiu (ou o ajuste mudou): relê a lista e a mesa
 fn discos_mudaram() {
@@ -2272,7 +2288,8 @@ fn assinatura_pastas() -> u64 {
 }
 fn reload_se_mudou() {
     let agora = assinatura_pastas();
-    if PASTAS_VISTAS.load(Ordering::Relaxed) == agora && !DISCOS_SUJO.load(Ordering::Relaxed) && s().rename_after.is_empty() {
+    if PASTAS_VISTAS.load(Ordering::Relaxed) == agora && !DISCOS_SUJO.load(Ordering::Relaxed)
+        && !DISCOS_PRONTOS.load(Ordering::Acquire) && s().rename_after.is_empty() {
         return;
     }
     reload();
@@ -2366,24 +2383,33 @@ fn reload() {
     }
     st.items.sort_by(|a, b| unsafe { StrCmpLogicalW(pc(&wz(&a.name)), pc(&wz(&b.name))) }.cmp(&0));
     // GitHub #10: os discos na frente (sem lugar guardado, ficam no topo da grade da direita, como no Mac)
-    DISCOS_AJ.store(discos_aj(), Ordering::Relaxed);
+    let aj = discos_aj();
+    if DISCOS_AJ.swap(aj, Ordering::Relaxed) != aj {
+        DISCOS_SUJO.store(true, Ordering::Relaxed);
+    }
     if DISCOS_SUJO.load(Ordering::Relaxed) {
         // numa thread: GetVolumeInformationW, o \\.\X: do disco na USB e o nome de exibição tocam em cada disco, e um
         // disco ocupado (uma cópia grande no F:) segurava a thread da interface por segundos (18/12: 8,6 s). A mesa
         // fica com a lista de antes e se refaz quando a nova chega
         static LENDO: AtomicBool = AtomicBool::new(false);
         if !LENDO.swap(true, Ordering::SeqCst) {
-            std::thread::spawn(|| {
-                ler_discos();
+            // Consome só o pedido atual. Uma mudança durante a leitura pede outra
+            // assim que o resultado chegar, mesmo sem mudança nas pastas.
+            DISCOS_SUJO.store(false, Ordering::Relaxed);
+            std::thread::spawn(move || {
+                ler_discos(aj);
                 LENDO.store(false, Ordering::SeqCst);
                 post_ctl(WM_MS_CHANGED);
             });
         }
     }
+    DISCOS_PRONTOS.store(false, Ordering::Relaxed);
     let discos: Vec<Item> = DISCOS
         .lock()
         .unwrap()
         .iter()
+        // Um disco desligado agora não deve reaparecer pela lista anterior.
+        .filter(|d| mostrar_disco(aj, d.tipo))
         .map(|d| {
             let mut it = Item { path: d.raiz.clone(), name: d.nome.clone(), key: lower(&d.raiz), dir: true, col: -1, row: -1, kind: -1, disco: d.tipo, ..Default::default() };
             if let Some(o) = old.get_mut(&it.key).filter(|o| o.disco == d.tipo) {
@@ -5699,7 +5725,6 @@ pub fn settings_changed() {
     // GitHub #10: ligou ou desligou os discos na mesa
     let aj = DISCOS_AJ.load(Ordering::Relaxed);
     if aj >= 0 && aj != discos_aj() && primary().is_some() {
-        DISCOS_SUJO.store(true, Ordering::Relaxed);
         reload();
     }
     let ne = nome_escuro() as u8;
