@@ -756,11 +756,38 @@ fn load(ix: &mut Option<Arc<Ix>>) -> bool {
         let o = 24 + i * ns;
         nodes.push(Node { parent: u32_(o), name: u32_(o + 4), len: u16::from_le_bytes([b[o + 8], b[o + 9]]), dir: u16::from_le_bytes([b[o + 10], b[o + 11]]), mtime: u64_(o + 16) });
     }
+    if !caminhos_validos(&nodes) {
+        return ix.is_some();
+    }
     let base = 24 + n as usize * ns;
     let names: Vec<u16> = b[base..base + c as usize * 2].chunks_exact(2).map(|x| u16::from_le_bytes([x[0], x[1]])).collect();
     *ix = Some(Arc::new(Ix { nodes, names, loaded: mt }));
     true
 }
+// Mesmo contrato de shell/src/indice.rs::valid_nodes. Cada pai vem antes do filho,
+// inclusive em entradas removidas. Um ciclo faria path_of repetir nomes até o tamanho do índice.
+fn caminhos_validos(nodes: &[Node]) -> bool {
+    let mut tamanhos = Vec::<u16>::new();
+    if tamanhos.try_reserve_exact(nodes.len()).is_err() {
+        return false;
+    }
+    for n in nodes {
+        let prefixo = if n.parent == u32::MAX {
+            0
+        } else if let Some(&pai) = tamanhos.get(n.parent as usize) {
+            pai as usize + 1
+        } else {
+            return false;
+        };
+        let total = prefixo + n.len as usize;
+        if total > 32767 {
+            return false;
+        }
+        tamanhos.push(total as u16);
+    }
+    true
+}
+
 fn fold(c: u16) -> u16 {
     const FROM: &str = "áàâãäéèêëíìîïóòôõöúùûüçñ";
     const TO: &str = "aaaaaeeeeiiiiooooouuuucn";
@@ -799,6 +826,17 @@ fn path_of(ix: &Ix, id: u32) -> String {
 #[cfg(test)]
 mod path_of_tests {
     use super::*;
+    #[test]
+    fn valida_pais_e_limite_do_caminho() {
+        let no = |parent, len| Node { parent, name: 0, len, dir: 1, mtime: 0 };
+        let raiz = no(u32::MAX, 2);
+        assert!(caminhos_validos(&[raiz, no(0, 32764), no(0, 0), raiz]));
+        assert!(!caminhos_validos(&[raiz, no(0, 32765)]));
+        assert!(!caminhos_validos(&[raiz, no(1, 0)]));
+        assert!(!caminhos_validos(&[no(1, 1), no(0, 1)]));
+        assert!(!caminhos_validos(&[raiz, no(42, 1)]));
+    }
+
     #[test]
     fn path_of_handles_cycles_and_oob_names() {
         let ix = Ix {
