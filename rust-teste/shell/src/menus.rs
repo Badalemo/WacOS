@@ -1211,7 +1211,6 @@ fn show_native(h: HWND) {
 }
 fn open_level(native: HWND, menu: HMENU, nr: RECT) {
     let st = s();
-    st.last_native = native;
     st.next_id += 1;
     let mut l = Box::new(Level { id: st.next_id, native, menu, wnd: HWND::default(), back: HWND::default(), s: ui::GpuSurface::default(), glass: false, clipped: false, items: Vec::new(), hover: -1, w: 0.0, h: 0.0, text_l: TEXTL, view: 0.0, scroll: 0.0, scale: 1.0, liq: false, surgir: Default::default(), rel: Default::default(), morf: false, origem: rf(0.0, 0.0, 0.0, 0.0), hov: Vec::new(), hov_rel: Default::default() });
     l.items = read_items(menu);
@@ -1277,6 +1276,7 @@ fn open_level(native: HWND, menu: HMENU, nr: RECT) {
             show_native(native);
             return;
         }
+        st.last_native = native;
         start_hooks();
         // duas janelas: atrás o vidro (do Shell: recorte arredondado liso de 12; sem ele, o acrílico do Windows), na frente
         // o menu desenhado na GPU
