@@ -1967,6 +1967,13 @@ pub fn work_area_for(hm: HMONITOR) -> RECT {
         want
     }
 }
+/// GetTickCount da última vez que apply_work_area mudou a área de algum monitor (0 = nunca)
+static AREA_MUDOU: AtomicU32 = AtomicU32::new(0);
+/// a área de trabalho mudou há pouco? (o arranque confere as janelas até 20 s depois)
+pub fn area_mudou_ha_pouco() -> bool {
+    let t = AREA_MUDOU.load(Ordering::Relaxed);
+    t != 0 && unsafe { GetTickCount() }.wrapping_sub(t) < 25_000
+}
 pub fn apply_work_area() {
     if QUITTING.load(Ordering::Relaxed) || shell::foto() {
         return;
@@ -2003,6 +2010,7 @@ pub fn apply_work_area() {
     if !changed {
         return;
     }
+    AREA_MUDOU.store(unsafe { GetTickCount() }.max(1), Ordering::Relaxed);
     // avisa só as janelas dos apps: o DefWindowProc reencaixa as maximizadas na área nova
     unsafe extern "system" fn cb2(h: HWND, _: LPARAM) -> BOOL {
         if !IsWindowVisible(h).as_bool() || apps::is_shell_window(h) {

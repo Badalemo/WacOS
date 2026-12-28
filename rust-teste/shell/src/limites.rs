@@ -364,6 +364,19 @@ mod tests {
     }
 
     #[test]
+    fn maximized_window_left_on_the_old_work_area_is_recognized() {
+        // medido: Edge maximizado depois de o Shell reiniciar, num monitor à esquerda do principal
+        let mon = super::RECT { left: -1080, top: -759, right: 0, bottom: 1161 };
+        let wa = super::RECT { top: -735, ..mon };
+        let presa = super::RECT { left: -1088, top: -767, right: 8, bottom: 1169 };
+        assert!(super::ficou_na_area_antiga(false, presa, wa, mon));
+        assert!(!super::ficou_na_area_antiga(false, super::RECT { top: -743, ..presa }, wa, mon)); // já encaixada
+        assert!(!super::ficou_na_area_antiga(false, presa, mon, mon)); // nada reservado
+        assert!(!super::ficou_na_area_antiga(true, presa, wa, mon)); // sem barra de título: tela cheia
+        assert!(!super::ficou_na_area_antiga(false, mon, wa, mon)); // jogo sem borda
+    }
+
+    #[test]
     fn captioned_borderless_fullscreen_game_is_never_moved() {
         // Discord: jogo sem borda com WS_CAPTION e a moldura tirada pelo próprio jogo, maximizado no monitor inteiro
         let mon = super::RECT { left: 0, top: 0, right: 1920, bottom: 1080 };
@@ -564,6 +577,51 @@ enum MaxAction {
     MoveToWorkArea,
 }
 
+/// maximizada pelo Windows no monitor inteiro (as bordas de redimensionar para fora dos quatro lados) com a área de
+/// trabalho já menor. Sem barra de título é tela cheia (F11), e exatamente do tamanho do monitor é jogo sem borda
+fn ficou_na_area_antiga(sem_titulo: bool, wr: RECT, wa: RECT, m: RECT) -> bool {
+    !sem_titulo && wa != m && wr.left < m.left && wr.top < m.top && wr.right > m.right && wr.bottom > m.bottom
+}
+/// No arranque o Explorador devolve a área dos outros monitores por um instante e as maximizadas crescem até o monitor
+/// inteiro. O aviso do apply_work_area não as encolhe de volta (o Windows só reencaixa quando a janela é ativada): ficavam
+/// por cima da barra de menus, as com moldura própria (Chromium, Electron) contavam como tela cheia e a barra e o Dock
+/// sumiam daquele monitor. Vão para a área nova sem ativar; só logo depois de a área mudar, e até 3 vezes. Devolve true
+/// se mexeu
+unsafe fn reencaixa_area_antiga(h: HWND) -> bool {
+    if !principal::area_mudou_ha_pouco() {
+        return false;
+    }
+    let hm = MonitorFromWindow(h, MONITOR_DEFAULTTONEAREST);
+    let mut mi = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
+    let mut wr = RECT::default();
+    if !GetMonitorInfoW(hm, &mut mi).as_bool() || GetWindowRect(h, &mut wr).is_err() {
+        return false;
+    }
+    let sem_titulo = GetWindowLongW(h, GWL_STYLE) as u32 & WS_CAPTION.0 != WS_CAPTION.0;
+    if !ficou_na_area_antiga(sem_titulo, wr, mi.rcWork, mi.rcMonitor) {
+        return false;
+    }
+    let st = s();
+    if st.antes.len() > 64 {
+        st.antes.clear();
+    }
+    let now = GetTickCount();
+    let a = st.antes.entry(h.0 as isize).or_insert((RECT::default(), 0, 0));
+    if a.1 >= 3 {
+        return false;
+    }
+    if a.1 > 0 && now.wrapping_sub(a.2) < 300 {
+        return true; // a correção ainda não chegou
+    }
+    *a = (wr, a.1 + 1, now);
+    let (wa, m) = (mi.rcWork, mi.rcMonitor);
+    let (l, t) = (wa.left + wr.left - m.left, wa.top + wr.top - m.top);
+    let (d, b) = (wa.right + wr.right - m.right, wa.bottom + wr.bottom - m.bottom);
+    let _ = SetWindowPos(h, None, l, t, d - l, b - t, SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOOWNERZORDER | SWP_ASYNCWINDOWPOS);
+    log!("limites: maximizada '{}' ficou na área antiga: volta para a área de trabalho", shell::class_name(h));
+    true
+}
+
 /// `cliente`: a área do app na tela. Cobrindo o monitor inteiro é tela cheia (como no principal::is_fullscreen, que
 /// esconde a barra de menus por cima dela), com ou sem o estilo da barra de título: nunca mexe
 fn decide_maximized_action(sem_titulo: bool, cliente: RECT, fb: RECT, wa: RECT, m: RECT, borda: i32) -> MaxAction {
@@ -639,6 +697,9 @@ pub fn maximizada(h: HWND) {
         }
         // como no clamp: o que o Organizador estacionou fora da tela e os programas em que o WacOS não toca (#550)
         if palco::estacionada(h) || crate::janelas::fora_de_tudo(h) || crate::jogo::e_do_jogo(h) {
+            return;
+        }
+        if reencaixa_area_antiga(h) {
             return;
         }
         if !GetPropW(h, w!("MacJanela")).is_invalid() && !TODAS.load(std::sync::atomic::Ordering::Relaxed) {
