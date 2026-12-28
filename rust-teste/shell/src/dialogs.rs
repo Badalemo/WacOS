@@ -827,17 +827,27 @@ fn finish(r: &Request, paths: &[String], ty: i32) {
 
 fn confirm_original(r: &Request, paths: &[String], edit: HWND) {
     let dlg = hw(r.dlg);
+    // Um diálogo minimizado pode ignorar o OK. Restaure-o ainda sob o véu, antes do comando.
+    unsafe {
+        if IsIconic(dlg).as_bool() {
+            let _ = ShowWindowAsync(dlg, SW_RESTORE);
+        }
+    }
     post_ok(dlg);
     // a original (fora da tela) pode abrir uma pergunta depois do OK ("já existe, substituir?"): caixas de mensagem viram
     // o alerta do Mac; qualquer outra vem para o meio da tela, à frente (Firefox, issue #8)
     let mut reenviou = false;
-    for i in 0..60 {
-        if !unsafe { IsWindow(dlg).as_bool() } {
+    let mut ultimo_aviso = HWND::default();
+    let mut i = 0;
+    while i < 60 {
+        if STOPPING.load(Ordering::SeqCst) || !unsafe { IsWindow(dlg).as_bool() } {
             return;
         }
         std::thread::sleep(Duration::from_millis(50));
         let pop = unsafe { GetWindow(dlg, GW_ENABLEDPOPUP).unwrap_or_default() };
-        if pop.0.is_null() || pop == dlg {
+        if pop.0.is_null() || pop == dlg || !unsafe { IsWindowVisible(pop).as_bool() } {
+            i += 1;
+            ultimo_aviso = HWND::default();
             // escolher pasta (VS Code "Abrir Pasta", issue #8): já dentro da pasta escolhida, campo vazio + OK escolhe a
             // pasta atual; só depois de ela estar MESMO lá (issue #15)
             if r.mode == 2 && !reenviou && i >= 4 && responde(dlg, 5000) && (same_folder(&current_folder(dlg, None), &paths[0]) || i >= 50) {
@@ -850,9 +860,16 @@ fn confirm_original(r: &Request, paths: &[String], edit: HWND) {
             }
             continue;
         }
+        // Uma pergunta pode ser recusada, deixando o diálogo original aberto. Continue
+        // acompanhando até ela fechar, sem reenviar o OK nem roubar o foco a cada volta.
+        i = 0;
+        if pop == ultimo_aviso {
+            continue;
+        }
+        ultimo_aviso = pop;
         if class_of(pop) == "#32770" && shell::setting("alertas_mac", "1") != "0" {
             log!("  a original perguntou algo: vai para o alerta do Mac");
-            return;
+            continue;
         }
         unsafe {
             let mut pr = RECT::default();
@@ -867,7 +884,6 @@ fn confirm_original(r: &Request, paths: &[String], edit: HWND) {
             let _ = SetForegroundWindow(pop);
         }
         log!("  aviso da original trazido para a tela");
-        return;
     }
     if STOPPING.load(Ordering::SeqCst) {
         return;
@@ -878,6 +894,9 @@ fn confirm_original(r: &Request, paths: &[String], edit: HWND) {
         if IsWindow(dlg).as_bool() {
             log!("  a original não fechou depois do OK; de volta à tela");
             mark(dlg, false);
+            if IsIconic(dlg).as_bool() {
+                let _ = ShowWindowAsync(dlg, SW_RESTORE);
+            }
             let _ = SetLayeredWindowAttributes(dlg, COLORREF(0), 255, LWA_ALPHA);
             let _ = SetWindowPos(dlg, HWND_TOP, x, y, 0, 0, SWP_NOSIZE | SWP_SHOWWINDOW | SWP_ASYNCWINDOWPOS);
             let _ = SetForegroundWindow(dlg);
@@ -1469,11 +1488,13 @@ mod dialogs_tests {
             };
             let expected = RECT { left: 125, top: 175, right: 365, bottom: 355 };
             shared(|s| s.orig_pos.insert(request.dlg, expected));
+            let _ = ShowWindow(dlg, SW_SHOWMINNOACTIVE);
+            assert!(IsIconic(dlg).as_bool());
             // The original remains open: leave the posted OK unhandled, like a stalled app.
             confirm_original(&request, &[r"C:\Downloads\attachment.bin".into()], HWND::default());
             let mut actual = RECT::default();
             let position = GetWindowRect(dlg, &mut actual);
-            let visible = IsWindowVisible(dlg).as_bool();
+            let visible = IsWindowVisible(dlg).as_bool() && !IsIconic(dlg).as_bool();
             let unmarked = GetPropW(dlg, w!("ShellDialogoPorFora")).0.is_null();
             let mut alpha = 0;
             let opacity = GetLayeredWindowAttributes(dlg, None, Some(&mut alpha), None);
