@@ -662,6 +662,11 @@ fn app_factor(it: &It) -> f32 {
 fn slot_settled(it: &It) -> bool {
     !it.leaving && slot_factor(it) >= 0.999 && !genio::busy(it.win)
 }
+/// A Lixeira mudou fora do Dock (menu do item na mesa, Delete, o Finder): relê cheia/vazia para o ícone
+pub(crate) fn atualizar_lixeira() {
+    pedir_lixeira();
+}
+
 // ---- Lixeira cheia ou vazia, numa thread (o SHQueryRecycleBin chegou a segurar a interface 10 s; issue #32)
 static LIX_RODANDO: AtomicBool = AtomicBool::new(false);
 static LIX_DE_NOVO: AtomicBool = AtomicBool::new(false);
