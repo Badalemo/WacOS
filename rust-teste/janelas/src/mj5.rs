@@ -987,11 +987,12 @@ fn somente_entradas_da_folha_de_impressao() {
 /// todos os itens de cima do menu têm texto (o "ícone" do documento das janelas MDI maximizadas, só imagem, conta)
 unsafe fn menu_com_texto(m: HMENU) -> bool {
     let n = GetMenuItemCount(m);
+    let mut tem_titulo = false;
     for k in 0..n.max(0) {
         let mut buf = [0u16; 128];
         let mut mi = MENUITEMINFOW { cbSize: std::mem::size_of::<MENUITEMINFOW>() as u32, fMask: MIIM_FTYPE | MIIM_STRING | MIIM_BITMAP, dwTypeData: PWSTR(buf.as_mut_ptr()), cch: 127, ..Default::default() };
         if GetMenuItemInfoW(m, k as u32, true, &mut mi).is_err() {
-            continue;
+            return false;
         }
         if mi.fType.0 & MFT_SEPARATOR.0 != 0 || ((mi.fType.0 & MFT_BITMAP.0 != 0 || !mi.hbmpItem.0.is_null()) && mi.fType.0 & MFT_OWNERDRAW.0 == 0) {
             continue;
@@ -999,8 +1000,9 @@ unsafe fn menu_com_texto(m: HMENU) -> bool {
         if mi.fType.0 & MFT_OWNERDRAW.0 != 0 || buf[0] == 0 {
             return false;
         }
+        tem_titulo = true;
     }
-    true
+    tem_titulo
 }
 pub unsafe fn detach(h: HWND, ip: *mut Info) {
     let i = &mut *ip;

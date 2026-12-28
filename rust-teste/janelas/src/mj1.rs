@@ -2845,6 +2845,19 @@ mod testes_menu_local {
     }
 
     #[test]
+    fn menu_sem_titulos_fica_na_janela() {
+        unsafe {
+            let menu = CreateMenu().unwrap();
+            assert!(!menu_com_texto(menu));
+            AppendMenuW(menu, MF_SEPARATOR, 0, None).unwrap();
+            assert!(!menu_com_texto(menu));
+            AppendMenuW(menu, MF_STRING, 1, w!("Arquivo")).unwrap();
+            assert!(menu_com_texto(menu));
+            DestroyMenu(menu).unwrap();
+        }
+    }
+
+    #[test]
     fn titulo_respeita_menu_owner_draw_e_volta_ao_normal_sem_menu() {
         unsafe {
             let classe = w!("WacOSTesteMenuLocal");
