@@ -222,6 +222,7 @@ struct Entry {
     real: bool,
     /// #420: sem um primeiro quadro completo, mantém o fosco até fechar este menu.
     menu_frost: bool,
+    dock_frost: bool,
     /// issue #538: queria o vidro real, mas está noutro monitor (a montagem é só do principal): fica o fosco até voltar
     real_fora: bool,
     surf: Option<CompositionDrawingSurface>,
@@ -529,7 +530,7 @@ fn apply(e: &mut Entry) -> Result<()> {
     let mut t = adjust_tint(e.tint_in);
     // vidro pela GPU no claro (Nítido): o material do shader já é o do Dock da Apple; a tinta cinza por cima virava um
     // véu leitoso (medido contra um print do macOS 26 no mesmo papel). Fica só um resto dela
-    if s.gpu && s.real && !dark && !s.tinted && rg::active() {
+    if s.gpu && s.real && !e.dock_frost && !dark && !s.tinted && rg::active() {
         t.a *= rg::gpu::tinta_claro();
     }
     e.tint_brush.SetColor(ucol(t.r, t.g, t.b, t.a))?;
@@ -548,7 +549,7 @@ fn apply(e: &mut Entry) -> Result<()> {
     build_liquid(e)?;
     set_liquid_visible(e, true)?;
     // vidro real (captura + refração) quando ligado; senão fica o fosco do make_frost
-    rg::use_(e, s.real && !e.menu_frost);
+    rg::use_(e, s.real && !e.menu_frost && !e.dock_frost);
     if !e.pieces.is_empty() {
         // várias peças: a tinta e o contorno são de cada peça (desenhados por quem pediu)
         e.tint_brush.SetColor(ucol(0.0, 0.0, 0.0, 0.0))?;
@@ -871,6 +872,7 @@ pub fn attach(h: HWND) -> bool {
             content_ger: 0,
             real: false,
             menu_frost: false,
+            dock_frost: false,
             real_fora: false,
             surf: None,
             surf_brush: None,
@@ -1047,6 +1049,14 @@ pub fn fade_out_anim(h: HWND, ms_: i32) {
     })();
     if r.is_err() {
         let _ = e.root.SetOpacity(0.0);
+    }
+}
+/// O Dock pode usar o mesmo fosco em todas as telas sem desligar o vidro real dos outros painéis.
+pub fn dock_frost(h: HWND, on: bool) {
+    let Some(e) = entry(h) else { return };
+    if e.dock_frost != on {
+        e.dock_frost = on;
+        e.has_set = false;
     }
 }
 /// px

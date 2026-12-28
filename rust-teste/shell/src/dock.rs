@@ -377,6 +377,7 @@ struct D {
     liq_idx: i32,
     liq_desceu: bool,
     liq_mov: bool,
+    fosco_todos: bool,
     /// "Animações líquidas": o x do ponteiro que a ampliação segue (mola, sem tremer), o centro de cada ícone abrindo
     /// espaço no arrasto (molas) e o relógio delas
     liq_mx: comum::liquido::Spring,
@@ -554,6 +555,7 @@ fn new_d() -> D {
         liq_idx: -1,
         liq_desceu: false,
         liq_mov: false,
+        fosco_todos: false,
         liq_mx: Default::default(),
         liq_cx: Vec::new(),
         liq_rel_layout: Default::default(),
@@ -2084,7 +2086,7 @@ pub static VIDRO_TROCAS: std::sync::atomic::AtomicU64 = std::sync::atomic::Atomi
 /// passa a dar a de baixo. Só nas janelas da Composição: o acrílico antigo (GDI) com WS_EX_LAYERED sumiria
 const VIDRO_SEM_CLIQUE: WINDOW_EX_STYLE = WINDOW_EX_STYLE(WS_EX_LAYERED.0 | WS_EX_TRANSPARENT.0);
 fn dock_liq_margem(k: f32) -> i32 {
-    if !comum::liquido::ligado() || !backdrop::real() || comum::liquido_gpu::falhou() {
+    if d().fosco_todos || !comum::liquido::ligado() || !backdrop::real() || comum::liquido_gpu::falhou() {
         return 0;
     }
     (41.0 * k).round() as i32
@@ -2284,7 +2286,7 @@ fn paint_back() {
             let _ = ShowWindow(st.back, SW_HIDE);
             st.last_bg = rf(0.0, 0.0, 0.0, 0.0);
             // escondido pela ocultação: o vidro real segue capturando o que fica atrás de onde ele surge
-            crate::backdrop::rg::manter_area(st.back.0 as isize, if st.autohide && st.glass && !leo() && !s1() { st.area_vidro } else { None });
+            crate::backdrop::rg::manter_area(st.back.0 as isize, if st.autohide && st.glass && !st.fosco_todos && !leo() && !s1() { st.area_vidro } else { None });
             return;
         }
         if st.reveal >= 0.99 {
@@ -2314,6 +2316,7 @@ fn paint_back() {
         st.last_bg = st.bg;
         let rad = dock_radius();
         if st.glass {
+            backdrop::dock_frost(st.back, st.fosco_todos);
             let m = dock_liq_margem(k);
             let alvo = RECT { left: x - m, top: y - m, right: x + w + m, bottom: y + h + m };
             let mut agora = RECT::default();
@@ -3049,7 +3052,7 @@ unsafe fn paint_on(rt: &ID2D1RenderTarget, k: f32, lbox: Option<LabelBox>) {
     let l = apps::list();
     // ícones de vidro (Transparente/Tingido) com o vidro pela GPU: cada ícone ganha uma lente do shader atrás, na
     // janela de fundo do Dock (o corpo do ícone é 80 % do quadro, cantos de 22,5 %, como a grade do macOS)
-    let com_lentes = !leo && st.glass && st.foto.is_none() && backdrop::real() && backdrop::vidro_gpu() && matches!(ui::icon_style().as_str(), "transparente" | "tingido");
+    let com_lentes = !leo && st.glass && !st.fosco_todos && st.foto.is_none() && backdrop::real() && backdrop::vidro_gpu() && matches!(ui::icon_style().as_str(), "transparente" | "tingido");
     let bgw = rect_to_win(bg);
     st.lentes.clear();
     for i in 0..st.items.len() {
@@ -5065,9 +5068,34 @@ fn sync_displays() {
         }
         mudou = true;
     }
+    // A montagem do vidro real só cobre uma tela. O ajuste vale enquanto
+    // há um Dock extra, inclusive ao ligar ou desligar um monitor.
+    let fosco = fosco_espelhado(&shell::setting("dock_fosco_todos", "0"), EXTRA.get().len());
+    if mudou || primary().fosco_todos != fosco {
+        for view in views() {
+            let _g = UseView::new(view);
+            let st = d();
+            if st.fosco_todos != fosco {
+                st.fosco_todos = fosco;
+                st.last_bg = rf(0.0, 0.0, 0.0, 0.0);
+                paint_v();
+            }
+        }
+    }
     if mudou {
         crate::apply_work_area();
     }
+}
+fn fosco_espelhado(ajuste: &str, extras: usize) -> bool {
+    extras > 0 && ajuste == "1"
+}
+#[cfg(test)]
+#[test]
+fn dock_frost_only_when_mirrored() {
+    assert!(!fosco_espelhado("0", 1));
+    assert!(!fosco_espelhado("1", 0));
+    assert!(fosco_espelhado("1", 1));
+    assert!(fosco_espelhado("1", 2));
 }
 /// PR #355: o Dock deste monitor existe (o principal ou o de "Todos os monitores")
 pub fn on_monitor(hm: HMONITOR) -> bool {

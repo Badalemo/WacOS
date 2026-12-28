@@ -1077,6 +1077,8 @@
 { L"Só no Dock", L"Dock only" },
 { L"Efeito de neve", L"Snow effect" },
 // GitHub #14 (06/12/2026)
+{ L"Vidro fosco no Dock em todas as telas", L"Use frosted glass for the Dock on all displays" },
+{ L"Com o Dock em vários monitores, usa o mesmo vidro fosco em todos sem mudar os menus e painéis.", L"When the Dock appears on multiple displays, use the same frosted glass on each. Menus and panels keep their current glass." },
 { L"Manter a barra de tarefas do Windows nos outros monitores", L"Keep the Windows taskbar on other displays" },
 { L"O Dock fica só na tela principal.", L"The Dock stays on the main display only." },
 { L"Cidade", L"City" },
