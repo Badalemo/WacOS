@@ -108,3 +108,4 @@
 { L"Escolher quais apps instalar|Choose which apps to install", L"Hangi uygulamaların kurulacağını seç" },
 { L"obrigatório|required", L"zorunlu" },
 { L"Apps removidos antes podem ser reinstalados rodando o WacOSSetup de um pacote.|Previously removed apps can be reinstalled by running WacOSSetup from a release package.", L"Daha önce kaldırılan uygulamalar, bir sürüm paketinden WacOSSetup çalıştırılarak yeniden kurulabilir." },
+{ L"Não instalados: |Not installed: ", L"Yüklü değil: " },

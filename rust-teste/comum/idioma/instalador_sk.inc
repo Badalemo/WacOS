@@ -108,3 +108,4 @@
 { L"Escolher quais apps instalar|Choose which apps to install", L"Vyberte aplikácie na inštaláciu" },
 { L"obrigatório|required", L"povinné" },
 { L"Apps removidos antes podem ser reinstalados rodando o WacOSSetup de um pacote.|Previously removed apps can be reinstalled by running WacOSSetup from a release package.", L"Odstránené aplikácie môžete znova nainštalovať spustením WacOSSetup z balíka vydania." },
+{ L"Não instalados: |Not installed: ", L"Nenainštalované: " },

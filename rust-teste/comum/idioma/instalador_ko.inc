@@ -108,3 +108,4 @@
 { L"Escolher quais apps instalar|Choose which apps to install", L"설치할 앱 선택" },
 { L"obrigatório|required", L"필수" },
 { L"Apps removidos antes podem ser reinstalados rodando o WacOSSetup de um pacote.|Previously removed apps can be reinstalled by running WacOSSetup from a release package.", L"이전에 제거한 앱은 릴리스 패키지에서 WacOSSetup을 실행하여 다시 설치할 수 있습니다." },
+{ L"Não instalados: |Not installed: ", L"설치되지 않음: " },

@@ -109,3 +109,4 @@
 { L"Escolher quais apps instalar|Choose which apps to install", L"選擇要安裝的 App" },
 { L"obrigatório|required", L"必要" },
 { L"Apps removidos antes podem ser reinstalados rodando o WacOSSetup de um pacote.|Previously removed apps can be reinstalled by running WacOSSetup from a release package.", L"先前移除的 App 可透過執行發行套件中的 WacOSSetup 重新安裝。" },
+{ L"Não instalados: |Not installed: ", L"未安裝：" },

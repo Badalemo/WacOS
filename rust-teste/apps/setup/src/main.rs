@@ -641,6 +641,18 @@ fn selected_excluded_exes(mode: Mode, choose_apps: bool, apps: &[AppInfo]) -> Ve
         .map(|ap| format!("{}.exe", ap.exe).to_lowercase())
         .collect()
 }
+/// WacOS completo a partir da própria instalação (sem um pacote ao lado) não tem de onde copiar: os apps pedidos que não
+/// estão no disco. O Safari fica fora da release enquanto não está pronto, então a falta dele é normal.
+fn missing_apps(src: &str, dest: &str, mode: Mode, choose_apps: bool, apps: &[AppInfo]) -> Vec<&'static str> {
+    if mode != Mode::Full || !src.eq_ignore_ascii_case(dest) {
+        return Vec::new();
+    }
+    apps.iter()
+        .filter(|ap| (!choose_apps || ap.on || app_required(mode, ap.exe)) && ap.exe != "WacOSSafari")
+        .filter(|ap| !exists(&format!("{dest}\\bin\\{}.exe", ap.exe)))
+        .map(|ap| ap.name)
+        .collect()
+}
 fn is_excluded_bin_path(path: &str, excluded: &[String]) -> bool {
     if excluded.is_empty() {
         return false;
@@ -2149,6 +2161,22 @@ mod tests {
         assert!(!is_excluded_bin_path(r"C:\Users\u\AppData\Local\Programs\WacOS\icones\WacOSNotes.png", &excluded));
         assert!(!is_excluded_bin_path(r"C:\Users\u\AppData\Local\Programs\WacOS\bin\WacOSShell.exe", &excluded));
 
+        // o setup instalado não tem de onde copiar: o que falta aparece no fim, menos o Safari e o que foi desmarcado
+        let dir = std::env::temp_dir().join(format!("wacos-missing-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("bin")).unwrap();
+        for (exe, _) in APP_LIST.iter().filter(|(exe, _)| !matches!(*exe, "WacOSNotes" | "WacOSMaps" | "WacOSSafari")) {
+            std::fs::write(dir.join("bin").join(format!("{exe}.exe")), "x").unwrap();
+        }
+        let d = dir.to_string_lossy().into_owned();
+        let full = super::missing_apps(&d, &d, Mode::Full, false, &apps);
+        let chosen = super::missing_apps(&d, &d, Mode::Full, true, &apps);
+        let from_package = super::missing_apps(r"C:\package", &d, Mode::Full, false, &apps);
+        let only_apps = super::missing_apps(&d, &d, Mode::Apps, false, &apps);
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(full, vec!["Notes", "Maps"]);
+        assert_eq!(chosen, vec!["Maps"]);
+        assert!(from_package.is_empty() && only_apps.is_empty());
+
         assert!(app_required(Mode::Full, "WacOSSettings"));
         assert!(!app_required(Mode::Apps, "WacOSSettings"));
         let apps_only = format_modo_txt(Mode::Apps, false, &apps);
@@ -2997,6 +3025,15 @@ fn paint() {
             let sh = text_h(&sub, r_ - l, 13.0);
             text(&sub, rf(l, yy, r_, yy + sh + 4.0), 13.0, fg2(), REG, false, CENTER, false);
             yy += sh + 16.0;
+            if ok && matches!(flow, Flow::Install | Flow::Modify) {
+                let missing = missing_apps(&p().src, &p().dest, mode, a().ch.choose_apps, &a().apps);
+                if !missing.is_empty() {
+                    let note = format!("{}{}\n{}", t("Não instalados: ", "Not installed: "), missing.join(", "), t("Apps removidos antes podem ser reinstalados rodando o WacOSSetup de um pacote.", "Previously removed apps can be reinstalled by running WacOSSetup from a release package."));
+                    let nh = text_h(&note, r_ - l, 13.0);
+                    text(&note, rf(l, yy, r_, yy + nh + 4.0), 13.0, fg(), REG, false, CENTER, false);
+                    yy += nh + 16.0;
+                }
+            }
             if ok && flow != Flow::Uninstall && mode != Mode::Apps {
                 // centrada pelo tamanho de verdade (caixa 16 + 10 de vão + o texto)
                 let lbl = if mode == Mode::Full { t("Abrir o WacOS agora", "Open WacOS now") } else { t("Ligar as barras de título agora", "Turn on the title bars now") };

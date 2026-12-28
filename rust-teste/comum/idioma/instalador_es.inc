@@ -108,3 +108,4 @@
 { L"Escolher quais apps instalar|Choose which apps to install", L"Elegir qué aplicaciones instalar" },
 { L"obrigatório|required", L"obligatorio" },
 { L"Apps removidos antes podem ser reinstalados rodando o WacOSSetup de um pacote.|Previously removed apps can be reinstalled by running WacOSSetup from a release package.", L"Las aplicaciones eliminadas antes se pueden reinstalar ejecutando WacOSSetup desde un paquete de versión." },
+{ L"Não instalados: |Not installed: ", L"No instaladas: " },

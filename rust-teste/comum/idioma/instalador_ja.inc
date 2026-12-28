@@ -108,3 +108,4 @@
 { L"Escolher quais apps instalar|Choose which apps to install", L"インストールするアプリを選択" },
 { L"obrigatório|required", L"必須" },
 { L"Apps removidos antes podem ser reinstalados rodando o WacOSSetup de um pacote.|Previously removed apps can be reinstalled by running WacOSSetup from a release package.", L"以前に削除したアプリは、リリースパッケージの WacOSSetup を実行して再インストールできます。" },
+{ L"Não instalados: |Not installed: ", L"未インストール: " },
