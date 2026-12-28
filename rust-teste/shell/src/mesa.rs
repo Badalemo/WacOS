@@ -3100,31 +3100,53 @@ fn for_each_explorer_icon_view(mut f: impl FnMut(HWND)) {
 fn icon_list(dv: HWND) -> Option<HWND> {
     unsafe { FindWindowExW(dv, None, w!("SysListView32"), None).ok().filter(|h| !h.0.is_null()) }
 }
+// A lista pertence à thread do Explorador. ShowWindow esperava a fila dela
+// tanto no tick da mesa quanto na saída do Shell e no vigia.
+fn hide_icon_list(l: HWND) -> bool {
+    unsafe {
+        if !IsWindowVisible(l).as_bool() {
+            return false;
+        }
+        let marcado = !GetPropW(l, PROP_ICONES).0.is_null();
+        if !marcado && SetPropW(l, PROP_ICONES, HANDLE(1 as _)).is_err() {
+            return false; // sem a marca não poderíamos devolver os ícones
+        }
+        if ShowWindowAsync(l, SW_HIDE).as_bool() {
+            return true;
+        }
+        if !marcado {
+            let _ = RemovePropW(l, PROP_ICONES);
+        }
+        false
+    }
+}
 fn hide_explorer_icons() -> i32 {
     let mut n = 0;
-    for_each_explorer_icon_view(|dv| unsafe {
-        let Some(l) = icon_list(dv) else { return };
-        if !IsWindowVisible(l).as_bool() {
-            return;
+    for_each_explorer_icon_view(|dv| {
+        if icon_list(dv).is_some_and(hide_icon_list) {
+            n += 1;
         }
-        let _ = SetPropW(l, PROP_ICONES, HANDLE(1 as _));
-        let _ = ShowWindow(l, SW_HIDE);
-        n += 1;
     });
     n
+}
+fn restore_marked_icon_window(h: HWND) -> bool {
+    unsafe {
+        if GetPropW(h, PROP_ICONES).0.is_null() || !ShowWindowAsync(h, SW_SHOWNA).as_bool() {
+            return false;
+        }
+        let _ = RemovePropW(h, PROP_ICONES);
+        true
+    }
 }
 /// também roda no vigia (outro processo): sem log
 fn restore_explorer_icons() -> i32 {
     let mut n = 0;
-    for_each_explorer_icon_view(|dv| unsafe {
-        for w_ in [Some(dv), icon_list(dv)].into_iter().flatten() {
-            // dv: escondida pela build-60 (a DefView inteira)
-            if GetPropW(w_, PROP_ICONES).0.is_null() {
-                continue;
+    for_each_explorer_icon_view(|dv| {
+        // dv: escondida pela build-60 (a DefView inteira)
+        for h in [Some(dv), icon_list(dv)].into_iter().flatten() {
+            if restore_marked_icon_window(h) {
+                n += 1;
             }
-            let _ = RemovePropW(w_, PROP_ICONES);
-            let _ = ShowWindow(w_, SW_SHOWNA);
-            n += 1;
         }
     });
     n
@@ -6393,4 +6415,50 @@ mod desktop_wallpaper_tests {
         assert!(!rename_is_noop("metin belgesi.txt", "Metin Belgesi.txt"));
         assert!(!rename_is_noop("New Name.txt", "Metin Belgesi.txt"));
     }
+}
+
+#[cfg(test)]
+#[test]
+fn desktop_icons_do_not_wait_for_explorer() {
+    use std::sync::mpsc::channel;
+    use std::time::{Duration, Instant};
+
+    // Só janelas do teste. A thread da lista não bombeia mensagens até
+    // o chamador voltar; o timeout solta uma chamada síncrona com defeito.
+    let (ready, window) = channel();
+    let (resume, wait) = channel();
+    let owner = std::thread::spawn(move || unsafe {
+        let parent = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, w!("STATIC"), None, WS_POPUP | WS_VISIBLE, -32000, -32000, 8, 8, None, None, None, None).unwrap();
+        let child = CreateWindowExW(WINDOW_EX_STYLE(0), w!("STATIC"), None, WS_CHILD | WS_VISIBLE, 0, 0, 8, 8, parent, None, None, None).unwrap();
+        let mut blocked = Vec::new();
+        for visible in [false, true] {
+            ready.send(child.0 as usize).unwrap();
+            let mut returned = wait.recv_timeout(Duration::from_secs(2)).is_ok();
+            blocked.push(!returned);
+            let start = Instant::now();
+            // A mudança de estilo pode preceder a última mensagem síncrona.
+            while !returned || IsWindowVisible(child).as_bool() != visible {
+                returned |= wait.try_recv().is_ok();
+                assert!(start.elapsed() < Duration::from_secs(3), "visibility did not change");
+                let mut msg = MSG::default();
+                while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
+                    DispatchMessageW(&msg);
+                }
+                std::thread::yield_now();
+            }
+        }
+        DestroyWindow(parent).unwrap();
+        blocked
+    });
+    let h = HWND(window.recv().unwrap() as _);
+    assert!(!restore_marked_icon_window(h));
+    assert!(hide_icon_list(h));
+    assert!(!unsafe { GetPropW(h, PROP_ICONES) }.0.is_null());
+    resume.send(()).unwrap();
+    assert_eq!(window.recv().unwrap(), h.0 as usize);
+    assert!(!hide_icon_list(h));
+    assert!(restore_marked_icon_window(h));
+    assert!(!restore_marked_icon_window(h));
+    resume.send(()).unwrap();
+    assert_eq!(owner.join().unwrap(), [false, false], "blocked on Explorer queue (hide, restore)");
 }
