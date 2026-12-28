@@ -531,16 +531,20 @@ fn vesc(s: &str) -> String {
     }
     o
 }
-fn vcompany(s: &str) -> String {
-    let mut chars = s.char_indices();
-    while let Some((i, c)) = chars.next() {
-        match c {
-            '\\' => { chars.next(); }
-            ';' => return vunesc(&s[..i]),
-            _ => {}
+// Separe os componentes antes de desfazer os escapes: \; faz parte do texto.
+fn vcomponents(s: &str) -> impl Iterator<Item = &str> {
+    let mut escaped = false;
+    s.split(move |c| {
+        if escaped {
+            escaped = false;
+            return false;
         }
-    }
-    vunesc(s)
+        escaped = c == '\\';
+        c == ';'
+    })
+}
+fn vcompany(s: &str) -> String {
+    vunesc(vcomponents(s).next().unwrap_or(""))
 }
 
 #[test]
@@ -613,8 +617,10 @@ fn parse_vcf(lines: Vec<String>) -> Vec<Contact> {
         } else if k == "FN" {
             cur.f[F_NAME] = val;
         } else if k == "N" && cur.f[F_NAME].is_empty() {
-            let p: Vec<&str> = val.split(';').collect();
-            cur.f[F_NAME] = if p.len() < 2 { val.clone() } else { format!("{} {}", p[1], p[0]).trim().to_string() };
+            let mut parts = vcomponents(&raw).map(vunesc);
+            let family = parts.next().unwrap_or_default();
+            let given = parts.next().unwrap_or_default();
+            cur.f[F_NAME] = format!("{given} {family}").trim().to_string();
         } else if k == "ORG" {
             cur.f[F_COMPANY] = vcompany(&raw);
         } else if k == "TEL" && cur.f[F_PHONE].is_empty() {
@@ -622,7 +628,7 @@ fn parse_vcf(lines: Vec<String>) -> Vec<Contact> {
         } else if k == "EMAIL" && cur.f[F_EMAIL].is_empty() {
             cur.f[F_EMAIL] = val;
         } else if k == "ADR" && cur.f[F_ADDRESS].is_empty() {
-            let mut s_: String = val.replace(';', " ");
+            let mut s_ = vcomponents(&raw).map(vunesc).collect::<Vec<_>>().join(" ");
             while s_.contains("  ") {
                 s_ = s_.replace("  ", " ");
             }
@@ -957,4 +963,13 @@ fn main() {
     let Some(h) = create_main("ContatosJanela", &tr("Contatos"), proc_, if aq { 848 } else { 860 }, if aq { 640 } else { 600 }) else { std::process::exit(1) };
     show(h, SW_SHOWNORMAL);
     std::process::exit(run());
+}
+
+#[test]
+fn escaped_contact_components_survive_import() {
+    let address = r"Suite 2; East, C:\Office";
+    let data = format!("BEGIN:VCARD\nVERSION:3.0\nN:Li\\;Chen;Ming;;;\nADR:;;{};;;;\nEND:VCARD", vesc(address));
+    let cards = parse_vcf(data.lines().map(str::to_string).collect());
+    assert_eq!(cards[0].f[F_ADDRESS], address);
+    assert_eq!(cards[0].f[F_NAME], "Ming Li;Chen");
 }
