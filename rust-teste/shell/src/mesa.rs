@@ -5272,6 +5272,9 @@ unsafe extern "system" fn ctl_proc(h: HWND, m: u32, wp: WPARAM, l: LPARAM) -> LR
                 // instante até eles voltarem. Os antigos ficam na tela até os novos chegarem
                 renova_icones();
                 PASTAS_VISTAS.store(0, Ordering::Relaxed);
+                // o Dock não recebe estas notificações: uma exclusão fora dele (menu do item, Delete, o Finder)
+                // deixava o ícone da Lixeira vazio com o lixo já cheio
+                crate::dock::atualizar_lixeira();
             }
             reload_logo(h);
             return LRESULT(0);
