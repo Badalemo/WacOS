@@ -5248,14 +5248,26 @@ pub fn set_fullscreen(on: bool) {
 /// Esvaziar Lixeira (menu da Lixeira no Dock e o do Finder): o alerta do Mac, e só depois a Lixeira é esvaziada, sem a
 /// confirmação do Windows
 pub fn esvaziar_lixeira() {
+    if comum::lixeira::em_andamento() {
+        return;
+    }
     alertas::confirm(&tr("Tem certeza de que deseja apagar permanentemente os itens da Lixeira?"), &tr("Você não pode desfazer esta ação."), &tr("Esvaziar Lixeira"), Box::new(|| {
-        unsafe {
-            let _ = SHEmptyRecycleBinW(None, PCWSTR::null(), SHERB_NOCONFIRMATION | SHERB_NOSOUND);
+        if comum::lixeira::esvaziar(
+            || Some(SHERB_NOCONFIRMATION | SHERB_NOSOUND),
+            |resultado| shell::na_interface(Box::new(move || fim_lixeira(resultado))),
+        ).is_err() {
+            fim_lixeira(comum::lixeira::Resultado::Falha);
         }
-        shell::sound("empty_trash");
-        build_items();
-        paint();
     }), "");
+}
+fn fim_lixeira(resultado: comum::lixeira::Resultado) {
+    use comum::lixeira::Resultado;
+    pedir_lixeira();
+    match resultado {
+        Resultado::Esvaziada => shell::sound("empty_trash"),
+        Resultado::Falha => alertas::informar(&tr("Esvaziar Lixeira"), &tr("Não foi possível concluir a operação."), ""),
+        Resultado::SemAcao => (),
+    }
 }
 fn set_fullscreen_v(on: bool) {
     let st = d();

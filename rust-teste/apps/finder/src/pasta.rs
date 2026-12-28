@@ -1320,21 +1320,32 @@ pub fn trash_verb(paths: &[String], verb: &str) -> usize {
     }
 }
 pub fn empty_trash() {
-    unsafe {
-        let mut q = SHQUERYRBINFO { cbSize: std::mem::size_of::<SHQUERYRBINFO>() as u32, ..Default::default() };
-        if SHQueryRecycleBinW(PCWSTR::null(), &mut q).is_ok() && q.i64NumItems == 0 {
-            return;
-        }
-        // o Shell mostra o alerta do Mac (o mesmo do menu da Lixeira no Dock) e esvazia; a confirmação do Windows
-        // ("Birden Çok Öğe Sil") aparecia aqui. Sem o Shell, a do Windows
-        if let Some(sh) = find_window("ShellMensagens") {
-            let cd = COPYDATASTRUCT { dwData: 0x4F58_494C, cbData: 0, lpData: std::ptr::null_mut() };
-            let mut r = 0usize;
-            if SendMessageTimeoutW(sh, WM_COPYDATA, WPARAM(s().hwnd.0 as usize), LPARAM(&cd as *const _ as isize), SMTO_ABORTIFHUNG, 1000, Some(&mut r)).0 != 0 && r == 1 {
-                return;
+    let sender = s().hwnd.0 as usize;
+    let title = tr("Esvaziar Lixeira");
+    let failure = tr("Não foi possível concluir a operação.");
+    let report = move || unsafe {
+        MessageBoxW(None, &HSTRING::from(&failure), &HSTRING::from(&title), MB_ICONWARNING);
+    };
+    // Tanto a consulta quanto o envio ao Shell podem demorar. Sem o Shell, o Windows confirma.
+    let on_error = report.clone();
+    if lixeira::esvaziar(
+        move || unsafe {
+            if let Some(sh) = find_window("ShellMensagens") {
+                let cd = COPYDATASTRUCT { dwData: 0x4F58_494C, cbData: 0, lpData: std::ptr::null_mut() };
+                let mut r = 0usize;
+                if SendMessageTimeoutW(sh, WM_COPYDATA, WPARAM(sender), LPARAM(&cd as *const _ as isize), SMTO_ABORTIFHUNG, 1000, Some(&mut r)).0 != 0 && r == 1 {
+                    return None;
+                }
             }
-        }
-        let _ = SHEmptyRecycleBinW(s().hwnd, PCWSTR::null(), 0);
+            Some(0)
+        },
+        move |result| {
+            if result == lixeira::Resultado::Falha {
+                on_error();
+            }
+        },
+    ).is_err() {
+        report();
     }
 }
 pub fn refresh_tag_view() {

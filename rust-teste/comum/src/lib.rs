@@ -42,6 +42,7 @@ pub mod kit; // botão, interruptor, caixa, progresso e segmentos que todos os a
 pub mod idioma;
 pub mod impressao; // a folha Imprimir do Mac: impressoras, escolhas e o DC (sem o PrintDlgEx do Windows)
 pub mod leopard;
+pub mod lixeira;
 pub mod nomes;
 pub mod palavras; // atalhos de palavra-chave do Spotlight
 pub mod atalhos_proprios; // atalhos próprios de Ajustes > Teclado (opcional)
