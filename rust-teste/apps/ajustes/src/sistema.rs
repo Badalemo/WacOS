@@ -1040,10 +1040,12 @@ pub fn set_wallpaper(p: &str) -> bool {
                 let mut r = 0usize;
                 SendMessageTimeoutW(sh, WM_COPYDATA, WPARAM(0), LPARAM(&cd as *const _ as isize), SMTO_ABORTIFHUNG, 300, Some(&mut r));
             }
-            let _ = match desktop_wallpaper() {
-                Some(dw) => dw.SetWallpaper(PCWSTR::null(), pc(&pw)).is_ok(),
-                None => SystemParametersInfoW(SPI_SETDESKWALLPAPER, 0, Some(pw.as_ptr() as *mut c_void), SPIF_UPDATEINIFILE | SPIF_SENDWININICHANGE).is_ok(),
-            };
+            // O Explorador pode fornecer a interface e falhar ao aplicar o papel.
+            // A alternativa SPI vale só para todos os monitores.
+            let aplicado = desktop_wallpaper().is_some_and(|dw| dw.SetWallpaper(PCWSTR::null(), pc(&pw)).is_ok());
+            if !aplicado {
+                let _ = SystemParametersInfoW(SPI_SETDESKWALLPAPER, 0, Some(pw.as_ptr() as *mut c_void), SPIF_UPDATEINIFILE | SPIF_SENDWININICHANGE);
+            }
         }
         crate::rebuild(); // a página mostra o papel novo (PostMessage: pode ser desta thread)
     });
