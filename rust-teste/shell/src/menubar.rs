@@ -4553,6 +4553,40 @@ fn ocultar() -> bool {
 fn imersivo() -> bool {
     shell::setting("barra_ocultar_maximizada", "0") == "1" && !embaixo() && !ocultar()
 }
+// A ampliação com cantos usa uma janela normal com 2 px de margem, sem
+// WS_MAXIMIZE. A marca pode sobreviver a um redimensionamento manual. Confira
+// também o quadro visível, com e sem a reserva da barra após apply_work_area.
+fn ocupa_area_ampliada(r: RECT, area: RECT, topo_com_barra: i32) -> bool {
+    let perto = |a: i32, b: i32| a.abs_diff(b) <= 4;
+    perto(r.left, area.left) && perto(r.right, area.right) && perto(r.bottom, area.bottom)
+        && (perto(r.top, area.top) || perto(r.top, topo_com_barra))
+}
+
+#[cfg(test)]
+mod imersivo_tests {
+    use super::*;
+
+    #[test]
+    fn ampliada_antes_e_depois_de_liberar_o_topo() {
+        let area = RECT { left: -1920, top: -100, right: 0, bottom: 920 };
+        let janela = RECT { left: -1918, top: -66, right: -2, bottom: 918 };
+        assert!(ocupa_area_ampliada(janela, RECT { top: -68, ..area }, -68));
+        assert!(ocupa_area_ampliada(janela, area, -68));
+        assert!(ocupa_area_ampliada(RECT { top: -98, ..janela }, area, -68));
+        assert!(!ocupa_area_ampliada(RECT { top: 100, ..janela }, area, -68));
+        assert!(!ocupa_area_ampliada(RECT { right: -960, ..janela }, area, -68));
+    }
+}
+
+unsafe fn ampliada_com_cantos(fg: HWND, mon: HMONITOR) -> bool {
+    if GetPropW(fg, w!("MacJanelaAmpliada")).is_invalid() && GetPropW(fg, w!("WacOSZoomComCantos")).is_invalid() {
+        return false;
+    }
+    let mut mi = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
+    GetMonitorInfoW(mon, &mut mi).as_bool()
+        && ocupa_area_ampliada(comum::ampliacao::visivel(fg), mi.rcWork, mi.rcMonitor.top + height_on(mon))
+}
+
 /// a janela da frente mudou ou mudou de tamanho: maximizada (modo imersivo) esconde a barra do monitor dela
 pub fn set_maximizada(fg: HWND) {
     if s().bar.0.is_null() || desligada() {
@@ -4566,8 +4600,11 @@ pub fn set_maximizada(fg: HWND) {
             }
             let mut cloak = 0u32;
             let cloaked = DwmGetWindowAttribute(fg, DWMWA_CLOAKED, &mut cloak as *mut _ as *mut c_void, 4).is_ok() && cloak != 0;
-            if IsZoomed(fg).as_bool() && !IsIconic(fg).as_bool() && IsWindowVisible(fg).as_bool() && !cloaked {
-                mon = MonitorFromWindow(fg, MONITOR_DEFAULTTONEAREST);
+            if !IsIconic(fg).as_bool() && IsWindowVisible(fg).as_bool() && !cloaked {
+                let alvo = MonitorFromWindow(fg, MONITOR_DEFAULTTONEAREST);
+                if IsZoomed(fg).as_bool() || ampliada_com_cantos(fg, alvo) {
+                    mon = alvo;
+                }
             }
         }
         if mon == s().max_mon {
