@@ -383,6 +383,30 @@ fn rar_tools() -> Vec<(RarKind, PathBuf)> {
     tools
 }
 
+/// o 7z, o UnRAR e o Rar pedem a senha na entrada padrão quando ela não vem em -p; o WinRAR.exe abre uma janela
+fn password_by_stdin(program: &Path, kind: RarKind, password: &str) -> bool {
+    // só ASCII: fora dele cada versão lê a entrada numa página de código diferente
+    !password.is_empty()
+        && password.is_ascii()
+        && !password.contains(['\r', '\n'])
+        && match kind {
+            RarKind::Seven => true,
+            RarKind::Rar => program.file_stem().is_some_and(|n| {
+                n.eq_ignore_ascii_case("unrar") || n.eq_ignore_ascii_case("rar")
+            }),
+            RarKind::Tar => false,
+        }
+}
+
+/// com os nomes cifrados o 7z escreve o pedido da senha antes da lista, na mesma saída
+fn without_prompt(listing: &str) -> &str {
+    let text = listing.trim_start();
+    if !text.starts_with("Enter password") {
+        return listing;
+    }
+    text.split_once('\n').map_or("", |x| x.1).trim_start()
+}
+
 fn run_rar<T>(
     program: &Path,
     kind: RarKind,
@@ -400,24 +424,26 @@ fn run_rar<T>(
     let path = std::path::absolute(path)?;
     let mut command = Command::new(program);
     command.args(args);
+    // a senha na linha de comando aparece para todo programa do usuário: vai pela entrada padrão quando dá
+    let piped = password_by_stdin(program, kind, password);
     let pass = if password.is_empty() {
-        "-p-".into()
+        Some("-p-".into())
     } else {
-        format!("-p{password}")
+        (!piped).then(|| format!("-p{password}"))
     };
     match kind {
         RarKind::Tar => {
             command.arg(format!("@{}", path.display()));
         }
         RarKind::Seven => {
-            command.arg(pass);
+            command.args(pass);
             if let Some(name) = selector {
                 command.arg(format!("-i!{name}"));
             }
             command.arg("--").arg(path);
         }
         RarKind::Rar => {
-            command.args(["-cfg-", &pass, "--"]).arg(path);
+            command.arg("-cfg-").args(pass).arg("--").arg(path);
             if let Some(name) = selector {
                 command.arg(name);
             }
@@ -425,10 +451,19 @@ fn run_rar<T>(
     }
     let mut child = command
         .creation_flags(0x0800_0000)
-        .stdin(Stdio::null())
+        .stdin(if piped {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        })
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()?;
+    if let Some(mut input) = child.stdin.take() {
+        // um arquivo sem senha nem lê a entrada: o erro de cano fechado não importa. Fechar em seguida faz um segundo
+        // pedido (senha errada) terminar em vez de esperar
+        let _ = io::Write::write_all(&mut input, format!("{password}\n").as_bytes());
+    }
     let mut stdout = child.stdout.take().ok_or_else(invalid)?;
     let stderr = child.stderr.take().ok_or_else(invalid)?;
     std::thread::scope(|scope| {
@@ -453,7 +488,13 @@ fn run_rar<T>(
         let diagnostic = errors.join().map_err(|_| invalid())?;
         cancelled(cancel)?;
         let message = String::from_utf8_lossy(&diagnostic).to_ascii_lowercase();
+        // com a senha errada vinda da entrada, o UnRAR pede outra e chega ao fim dela: no Windows sai com 12 (erro de
+        // leitura), no Linux com 255, e com -inul não escreve nada
         if kind == RarKind::Rar && status.code() == Some(11)
+            || kind == RarKind::Rar
+                && piped
+                && !status.success()
+                && (matches!(status.code(), Some(12 | 255)) || message.contains("incorrect"))
             || kind == RarKind::Seven
                 && (message.contains("wrong password")
                     || message.contains("encrypted archive")
@@ -649,7 +690,7 @@ fn visit_rar(
                     .collect::<Vec<_>>();
                 unrar_list(&String::from_utf16(&wide)?)
             } else {
-                seven_list(&String::from_utf8(bytes)?)
+                seven_list(without_prompt(&String::from_utf8(bytes)?))
             }
         });
         let items = match items {
@@ -944,6 +985,13 @@ pub fn list(path: &Path, password: &str, cancel: &AtomicBool) -> Result<Vec<Entr
     Ok(items)
 }
 
+/// o nome do fluxo em que o Windows marca de onde um arquivo veio ("da Internet")
+fn stream_of_origin(path: &Path) -> PathBuf {
+    let mut p = path.as_os_str().to_owned();
+    p.push(":Zone.Identifier");
+    p.into()
+}
+
 pub fn extract(
     path: &Path,
     destination: &Path,
@@ -969,6 +1017,11 @@ pub fn extract(
     let payload = staging.path().join("payload");
     fs::create_dir(&payload)?;
     let mut done = 0;
+    // um .zip baixado passa a marca aos arquivos que saem dele: sem ela o SmartScreen e o Office abririam um programa ou
+    // documento da Internet como se fosse daqui
+    let origin = fs::read(stream_of_origin(path))
+        .ok()
+        .filter(|o| !o.is_empty() && o.len() <= 4096);
     visit(
         path,
         password,
@@ -993,8 +1046,13 @@ pub fn extract(
                 let mut file = OpenOptions::new()
                     .write(true)
                     .create_new(true)
-                    .open(target)?;
+                    .open(&target)?;
                 io::copy(&mut reader, &mut file)?;
+                drop(file);
+                if let Some(origin) = &origin {
+                    // fora do NTFS (pendrive em FAT) não há onde marcar: o arquivo sai assim mesmo
+                    let _ = fs::write(stream_of_origin(&target), origin);
+                }
             }
             done += 1;
             Ok(())
@@ -1273,6 +1331,82 @@ pub fn create(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// com o 7-Zip (e o WinRAR) do PC: a senha pela entrada padrão lista e extrai, e a errada vira "senha"
+    #[test]
+    fn external_tools_take_the_password_on_stdin() -> Result<()> {
+        use std::process::Command;
+        let tools = rar_tools();
+        let program = |name: &str| {
+            tools
+                .iter()
+                .map(|t| &t.1)
+                .find(|p| p.file_name().is_some_and(|n| n.eq_ignore_ascii_case(name)))
+        };
+        let (seven, unrar) = (program("7z.exe"), program("UnRAR.exe"));
+        // o Rar.exe (só para criar os arquivos do teste) fica ao lado: rar_tools guarda um programa de cada tipo
+        let rar = unrar
+            .map(|p| p.with_file_name("Rar.exe"))
+            .filter(|p| p.is_file());
+        // no CI os programas têm de estar lá: sem isto o teste passaria sem testar nada
+        if std::env::var_os("WACOS_TEST_TOOLS").is_some() {
+            assert!(seven.is_some(), "7z.exe not found");
+            assert!(unrar.is_some() && rar.is_some(), "UnRAR.exe/Rar.exe not found");
+        }
+        let dir = tempfile::tempdir()?;
+        fs::write(dir.path().join("a.txt"), b"hello")?;
+        let make = |program: &Path, args: &[&str], name: &str| -> Result<PathBuf> {
+            let status = Command::new(program)
+                .current_dir(dir.path())
+                .args(args)
+                .args([name, "a.txt"])
+                .stdout(std::process::Stdio::null())
+                .status()?;
+            assert!(status.success(), "could not create {name}");
+            Ok(dir.path().join(name))
+        };
+        let cancel = AtomicBool::new(false);
+        let read = |source: &mut dyn Read| {
+            let mut bytes = Vec::new();
+            source.read_to_end(&mut bytes)?;
+            Ok(bytes)
+        };
+        let mut cases = Vec::new();
+        if let Some(seven) = seven {
+            cases.push((RarKind::Seven, seven, make(seven, &["a", "-psecret 1"], "d.7z")?));
+            cases.push((RarKind::Seven, seven, make(seven, &["a", "-psecret 1", "-mhe=on"], "h.7z")?));
+        }
+        if let (Some(rar), Some(unrar)) = (rar.as_ref(), unrar) {
+            cases.push((RarKind::Rar, unrar, make(rar, &["a", "-idq", "-psecret 1"], "d.rar")?));
+            cases.push((RarKind::Rar, unrar, make(rar, &["a", "-idq", "-hpsecret 1"], "h.rar")?));
+        }
+        for (kind, program, file) in cases {
+            let what = file.display();
+            let (list, extract): (&[&str], &[&str]) = if kind == RarKind::Rar {
+                (&["v", "-scu"], &["p", "-inul"])
+            } else {
+                (&["l", "-ba", "-slt", "-sccUTF-8"], &["x", "-so", "-bsp0", "-bso0", "-spd"])
+            };
+            let listing = run_rar(program, kind, list, &file, None, "secret 1", &cancel, read)?;
+            let entries = if kind == RarKind::Rar {
+                let wide = listing.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect::<Vec<_>>();
+                unrar_list(&String::from_utf16(&wide)?)?
+            } else {
+                seven_list(without_prompt(&String::from_utf8(listing)?))?
+            };
+            assert_eq!(entries.len(), 1, "{what}");
+            let bytes = run_rar(program, kind, extract, &file, Some("a.txt"), "secret 1", &cancel, read)?;
+            assert_eq!(bytes, b"hello", "{what}");
+            let wrong = run_rar(program, kind, extract, &file, Some("a.txt"), "wrong", &cancel, read);
+            assert!(wrong.is_err_and(|e| password_error(e.as_ref())), "{what}: wrong password");
+            // com os nomes cifrados a senha errada já aparece na lista
+            if file.file_stem().is_some_and(|n| n == "h") {
+                let wrong = run_rar(program, kind, list, &file, None, "wrong", &cancel, read);
+                assert!(wrong.is_err_and(|e| password_error(e.as_ref())), "{what}: wrong password in the list");
+            }
+        }
+        Ok(())
+    }
 
     #[test]
     fn unrar_table_preserves_names_across_column_widths() -> Result<()> {

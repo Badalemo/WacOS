@@ -100,12 +100,26 @@ fn phase() -> i32 {
     PHASE.load(Ordering::SeqCst)
 }
 /// Bloqueio real pelo Windows.
+static LOCK_FAILED: AtomicBool = AtomicBool::new(false);
+/// o último pedido de bloqueio falhou?
+pub fn lock_failed() -> bool {
+    LOCK_FAILED.load(Ordering::SeqCst)
+}
+/// Bloqueio real pelo Windows; se ele recusar, desconecta a sessão (tela de login). Se nada travar, avisa.
 fn lock_windows() {
+    LOCK_FAILED.store(false, Ordering::SeqCst);
     unsafe {
-        if LockWorkStation().is_err() {
-            let _ = WTSDisconnectSession(WTS_CURRENT_SERVER_HANDLE, WTS_CURRENT_SESSION, false);
-        }
+        let Err(e) = LockWorkStation() else { return };
+        log!("bloqueio: LockWorkStation falhou ({e})");
+        let Err(e) = WTSDisconnectSession(WTS_CURRENT_SERVER_HANDLE, WTS_CURRENT_SESSION, false) else { return };
+        log!("bloqueio: WTSDisconnectSession também falhou ({e}): a tela NÃO foi bloqueada");
     }
+    LOCK_FAILED.store(true, Ordering::SeqCst);
+    std::thread::spawn(|| unsafe {
+        let text = wz(&tr("O Windows não deixou bloquear a tela. Este computador continua desbloqueado."));
+        let title = wz(&tr("A tela não foi bloqueada"));
+        MessageBoxW(None, pc(&text), pc(&title), MB_OK | MB_ICONWARNING | MB_TOPMOST | MB_SETFOREGROUND);
+    });
 }
 fn enabled() -> bool {
     shell::setting("bloqueio", "1") != "0"

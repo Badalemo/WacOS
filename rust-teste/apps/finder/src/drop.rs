@@ -430,6 +430,17 @@ pub fn paste_into(h: HWND, folder: &str) -> HRESULT {
             }
             return S_OK;
         }
+        // arquivos de verdade: o IFileOperation numa thread própria. Soltar o objeto da área de transferência no
+        // alvo do Windows copiava aqui mesmo (ele não é assíncrono) e o Finder parava até o fim (Discord). Colar na
+        // própria pasta continua com o Windows (o nome "- Cópia" dele)
+        if !paths.is_empty() && paths.iter().all(|p| !same_path(&parent(p), folder)) {
+            let mover = eff == DROPEFFECT_MOVE;
+            crate::conflito::executa_shell(h, &paths, folder, mover, crate::conflito::Escolha::ManterAmbos);
+            if mover {
+                let _ = OleSetClipboard(None);
+            }
+            return S_OK;
+        }
         let t: IDropTarget = match shellmenu::get_ui_object(h, &[folder.to_string()]) {
             Ok(t) => t,
             Err(e) => return e.code(),
@@ -479,6 +490,11 @@ pub fn start_drag_out() {
         let _ = ReleaseCapture();
         s().drag = Drag::None;
         attach_drag_image(&d, &paths[0]);
+        // assíncrono, como o Explorador faz: a pasta que recebe copia numa thread dela; sem isso o alvo do Windows
+        // copiava dentro do Drop e o Finder (origem e, no Finder, também o destino) parava até o fim (Discord)
+        if let Ok(a) = d.cast::<IDataObjectAsyncCapability>() {
+            let _ = a.SetAsyncMode(true);
+        }
         s().own_drag = true;
         let _ = SHDoDragDrop(s().hwnd, &d, None, DROPEFFECT_COPY | DROPEFFECT_MOVE | DROPEFFECT_LINK);
         s().own_drag = false;

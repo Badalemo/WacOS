@@ -9,7 +9,7 @@
 #![allow(dead_code)]
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use comum::ctxmenu::{self, Item as MItem};
 use comum::windows::core::*;
@@ -115,19 +115,19 @@ fn motor_composicao() -> bool {
 }
 /// o papel de parede desfocado numa camada parada: refeito só se o papel (ou a tela) mudar
 fn comp_backdrop(wpx: i32, hpx: i32) {
+    *FUNDO_TAM.lock().unwrap_or_else(|e| e.into_inner()) = (wpx, hpx);
+    ler_fundo(); // o papel é conferido e lido numa thread; até chegar, fica o fundo de antes (ou o azul)
+    desenha_comp_backdrop(wpx, hpx);
+}
+fn desenha_comp_backdrop(wpx: i32, hpx: i32) {
     let Some(cp) = CP.get().as_mut() else { return };
-    let path = menubar::papel_de_parede();
-    let mut key = format!("{path}|{wpx}x{hpx}");
-    if let Ok(md) = std::fs::metadata(&path) {
-        if let Ok(t) = md.modified() {
-            key += &format!("|{:?}", t);
-        }
-    }
+    let (fkey, img) = fundo_atual();
+    let key = format!("{fkey}|{wpx}x{hpx}");
     if cp.back_surf.is_some() && key == cp.back_key {
         return;
     }
     let t0 = anim::now();
-    cp.back_surf = ui::comp_surface(wpx, hpx, &|dc: &ID2D1DeviceContext| unsafe { draw_backdrop(dc, &path, wpx as f32, hpx as f32) });
+    cp.back_surf = ui::comp_surface(wpx, hpx, &|dc: &ID2D1DeviceContext| unsafe { draw_backdrop(dc, img.as_deref(), wpx as f32, hpx as f32) });
     cp.back_key = key;
     if let Some(sf) = &cp.back_surf {
         unsafe {
@@ -582,7 +582,83 @@ fn take_pending() {
         st.bmps = vec![None; p.len()];
         st.all = p;
         st.press = -1;
+        rotulos_limpar();
     }
+}
+/// Discord (build-73, "o Launchpad é lento" num notebook de 144 Hz): tremendo ou arrastando, a tela inteira é refeita a
+/// cada quadro e cada nome da grade passava pelo nome_visivel (trava + o disco a cada segundo) e por dois DrawText (cada
+/// um monta e mede o texto de novo): uns 70 layouts do DirectWrite por quadro. Os nomes ficam guardados enquanto o
+/// Launchpad está aberto (refeitos ao abrir e quando a lista muda) e cada layout é montado uma vez só
+struct Rotulos {
+    nomes: std::collections::HashMap<usize, String>,
+    layouts: std::collections::HashMap<(String, u32, u32, usize), IDWriteTextLayout>,
+    cats: Option<(usize, Vec<(String, f32)>)>,
+}
+static ROTULOS: Global<Option<Rotulos>> = Global::new(None);
+fn rotulos() -> &'static mut Rotulos {
+    ROTULOS.get().get_or_insert_with(|| Rotulos { nomes: std::collections::HashMap::new(), layouts: std::collections::HashMap::new(), cats: None })
+}
+fn rotulos_limpar() {
+    *ROTULOS.get() = None;
+}
+/// o nome exibido do app `ai` (nome_de), guardado
+fn nome_guardado(ai: usize) -> String {
+    let r = rotulos();
+    if let Some(n) = r.nomes.get(&ai) {
+        return n.clone();
+    }
+    let n = nome_de(&s().all[ai]);
+    r.nomes.insert(ai, n.clone());
+    n
+}
+/// o layout do texto `t` numa caixa `larg` × `alt` (o mesmo que o DrawText monta por dentro), guardado
+fn layout_guardado(t: &str, tf: &IDWriteTextFormat, larg: f32, alt: f32) -> Option<IDWriteTextLayout> {
+    let r = rotulos();
+    let chave = (t.to_string(), larg.to_bits(), alt.to_bits(), tf.as_raw() as usize);
+    if let Some(l) = r.layouts.get(&chave) {
+        return Some(l.clone());
+    }
+    if r.layouts.len() > 1024 {
+        r.layouts.clear(); // formatos velhos (outra escala) não ficam juntando
+    }
+    let l = unsafe { ui::dw().CreateTextLayout(&w(t), tf, larg.max(0.0), alt.max(0.0)).ok()? };
+    r.layouts.insert(chave, l.clone());
+    Some(l)
+}
+#[cfg(test)]
+mod testes_rotulos {
+    use super::*;
+
+    #[test]
+    fn o_layout_de_um_nome_e_montado_uma_vez_por_caixa() {
+        assert!(comum::app2d::init()); // as fábricas do Direct2D e do DirectWrite
+        let tf = ui::fmt(14.0, DWRITE_FONT_WEIGHT_NORMAL);
+        let a = layout_guardado("Safari", &tf, 100.0, 20.0).unwrap();
+        let b = layout_guardado("Safari", &tf, 100.0, 20.0).unwrap();
+        assert_eq!(a.as_raw(), b.as_raw());
+        let c = layout_guardado("Safari", &tf, 120.0, 20.0).unwrap();
+        assert_ne!(a.as_raw(), c.as_raw());
+        unsafe {
+            assert_eq!(c.GetMaxWidth(), 120.0);
+        }
+        rotulos_limpar();
+        let d = layout_guardado("Safari", &tf, 100.0, 20.0).unwrap();
+        assert_ne!(a.as_raw(), d.as_raw());
+    }
+}
+/// os nomes das categorias e a largura de cada um no formato `tf`, guardados (eram medidos duas vezes por quadro)
+fn cat_textos(tf: &IDWriteTextFormat) -> Vec<(String, f32)> {
+    let nomes: Vec<String> = CATS.iter().map(|c| tr(c)).collect();
+    let r = rotulos();
+    let chave = tf.as_raw() as usize;
+    if let Some((k, v)) = &r.cats {
+        if *k == chave && v.len() == nomes.len() && v.iter().zip(&nomes).all(|(a, b)| a.0 == *b) {
+            return v.clone();
+        }
+    }
+    let v: Vec<(String, f32)> = nomes.into_iter().map(|n| (n.clone(), ui::text_width(tf, &n))).collect();
+    r.cats = Some((chave, v.clone()));
+    v
 }
 // ---- categorias (as fichas do Apps do Tahoe): o Windows não diz a categoria de um app; sai do nome. 0 = todos
 const CATS: [&str; 9] = ["Todos", "Produtividade", "Criatividade", "Utilitários", "Desenvolvimento", "Entretenimento", "Social", "Jogos", "Outros"];
@@ -1683,7 +1759,7 @@ fn cat_rects(g: &Geo) -> Vec<RectF> {
     make_formats(g.k);
     let tfs = s().tf.as_ref().unwrap().1.clone();
     let (gap, h, y) = (8.0 * g.k, 30.0 * g.k, 80.0 * g.k);
-    let w: Vec<f32> = CATS.iter().map(|c| ui::text_width(&tfs, &tr(c)) + 30.0 * g.k).collect();
+    let w: Vec<f32> = cat_textos(&tfs).iter().map(|(_, tw)| tw + 30.0 * g.k).collect();
     let total: f32 = w.iter().sum::<f32>() + gap * (w.len() - 1) as f32;
     let mut x = g.w / 2.0 - total / 2.0;
     w.iter()
@@ -1729,12 +1805,65 @@ mod backdrop_tests {
     }
 }
 
+/// O papel de parede do fundo, decodificado numa thread (issue #1432: o JPG lido pelo WIC na thread da interface, no
+/// aquecimento 4 s depois de abrir, travou o Shell até o vigia derrubá-lo). A chave é caminho|data do arquivo.
+struct Fundo {
+    key: String,
+    img: Option<Arc<ui::Img>>,
+}
+static FUNDO: Mutex<Fundo> = Mutex::new(Fundo { key: String::new(), img: None });
+static FUNDO_LENDO: AtomicBool = AtomicBool::new(false);
+/// o tamanho do último fundo pedido (para redesenhar quando a leitura chegar)
+static FUNDO_TAM: Mutex<(i32, i32)> = Mutex::new((0, 0));
+/// confere o papel de parede (Registro e disco) e decodifica numa thread; mudou: refaz o fundo na interface
+fn ler_fundo() {
+    if FUNDO_LENDO.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    std::thread::spawn(|| {
+        let ci = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
+        let path = menubar::papel_de_parede();
+        let mtime = std::fs::metadata(&path).and_then(|m| m.modified()).ok();
+        let key = format!("{path}|{mtime:?}");
+        let mudou = FUNDO.lock().unwrap_or_else(|e| e.into_inner()).key != key;
+        if mudou {
+            let img = if path.is_empty() { None } else { ui::load_photo(&path, 2560).map(Arc::new) };
+            *FUNDO.lock().unwrap_or_else(|e| e.into_inner()) = Fundo { key, img };
+        }
+        if ci.is_ok() {
+            unsafe { CoUninitialize() };
+        }
+        FUNDO_LENDO.store(false, Ordering::Release);
+        if mudou {
+            shell::na_interface(Box::new(fundo_pronto));
+        }
+    });
+}
+/// a leitura chegou (interface): refaz o fundo já montado com o papel novo
+fn fundo_pronto() {
+    let (w, h) = *FUNDO_TAM.lock().unwrap_or_else(|e| e.into_inner());
+    if w <= 0 || h <= 0 {
+        return;
+    }
+    if CP.get().as_ref().is_some_and(|c| c.back_surf.is_some()) {
+        desenha_comp_backdrop(w, h);
+    }
+    let st = s();
+    if st.backdrop.is_some() && !*COMP_ON.get() {
+        desenha_backdrop(w, h);
+        paint();
+    }
+}
+/// a imagem já decodificada e a chave dela (nunca lê o disco)
+fn fundo_atual() -> (String, Option<Arc<ui::Img>>) {
+    let f = FUNDO.lock().unwrap_or_else(|e| e.into_inner());
+    (f.key.clone(), f.img.clone())
+}
 /// papel de parede desfocado e escurecido, desenhado em `dc` (wpx × hpx)
-unsafe fn draw_backdrop(dc: &ID2D1DeviceContext, path: &str, wpx: f32, hpx: f32) {
+unsafe fn draw_backdrop(dc: &ID2D1DeviceContext, img: Option<&ui::Img>, wpx: f32, hpx: f32) {
     let mut base = Default::default();
     dc.GetTransform(&mut base);
     dc.FillRectangle(&rf(0.0, 0.0, wpx, hpx), &dc.CreateSolidColorBrush(&col(0.08, 0.12, 0.28, 1.0), None).unwrap()); // sem papel: o azul do vídeo
-    let img = if path.is_empty() { None } else { ui::load_photo(path, 2560) };
     let mut shade = wallpaper_shade(&[]);
     if let Some(i) = img {
         if let Some(src) = ui::bitmap(&dc.cast().unwrap(), i.w, i.h, &i.px) {
@@ -1758,6 +1887,11 @@ unsafe fn draw_backdrop(dc: &ID2D1DeviceContext, path: &str, wpx: f32, hpx: f32)
 }
 /// papel de parede desfocado do tamanho da tela (feito ao abrir)
 fn build_backdrop(wpx: i32, hpx: i32) {
+    *FUNDO_TAM.lock().unwrap_or_else(|e| e.into_inner()) = (wpx, hpx);
+    ler_fundo();
+    desenha_backdrop(wpx, hpx);
+}
+fn desenha_backdrop(wpx: i32, hpx: i32) {
     let st = s();
     st.backdrop = None;
     let Some(dc) = ui::gpu() else { return };
@@ -1768,7 +1902,8 @@ fn build_backdrop(wpx: i32, hpx: i32) {
         dc.SetDpi(96.0, 96.0);
         dc.BeginDraw();
         dc.SetTransform(&mat::ident());
-        draw_backdrop(&dc, &menubar::papel_de_parede(), wpx as f32, hpx as f32);
+        let (_, img) = fundo_atual();
+        draw_backdrop(&dc, img.as_deref(), wpx as f32, hpx as f32);
         let _ = dc.EndDraw(None, None);
         dc.SetTarget(None);
         st.backdrop = Some(b);
@@ -1837,7 +1972,10 @@ unsafe fn paint_on(dc: &ID2D1DeviceContext, g: &Geo) {
     let mut base = Default::default();
     dc.GetTransform(&mut base);
     if st.foto.is_some() {
-        draw_backdrop(dc, &menubar::papel_de_parede(), g.w, g.h);
+        // a foto lê na hora
+        let p = menubar::papel_de_parede();
+        let img = if p.is_empty() { None } else { ui::load_photo(&p, 2560) };
+        draw_backdrop(dc, img.as_ref(), g.w, g.h);
     } else {
         dc.Clear(Some(&col(0.0, 0.0, 0.0, 0.0)));
         if let Some(b) = &st.backdrop {
@@ -1866,6 +2004,17 @@ unsafe fn paint_on(dc: &ID2D1DeviceContext, g: &Geo) {
             return;
         }
         dc.DrawText(&w(t), tf, &r, &br, D2D1_DRAW_TEXT_OPTIONS_NONE, DWRITE_MEASURING_MODE_NATURAL);
+    };
+    // os nomes da grade: o mesmo desenho do DrawText, com o layout guardado (rotulos)
+    let rotulo = |t: &str, tf: &IDWriteTextFormat, r: RectF, c: Cor| {
+        if t.chars().nth(1).is_some() {
+            if let Some(l) = layout_guardado(t, tf, r.right - r.left, r.bottom - r.top) {
+                br.SetColor(&c);
+                dc.DrawTextLayout(pt(r.left, r.top), &l, &br, D2D1_DRAW_TEXT_OPTIONS_NONE);
+                return;
+            }
+        }
+        txt(t, tf, r, c);
     };
     let pe = painel_e(now);
     if pe <= 0.001 && PASTA_BLUR.get().is_some() {
@@ -1904,6 +2053,7 @@ unsafe fn paint_on(dc: &ID2D1DeviceContext, g: &Geo) {
         if !(liq && comum::kit::vidro_liquido_fundo(&rt, sr, rad, true, comum::liquido::Material::REGULAR, false, f_)) {
             liquid::tile(&rt, sr, rad, true, 1.2);
         }
+        let nomes_cat = cat_textos(&tf_search);
         for (i, cr) in cat_rects(g).iter().enumerate() {
             let pr = (cr.bottom - cr.top) / 2.0;
             if i as i32 == st.cat {
@@ -1913,8 +2063,7 @@ unsafe fn paint_on(dc: &ID2D1DeviceContext, g: &Geo) {
             } else if !(liq && comum::kit::vidro_liquido(&rt, *cr, pr, true, comum::liquido::Material::REGULAR, true)) {
                 liquid::tile(&rt, *cr, pr, true, 0.6);
             }
-            let n = tr(CATS[i]);
-            let tw = ui::text_width(&tf_search, &n);
+            let Some((n, tw)) = nomes_cat.get(i).cloned() else { continue };
             let cx = (cr.left + cr.right) / 2.0;
             txt(&n, &tf_search, rf(cx - tw / 2.0, cr.top, cx + tw / 2.0 + 4.0, cr.bottom), col(1.0, 1.0, 1.0, if i as i32 == st.cat { 1.0 } else { 0.85 }));
         }
@@ -2057,8 +2206,8 @@ unsafe fn paint_on(dc: &ID2D1DeviceContext, g: &Geo) {
                     }
                     let lr = rf(c.x - g.step / 2.0 + 6.0, c.y + 57.0 * g.k, c.x + g.step / 2.0 - 6.0, c.y + 77.0 * g.k);
                     let nome = dados().pastas.get(pk).map(|p| p.nome.clone()).unwrap_or_default();
-                    txt(&nome, &tf_label, rf(lr.left, lr.top + 1.0, lr.right, lr.bottom + 1.0), col(0.0, 0.0, 0.0, 0.35));
-                    txt(&nome, &tf_label, lr, col(1.0, 1.0, 1.0, 0.96));
+                    rotulo(&nome, &tf_label, rf(lr.left, lr.top + 1.0, lr.right, lr.bottom + 1.0), col(0.0, 0.0, 0.0, 0.35));
+                    rotulo(&nome, &tf_label, lr, col(1.0, 1.0, 1.0, 0.96));
                     if st.jiggle {
                         dc.SetTransform(&zb);
                     }
@@ -2067,7 +2216,7 @@ unsafe fn paint_on(dc: &ID2D1DeviceContext, g: &Geo) {
                 let ai = vi;
                 let art = if st.all[ai].mac { g.icon } else { g.icon * 0.80 };
                 let dr = rf(c.x - art / 2.0, c.y - art / 2.0, c.x + art / 2.0, c.y + art / 2.0);
-                let novo_balanco = !st.jiggle && st.novos.contains(&st.all[ai].parsing.to_lowercase()) && pulsando_novo(now);
+                let novo_balanco = !st.jiggle && pulsando_novo(now) && st.novos.contains(&st.all[ai].parsing.to_lowercase());
                 if st.jiggle || novo_balanco {
                     // balança uns 2 graus, cada um no seu ritmo (no novo, desacelera no fim até parar)
                     let tt = ((now - if st.jiggle { st.jiggle_at } else { st.novos_at }) / 1000.0) as f32;
@@ -2118,15 +2267,15 @@ unsafe fn paint_on(dc: &ID2D1DeviceContext, g: &Geo) {
                     dc.SetTransform(&zz);
                 }
                 let lr = rf(c.x - g.step / 2.0 + 6.0, c.y + 57.0 * g.k, c.x + g.step / 2.0 - 6.0, c.y + 77.0 * g.k);
-                let nome = nome_de(&st.all[ai]);
+                let nome = nome_guardado(ai);
                 if liquid::leopard() {
                     // Mac OS X: Lucida negrito com a sombra escura do Lion
                     let tf = TF_LEO.with(|t| t.clone());
-                    txt(&nome, &tf, rf(lr.left, lr.top + 1.5, lr.right, lr.bottom + 1.5), col(0.0, 0.0, 0.0, 0.75));
-                    txt(&nome, &tf, lr, col(1.0, 1.0, 1.0, 0.98));
+                    rotulo(&nome, &tf, rf(lr.left, lr.top + 1.5, lr.right, lr.bottom + 1.5), col(0.0, 0.0, 0.0, 0.75));
+                    rotulo(&nome, &tf, lr, col(1.0, 1.0, 1.0, 0.98));
                 } else {
-                    txt(&nome, &tf_label, rf(lr.left, lr.top + 1.0, lr.right, lr.bottom + 1.0), col(0.0, 0.0, 0.0, 0.35));
-                    txt(&nome, &tf_label, lr, col(1.0, 1.0, 1.0, 0.96));
+                    rotulo(&nome, &tf_label, rf(lr.left, lr.top + 1.0, lr.right, lr.bottom + 1.0), col(0.0, 0.0, 0.0, 0.35));
+                    rotulo(&nome, &tf_label, lr, col(1.0, 1.0, 1.0, 0.96));
                 }
                 if st.jiggle || novo_balanco {
                     dc.SetTransform(&zb);
@@ -2298,11 +2447,14 @@ unsafe fn desenha_painel(dc: &ID2D1DeviceContext, rt: &ID2D1RenderTarget, br: &I
             dc.FillRoundedRectangle(&comum::rr(dr, art * 0.2, art * 0.2), br);
         }
         let lr = rf(c.x - g.step / 2.0 + 6.0, c.y + 57.0 * g.k, c.x + g.step / 2.0 - 6.0, c.y + 77.0 * g.k);
-        let n = nome_de(&st.all[ai]);
-        br.SetColor(&col(0.0, 0.0, 0.0, 0.35));
-        dc.DrawText(&w(&n), tf_label, &rf(lr.left, lr.top + 1.0, lr.right, lr.bottom + 1.0), br, D2D1_DRAW_TEXT_OPTIONS_NONE, DWRITE_MEASURING_MODE_NATURAL);
-        br.SetColor(&col(1.0, 1.0, 1.0, 0.96));
-        dc.DrawText(&w(&n), tf_label, &lr, br, D2D1_DRAW_TEXT_OPTIONS_NONE, DWRITE_MEASURING_MODE_NATURAL);
+        let n = nome_guardado(ai);
+        // o layout guardado (rotulos): o mesmo desenho do DrawText sem montar o texto a cada quadro
+        if let Some(l) = layout_guardado(&n, tf_label, lr.right - lr.left, lr.bottom - lr.top) {
+            br.SetColor(&col(0.0, 0.0, 0.0, 0.35));
+            dc.DrawTextLayout(pt(lr.left, lr.top + 1.0), &l, br, D2D1_DRAW_TEXT_OPTIONS_NONE);
+            br.SetColor(&col(1.0, 1.0, 1.0, 0.96));
+            dc.DrawTextLayout(pt(lr.left, lr.top), &l, br, D2D1_DRAW_TEXT_OPTIONS_NONE);
+        }
         if st.jiggle {
             dc.SetTransform(&zp);
         }
@@ -2357,23 +2509,8 @@ fn launch(i: usize) {
     }
     let target = format!("shell:AppsFolder\\{}", st.all[i].parsing);
     log!("launchpad: abrindo {}", st.all[i].name);
-    if shell::open_calculator(&target) || apps::launch_no_occlusion(&target, "", "") || apps::activate_packaged(&target, "") {
-        close();
-        return;
-    }
-    unsafe {
-        let tw = wz(&target);
-        let mut pidl = std::ptr::null_mut();
-        if SHParseDisplayName(pc(&tw), None, &mut pidl, 0, None).is_ok() {
-            let pasta = wz(&shell::pasta_do_app(&target)); // jogos que só abrem da pasta deles (issue #38)
-            let mut se = SHELLEXECUTEINFOW { cbSize: std::mem::size_of::<SHELLEXECUTEINFOW>() as u32, fMask: SEE_MASK_IDLIST, lpIDList: pidl as *mut _, nShow: SW_SHOWNORMAL.0, ..Default::default() };
-            if pasta.len() > 1 {
-                se.lpDirectory = pc(&pasta);
-            }
-            let _ = ShellExecuteExW(&mut se);
-            CoTaskMemFree(Some(pidl as *const _));
-        }
-    }
+    apps::espera_abrir(); // o app aberto fica na frente quando o Launchpad some
+    apps::abrir_item(&target, false);
     close();
 }
 fn lp_pt(l: LPARAM) -> Ponto {
@@ -3402,6 +3539,7 @@ pub fn toggle() {
     if at != 0 && unsafe { GetTickCount64() } - at > 5 * 60 * 1000 {
         scan();
     }
+    rotulos_limpar(); // um nome trocado nos Ajustes aparece na próxima abertura
     take_pending();
     filter();
     st.open = true;

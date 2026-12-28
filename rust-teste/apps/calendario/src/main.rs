@@ -16,7 +16,7 @@ use comum::windows::Win32::Globalization::*;
 use comum::windows::Win32::Graphics::DirectWrite::*;
 use comum::windows::Win32::Graphics::Gdi::HDC;
 use comum::windows::Win32::System::Diagnostics::Debug::MessageBeep;
-use comum::windows::Win32::System::Time::SystemTimeToTzSpecificLocalTime;
+use comum::windows::Win32::System::Time::{EnumDynamicTimeZoneInformation, SystemTimeToTzSpecificLocalTime, TzSpecificLocalTimeToSystemTimeEx, DYNAMIC_TIME_ZONE_INFORMATION};
 use comum::windows::Win32::UI::Input::KeyboardAndMouse::*;
 use comum::windows::Win32::UI::WindowsAndMessaging::*;
 use comum::*;
@@ -1137,19 +1137,91 @@ fn nav(dir: i32) {
     invalidate();
 }
 
+/// the name and the value of a line; a ':' inside quotes belongs to a parameter (TZID="(UTC-08:00) Pacific Time")
+fn ics_split(l: &str) -> (&str, &str) {
+    let mut quoted = false;
+    for (i, c) in l.char_indices() {
+        match c {
+            '"' => quoted = !quoted,
+            ':' if !quoted => return (&l[..i], &l[i + 1..]),
+            _ => {}
+        }
+    }
+    (l, "")
+}
+/// "Europe/Berlin", or with a prefix in front, as Thunderbird writes it: "/mozilla.org/20070129_1/Europe/Berlin"
+fn iana_zone(name: &str) -> Option<chrono_tz::Tz> {
+    name.parse().ok().or_else(|| name.match_indices('/').find_map(|(i, _)| name[i + 1..].parse().ok()))
+}
+/// Outlook and Exchange use the names of Windows ("Pacific Standard Time")
+fn windows_zone_minutes(name: &str, date: &chrono::NaiveDateTime) -> Option<i64> {
+    use chrono::{Datelike, Timelike};
+    let local = SYSTEMTIME { wYear: date.year() as u16, wMonth: date.month() as u16, wDay: date.day() as u16, wHour: date.hour() as u16, wMinute: date.minute() as u16, ..Default::default() };
+    for i in 0.. {
+        let mut zone = DYNAMIC_TIME_ZONE_INFORMATION::default();
+        if unsafe { EnumDynamicTimeZoneInformation(i, &mut zone) } != 0 {
+            break;
+        }
+        if from_w(&zone.TimeZoneKeyName).eq_ignore_ascii_case(name) {
+            let mut u = SYSTEMTIME::default();
+            unsafe { TzSpecificLocalTimeToSystemTimeEx(Some(&zone), &local, &mut u) }.ok()?;
+            let utc = chrono::NaiveDate::from_ymd_opt(u.wYear as i32, u.wMonth as u32, u.wDay as u32)?.and_hms_opt(u.wHour as u32, u.wMinute as u32, 0)?;
+            return Some(utc.and_utc().timestamp().div_euclid(60));
+        }
+    }
+    None
+}
 fn ics_property_time(key: &str, value: &str) -> (i64, bool) {
     use chrono::TimeZone;
     let zone = key.split(';').find_map(|part| part.strip_prefix("TZID="));
     match zone {
         Some(zone) if value.len() != 8 && !value.ends_with('Z') => {
-            let date = chrono::NaiveDateTime::parse_from_str(value, "%Y%m%dT%H%M%S").ok();
-            let zone = zone.trim_matches('"').parse::<chrono_tz::Tz>().ok();
-            let minutes = date.zip(zone).and_then(|(date, zone)| {
-                zone.from_local_datetime(&date).earliest().map(|t| t.timestamp().div_euclid(60))
+            let zone = zone.trim_matches('"');
+            let minutes = chrono::NaiveDateTime::parse_from_str(value, "%Y%m%dT%H%M%S").ok().and_then(|date| match iana_zone(zone) {
+                Some(zone) => zone.from_local_datetime(&date).earliest().map(|t| t.timestamp().div_euclid(60)),
+                None => windows_zone_minutes(zone, &date),
             });
-            (minutes.unwrap_or(0), false)
+            // an unknown zone is read as the time of this PC: a time of 0 dropped the event without a word
+            minutes.map_or_else(|| ics_time(value), |m| (m, false))
         }
         _ => ics_time(value),
+    }
+}
+#[cfg(test)]
+mod ics_zone_tests {
+    use super::*;
+
+    #[test]
+    fn windows_zone_names_match_the_iana_ones() {
+        for (windows, iana) in [("Pacific Standard Time", "America/Los_Angeles"), ("India Standard Time", "Asia/Kolkata"), ("W. Europe Standard Time", "Europe/Berlin")] {
+            for value in ["20270115T093000", "20270715T093000"] {
+                let time = |zone: &str| ics_property_time(&format!("DTSTART;TZID={zone}"), value);
+                assert_ne!(time(windows).0, 0, "{windows}");
+                assert_eq!(time(windows), time(iana), "{windows} {value}");
+                assert_eq!(time(&format!("\"{windows}\"")), time(iana));
+            }
+        }
+    }
+
+    #[test]
+    fn a_zone_with_a_prefix_is_found() {
+        let value = "20270115T093000";
+        assert_eq!(ics_property_time("DTSTART;TZID=/mozilla.org/20070129_1/Europe/Berlin", value), ics_property_time("DTSTART;TZID=Europe/Berlin", value));
+        assert_eq!(iana_zone("/x.org/America/Argentina/Buenos_Aires"), iana_zone("America/Argentina/Buenos_Aires"));
+    }
+
+    #[test]
+    fn an_unknown_zone_keeps_the_event() {
+        let value = "20270115T093000";
+        assert_eq!(ics_property_time("DTSTART;TZID=Customized Time Zone", value), ics_time(value));
+        assert_ne!(ics_time(value).0, 0);
+    }
+
+    #[test]
+    fn a_colon_inside_quotes_does_not_end_the_name() {
+        assert_eq!(ics_split("DTSTART;TZID=\"(UTC-08:00) Pacific Time\":20270115T093000"), ("DTSTART;TZID=\"(UTC-08:00) Pacific Time\"", "20270115T093000"));
+        assert_eq!(ics_split("SUMMARY:Lunch: noon"), ("SUMMARY", "Lunch: noon"));
+        assert_eq!(ics_split("BEGIN"), ("BEGIN", ""));
     }
 }
 
@@ -1213,10 +1285,7 @@ fn import_ics() {
     let mut duration = None;
     let mut dentro = false;
     for l in &un {
-        let (key, val) = match l.find(':') {
-            Some(c) => (&l[..c], &l[c + 1..]),
-            None => (l.as_str(), ""),
-        };
+        let (key, val) = ics_split(l);
         let k = key.split(';').next().unwrap_or("");
         if l == "BEGIN:VEVENT" {
             cur = Ev { cal: 1, ..Default::default() };

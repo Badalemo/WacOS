@@ -795,6 +795,12 @@ unsafe extern "system" fn back_proc(h: HWND, m: u32, w_: WPARAM, l: LPARAM) -> L
     if m == WM_MOUSEACTIVATE {
         return LRESULT(MA_NOACTIVATE as isize);
     }
+    if m == WM_NCHITTEST {
+        return LRESULT(HTTRANSPARENT as isize);
+    }
+    if m == WM_MOUSEWHEEL && menubar::try_wheel_at(w_, l) {
+        return LRESULT(0);
+    }
     DefWindowProcW(h, m, w_, l)
 }
 pub(crate) unsafe fn make_glass(g: &mut Glass, hi: HINSTANCE, cls: PCWSTR, proc_: WNDPROC, click_through: bool, title: PCWSTR) -> bool {
@@ -1248,7 +1254,7 @@ fn paint_menu() {
     // abre com a mesma animação curta dos outros painéis da barra (Wi-Fi, Bateria, Tempo). Ela tinha sido desligada
     // porque o painel parecia abrir, fechar e abrir de novo; a causa era a janela aparecer antes do primeiro quadro, e
     // isso já está resolvido: o primeiro quadro (transparente) é desenhado antes de a janela aparecer
-    let mo = anim::panel_in(anim::now() - st.open_at);
+    let mo = anim::painel_barra(anim::now() - st.open_at);
     let Some(dc) = ui::gpu_begin(&mut st.m.s, wpx, hpx, k) else { return };
     unsafe { paint_menu_on(&dc, mo.fade) };
     ui::gpu_end(&mut st.m.s);
@@ -1307,6 +1313,33 @@ fn close_menu() {
     backdrop::fade(st.m.back, 0.0, 1.0, 0.0, 0.0);
     menubar::sound_changed(false); // o destaque do ícone sai
 }
+/// Issue #1417: a roda do mouse em qualquer lugar mexia no volume até clicar na mesa. A janela do menu de som fica
+/// escondida, mas continua com o foco do teclado depois de fechar (fechar pelo ícone da barra, que não ativa nada), e a
+/// roda vai para a janela com o foco. Agora a roda só mexe no volume com o painel aberto e o ponteiro em cima dele.
+pub(crate) fn roda_no_painel(aberto: bool, janela: RECT, p: POINT) -> bool {
+    aberto && p.x >= janela.left && p.x < janela.right && p.y >= janela.top && p.y < janela.bottom
+}
+pub(crate) unsafe fn roda_e_do_painel(h: HWND, aberto: bool, l: LPARAM) -> bool {
+    let mut r = RECT::default();
+    aberto && IsWindowVisible(h).as_bool() && GetWindowRect(h, &mut r).is_ok() && roda_no_painel(aberto, r, POINT { x: get_x_lparam(l), y: get_y_lparam(l) })
+}
+/// a roda que não é do painel vai para a janela de outro programa embaixo do ponteiro (senão ela sumiria aqui)
+pub(crate) unsafe fn roda_adiante(h: HWND, w_: WPARAM, l: LPARAM) -> LRESULT {
+    let alvo = WindowFromPoint(POINT { x: get_x_lparam(l), y: get_y_lparam(l) });
+    if !alvo.0.is_null() && GetWindowThreadProcessId(alvo, None) != GetWindowThreadProcessId(h, None) {
+        let _ = PostMessageW(alvo, WM_MOUSEWHEEL, w_, l);
+        return LRESULT(0);
+    }
+    DefWindowProcW(h, WM_MOUSEWHEEL, w_, l)
+}
+#[test]
+fn roda_so_no_painel_aberto() {
+    let r = RECT { left: 100, top: 30, right: 400, bottom: 330 };
+    assert!(roda_no_painel(true, r, POINT { x: 150, y: 40 }));
+    assert!(!roda_no_painel(false, r, POINT { x: 150, y: 40 })); // fechado (a janela escondida com o foco)
+    assert!(!roda_no_painel(true, r, POINT { x: 900, y: 500 })); // aberto, ponteiro em outro app
+    assert!(!roda_no_painel(true, r, POINT { x: 400, y: 40 }));
+}
 fn drag_to(x: f32) {
     let st = s();
     let v = value_at(x);
@@ -1355,7 +1388,7 @@ unsafe extern "system" fn menu_proc(h: HWND, m: u32, w_: WPARAM, l: LPARAM) -> L
             ui::frame_ack(h, WM_SOM_FRAME);
             let moving = step_knob();
             paint_menu();
-            if !moving && anim::panel_in(anim::now() - st.open_at).done {
+            if !moving && anim::painel_barra(anim::now() - st.open_at).done {
                 ui::frame_clock(h, WM_SOM_FRAME, false);
             }
             LRESULT(0)
@@ -1483,6 +1516,9 @@ unsafe extern "system" fn menu_proc(h: HWND, m: u32, w_: WPARAM, l: LPARAM) -> L
             LRESULT(0)
         }
         WM_MOUSEWHEEL => {
+            if !roda_e_do_painel(h, st.open, l) {
+                return roda_adiante(h, w_, l);
+            }
             let d = ((w_.0 >> 16) as u16 as i16) as f32;
             set_volume(if st.mute { 0.0 } else { st.vol } + d / 120.0 / 32.0);
             paint_menu();
@@ -1848,6 +1884,14 @@ unsafe extern "system" fn hud_proc(h: HWND, m: u32, w_: WPARAM, l: LPARAM) -> LR
             LRESULT(0)
         }
         WM_MOUSEACTIVATE => LRESULT(MA_NOACTIVATE as isize),
+        WM_NCHITTEST => LRESULT(HTTRANSPARENT as isize),
+        WM_MOUSEWHEEL => {
+            if menubar::try_wheel_at(w_, l) {
+                LRESULT(0)
+            } else {
+                DefWindowProcW(h, m, w_, l)
+            }
+        }
         WM_OSD_WINDOWS => {
             conferir_osd(h, true, HWND(l.0 as *mut _));
             LRESULT(0)

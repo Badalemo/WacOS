@@ -20,6 +20,7 @@ use comum::weather_sky::{self, Sky, SkyPhotos};
 const SB_W: f32 = 230.0;
 const WM_DATA: u32 = WM_APP + 5;
 const WM_LISTA: u32 = WM_APP + 6; // várias cidades com o mesmo nome (Vec<(String, Place)>)
+const WM_FORECAST: u32 = WM_APP + 7;
 const WM_FIELDLOST: u32 = WM_APP + 77;
 const TIMER_FORECAST: usize = 1;
 const TIMER_SKY: usize = 2;
@@ -175,13 +176,53 @@ fn fetch(i: usize) {
         );
         let body = rede::get("api.open-meteo.com", &path, "SequoiaClima/1.0", 512 * 1024).unwrap_or_default();
         let w = parse(&String::from_utf8_lossy(&body));
-        let p = Box::into_raw(Box::new(w));
-        unsafe {
-            if PostMessageW(HWND(h as *mut _), WM_DATA, WPARAM(i), LPARAM(p as isize)).is_err() {
-                drop(Box::from_raw(p));
-            }
-        }
+        postar(h, WM_FORECAST, 0, Forecast { lat, lon, wx: w });
     });
+}
+/// a finished download. It says which place it is for: the position in the list can change while it is on the way (a
+/// city removed, or moved to the top), and the forecast went to another city while the right one stayed loading forever
+struct Forecast {
+    lat: String,
+    lon: String,
+    wx: Wx,
+}
+fn forecast_arrived(places: &mut [Place], f: Forecast) {
+    for p in places.iter_mut().filter(|p| p.lat == f.lat && p.lon == f.lon) {
+        p.loading = false;
+        if f.wx.ok {
+            p.wx = f.wx.clone();
+        }
+    }
+}
+#[cfg(test)]
+mod forecast_tests {
+    use super::*;
+
+    fn place(lat: &str) -> Place {
+        Place { lat: lat.into(), lon: "0.0000".into(), loading: true, ..Default::default() }
+    }
+    fn forecast(lat: &str, temp: f32, ok: bool) -> Forecast {
+        Forecast { lat: lat.into(), lon: "0.0000".into(), wx: Wx { ok, temp, ..Default::default() } }
+    }
+
+    #[test]
+    fn a_forecast_follows_its_city_when_the_list_changes() {
+        let mut places = vec![place("1"), place("2"), place("3")];
+        places.remove(0); // removed while the three were on the way
+        for (lat, temp) in [("1", 10.0), ("2", 20.0), ("3", 30.0)] {
+            forecast_arrived(&mut places, forecast(lat, temp, true));
+        }
+        assert_eq!(places.iter().map(|p| (p.wx.temp, p.loading)).collect::<Vec<_>>(), [(20.0, false), (30.0, false)]);
+    }
+
+    #[test]
+    fn a_failed_download_keeps_the_old_forecast() {
+        let mut places = vec![place("1")];
+        forecast_arrived(&mut places, forecast("1", 10.0, true));
+        places[0].loading = true;
+        forecast_arrived(&mut places, forecast("1", 0.0, false));
+        assert!(places[0].wx.ok && places[0].wx.temp == 10.0 && !places[0].loading);
+    }
 }
 
 fn save() {
@@ -1038,42 +1079,37 @@ extern "system" fn proc_(h: HWND, m: u32, w_: WPARAM, l: LPARAM) -> LRESULT {
                 return LRESULT(0);
             }
             WM_DATA => {
-                if w_.0 == usize::MAX {
-                    let p = *Box::from_raw(l.0 as *mut Place);
-                    if !p.name.is_empty() && a().meu_local {
-                        a().meu_local = false;
-                        a().places.push(p);
-                        let last = a().places.len() - 1;
-                        a().places.swap(0, last);
-                        set_my_place(0);
-                        a().sel = 0;
-                        save();
-                        fetch(0);
-                        fetch(last);
-                        a().status.clear();
-                    } else if !p.name.is_empty() {
-                        a().places.push(p);
-                        a().sel = a().places.len() as i32 - 1;
-                        save();
-                        fetch(a().sel as usize);
-                        a().status.clear();
-                        // adicionado só pelas coordenadas: já oferece o nome (GitHub #81)
-                        let n = &a().places[a().sel as usize];
-                        if n.name == format!("{}, {}", n.lat, n.lon) {
-                            renomear(a().sel as usize);
-                        }
-                    } else {
-                        a().status = tr("Cidade não encontrada.");
+                let p = *Box::from_raw(l.0 as *mut Place);
+                if !p.name.is_empty() && a().meu_local {
+                    a().meu_local = false;
+                    a().places.push(p);
+                    let last = a().places.len() - 1;
+                    a().places.swap(0, last);
+                    set_my_place(0);
+                    a().sel = 0;
+                    save();
+                    fetch(0);
+                    fetch(last);
+                    a().status.clear();
+                } else if !p.name.is_empty() {
+                    a().places.push(p);
+                    a().sel = a().places.len() as i32 - 1;
+                    save();
+                    fetch(a().sel as usize);
+                    a().status.clear();
+                    // adicionado só pelas coordenadas: já oferece o nome (GitHub #81)
+                    let n = &a().places[a().sel as usize];
+                    if n.name == format!("{}, {}", n.lat, n.lon) {
+                        renomear(a().sel as usize);
                     }
                 } else {
-                    let wx = *Box::from_raw(l.0 as *mut Wx);
-                    if let Some(p) = a().places.get_mut(w_.0) {
-                        p.loading = false;
-                        if wx.ok {
-                            p.wx = wx;
-                        }
-                    }
+                    a().status = tr("Cidade não encontrada.");
                 }
+                invalidate();
+                return LRESULT(0);
+            }
+            WM_FORECAST => {
+                forecast_arrived(&mut a().places, *Box::from_raw(l.0 as *mut Forecast));
                 invalidate();
                 return LRESULT(0);
             }

@@ -1684,3 +1684,7 @@
 { L"Ctrl+V cola · Enter abre · Del tira · arraste para fora|Ctrl+V pastes · Enter opens · Del removes · drag out", L"Ctrl+V colle · Entrée ouvre · Suppr retire · faites glisser vers l’extérieur" },
 { L"processos|processes", L"processus" },
 { L"Enter de novo para encerrar todos|Press Enter again to kill all", L"Entrée à nouveau pour tout forcer à quitter" },
+{ L"Nem sempre", L"Pas toujours" },
+{ L"O Windows não deixou bloquear a tela. Este computador continua desbloqueado.", L"Windows n’a pas permis de verrouiller l’écran. Cet ordinateur est toujours déverrouillé." },
+{ L"A tela não foi bloqueada", L"L’écran n’a pas été verrouillé" },
+{ L"Não consegui bloquear a tela", L"Je n’ai pas pu verrouiller l’écran" },

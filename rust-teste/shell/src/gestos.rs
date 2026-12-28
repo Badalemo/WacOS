@@ -1058,7 +1058,7 @@ unsafe fn relatorio(st: &mut InputState, dev_key: isize, rep: &[u8]) {
                     let mut usos = [0u16; 16];
                     let mut n = usos.len() as u32;
                     let ok = HidP_GetUsages(HIDP_INPUT, PAG_DIGITALIZADOR, link, usos.as_mut_ptr(), &mut n, pp, rep.as_ptr(), rep.len() as u32) == HIDP_OK;
-                    let slice = &usos[..n as usize];
+                    let slice = if ok { &usos[..(n as usize).min(usos.len())] } else { &[] };
                     let tip = ok && slice.contains(&USO_TIP);
                     let conf = !d.has_confidence || (ok && slice.contains(&USO_CONFIDENCE));
                     if !tip || !conf {
@@ -1090,7 +1090,7 @@ unsafe fn relatorio(st: &mut InputState, dev_key: isize, rep: &[u8]) {
             let mut usos = [0u16; 16];
             let mut n = usos.len() as u32;
             let ok = HidP_GetUsages(HIDP_INPUT, PAG_DIGITALIZADOR, link, usos.as_mut_ptr(), &mut n, pp, rep.as_ptr(), rep.len() as u32) == HIDP_OK;
-            let slice = &usos[..n as usize];
+            let slice = if ok { &usos[..(n as usize).min(usos.len())] } else { &[] };
             let tip = ok && slice.contains(&USO_TIP);
             let conf = !d.has_confidence || (ok && slice.contains(&USO_CONFIDENCE));
             if !tip || !conf {

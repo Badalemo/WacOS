@@ -1,16 +1,16 @@
 {
-  "tag_name": "build-73",
-  "name": "build-73",
-  "published_at": "2026-12-23T22:07:16Z",
+  "tag_name": "build-74",
+  "name": "build-74",
+  "published_at": "2026-12-27T01:59:29Z",
   "html_url": "https://gitlab.com/renzyx/WacOS/-/tree/downloads",
-  "commit": "9aa2a7cc49c67251f974ee7796b5b51b7c4ca230",
-  "body": "- 114 community bug-fix pull requests from 11 contributors; a stability build.\n- Menu bar stutter gone; quitting WacOS is instant.\n- Dock icons no longer go blank; Dock margin no longer eats clicks.\n- DaVinci, Affinity, eM Client and WinUI menus work again.\n- Clear glass is clear again; no dark corners around glass.\n- Open/Save use the Windows dialogs while WacOS is closed.\n- 2,600+ missing translations added.\n- Safari comes in a later build.",
+  "commit": "dbe4bf2089af90a6e262ee8c44163d9e9a879add",
+  "body": "- 53 community bug-fix pull requests from 14 contributors; a stability build.\n- Borderless fullscreen games no longer sit under the menu bar.\n- Finder stays usable while copying; no startup freeze with Wallpaper Engine.\n- Rebooting no longer brings back an old WacOS version.\n- Mouse wheel no longer changes the volume everywhere.\n- Tray-only apps no longer open a second copy from the Dock.\n- Dock glass opacity works; lighter Launchpad.\n- Safari comes in a later build.",
   "assets": [
     {
-      "name": "WacOS-build-73.zip",
-      "browser_download_url": "https://gitlab.com/renzyx/WacOS/-/raw/downloads/WacOS-build-73.zip",
-      "digest": "sha256:80179865d057596472d9aa94b60be2738d0a281551aa2dd1f7d831b16cb66d5e",
-      "size": 227193487
+      "name": "WacOS-build-74.zip",
+      "browser_download_url": "https://gitlab.com/renzyx/WacOS/-/raw/downloads/WacOS-build-74.zip",
+      "digest": "sha256:4cfba02f8bd5963f474c80afcb88d0c619b8d44b48182f59c9cfd31900d0e032",
+      "size": 227389752
     }
   ]
 }

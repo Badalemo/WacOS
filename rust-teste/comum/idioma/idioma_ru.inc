@@ -1688,3 +1688,7 @@
 { L"Ctrl+V cola · Enter abre · Del tira · arraste para fora|Ctrl+V pastes · Enter opens · Del removes · drag out", L"Ctrl+V — вставить · Enter — открыть · Del — убрать · перетащите наружу" },
 { L"processos|processes", L"процессы" },
 { L"Enter de novo para encerrar todos|Press Enter again to kill all", L"Нажмите Enter ещё раз, чтобы завершить все" },
+{ L"Nem sempre", L"Не всегда" },
+{ L"O Windows não deixou bloquear a tela. Este computador continua desbloqueado.", L"Windows не разрешила заблокировать экран. Этот компьютер по-прежнему разблокирован." },
+{ L"A tela não foi bloqueada", L"Экран не заблокирован" },
+{ L"Não consegui bloquear a tela", L"Не удалось заблокировать экран" },

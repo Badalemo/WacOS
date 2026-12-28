@@ -1551,9 +1551,54 @@ fn ocr_max_scroll() -> f32 {
     (a().ocr_altura - vis).max(0.0)
 }
 
+/// os pixels da pagina atual com as marcacoes (anotacoes) desenhadas por cima
+fn pagina_pixels_com_anotacoes() -> Option<(Vec<u8>, u32, u32)> {
+    commit_text();
+    if a().pages.is_empty() {
+        return pagina_pixels();
+    }
+    let page = if a().pdf { current_page() } else { 0 };
+    let tem_anns = a().anns.iter().any(|x| x.page == page as i32);
+    if !tem_anns {
+        return pagina_pixels();
+    }
+    if !a().pdf && a().rot != 0 {
+        bake_rotation();
+    }
+    let (wd, ht) = if a().pdf { (a().pages[page].pw, a().pages[page].ph) } else { (a().img_w, a().img_h) };
+    let vazio = if a().pdf { a().pages[page].px.is_empty() } else { a().img_px.is_empty() };
+    if vazio || wd == 0 || ht == 0 {
+        return pagina_pixels();
+    }
+    unsafe {
+        let wb = a().wic.CreateBitmap(wd, ht, &GUID_WICPixelFormat32bppPBGRA, WICBitmapCacheOnLoad).ok()?;
+        let props = D2D1_RENDER_TARGET_PROPERTIES {
+            pixelFormat: D2D1_PIXEL_FORMAT { format: DXGI_FORMAT_B8G8R8A8_UNORM, alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED },
+            dpiX: 96.0,
+            dpiY: 96.0,
+            ..Default::default()
+        };
+        let rt: ID2D1RenderTarget = d2d().CreateWicBitmapRenderTarget(&wb, &props).ok()?.cast().ok()?;
+        let src = if a().pdf { &a().pages[page].px } else { &a().img_px };
+        let img = make_bitmap(&rt, wd, ht, src)?;
+        rt.BeginDraw();
+        rt.Clear(Some(&col(0.0, 0.0, 0.0, 0.0)));
+        rt.DrawBitmap(&img, Some(&rf(0.0, 0.0, wd as f32, ht as f32)), 1.0, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, None);
+        let z = wd as f32 / a().pages[page].w;
+        for an in a().anns.clone().iter().filter(|x| x.page == page as i32) {
+            draw_ann(&rt, an, rf(0.0, 0.0, wd as f32, ht as f32), z);
+        }
+        rt.EndDraw(None, None).ok()?;
+        let stride = wd * 4;
+        let mut out = vec![0u8; (stride * ht) as usize];
+        wb.CopyPixels(std::ptr::null(), stride, &mut out).ok()?;
+        Some((out, wd, ht))
+    }
+}
+
 /// a pagina atual para a area de transferencia (CF_DIB), como o Copiar do Snipping Tool
 fn copiar_pagina() {
-    let Some((px, w, h)) = pagina_pixels() else { return };
+    let Some((px, w, h)) = pagina_pixels_com_anotacoes() else { return };
     let (w, h) = (w as i32, h as i32);
     if w <= 0 || h <= 0 || px.len() < (w as usize * h as usize * 4) {
         return;
@@ -2287,6 +2332,8 @@ extern "system" fn wnd_proc(h: HWND, m: u32, w_: WPARAM, l: LPARAM) -> LRESULT {
                 }
                 let _ = DestroyWindow(h);
             }
+            // sair da conta ou desligar: pergunta pela marcação como no fechar
+            WM_QUERYENDSESSION => return LRESULT(pode_largar() as isize),
             WM_DESTROY => {
                 let (mx, cv) = fila();
                 mx.lock().unwrap().quit = true;

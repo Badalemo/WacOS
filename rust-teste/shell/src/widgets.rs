@@ -19,6 +19,7 @@ use comum::windows::Win32::Graphics::Direct2D::Common::*;
 use comum::windows::Win32::Graphics::Direct2D::*;
 use comum::windows::Win32::Graphics::DirectWrite::*;
 use comum::windows::Win32::Graphics::Dwm::*;
+use comum::windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
 use comum::windows::Win32::Graphics::Gdi::*;
 use comum::windows::Foundation::Numerics::Matrix3x2;
 use comum::windows::Win32::System::Registry::{RegGetValueW, HKEY_CLASSES_ROOT, RRF_RT_REG_SZ};
@@ -151,6 +152,20 @@ struct Canto {
     rc: i32,
     row: i32,
 }
+/// What does not move in the animated Weather widget (text, icons and rim), kept as one image. Every full paint redraws
+/// it; the frames in between only draw the sky and put this on top.
+struct WeatherFront {
+    image: ID2D1Bitmap1,
+    size: (i32, i32),
+    scale: f32,
+    /// ui::gpu_geracao() of the device that owns the image
+    device: u32,
+    sky: Sky,
+    day: bool,
+    wind: f32,
+    glass: bool,
+    shade: bool,
+}
 #[derive(Default)]
 struct S {
     w: Vec<Widget>,
@@ -162,7 +177,11 @@ struct S {
     timer: HWND,
     dark: bool,
     weather_photos: SkyPhotos,
-    weather_animation: Option<(usize, Instant)>,
+    /// the animated Weather widget, when it started and the time between frames
+    weather_animation: Option<(usize, Instant, u32)>,
+    /// where the sky stopped when the animation paused: it goes on from there, without a jump
+    weather_paused_at: f32,
+    weather_front: Option<WeatherFront>,
     windows_reduce_motion: bool,
     placing: bool,
     last_minute: i32,
@@ -783,7 +802,7 @@ unsafe fn gradient(dc: &Dc, y0: f32, y1: f32, a: Cor, b: Cor) -> Option<ID2D1Lin
     dc.CreateLinearGradientBrush(&D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES { startPoint: pt(0.0, y0), endPoint: pt(0.0, y1) }, None, &sc).ok()
 }
 /// Draw the Weather app's sky within the widget's rounded corners.
-unsafe fn weather_background(dc: &Dc, photos: &mut SkyPhotos, area: RectF, wx: &Weather, seconds: f32, opacity: f32) {
+unsafe fn weather_background(dc: &Dc, photos: &mut SkyPhotos, area: RectF, sky: Sky, day: bool, wind: f32, seconds: f32, glass: bool) {
     let Ok(target) = dc.cast::<ID2D1RenderTarget>() else { return };
     let radius = widget_radius();
     let Ok(shape) = ui::d2d().CreateRoundedRectangleGeometry(&rr(area, radius, radius)) else { return };
@@ -793,14 +812,13 @@ unsafe fn weather_background(dc: &Dc, photos: &mut SkyPhotos, area: RectF, wx: &
         geometricMask: std::mem::ManuallyDrop::new(Some(mask)),
         maskAntialiasMode: D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
         maskTransform: mat::ident(),
-        opacity,
+        opacity: if glass { 0.62 } else { 1.0 },
         opacityBrush: std::mem::ManuallyDrop::new(None),
         layerOptions: D2D1_LAYER_OPTIONS_NONE,
     };
     target.PushLayer(&layer, None);
     drop(std::mem::ManuallyDrop::into_inner(layer.geometricMask));
-    let sky = if wx.ok { Sky::from_code(wx.code) } else { Sky::Unknown };
-    photos.draw(&target, area, sky, wx.day, seconds, wx.wind);
+    photos.draw(&target, area, sky, day, seconds, wind);
     target.PopLayer();
 }
 /// mostrador analógico (relógio e relógio mundial)
@@ -1789,6 +1807,69 @@ fn scale_of(h: HWND) -> f32 {
     }
 }
 /// o desenho do widget (dc já na escala, em DIPs a partir de 0,0); devolve a tinta do vidro de trás
+unsafe fn glass_shade(dc: &Dc, br: &Br, w_: f32, h: f32) {
+    // vidro claro sobre papel de parede claro: uma sombra fixa mantém o conteúdo legível
+    br.SetColor(&c(0.0, 0.0, 0.0, 0.16));
+    dc.FillRoundedRectangle(&rr(rf(0.0, 0.0, w_, h), widget_radius(), widget_radius()), br);
+}
+unsafe fn widget_rim(dc: &Dc, br: &Br, w_: f32, h: f32, dark: bool) {
+    if liquid::on() {
+        liquid::rim(&dc.cast().unwrap(), rf(0.0, 0.0, w_, h), widget_radius(), dark, 0.9, 1.0, -1.0, -1.0); // Tahoe: contorno especular
+    } else if dark {
+        // borda clarinha do vidro
+        br.SetColor(&c(1.0, 1.0, 1.0, 0.10));
+        dc.DrawRoundedRectangle(&rr(rf(0.5, 0.5, w_ - 0.5, h - 0.5), widget_radius() - 0.5, widget_radius() - 0.5), br, 1.0, None);
+    }
+}
+/// Draw the text, icons and rim into an image of their own. The target of `dc` is put back before returning.
+unsafe fn weather_front(dc: &Dc, br: &Br, w_: f32, h: f32, dark: bool, wx: &Weather, sky: Sky, glass: bool, shade: bool) -> Option<WeatherFront> {
+    let (mut dpi, mut dpi_y) = (96.0, 96.0);
+    dc.GetDpi(&mut dpi, &mut dpi_y);
+    let scale = dpi / 96.0;
+    let size = ((w_ * scale).round() as i32, (h * scale).round() as i32);
+    let props = D2D1_BITMAP_PROPERTIES1 {
+        pixelFormat: D2D1_PIXEL_FORMAT { format: DXGI_FORMAT_B8G8R8A8_UNORM, alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED },
+        dpiX: dpi,
+        dpiY: dpi,
+        bitmapOptions: D2D1_BITMAP_OPTIONS_TARGET,
+        ..Default::default()
+    };
+    let image = dc.CreateBitmap(D2D_SIZE_U { width: size.0 as u32, height: size.1 as u32 }, None, 0, &props).ok()?;
+    let window = dc.GetTarget().ok()?;
+    dc.SetTarget(&image);
+    dc.Clear(Some(&c(0.0, 0.0, 0.0, 0.0)));
+    paint_weather(dc, br, w_, h, dark, wx);
+    widget_rim(dc, br, w_, h, dark);
+    dc.SetTarget(&window);
+    Some(WeatherFront { image, size, scale, device: ui::gpu_geracao(), sky, day: wx.day, wind: wx.wind, glass, shade })
+}
+/// One frame of the sky with the kept image on top. false = there is no image for this size and device
+fn weather_frame(i: usize) -> bool {
+    let st = s();
+    let (Some(front), Some((_, start, _))) = (&st.weather_front, st.weather_animation) else { return false };
+    let wd = &mut st.w[i];
+    if !wd.on || wd.wnd.0.is_null() {
+        return true;
+    }
+    let sc = ui::scale(wd.wnd);
+    let size = ((wd.w * sc).round() as i32, (wd.h * sc).round() as i32);
+    if front.size != size || front.scale != sc || front.device != ui::gpu_geracao() {
+        return false;
+    }
+    let Some(dc) = ui::gpu_begin(&mut wd.s, size.0, size.1, sc) else { return true };
+    let area = rf(0.0, 0.0, size.0 as f32 / sc, size.1 as f32 / sc);
+    unsafe {
+        if front.shade {
+            if let Ok(br) = dc.CreateSolidColorBrush(&WHITE, None) {
+                glass_shade(&dc, &br, area.right, area.bottom);
+            }
+        }
+        weather_background(&dc, &mut st.weather_photos, area, front.sky, front.day, front.wind, start.elapsed().as_secs_f32(), front.glass);
+        dc.DrawBitmap(&front.image, Some(&area), 1.0, D2D1_INTERPOLATION_MODE_NEAREST_NEIGHBOR, None, None);
+    }
+    ui::gpu_end(&mut wd.s);
+    true
+}
 unsafe fn draw_widget(dc: &Dc, kind: Kind, w_: f32, h: f32, glass: bool) -> (bool, Cor) {
     let st = s();
     let Ok(br) = dc.CreateSolidColorBrush(&WHITE, None) else { return (false, WHITE) };
@@ -1799,10 +1880,9 @@ unsafe fn draw_widget(dc: &Dc, kind: Kind, w_: f32, h: f32, glass: bool) -> (boo
     // vidro claro saía branco, com o conteúdo branco por cima)
     st.vidro_widgets = (est == "transparente" || est == "tingido") && glass && !backdrop::current().reduce;
     let dark = st.dark || st.vidro_widgets; // vidro: o conteúdo em branco, como no modo escuro
-    if st.vidro_widgets && !st.dark && est == "transparente" {
-        // vidro claro sobre papel de parede claro: uma sombra fixa mantém o conteúdo legível
-        br.SetColor(&c(0.0, 0.0, 0.0, 0.16));
-        dc.FillRoundedRectangle(&rr(rf(0.0, 0.0, w_, h), widget_radius(), widget_radius()), &br);
+    let sombra = st.vidro_widgets && !st.dark && est == "transparente";
+    if sombra {
+        glass_shade(dc, &br, w_, h);
     }
     let mut ceu = false;
     match kind {
@@ -1811,9 +1891,12 @@ unsafe fn draw_widget(dc: &Dc, kind: Kind, w_: f32, h: f32, glass: bool) -> (boo
             let wx = wx();
             ceu = wx.ok || !dark;
             if ceu {
-                let seconds = st.weather_animation.map_or(0.0, |(_, start)| start.elapsed().as_secs_f32());
-                let opacity = if st.vidro_widgets { 0.62 } else { 1.0 };
-                weather_background(dc, &mut st.weather_photos, rf(0.0, 0.0, w_, h), &wx, seconds, opacity);
+                let seconds = st.weather_animation.map_or(st.weather_paused_at, |(_, start, _)| start.elapsed().as_secs_f32());
+                let sky = if wx.ok { Sky::from_code(wx.code) } else { Sky::Unknown };
+                weather_background(dc, &mut st.weather_photos, rf(0.0, 0.0, w_, h), sky, wx.day, wx.wind, seconds, st.vidro_widgets);
+                if st.weather_animation.is_some() {
+                    st.weather_front = weather_front(dc, &br, w_, h, dark, &wx, sky, st.vidro_widgets, sombra);
+                }
             }
             paint_weather(dc, &br, w_, h, dark, &wx);
         }
@@ -1826,13 +1909,7 @@ unsafe fn draw_widget(dc: &Dc, kind: Kind, w_: f32, h: f32, glass: bool) -> (boo
         Kind::Notes => paint_notes(dc, &br, w_, h, dark),
         Kind::Reminders => paint_reminders(dc, &br, w_, h, dark),
     }
-    if liquid::on() {
-        liquid::rim(&dc.cast().unwrap(), rf(0.0, 0.0, w_, h), widget_radius(), dark, 0.9, 1.0, -1.0, -1.0); // Tahoe: contorno especular
-    } else if dark {
-        // borda clarinha do vidro
-        br.SetColor(&c(1.0, 1.0, 1.0, 0.10));
-        dc.DrawRoundedRectangle(&rr(rf(0.5, 0.5, w_ - 0.5, h - 0.5), widget_radius() - 0.5, widget_radius() - 0.5), &br, 1.0, None);
-    }
+    widget_rim(dc, &br, w_, h, dark);
     let mut tint = if dark {
         c(0.10, 0.10, 0.11, 0.38)
     } else if matches!(kind, Kind::Clock | Kind::Digital | Kind::Music) {
@@ -2869,26 +2946,87 @@ unsafe fn covered(window: HWND, foreground: Option<RECT>) -> bool {
     })
 }
 
+/// Is the widget behind one opaque window, active or not? With several monitors the active one is often elsewhere. A few
+/// pixels of its edge may show: a window filling the work area leaves some.
+unsafe fn hidden_by_a_window(window: HWND) -> bool {
+    let mut bounds = RECT::default();
+    if GetWindowRect(window, &mut bounds).is_err() {
+        return false;
+    }
+    let edge = 12;
+    let bounds = RECT { left: bounds.left + edge, top: bounds.top + edge, right: bounds.right - edge, bottom: bounds.bottom - edge };
+    let mut above = GetWindow(window, GW_HWNDPREV).unwrap_or_default();
+    while !above.0.is_null() {
+        if hides(above, &bounds) {
+            return true;
+        }
+        above = GetWindow(above, GW_HWNDPREV).unwrap_or_default();
+    }
+    false
+}
+unsafe fn hides(window: HWND, area: &RECT) -> bool {
+    let inside = |r: &RECT| r.left <= area.left && r.top <= area.top && r.right >= area.right && r.bottom >= area.bottom;
+    let mut r = RECT::default();
+    // only normal app windows: overlays and panels may be see-through without saying so
+    let not_an_app = WS_EX_TRANSPARENT.0 | WS_EX_TOOLWINDOW.0 | WS_EX_NOACTIVATE.0;
+    if GetWindowRect(window, &mut r).is_err() || !inside(&r) || !IsWindowVisible(window).as_bool() || IsIconic(window).as_bool()
+        || is_ours(window)
+    {
+        return false;
+    }
+    let style = GetWindowLongW(window, GWL_EXSTYLE) as u32;
+    if style & not_an_app != 0 {
+        return false;
+    }
+    if style & WS_EX_LAYERED.0 != 0 {
+        // Electron windows are layered and opaque. The call fails for a window drawn with per-pixel alpha.
+        let (mut alpha, mut flags) = (0u8, LAYERED_WINDOW_ATTRIBUTES_FLAGS(0));
+        let known = GetLayeredWindowAttributes(window, None, Some(&mut alpha), Some(&mut flags)).is_ok();
+        if !known || flags.contains(LWA_COLORKEY) || (flags.contains(LWA_ALPHA) && alpha != 255) {
+            return false;
+        }
+    }
+    let mut cloaked = 0u32;
+    let _ = DwmGetWindowAttribute(window, DWMWA_CLOAKED, (&mut cloaked as *mut u32).cast(), 4);
+    // without the invisible resize border
+    let _ = DwmGetWindowAttribute(window, DWMWA_EXTENDED_FRAME_BOUNDS, (&mut r as *mut RECT).cast(), 16);
+    cloaked == 0 && inside(&r)
+}
+
 unsafe fn sync_weather_animation(st: &mut S, foreground: Option<RECT>) {
     if st.timer.0.is_null() {
         return;
     }
-    let moving = !st.windows_reduce_motion && !anim::reduce_motion()
-        && WX.lock().unwrap().as_ref().is_some_and(|w| w.ok && Sky::from_code(w.code).moves(w.day));
-    let visible = if moving {
-        st.w.iter().position(|w| w.kind == Kind::Weather && w.on && IsWindowVisible(w.wnd).as_bool() && !covered(w.wnd, foreground))
+    let moving = if st.windows_reduce_motion || anim::reduce_motion() || crate::leve::tela_apagada() {
+        None
+    } else {
+        WX.lock().unwrap().as_ref().filter(|w| w.ok).map(|w| (Sky::from_code(w.code), w.day)).filter(|(sky, day)| sky.moves(*day))
+    };
+    let ms = moving.map_or(0, |(sky, _)| sky.frame_ms());
+    let visible = if moving.is_some() {
+        st.w.iter().position(|w| w.kind == Kind::Weather && w.on && IsWindowVisible(w.wnd).as_bool() && !covered(w.wnd, foreground) && !hidden_by_a_window(w.wnd))
     } else {
         None
     };
     match (st.weather_animation, visible) {
         (None, Some(i)) => {
-            if SetTimer(st.timer, TIMER_WEATHER_MOTION, 40, None) != 0 {
-                st.weather_animation = Some((i, Instant::now()));
+            if SetTimer(st.timer, TIMER_WEATHER_MOTION, ms, None) != 0 {
+                let now = Instant::now();
+                let start = now.checked_sub(std::time::Duration::from_secs_f32(st.weather_paused_at)).unwrap_or(now);
+                st.weather_animation = Some((i, start, ms));
             }
         }
-        (Some(_), None) => {
+        // the weather changed: another sky, another pace
+        (Some((i, start, old)), Some(_)) if old != ms => {
+            if SetTimer(st.timer, TIMER_WEATHER_MOTION, ms, None) != 0 {
+                st.weather_animation = Some((i, start, ms));
+            }
+        }
+        (Some((_, start, _)), None) => {
             let _ = KillTimer(st.timer, TIMER_WEATHER_MOTION);
+            st.weather_paused_at = start.elapsed().as_secs_f32();
             st.weather_animation = None;
+            st.weather_front = None;
         }
         _ => {}
     }
@@ -3000,8 +3138,10 @@ unsafe extern "system" fn timer_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) ->
             LRESULT(0)
         }
         WM_TIMER if wp.0 == TIMER_WEATHER_MOTION => {
-            if let Some((i, _)) = st.weather_animation {
-                paint_frame(i, false); // Skip repainting the glass and other widgets.
+            if let Some((i, _, _)) = st.weather_animation {
+                if !weather_frame(i) {
+                    paint_frame(i, false); // Skip repainting the glass and other widgets.
+                }
             }
             LRESULT(0)
         }

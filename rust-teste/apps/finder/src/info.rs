@@ -1104,16 +1104,24 @@ unsafe extern "system" fn proc_(h: HWND, m: u32, w_: WPARAM, l: LPARAM) -> LRESU
                     if !inr(&inf.perm_hit[k], p) {
                         continue;
                     }
-                    let items: Vec<Item> = (0..4).rev().map(|v| Item::new(tr(PRIV_NAMES[v as usize]), v + 1).checked(inf.perms[k].priv_ == v)).collect();
+                    let cur_priv = inf.perms[k].priv_;
+                    let items: Vec<Item> = (0..4).rev().map(|v| Item::new(tr(PRIV_NAMES[v as usize]), v + 1).checked(cur_priv == v)).collect();
                     let sc = scale(h);
                     let sp = app2d::to_screen(h, (inf.perm_hit[k].left * sc) as i32, (inf.perm_hit[k].bottom * sc) as i32);
+                    // ctxmenu::show_items pumps messages, so never keep the old &'static mut inf across it.
                     let id = ctxmenu::show_items(h, sp, &items);
-                    if id > 0 && id - 1 != inf.perms[k].priv_ {
-                        if !set_priv(&inf.path, inf.dir, &inf.perms[k].sid.clone(), id - 1) {
-                            let _ = MessageBeep(MB_ICONWARNING);
+                    if !IsWindow(h).as_bool() {
+                        return LRESULT(0);
+                    }
+                    if let Some(inf) = info_of(h) {
+                        if id > 0 && k < inf.perms.len() && id - 1 != inf.perms[k].priv_ {
+                            let sid = inf.perms[k].sid.clone();
+                            if !set_priv(&inf.path, inf.dir, &sid, id - 1) {
+                                let _ = MessageBeep(MB_ICONWARNING);
+                            }
+                            gather_perms(inf);
+                            fit_size(inf);
                         }
-                        gather_perms(inf);
-                        fit_size(inf);
                     }
                     let _ = InvalidateRect(h, None, false);
                     return LRESULT(0);

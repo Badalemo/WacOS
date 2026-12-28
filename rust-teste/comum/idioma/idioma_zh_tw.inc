@@ -3763,3 +3763,7 @@
 { L"Ctrl+V cola · Enter abre · Del tira · arraste para fora|Ctrl+V pastes · Enter opens · Del removes · drag out", L"Ctrl+V 貼上 · Enter 打開 · Del 移除 · 拖出" },
 { L"processos|processes", L"個程序" },
 { L"Enter de novo para encerrar todos|Press Enter again to kill all", L"再按一次 Enter 以全部結束" },
+{ L"Nem sempre", L"並非總是" },
+{ L"O Windows não deixou bloquear a tela. Este computador continua desbloqueado.", L"Windows 不允許鎖定螢幕。這台電腦仍未鎖定。" },
+{ L"A tela não foi bloqueada", L"螢幕未鎖定" },
+{ L"Não consegui bloquear a tela", L"我無法鎖定螢幕" },

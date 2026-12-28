@@ -1624,3 +1624,7 @@
 { L"Ctrl+V cola · Enter abre · Del tira · arraste para fora|Ctrl+V pastes · Enter opens · Del removes · drag out", L"Ctrl+V để dán · Enter để mở · Del để gỡ · kéo ra ngoài" },
 { L"processos|processes", L"tiến trình" },
 { L"Enter de novo para encerrar todos|Press Enter again to kill all", L"Nhấn Enter lần nữa để buộc thoát tất cả" },
+{ L"Nem sempre", L"Không phải lúc nào cũng" },
+{ L"O Windows não deixou bloquear a tela. Este computador continua desbloqueado.", L"Windows không cho phép khóa màn hình. Máy tính này vẫn chưa bị khóa." },
+{ L"A tela não foi bloqueada", L"Màn hình chưa được khóa" },
+{ L"Não consegui bloquear a tela", L"Tôi không thể khóa màn hình" },

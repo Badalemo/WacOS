@@ -101,20 +101,33 @@ pub fn fora_de_tudo(h: HWND) -> bool {
         if pid == 0 {
             return false;
         }
-        // sem crate::apps: este arquivo também entra no WacOSTitleBars
-        use comum::windows::Win32::System::Threading::{OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION};
-        let Ok(ph) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) else { return false };
-        let mut buf = [0u16; 260];
+        nome_do_exe(pid).is_some_and(|nome| FORA_DE_TUDO.contains(&nome.as_str()))
+    }
+}
+/// O nome do .exe de um processo, em minúsculas e sem a pasta (sem crate::apps: este arquivo também entra no
+/// WacOSTitleBars). PROCESS_NAME_NATIVE lê o caminho que o kernel já guarda; o PROCESS_NAME_WIN32 ainda procura a letra da
+/// unidade, e no login essa chamada, feita aqui para cada janela na thread da interface, a deixou parada por 5 s.
+fn nome_do_exe(pid: u32) -> Option<String> {
+    unsafe {
+        let ph = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
+        let mut buf = [0u16; 1024];
         let mut n = buf.len() as u32;
-        let ok = QueryFullProcessImageNameW(ph, PROCESS_NAME_WIN32, PWSTR(buf.as_mut_ptr()), &mut n).is_ok();
+        let ok = QueryFullProcessImageNameW(ph, PROCESS_NAME_NATIVE, PWSTR(buf.as_mut_ptr()), &mut n).is_ok();
         let _ = CloseHandle(ph);
         if !ok {
-            return false;
+            return None;
         }
         let exe = String::from_utf16_lossy(&buf[..n as usize]).to_lowercase();
-        let nome = exe.rsplit('\\').next().unwrap_or("");
-        FORA_DE_TUDO.contains(&nome)
+        exe.rsplit('\\').next().map(str::to_string)
     }
+}
+#[cfg(test)]
+#[test]
+fn nome_do_exe_e_o_mesmo_do_caminho_completo() {
+    let exe = std::env::current_exe().unwrap();
+    let nome = exe.file_name().unwrap().to_string_lossy().to_lowercase();
+    assert_eq!(nome_do_exe(std::process::id()), Some(nome));
+    assert_eq!(nome_do_exe(0), None);
 }
 const EXCLUDED_EXE: &[&str] = &[
     // apps Qt e de jogo cuja janela a DLL quebra (PRs #224 e #225, 28/11/2026): Premiere Pro (issue #219: atalhos e o
@@ -409,27 +422,34 @@ fn class_of(h: HWND) -> String {
     String::from_utf16_lossy(&c[..n.max(0) as usize])
 }
 
-// Uma lista de PIDs evita abrir cada processo na thread da interface. Um buffer
-// cheio pode estar truncado. Nesse caso nunca descarte decisões com base nele.
-fn limpar_permissoes(cache: &mut HashMap<u32, Permissao>) {
+/// Os PIDs de todos os processos, em ordem crescente, sem abrir nenhum (bem mais barato que um retrato do toolhelp).
+/// Um buffer cheio pode estar truncado: nesse caso, e numa falha, None.
+pub(crate) fn pids_abertos() -> Option<Vec<u32>> {
     use comum::windows::Win32::System::ProcessStatus::EnumProcesses;
     let mut pids = vec![0u32; 1024];
     loop {
         let mut usados = 0;
         let bytes = std::mem::size_of_val(pids.as_slice()) as u32;
         if unsafe { EnumProcesses(pids.as_mut_ptr(), bytes, &mut usados) }.is_err() || usados == 0 {
-            return;
+            return None;
         }
         if usados < bytes {
             pids.truncate(usados as usize / std::mem::size_of::<u32>());
             break;
         }
         if pids.len() >= 65536 {
-            return;
+            return None;
         }
         pids.resize(pids.len() * 2, 0);
     }
     pids.sort_unstable();
+    Some(pids)
+}
+
+// Uma lista de PIDs evita abrir cada processo na thread da interface. Sem a lista
+// inteira nunca descarte decisões com base nela.
+fn limpar_permissoes(cache: &mut HashMap<u32, Permissao>) {
+    let Some(pids) = pids_abertos() else { return };
     // Se o Windows reusou um PID, allowed ainda confere a hora de criação.
     cache.retain(|pid, _| pids.binary_search(pid).is_ok());
     if cache.capacity() > 4 * cache.len().max(32) {
@@ -488,10 +508,13 @@ fn allowed(h: HWND, pid: u32, is32: &mut bool) -> Permissao {
             }
             return p.clone();
         }
-        let mut path = [0u16; 260];
+        let mut path = [0u16; 1024];
         let mut n = path.len() as u32;
-        let _ = QueryFullProcessImageNameW(ph, PROCESS_NAME_WIN32, PWSTR(path.as_mut_ptr()), &mut n);
-        let path = String::from_utf16_lossy(&path[..n as usize]);
+        let path = if QueryFullProcessImageNameW(ph, PROCESS_NAME_WIN32, PWSTR(path.as_mut_ptr()), &mut n).is_ok() {
+            String::from_utf16_lossy(&path[..n as usize])
+        } else {
+            String::new()
+        };
         // apps da Loja: só os de confiança total; os em contêiner (UWP) não carregam a DLL
         let (mut container, mut admin) = (false, false);
         let mut tok = HANDLE::default();
@@ -575,7 +598,7 @@ fn candidate(h: HWND) -> i32 {
         }
         let st = WINDOW_STYLE(GetWindowLongW(h, GWL_STYLE) as u32);
         let ex = WINDOW_EX_STYLE(GetWindowLongW(h, GWL_EXSTYLE) as u32);
-        if st.contains(WS_CHILD) || ex.contains(WS_EX_TOOLWINDOW) {
+        if st.contains(WS_CHILD) || ex.contains(WS_EX_TOOLWINDOW) || ex.contains(WS_EX_NOACTIVATE) || ex.contains(WS_EX_TRANSPARENT) {
             return 0;
         }
         let mut wr = RECT::default();

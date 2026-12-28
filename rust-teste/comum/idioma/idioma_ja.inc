@@ -1589,3 +1589,7 @@
 { L"Ctrl+V cola · Enter abre · Del tira · arraste para fora|Ctrl+V pastes · Enter opens · Del removes · drag out", L"Ctrl+V でペースト · Enter で開く · Del で削除 · 外へドラッグ" },
 { L"processos|processes", L"プロセス" },
 { L"Enter de novo para encerrar todos|Press Enter again to kill all", L"もう一度 Enter ですべて終了" },
+{ L"Nem sempre", L"常にではない" },
+{ L"O Windows não deixou bloquear a tela. Este computador continua desbloqueado.", L"Windows が画面のロックを許可しませんでした。このコンピュータはロックされていません。" },
+{ L"A tela não foi bloqueada", L"画面はロックされませんでした" },
+{ L"Não consegui bloquear a tela", L"画面をロックできませんでした" },

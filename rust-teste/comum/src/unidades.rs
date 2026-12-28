@@ -190,19 +190,31 @@ fn numero(t: &str, virgula: bool) -> Option<(f64, &str)> {
     if !n.contains(|c: char| c.is_ascii_digit()) {
         return None;
     }
-    let local = if virgula { ',' } else { '.' };
-    let ult = n.rfind(['.', ',']);
-    let decimal = ult.filter(|&p| {
-        let c = n[p..].chars().next().unwrap_or('.');
-        if n.matches(c).count() > 1 {
-            return false; // 1.000.000
-        }
-        let outro = if c == ',' { '.' } else { ',' };
-        let inteiro = n[..p].trim_start_matches(['-', '+']);
-        n.contains(outro) || c == local || n.len() - p - 1 != 3 || inteiro.is_empty() || inteiro.len() > 3 || inteiro == "0"
+    let clean = normalized_number(n, if virgula { '.' } else { ',' })?;
+    clean.parse::<f64>().ok().filter(|v| v.is_finite()).map(|v| (v, resto))
+}
+pub fn normalized_number(n: &str, group: char) -> Option<String> {
+    let decimal = n.rfind(['.', ',']).filter(|&i| {
+        let mark = n.as_bytes()[i] as char;
+        let whole = n[..i].trim_start_matches(['-', '+']);
+        n.matches(mark).count() == 1 && (mark != group || whole.contains(['.', ','])
+            || n.len() - i != 4 || !(1..=3).contains(&whole.len()) || whole == "0")
     });
-    let limpo: String = n.char_indices().filter_map(|(i, c)| if Some(i) == decimal { Some('.') } else if c == '.' || c == ',' { None } else { Some(c) }).collect();
-    limpo.parse::<f64>().ok().filter(|v| v.is_finite()).map(|v| (v, resto))
+    let whole = n[..decimal.unwrap_or(n.len())].trim_start_matches(['-', '+']);
+    if let Some(i) = whole.find(['.', ',']) {
+        let mark = whole.as_bytes()[i] as char;
+        let chunks: Vec<&str> = whole[i + 1..].split(mark).collect();
+        let digits = chunks.iter().all(|chunk| chunk.bytes().all(|b| b.is_ascii_digit()));
+        let thousands = chunks.iter().all(|chunk| chunk.len() == 3);
+        let lakhs = i <= 2 && chunks.split_last().is_some_and(|(last, rest)| last.len() == 3 && rest.iter().all(|chunk| chunk.len() == 2));
+        if !(1..=3).contains(&i) || !digits || !(thousands || lakhs) {
+            return None;
+        }
+    }
+    Some(n.char_indices().filter_map(|(i, c)| match c {
+        '.' | ',' => (Some(i) == decimal).then_some('.'),
+        _ => Some(c),
+    }).collect())
 }
 /// "5 ft 10 in", "1h 30min", "20°C" → (categoria, unidade da última parte, valor nela). Todas da mesma categoria
 pub fn quantidade(t: &str) -> Option<(usize, usize, f64)> {
@@ -346,13 +358,17 @@ pub fn timer_frase(q: &str) -> Option<u32> {
         min * 60.0 // só o número: minutos
     } else if let Some((m, s)) = resto.split_once(':') {
         // 1:30 = 1 min 30 s; 1:00:00 = 1 hora
-        let (h, m, s) = match s.split_once(':') {
-            Some((mm, ss)) => (m, mm, ss),
-            None => ("0", m, s),
+        let (h, m, s, com_horas) = match s.split_once(':') {
+            Some((mm, ss)) => (m, mm, ss, true),
+            None => ("0", m, s, false),
         };
-        let n = |t: &str| t.parse::<u32>().ok().filter(|_| t.len() <= 3).map(f64::from);
-        let seg = n(s).filter(|v| *v < 60.0)?;
-        n(h)? * 3600.0 + n(m)? * 60.0 + seg
+        let field = |t: &str| t.parse::<u32>().ok().filter(|_| t.bytes().all(|b| b.is_ascii_digit()));
+        let (hours, minutes, seconds) = (field(h)?, field(m)?, field(s)?);
+        // "90:00" (sem as horas) continua valendo 90 minutos, como antes
+        if hours > 24 || (com_horas && minutes >= 60) || minutes > 1440 || seconds >= 60 {
+            return None;
+        }
+        f64::from(hours * 3600 + minutes * 60 + seconds)
     } else {
         // "1h30" = 1 h 30 min
         let completa = if resto.ends_with(|c: char| c.is_ascii_digit()) { format!("{resto} min") } else { resto };
@@ -433,6 +449,14 @@ mod tests {
         assert_eq!(numero("0,125", false), Some((0.125, "")));
         assert_eq!(numero("1.234,5", false), Some((1234.5, "")));
         assert_eq!(numero("1.000.000km", false), Some((1e6, "km")));
+        for comma in [true, false] {
+            for value in ["1..2 km", "1.2.3 kg", "1,,2 m", "1,2,3 g", "1,23.45 kg", "1,234.567,890 km"] {
+                assert_eq!(quantidade_com(value, comma), None, "{value}");
+            }
+            for value in ["-1.234.567,5m", "-1,234,567.5m"] {
+                assert_eq!(numero(value, comma), Some((-1234567.5, "m")));
+            }
+        }
         assert_eq!(numero(".5", false), Some((0.5, "")));
         assert_eq!(numero("-", false), None);
         assert_eq!(numero("1-2", false), Some((1.0, "-2")));
@@ -464,6 +488,27 @@ mod tests {
         assert_eq!(t("temporizador 2 minutos"), Some(120));
         for q in ["timer", "timer app", "timer 0", "timer 25 h", "timer 5 km", "10 min", "timer -5", "timer 1:75", "timer nan", "timer inf"] {
             assert_eq!(t(q), None, "{q}");
+        }
+    }
+    #[test]
+    fn validates_clock_timer_fields() {
+        for (value, seconds) in [
+            ("0:01", 1), ("59:59", 3599), ("23:59:59", 86399), ("24:00:00", 86400),
+            ("90", 5400), ("90 min", 5400), ("1h", 3600), ("90:00", 5400),
+        ] {
+            assert_eq!(timer_frase(&format!("timer {value}")), Some(seconds), "{value}");
+        }
+        for value in ["0:00", "1441:00", "1:60:00", "1:00:60", "24:00:01", "1::3", "2:+1", "1:2:3:4", "4294967295:01:00"] {
+            assert_eq!(timer_frase(&format!("timer {value}")), None, "{value}");
+        }
+    }
+    #[test]
+    fn grouped_numbers_accept_thousands_and_lakhs_only() {
+        for (text, expected) in [("1,234,567", "1234567"), ("12,34,567", "1234567"), ("1,23,456.5", "123456.5"), ("1,234", "1234")] {
+            assert_eq!(normalized_number(text, ',').as_deref(), Some(expected), "{text}");
+        }
+        for text in ["1,23,45", "123,45,678", "12,3,456"] {
+            assert_eq!(normalized_number(text, ','), None, "{text}");
         }
     }
     #[test]

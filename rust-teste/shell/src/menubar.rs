@@ -749,9 +749,11 @@ fn wifi_radio_ligado() -> bool {
             for info in std::slice::from_raw_parts(l.InterfaceInfo.as_ptr(), l.dwNumberOfItems as usize) {
                 let (mut sz, mut rs) = (0u32, std::ptr::null_mut::<c_void>());
                 if WlanQueryInterface(h, &info.InterfaceGuid, wlan_intf_opcode_radio_state, None, &mut sz, &mut rs, None) == 0 && !rs.is_null() {
-                    let r = &*(rs as *const WLAN_RADIO_STATE);
-                    let n = (r.dwNumberOfPhys as usize).min(r.PhyRadioState.len());
-                    ligado |= r.PhyRadioState[..n].iter().any(|p| p.dot11SoftwareRadioState == dot11_radio_state_on && p.dot11HardwareRadioState == dot11_radio_state_on);
+                    if sz as usize >= std::mem::size_of::<WLAN_RADIO_STATE>() {
+                        let r = &*(rs as *const WLAN_RADIO_STATE);
+                        let n = (r.dwNumberOfPhys as usize).min(r.PhyRadioState.len());
+                        ligado |= r.PhyRadioState[..n].iter().any(|p| p.dot11SoftwareRadioState == dot11_radio_state_on && p.dot11HardwareRadioState == dot11_radio_state_on);
+                    }
                     WlanFreeMemory(rs);
                 }
             }
@@ -781,10 +783,13 @@ fn wifi_name() -> Option<(String, u32)> {
                 let mut sinal = 100;
                 let (mut sz, mut ca) = (0u32, std::ptr::null_mut::<c_void>());
                 if WlanQueryInterface(h, &info.InterfaceGuid, wlan_intf_opcode_current_connection, None, &mut sz, &mut ca, None) == 0 && !ca.is_null() {
-                    let c = &*(ca as *const WLAN_CONNECTION_ATTRIBUTES);
-                    let s_ = &c.wlanAssociationAttributes.dot11Ssid;
-                    ssid = String::from_utf8_lossy(&s_.ucSSID[..s_.uSSIDLength as usize]).into_owned();
-                    sinal = c.wlanAssociationAttributes.wlanSignalQuality;
+                    if sz as usize >= std::mem::size_of::<WLAN_CONNECTION_ATTRIBUTES>() {
+                        let c = &*(ca as *const WLAN_CONNECTION_ATTRIBUTES);
+                        let s_ = &c.wlanAssociationAttributes.dot11Ssid;
+                        let len = (s_.uSSIDLength as usize).min(s_.ucSSID.len());
+                        ssid = String::from_utf8_lossy(&s_.ucSSID[..len]).into_owned();
+                        sinal = c.wlanAssociationAttributes.wlanSignalQuality;
+                    }
                     WlanFreeMemory(ca);
                 }
                 ok = Some((ssid, sinal));
@@ -1991,13 +1996,18 @@ pub fn render() {
     let bar = cur();
     bs().s.hwnd = bar;
     let (rw, rh, sc) = bar_size(bar);
+    bs().s.software = true; // desenho na CPU: o EndDraw não espera a GPU (ui::Surface::software)
+    let t = crate::anim::now();
     let Some(rt) = ui::begin(&mut bs().s, rw as i32, rh as i32, sc) else { return };
     unsafe {
         let aa = rt.GetTextAntialiasMode();
         render_on(&rt, bar, rw / sc, rh / sc, sc);
         rt.SetTextAntialiasMode(aa); // o System 1 desenha o texto sem suavização
     }
+    crate::anim::lento("barra: render: desenho", t);
+    let t = crate::anim::now();
     ui::end(&mut bs().s, false, POINT::default());
+    crate::anim::lento("barra: render: EndDraw e cópia", t);
 }
 unsafe fn render_on(rt: &ID2D1RenderTarget, bar: HWND, wd: f32, hd: f32, sc: f32) {
     let (ww, hh) = (wd, hd);
@@ -4051,6 +4061,59 @@ fn clique_passa(h: HWND, l: LPARAM) -> bool {
     let p = pt(sp.x as f32 / sc, sp.y as f32 / sc);
     !s().state.get(&(h.0 as isize)).is_some_and(|b| b.hits.iter().any(|t| p.x >= t.r.left && p.x < t.r.right && p.y >= t.r.top && p.y < t.r.bottom))
 }
+/// Adjusts volume when scrolling over the Sound icon on any menu bar window.
+/// Shared by bar_proc and click-through HUD glass windows that expand over the bar.
+pub fn try_wheel_at(w_: WPARAM, l: LPARAM) -> bool {
+    let sp0 = POINT { x: get_x_lparam(l), y: get_y_lparam(l) };
+    let bars: Vec<isize> = s().state.keys().copied().collect();
+    for raw in bars {
+        let h = HWND(raw as *mut _);
+        if wheel_sound_on(h, sp0, w_) {
+            return true;
+        }
+    }
+    false
+}
+fn wheel_sound_on(h: HWND, mut sp: POINT, w_: WPARAM) -> bool {
+    unsafe {
+        if h.0.is_null() || !IsWindowVisible(h).as_bool() {
+            return false;
+        }
+        let _ = ScreenToClient(h, &mut sp);
+    }
+    let sc = ui::scale(h);
+    let p = pt(sp.x as f32 / sc, sp.y as f32 / sc);
+    let over_sound = s()
+        .state
+        .get(&(h.0 as isize))
+        .is_some_and(|b| b.hits.iter().any(|t| t.kind == Kind::Sound && p.x >= t.r.left && p.x < t.r.right && p.y >= t.r.top && p.y < t.r.bottom));
+    if !over_sound {
+        return false;
+    }
+    let delta = ((w_.0 >> 16) as u16 as i16) as i32;
+    if delta == 0 {
+        return true;
+    }
+    static WHEEL_ACCUM: Global<i32> = Global::new(0);
+    let acc = WHEEL_ACCUM.get();
+    if (*acc > 0 && delta < 0) || (*acc < 0 && delta > 0) {
+        *acc = 0;
+    }
+    *acc += delta;
+    let steps = *acc / 120;
+    if steps != 0 {
+        *acc -= steps * 120;
+        let fine = unsafe { GetAsyncKeyState(VK_SHIFT.0 as i32) < 0 };
+        let vk = if steps > 0 { VK_VOLUME_UP.0 as u32 } else { VK_VOLUME_DOWN.0 as u32 };
+        let keep = s().cur;
+        s().cur = h;
+        for _ in 0..steps.abs().min(8) {
+            som::key(vk, fine);
+        }
+        s().cur = keep;
+    }
+    true
+}
 unsafe extern "system" fn bar_proc(h: HWND, m: u32, w_: WPARAM, l: LPARAM) -> LRESULT {
     match m {
         WM_NCHITTEST if clique_passa(h, l) => return LRESULT(HTTRANSPARENT as isize),
@@ -4114,40 +4177,10 @@ unsafe extern "system" fn bar_proc(h: HWND, m: u32, w_: WPARAM, l: LPARAM) -> LR
             return LRESULT(0);
         }
         WM_MOUSEWHEEL => {
-            let mut sp = POINT { x: get_x_lparam(l), y: get_y_lparam(l) };
-            let _ = ScreenToClient(h, &mut sp);
-            let sc = ui::scale(h);
-            let p = pt(sp.x as f32 / sc, sp.y as f32 / sc);
-            let over_sound = s()
-                .state
-                .get(&(h.0 as isize))
-                .is_some_and(|b| b.hits.iter().any(|t| t.kind == Kind::Sound && p.x >= t.r.left && p.x < t.r.right && p.y >= t.r.top && p.y < t.r.bottom));
-            if !over_sound {
-                return DefWindowProcW(h, m, w_, l);
-            }
-            let delta = ((w_.0 >> 16) as u16 as i16) as i32;
-            if delta == 0 {
+            if wheel_sound_on(h, POINT { x: get_x_lparam(l), y: get_y_lparam(l) }, w_) {
                 return LRESULT(0);
             }
-            static WHEEL_ACCUM: Global<i32> = Global::new(0);
-            let acc = WHEEL_ACCUM.get();
-            if (*acc > 0 && delta < 0) || (*acc < 0 && delta > 0) {
-                *acc = 0;
-            }
-            *acc += delta;
-            let steps = *acc / 120;
-            if steps != 0 {
-                *acc -= steps * 120;
-                let fine = GetAsyncKeyState(VK_SHIFT.0 as i32) < 0;
-                let vk = if steps > 0 { VK_VOLUME_UP.0 as u32 } else { VK_VOLUME_DOWN.0 as u32 };
-                let keep = s().cur;
-                s().cur = h;
-                for _ in 0..steps.abs().min(8) {
-                    som::key(vk, fine);
-                }
-                s().cur = keep;
-            }
-            return LRESULT(0);
+            return DefWindowProcW(h, m, w_, l);
         }
         WM_LBUTTONUP | WM_CAPTURECHANGED if TRAY_DOWN.get().0 >= 0 => {
             let (idx, dono) = *TRAY_DOWN.get();

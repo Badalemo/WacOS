@@ -550,34 +550,63 @@ fn company_round_trip() {
     assert_eq!(vcompany(r"ACME\\;Research"), "ACME\\");
 }
 
-fn import_vcf() {
-    let Some(path) = pick_file(false, &[("vCard (.vcf)", "*.vcf")], None, None) else { return };
-    let mut un: Vec<String> = Vec::new();
-    for l in read_lines(std::path::Path::new(&path)) {
-        if (l.starts_with(' ') || l.starts_with('\t')) && !un.is_empty() {
-            un.last_mut().unwrap().push_str(&l[1..]);
-        } else {
-            un.push(l);
+/// vCard 2.1 (Android, old phones) writes accents as =C3=A9: the bytes back to text
+fn vquoted(s: &str) -> String {
+    let b = s.as_bytes();
+    let hex = |c: u8| (c as char).to_digit(16).map(|d| d as u8);
+    let mut o = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == b'=' {
+            if let (Some(h), Some(l)) = (b.get(i + 1).and_then(|c| hex(*c)), b.get(i + 2).and_then(|c| hex(*c))) {
+                o.push(h * 16 + l);
+                i += 3;
+                continue;
+            }
         }
+        o.push(b[i]);
+        i += 1;
     }
-    let mut n = 0;
+    String::from_utf8_lossy(&o).replace("\r\n", " ").replace(['\r', '\n'], " ")
+}
+fn vquoted_key(line: &str) -> bool {
+    line.split(':').next().unwrap_or("").to_uppercase().contains("QUOTED-PRINTABLE")
+}
+/// the contacts of a .vcf file (without ids), whichever program wrote it
+fn parse_vcf(lines: Vec<String>) -> Vec<Contact> {
+    let mut un: Vec<String> = Vec::new();
+    for l in lines {
+        if let Some(last) = un.last_mut() {
+            if vquoted_key(last) && last.ends_with('=') {
+                last.pop(); // quoted-printable: the = at the end only breaks the line
+                last.push_str(&l);
+                continue;
+            }
+            if l.starts_with(' ') || l.starts_with('\t') {
+                last.push_str(&l[1..]);
+                continue;
+            }
+        }
+        un.push(l);
+    }
+    let mut out = Vec::new();
     let mut cur = Contact::default();
     let mut dentro = false;
     for l in &un {
         let Some(c) = l.find(':') else { continue };
         let key = &l[..c];
-        let val = vunesc(&l[c + 1..]);
-        let k = key.split(';').next().unwrap_or("").to_uppercase();
+        let raw = if vquoted_key(l) { vquoted(&l[c + 1..]) } else { l[c + 1..].to_string() };
+        let val = vunesc(&raw);
+        // iCloud and Google group a field with its label: "item1.EMAIL;type=INTERNET" is still an EMAIL
+        let k = key.split(';').next().unwrap_or("");
+        let k = k.rsplit('.').next().unwrap_or(k).to_uppercase();
         if k == "BEGIN" {
             cur = Contact::default();
             dentro = true;
         } else if k == "END" && dentro {
             dentro = false;
-            cur.id = a().next_id;
-            a().next_id += 1;
             if !cur.f[F_NAME].is_empty() || !cur.f[F_PHONE].is_empty() || !cur.f[F_EMAIL].is_empty() {
-                a().c.push(cur.clone());
-                n += 1;
+                out.push(cur.clone());
             }
         } else if !dentro {
             continue;
@@ -585,11 +614,11 @@ fn import_vcf() {
             cur.f[F_NAME] = val;
         } else if k == "N" && cur.f[F_NAME].is_empty() {
             let p: Vec<&str> = val.split(';').collect();
-            cur.f[F_NAME] = if p.len() < 2 { val.clone() } else { format!("{} {}", p[1], p[0]) };
+            cur.f[F_NAME] = if p.len() < 2 { val.clone() } else { format!("{} {}", p[1], p[0]).trim().to_string() };
         } else if k == "ORG" {
-            cur.f[F_COMPANY] = vcompany(&l[c + 1..]);
+            cur.f[F_COMPANY] = vcompany(&raw);
         } else if k == "TEL" && cur.f[F_PHONE].is_empty() {
-            cur.f[F_PHONE] = val;
+            cur.f[F_PHONE] = val.strip_prefix("tel:").unwrap_or(&val).to_string(); // vCard 4: TEL;VALUE=uri:tel:+1...
         } else if k == "EMAIL" && cur.f[F_EMAIL].is_empty() {
             cur.f[F_EMAIL] = val;
         } else if k == "ADR" && cur.f[F_ADDRESS].is_empty() {
@@ -597,12 +626,62 @@ fn import_vcf() {
             while s_.contains("  ") {
                 s_ = s_.replace("  ", " ");
             }
-            cur.f[F_ADDRESS] = s_;
+            cur.f[F_ADDRESS] = s_.trim().to_string();
         } else if k == "BDAY" {
             cur.f[F_BIRTHDAY] = val;
         } else if k == "NOTE" {
             cur.f[F_NOTES] = val;
         }
+    }
+    out
+}
+#[cfg(test)]
+mod vcf_tests {
+    use super::*;
+
+    fn parse(t: &str) -> Vec<Contact> {
+        parse_vcf(t.lines().map(str::to_string).collect())
+    }
+
+    #[test]
+    fn grouped_fields_are_kept() {
+        // the way iCloud and Google export a field that has a label
+        let v = parse("BEGIN:VCARD\nVERSION:3.0\nFN:Ana Lima\nitem1.EMAIL;type=INTERNET;type=pref:ana@example.com\nitem1.X-ABLabel:_$!<Other>!$_\nitem2.TEL:+55 11 5555-0100\nitem3.ADR;type=HOME:;;Rua A\\, 10;Recife;PE;50000;Brasil\nEND:VCARD");
+        assert_eq!(v.len(), 1);
+        assert_eq!(v[0].f[F_EMAIL], "ana@example.com");
+        assert_eq!(v[0].f[F_PHONE], "+55 11 5555-0100");
+        assert_eq!(v[0].f[F_ADDRESS], "Rua A, 10 Recife PE 50000 Brasil");
+    }
+
+    #[test]
+    fn quoted_printable_text_is_decoded() {
+        // vCard 2.1, as Android writes it, with the value broken over two lines
+        let v = parse("BEGIN:VCARD\nVERSION:2.1\nN;CHARSET=UTF-8;ENCODING=QUOTED-PRINTABLE:Gon=C3=A7alves;Jos=C3=\n=A9;;;\nTEL;CELL:555-0101\nEND:VCARD");
+        assert_eq!(v.len(), 1);
+        assert_eq!(v[0].f[F_NAME], "José Gonçalves");
+        assert_eq!(v[0].f[F_PHONE], "555-0101");
+        assert_eq!(vquoted("100=, =ZZ =3D"), "100=, =ZZ =");
+    }
+
+    #[test]
+    fn plain_cards_read_as_before() {
+        let v = parse("BEGIN:VCARD\nVERSION:4.0\nN:Doe;John;;;\nORG:ACME\\; Labs;Research\nTEL;VALUE=uri:tel:+1-555-0102\nNOTE:first line\\nsec\n ond\nEND:VCARD\nBEGIN:VCARD\nVERSION:3.0\nNOTE:nobody\nEND:VCARD");
+        assert_eq!(v.len(), 1); // the second has no name, phone or e-mail
+        assert_eq!(v[0].f[F_NAME], "John Doe");
+        assert_eq!(v[0].f[F_COMPANY], "ACME; Labs");
+        assert_eq!(v[0].f[F_PHONE], "+1-555-0102");
+        assert_eq!(v[0].f[F_NOTES], "first line second");
+    }
+}
+
+fn import_vcf() {
+    let Some(path) = pick_file(false, &[("vCard (.vcf)", "*.vcf")], None, None) else { return };
+    let mut n = 0;
+    for mut c in parse_vcf(read_lines(std::path::Path::new(&path))) {
+        c.id = a().next_id;
+        a().next_id += 1;
+        a().c.push(c);
+        n += 1;
     }
     save();
     message_box(&cf!(tr("%d contatos importados."), n), &tr("Contatos"), MB_OK | MB_ICONINFORMATION);

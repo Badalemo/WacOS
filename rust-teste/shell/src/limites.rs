@@ -95,6 +95,11 @@ fn jogo_do_tamanho_do_monitor(h: HWND) -> bool {
         wr.right - wr.left >= m.right - m.left && wr.bottom - wr.top >= m.bottom - m.top && crate::menubar::janela_de_jogo(h)
     }
 }
+/// A cópia que o Windows mostra no lugar de uma janela que parou de responder. Ela nasce onde a janela está; com a janela
+/// estacionada fora da tela pelo Organizador, trazer a cópia para dentro punha na tela um programa que não estava lá.
+fn copia_de_travada(h: HWND) -> bool {
+    shell::class_name(h) == "Ghost"
+}
 fn candidate(h: HWND) -> bool {
     unsafe {
         if !IsWindow(h).as_bool() || GetAncestor(h, GA_ROOT) != h || !IsWindowVisible(h).as_bool() || IsIconic(h).as_bool() || IsZoomed(h).as_bool() {
@@ -103,7 +108,7 @@ fn candidate(h: HWND) -> bool {
         if sem_borda_cobrindo(h) || jogo_do_tamanho_do_monitor(h) {
             return false; // tela cheia sem borda (jogo): fica onde o programa pôs
         }
-        if crate::janelas::fora_de_tudo(h) {
+        if copia_de_travada(h) || crate::janelas::fora_de_tudo(h) {
             return false; // pedido de 02/12/2026: o WacOS não toca nesses programas
         }
         let st = GetWindowLongW(h, GWL_STYLE) as u32;
@@ -278,6 +283,26 @@ mod tests {
     use super::{keep_inside_monitor, title_reachable, RECT};
 
     #[test]
+    fn stand_in_for_a_hung_window_is_recognized() {
+        use super::*;
+        use comum::windows::Win32::System::LibraryLoader::GetModuleHandleW;
+        unsafe extern "system" fn proc_(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT {
+            DefWindowProcW(h, m, w, l)
+        }
+        unsafe {
+            let wc = WNDCLASSW { lpfnWndProc: Some(proc_), hInstance: GetModuleHandleW(None).unwrap().into(), lpszClassName: w!("Ghost"), ..Default::default() };
+            assert_ne!(RegisterClassW(&wc), 0);
+            let janela = |classe| CreateWindowExW(WINDOW_EX_STYLE(0), classe, w!("teste"), WS_OVERLAPPEDWINDOW, 0, 0, 300, 200, None, None, wc.hInstance, None).unwrap();
+            let (copia, comum_) = (janela(w!("Ghost")), janela(w!("STATIC")));
+            assert!(copia_de_travada(copia));
+            assert!(!copia_de_travada(comum_));
+            for h in [copia, comum_] {
+                let _ = DestroyWindow(h);
+            }
+        }
+    }
+
+    #[test]
     fn partially_offscreen_windows_keep_the_user_position() {
         let monitor = RECT { left: 0, top: 0, right: 1920, bottom: 1080 };
         assert!(title_reachable(&RECT { left: 500, top: 990, right: 1300, bottom: 1022 }, &monitor));
@@ -305,14 +330,14 @@ mod tests {
     fn qt_maximized_window_over_menu_bar_moves_to_work_area() {
         let mon = super::RECT { left: 2560, top: 155, right: 5120, bottom: 1595 };
         let wa = super::RECT { left: 2560, top: 193, right: 5120, bottom: 1511 };
-        assert_eq!(super::decide_maximized_action(false, 146, mon, wa, mon, 10), super::MaxAction::MoveToWorkArea);
+        assert_eq!(super::decide_maximized_action(false, super::RECT { left: 2560, top: 146, right: 5120, bottom: 1530 }, mon, wa, mon, 10), super::MaxAction::MoveToWorkArea);
     }
 
     #[test]
     fn borderless_fullscreen_window_clears_clip() {
         let mon = super::RECT { left: 0, top: 0, right: 1920, bottom: 1080 };
         let wa = super::RECT { left: 0, top: 28, right: 1920, bottom: 1008 };
-        assert_eq!(super::decide_maximized_action(true, 0, mon, wa, mon, 10), super::MaxAction::ClearClip);
+        assert_eq!(super::decide_maximized_action(true, mon, mon, wa, mon, 10), super::MaxAction::ClearClip);
     }
 
     #[test]
@@ -320,22 +345,34 @@ mod tests {
         let mon = super::RECT { left: 0, top: 0, right: 1920, bottom: 1080 };
         let wa = super::RECT { left: 0, top: 28, right: 1920, bottom: 1008 };
         let fb = super::RECT { left: 0, top: 20, right: 1920, bottom: 1016 };
-        assert_eq!(super::decide_maximized_action(true, 20, fb, wa, mon, 10), super::MaxAction::ClipToWorkArea);
+        assert_eq!(super::decide_maximized_action(true, fb, fb, wa, mon, 10), super::MaxAction::ClipToWorkArea);
     }
 
     #[test]
     fn captioned_custom_chrome_inside_work_area_clips_to_work_area() {
         let mon = super::RECT { left: 0, top: 0, right: 1920, bottom: 1080 };
         let wa = super::RECT { left: 0, top: 28, right: 1920, bottom: 1008 };
-        assert_eq!(super::decide_maximized_action(false, 20, wa, wa, mon, 10), super::MaxAction::ClipToWorkArea);
+        assert_eq!(super::decide_maximized_action(false, super::RECT { top: 20, ..wa }, wa, wa, mon, 10), super::MaxAction::ClipToWorkArea);
     }
 
     #[test]
     fn normal_maximized_inside_work_area_and_unreserved_monitor_ignore() {
         let mon = super::RECT { left: 0, top: 0, right: 1920, bottom: 1080 };
         let wa = super::RECT { left: 0, top: 28, right: 1920, bottom: 1008 };
-        assert_eq!(super::decide_maximized_action(false, 60, wa, wa, mon, 10), super::MaxAction::Ignore);
-        assert_eq!(super::decide_maximized_action(false, -8, mon, mon, mon, 10), super::MaxAction::Ignore);
+        assert_eq!(super::decide_maximized_action(false, super::RECT { top: 60, ..wa }, wa, wa, mon, 10), super::MaxAction::Ignore);
+        assert_eq!(super::decide_maximized_action(false, super::RECT { top: 23, ..mon }, mon, mon, mon, 10), super::MaxAction::Ignore);
+    }
+
+    #[test]
+    fn captioned_borderless_fullscreen_game_is_never_moved() {
+        // Discord: jogo sem borda com WS_CAPTION e a moldura tirada pelo próprio jogo, maximizado no monitor inteiro
+        let mon = super::RECT { left: 0, top: 0, right: 1920, bottom: 1080 };
+        let wa = super::RECT { left: 0, top: 28, right: 1920, bottom: 1008 };
+        assert_eq!(super::decide_maximized_action(false, mon, mon, wa, mon, 10), super::MaxAction::ClearClip);
+        // segundo monitor acima do principal
+        let m2 = super::RECT { left: 0, top: -1440, right: 2560, bottom: 0 };
+        let wa2 = super::RECT { top: -1412, ..m2 };
+        assert_eq!(super::decide_maximized_action(false, m2, m2, wa2, m2, 10), super::MaxAction::ClearClip);
     }
 }
 unsafe extern "system" fn on_move_end(_: HWINEVENTHOOK, _: u32, h: HWND, obj: i32, child: i32, _: u32, _: u32) {
@@ -527,9 +564,19 @@ enum MaxAction {
     MoveToWorkArea,
 }
 
-fn decide_maximized_action(sem_titulo: bool, topo_cliente: i32, fb: RECT, wa: RECT, m: RECT, borda: i32) -> MaxAction {
+/// `cliente`: a área do app na tela. Cobrindo o monitor inteiro é tela cheia (como no principal::is_fullscreen, que
+/// esconde a barra de menus por cima dela), com ou sem o estilo da barra de título: nunca mexe
+fn decide_maximized_action(sem_titulo: bool, cliente: RECT, fb: RECT, wa: RECT, m: RECT, borda: i32) -> MaxAction {
+    let topo_cliente = cliente.top;
     let dentro = fb.top >= wa.top && fb.bottom <= wa.bottom && fb.left >= wa.left && fb.right <= wa.right;
     let cobre_monitor = fb.top <= m.top && fb.bottom >= m.bottom;
+    // jogo em tela cheia sem borda que guarda o WS_CAPTION e tira a moldura sozinho (SDL, Unreal e afins; Discord, Rocket
+    // League): maximizado e cobrindo o monitor, ele descia para a área de trabalho (fresta embaixo da barra de menus, o pé
+    // do jogo cortado) e a barra continuava por cima, porque a janela movida deixava de ser tela cheia
+    let cliente_cobre = cliente.left <= m.left && cliente.top <= m.top && cliente.right >= m.right && cliente.bottom >= m.bottom;
+    if cliente_cobre {
+        return MaxAction::ClearClip;
+    }
     if sem_titulo {
         if cobre_monitor || dentro {
             return MaxAction::ClearClip;
@@ -619,8 +666,13 @@ pub fn maximizada(h: HWND) {
             return;
         }
         let mut co = POINT::default();
-        let topo_cliente = if ClientToScreen(h, &mut co).as_bool() { co.y } else { fb.top };
-        match decide_maximized_action(sem_titulo, topo_cliente, fb, wa, mi.rcMonitor, borda) {
+        let mut cr = RECT::default();
+        let cliente = if ClientToScreen(h, &mut co).as_bool() && GetClientRect(h, &mut cr).is_ok() {
+            RECT { left: co.x, top: co.y, right: co.x + cr.right, bottom: co.y + cr.bottom }
+        } else {
+            RECT { left: fb.left, top: fb.top, right: fb.left, bottom: fb.top } // sem área do app: só o topo conta
+        };
+        match decide_maximized_action(sem_titulo, cliente, fb, wa, mi.rcMonitor, borda) {
             MaxAction::Ignore => return,
             MaxAction::ClearClip => {
                 tira_recorte(h);

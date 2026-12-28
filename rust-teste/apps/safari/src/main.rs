@@ -2001,21 +2001,27 @@ fn arrastar_aba_para(x: f32, y: f32) {
 /// e os rastreadores bloqueados. Começa de novo quando passa de 2 MB
 pub fn log(s: &str) {
     use std::io::Write;
-    static ARQ: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
-    let caminho = ARQ.get_or_init(|| {
-        let ao_lado = std::env::current_exe().ok().map(|e| e.with_file_name("safari.log"));
-        match ao_lado {
-            Some(p) if std::fs::OpenOptions::new().create(true).append(true).open(&p).is_ok() => p,
-            _ => std::env::temp_dir().join("safari.log"),
-        }
+    // o arquivo fica aberto: abrir, medir e fechar a cada linha pesava numa página com muitos rastreadores bloqueados
+    static ARQ: std::sync::OnceLock<Option<std::sync::Mutex<(std::fs::File, u32)>>> = std::sync::OnceLock::new();
+    let arq = ARQ.get_or_init(|| {
+        let abre = |p: &std::path::Path| std::fs::OpenOptions::new().create(true).append(true).open(p).ok();
+        std::env::current_exe()
+            .ok()
+            .and_then(|e| abre(&e.with_file_name("safari.log")))
+            .or_else(|| abre(&std::env::temp_dir().join("safari.log")))
+            .map(|f| std::sync::Mutex::new((f, 0)))
     });
-    if std::fs::metadata(caminho).map(|m| m.len() > 2 * 1024 * 1024).unwrap_or(false) {
-        let _ = std::fs::remove_file(caminho);
+    let Some(arq) = arq else { return };
+    let mut g = arq.lock().unwrap_or_else(|e| e.into_inner());
+    // de 256 em 256 linhas (a primeira também): passou de 2 MB, recomeça
+    if g.1 % 256 == 0 && g.0.metadata().is_ok_and(|m| m.len() > 2 * 1024 * 1024) {
+        let _ = g.0.set_len(0);
     }
-    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(caminho) {
-        let st = unsafe { comum::windows::Win32::System::SystemInformation::GetLocalTime() };
-        let _ = writeln!(f, "{:02}:{:02}:{:02}.{:03} [{}] {s}", st.wHour, st.wMinute, st.wSecond, st.wMilliseconds, std::process::id());
-    }
+    g.1 = g.1.wrapping_add(1);
+    let st = unsafe { comum::windows::Win32::System::SystemInformation::GetLocalTime() };
+    // uma escrita só por linha: as outras janelas do Safari escrevem no mesmo arquivo
+    let linha = format!("{:02}:{:02}:{:02}.{:03} [{}] {s}\n", st.wHour, st.wMinute, st.wSecond, st.wMilliseconds, std::process::id());
+    let _ = g.0.write_all(linha.as_bytes());
 }
 
 pub fn medir(etapa: &str) {

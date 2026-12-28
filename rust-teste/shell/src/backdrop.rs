@@ -745,6 +745,13 @@ pub fn reload() {
             log!("vidro real: ligado nos ajustes, mas fica fosco ({})", ["", "a captura de janelas falhou nesta sessão", "modo jogo", "modo leve ligado"][motivo as usize]);
         }
     }
+    // religando (o jogo saiu da frente, o vidro foi ligado nos Ajustes): as peças ficam no fosco até as janelas atrás
+    // delas terem quadro. Trocar já mostrava o papel de parede e as janelas de baixo até a captura da de cima chegar
+    let aquecendo = s.real && st().comp.is_some() && !rg::pode_mostrar();
+    if aquecendo {
+        s.real = false;
+        s.gpu = false;
+    }
     *STYLE.get() = s;
     if leve_mudou && st().comp.is_some() {
         for e in st().entries.values_mut() {
@@ -756,7 +763,7 @@ pub fn reload() {
         }
     }
     if st().comp.is_some() {
-        rg::set_active(s.real);
+        rg::set_active(s.real || aquecendo);
     }
     // menus (barra de menus, Dock, Central): o vidro dos menus de contexto
     ctxmenu::set_glass(ctxmenu::Glass { liquid: s.liquid && !s.reduce, golden: s.golden, leopard: s.leopard, system1: s.system1, alpha: Some(menu_alpha) });

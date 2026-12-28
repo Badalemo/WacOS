@@ -209,13 +209,32 @@ fn janela_de_app(h: HWND) -> Option<Jan> {
         Some(Jan { h, pid, app, key, r })
     }
 }
+const MOLDURA_VALE_MS: u32 = 1000;
+fn moldura_guardada(guardada: Option<&(RECT, RECT, u32)>, janela: RECT, agora: u32) -> Option<RECT> {
+    guardada.filter(|g| g.0 == janela && agora.wrapping_sub(g.2) < MOLDURA_VALE_MS).map(|g| g.1)
+}
 fn moldura(h: HWND) -> RECT {
+    static VISTAS: std::sync::Mutex<Option<HashMap<isize, (RECT, RECT, u32)>>> = std::sync::Mutex::new(None);
+    let mut janela = RECT::default();
+    let agora = unsafe {
+        let _ = GetWindowRect(h, &mut janela);
+        GetTickCount()
+    };
+    let mut g = VISTAS.lock().unwrap_or_else(|e| e.into_inner());
+    let vistas = g.get_or_insert_with(HashMap::new);
+    if let Some(r) = moldura_guardada(vistas.get(&hk(h)), janela, agora) {
+        return r;
+    }
     let mut r = RECT::default();
     unsafe {
         if DwmGetWindowAttribute(h, DWMWA_EXTENDED_FRAME_BOUNDS, &mut r as *mut _ as *mut _, std::mem::size_of::<RECT>() as u32).is_err() {
-            let _ = GetWindowRect(h, &mut r);
+            r = janela;
         }
     }
+    if vistas.len() > 256 {
+        vistas.clear();
+    }
+    vistas.insert(hk(h), (janela, r, agora));
     r
 }
 fn owner(h: HWND) -> HWND {
@@ -365,6 +384,32 @@ struct Vaga {
     lugar: POINT,
     dono: isize,
     em: u32,
+    /// quantas vezes seguidas ela saiu da vaga e voltou sozinha para a casa
+    recusas: u8,
+}
+/// Um app maximizado pode desfazer a mudança de lugar na hora (visto no Claude, em Electron: volta em ~20 ms). O
+/// Organizador o estacionava de novo a cada segundo, para sempre, e a janela piscava. As tentativas vão se espaçando (1, 2,
+/// 4, 8 e 16 s: um app ocupado, como na partida do Windows, só obedece depois de alguns segundos) e, depois de MAX_RECUSAS,
+/// ela fica onde está, ainda contada como estacionada, até se mexer ou vir para a frente.
+const MAX_RECUSAS: u8 = 5;
+#[derive(Debug, PartialEq, Eq)]
+enum Fuga {
+    Espera,
+    Insiste,
+    Desiste,
+    Voltou,
+}
+/// `fica`: a janela está na frente ou é de um app do palco, e pode ficar na tela
+fn fuga(r: &RECT, v: &Vaga, fica: bool, now: u32) -> Fuga {
+    if fica || *r != v.casa {
+        Fuga::Voltou
+    } else if v.recusas >= MAX_RECUSAS {
+        Fuga::Desiste
+    } else if now.wrapping_sub(v.em) < 1000 << v.recusas {
+        Fuga::Espera
+    } else {
+        Fuga::Insiste
+    }
 }
 #[derive(Clone, Copy)]
 struct Volta {
@@ -442,7 +487,7 @@ fn estaciona_uma(h: HWND, dono: HWND, casa: RECT, lugar: POINT) -> bool {
     if unsafe { SetWindowPos(h, None, lugar.x, lugar.y, 0, 0, MOVER) }.is_err() {
         return false;
     }
-    s().vagas.insert(hk(h), Vaga { casa, lugar, dono: hk(dono), em: agora() });
+    s().vagas.insert(hk(h), Vaga { casa, lugar, dono: hk(dono), em: agora(), recusas: 0 });
     true
 }
 fn estaciona(h: HWND) -> bool {
@@ -586,13 +631,32 @@ fn fugidas() -> Vec<HWND> {
         unsafe {
             let _ = GetWindowRect(h, &mut r);
         }
-        if (r.left == v.lugar.x && r.top == v.lugar.y) || unsafe { IsIconic(h).as_bool() } {
+        if r.left == v.lugar.x && r.top == v.lugar.y {
+            if v.recusas != 0 {
+                st.vagas.insert(k, Vaga { recusas: 0, ..v }); // desta vez ficou
+            }
+            continue;
+        }
+        if unsafe { IsIconic(h).as_bool() } {
             continue;
         }
         if quase_fora(&r) {
             st.vagas.insert(k, Vaga { lugar: POINT { x: r.left, y: r.top }, ..v }); // parou na borda: a vaga é ali
             mudou = true;
             continue;
+        }
+        let fica = h == unsafe { GetForegroundWindow() } || acha_jan(h).is_none_or(|j| no_palco(&j.key));
+        match fuga(&r, &v, fica, agora()) {
+            Fuga::Insiste => {
+                por(h, v.lugar, MOVER);
+                st.vagas.insert(k, Vaga { em: agora(), recusas: v.recusas + 1, ..v });
+                if v.recusas + 1 == MAX_RECUSAS {
+                    log!("organizador: janela {k:x} não aceita sair da tela; fica onde está");
+                }
+                continue;
+            }
+            Fuga::Espera | Fuga::Desiste => continue,
+            Fuga::Voltou => {}
         }
         log!("organizador: janela {k:x} voltou sozinha para a tela");
         st.vagas.remove(&k);
@@ -2408,6 +2472,36 @@ pub fn recupera() {
 #[cfg(test)]
 mod palco_tests {
     use super::*;
+
+    #[test]
+    fn a_window_that_refuses_to_leave_is_not_parked_forever() {
+        let casa = RECT { left: -8, top: 22, right: 2568, bottom: 1448 };
+        let mut v = Vaga { casa, lugar: POINT { x: -2736, y: 22 }, dono: 0, em: 0, recusas: 0 };
+        let mut quando = Vec::new();
+        for now in (0..600_000).step_by(100) {
+            if fuga(&casa, &v, false, now) == Fuga::Insiste {
+                v = Vaga { em: now, recusas: v.recusas + 1, ..v };
+                quando.push(now / 1000);
+            }
+        }
+        assert_eq!(quando, [1, 3, 7, 15, 31]); // cada vez mais espaçadas, e em 10 min nenhuma a mais
+        assert_eq!(fuga(&casa, &v, false, 600_000), Fuga::Desiste);
+        // veio para a frente (ou o app para o palco), ou foi para outro lugar: vale o caminho de sempre
+        assert_eq!(fuga(&casa, &v, true, 600_000), Fuga::Voltou);
+        assert_eq!(fuga(&RECT { left: 100, right: 2676, ..casa }, &v, false, 600_000), Fuga::Voltou);
+    }
+
+    #[test]
+    fn moldura_guardada_so_vale_com_a_mesma_janela_e_dentro_do_prazo() {
+        let janela = RECT { left: 10, top: 20, right: 810, bottom: 620 };
+        let moldura = RECT { left: 17, top: 20, right: 803, bottom: 613 };
+        let guardada = (janela, moldura, 5000);
+        assert_eq!(moldura_guardada(Some(&guardada), janela, 5400), Some(moldura));
+        assert_eq!(moldura_guardada(Some(&guardada), janela, 5000 + MOLDURA_VALE_MS), None);
+        let movida = RECT { left: 11, ..janela };
+        assert_eq!(moldura_guardada(Some(&guardada), movida, 5001), None);
+        assert_eq!(moldura_guardada(None, janela, 5001), None);
+    }
 
     #[test]
     fn adaptive_strip_layout_fits_small_and_tall_screens() {

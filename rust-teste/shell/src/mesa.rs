@@ -2243,10 +2243,80 @@ pub fn toggle_hidden() {
     shell::set_setting("mesa_ocultos", if show_hidden() { "0" } else { "1" });
     reload();
 }
+static PASTAS_VISTAS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+const ATRIBUTOS_DA_MESA: u32 = FILE_ATTRIBUTE_HIDDEN.0 | FILE_ATTRIBUTE_SYSTEM.0 | FILE_ATTRIBUTE_DIRECTORY.0;
+pub fn assinatura_entradas(mut entradas: Vec<(usize, String, u32, u64)>) -> u64 {
+    use std::hash::{Hash, Hasher};
+    entradas.sort();
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    for (pasta, nome, atributos, mtime) in &entradas {
+        (pasta, nome, atributos & ATRIBUTOS_DA_MESA, mtime).hash(&mut h);
+    }
+    h.finish() | 1
+}
+fn assinatura_pastas() -> u64 {
+    use std::os::windows::fs::MetadataExt;
+    let st = s();
+    let mut entradas = Vec::new();
+    for (i, dir) in [&st.user_desk, &st.public_desk].into_iter().enumerate() {
+        if dir.is_empty() {
+            continue;
+        }
+        let Ok(rd) = std::fs::read_dir(dir) else { continue };
+        for e in rd.flatten() {
+            let Ok(md) = e.metadata() else { continue };
+            entradas.push((i, e.file_name().to_string_lossy().into_owned(), md.file_attributes(), md.last_write_time()));
+        }
+    }
+    assinatura_entradas(entradas)
+}
+fn reload_se_mudou() {
+    let agora = assinatura_pastas();
+    if PASTAS_VISTAS.load(Ordering::Relaxed) == agora && !DISCOS_SUJO.load(Ordering::Relaxed) && s().rename_after.is_empty() {
+        return;
+    }
+    reload();
+}
+#[cfg(test)]
+mod assinatura_tests {
+    use super::*;
+
+    fn base() -> Vec<(usize, String, u32, u64)> {
+        vec![(0, "a.lnk".into(), 0x20, 100), (0, "Pasta".into(), 0x10, 200), (1, "b.lnk".into(), 0x20, 300)]
+    }
+
+    #[test]
+    fn ignora_ordem_e_atributos_de_sincronizacao() {
+        let mut outra = base();
+        outra.reverse();
+        outra[0].2 |= 0x0040_0000 | 0x0008_0000;
+        assert_eq!(assinatura_entradas(base()), assinatura_entradas(outra));
+    }
+
+    #[test]
+    fn muda_com_nome_data_oculto_ou_pasta() {
+        let a = assinatura_entradas(base());
+        let mut renomeado = base();
+        renomeado[0].1 = "c.lnk".into();
+        let mut gravado = base();
+        gravado[0].3 = 101;
+        let mut oculto = base();
+        oculto[0].2 |= FILE_ATTRIBUTE_HIDDEN.0;
+        let mut movido = base();
+        movido[0].0 = 1;
+        let mut a_mais = base();
+        a_mais.push((0, "novo.txt".into(), 0x20, 1));
+        for outra in [renomeado, gravado, oculto, movido, a_mais] {
+            assert_ne!(a, assinatura_entradas(outra));
+        }
+        assert_ne!(assinatura_entradas(Vec::new()), 0);
+    }
+}
 fn reload() {
     if primary().is_none() {
         return;
     }
+    PASTAS_VISTAS.store(assinatura_pastas(), Ordering::Relaxed);
     ler_medidas();
     let st = s();
     let show_hid = show_hidden();
@@ -3425,6 +3495,10 @@ fn new_file(client: POINT, t: &comum::novoarq::Tipo) {
     }
 }
 // ---- renomear no lugar (F2)
+/// Exact match against the real leaf filename on disk (keeps case-only renames working while skipping no-op RenameItem calls that trigger 0x80270000).
+fn rename_is_noop(new_name: &str, actual_leaf: &str) -> bool {
+    new_name == actual_leaf
+}
 fn end_edit(commit: bool) {
     let st = s();
     if st.edit.0.is_null() || st.edit_ending {
@@ -3448,14 +3522,20 @@ fn end_edit(commit: bool) {
     text = text.trim_end_matches(' ').to_string();
     if commit && idx >= 0 && (idx as usize) < st.items.len() && !text.is_empty() && text != st.items[idx as usize].name {
         let it = st.items[idx as usize].clone();
+        let real = it.path.rsplit('\\').next().unwrap_or(&it.path).to_string();
         // nome sem a extensão ("ocultar extensões" ligado): a extensão continua no arquivo, como no Mac
         if !it.dir {
-            let real = it.path.rsplit('\\').next().unwrap_or(&it.path).to_string();
             let ext = ext_of(&real);
             let escondida = !ext.is_empty() && !it.name.eq_ignore_ascii_case(&real) && it.name.chars().count() + ext.chars().count() == real.chars().count();
             if escondida && !lower(&text).ends_with(&ext) {
                 text += &real[real.len() - ext.len()..];
             }
+        }
+        // issue #1288: with hidden extensions, `it.name` omits `.txt` while `text` includes it, so `text != it.name`
+        // let RenameItem run with the identical real filename (HRESULT 0x80270000, ~17s UI freeze).
+        if rename_is_noop(&text, &real) {
+            redraw();
+            return;
         }
         // o lugar (casa e, no posicionamento livre, o deslocamento) vai para o nome novo ANTES de renomear: a operação
         // de arquivo processa mensagens e o vigia da pasta relê no meio dela; sem o lugar já guardado, o ícone
@@ -3899,6 +3979,11 @@ fn start_drag(idx: usize) {
         let ib = icon_box(&st.items[idx]);
         st.grab = POINT { x: c.x - p.r.left - ib.left as i32, y: c.y - p.r.top - ib.top as i32 };
         imagem_do_arraste(&obj, &st.items[idx], st.grab, ib.right - ib.left);
+        // assíncrono, como o Explorador faz: a pasta que recebe (o Finder) copia numa thread dela, sem parar a janela
+        // nem a mesa até a cópia acabar (Discord)
+        if let Ok(a) = obj.cast::<IDataObjectAsyncCapability>() {
+            let _ = a.SetAsyncMode(true);
+        }
         arrastando(true);
         let _ = SHDoDragDrop(p.h, &obj, None, DROPEFFECT_COPY | DROPEFFECT_MOVE | DROPEFFECT_LINK);
         arrastando(false);
@@ -4300,8 +4385,10 @@ unsafe extern "system" fn desk_proc(h: HWND, m: u32, wp: WPARAM, l: LPARAM) -> L
                 let i = st.press as usize;
                 st.press = -1;
                 let _ = ReleaseCapture();
-                st.items[i].sel = true;
-                start_drag(i);
+                if i < st.items.len() {
+                    st.items[i].sel = true;
+                    start_drag(i);
+                }
             } else if st.band {
                 let antes = RECT { left: st.band_a.x.min(st.band_b.x), top: st.band_a.y.min(st.band_b.y), right: st.band_a.x.max(st.band_b.x), bottom: st.band_a.y.max(st.band_b.y) };
                 st.band_b = p;
@@ -4339,16 +4426,18 @@ unsafe extern "system" fn desk_proc(h: HWND, m: u32, wp: WPARAM, l: LPARAM) -> L
             }
             if st.press >= 0 && !st.press_ctrl {
                 let pr = st.press as usize;
-                for (i, it) in st.items.iter_mut().enumerate() {
-                    it.sel = i == pr;
-                }
-                // clique no nome do item que já era o único selecionado: renomeia depois de uma pausa, como no Finder
-                // do Mac (um duplo clique nesse meio tempo abre e cancela)
-                let p = lp_point(l);
-                let lb = label_box(&st.items[pr]);
-                if SO_ELE.load(Ordering::Relaxed) && (p.x as f32) >= lb.left && (p.x as f32) < lb.right && (p.y as f32) >= lb.top && (p.y as f32) < lb.bottom {
-                    RENOMEAR.store(pr as i32, Ordering::Relaxed);
-                    SetTimer(h, T_RENOMEAR, GetDoubleClickTime() + 150, None);
+                if pr < st.items.len() {
+                    for (i, it) in st.items.iter_mut().enumerate() {
+                        it.sel = i == pr;
+                    }
+                    // clique no nome do item que já era o único selecionado: renomeia depois de uma pausa, como no Finder
+                    // do Mac (um duplo clique nesse meio tempo abre e cancela)
+                    let p = lp_point(l);
+                    let lb = label_box(&st.items[pr]);
+                    if SO_ELE.load(Ordering::Relaxed) && (p.x as f32) >= lb.left && (p.x as f32) < lb.right && (p.y as f32) >= lb.top && (p.y as f32) < lb.bottom {
+                        RENOMEAR.store(pr as i32, Ordering::Relaxed);
+                        SetTimer(h, T_RENOMEAR, GetDoubleClickTime() + 150, None);
+                    }
                 }
             }
             st.press = -1;
@@ -4860,6 +4949,23 @@ fn wall_key(wl: &Wall) -> String {
     let mt = std::fs::metadata(&wl.path).and_then(|m| m.modified()).map(|t| format!("{t:?}")).unwrap_or_default();
     format!("{}|{}|{}|{mt}|{}", wl.path, wl.style, wl.tile, papel_monitores_key())
 }
+fn wall_key_fora_da_interface() -> Option<String> {
+    static PRONTA: Mutex<Option<String>> = Mutex::new(None);
+    static PEDIDO: std::sync::OnceLock<std::sync::mpsc::SyncSender<()>> = std::sync::OnceLock::new();
+    let pedido = PEDIDO.get_or_init(|| {
+        let (tx, rx) = std::sync::mpsc::sync_channel::<()>(1);
+        let _ = std::thread::Builder::new().name("mesa-papel".into()).spawn(move || {
+            while rx.recv().is_ok() {
+                let key = wall_key(&read_wall());
+                *PRONTA.lock().unwrap_or_else(|e| e.into_inner()) = Some(key);
+            }
+        });
+        tx
+    });
+    let pronta = PRONTA.lock().unwrap_or_else(|e| e.into_inner()).take();
+    let _ = pedido.try_send(());
+    pronta
+}
 /// máquina de estados, a cada 500 ms
 /// PR #293: a cerca do PecoFence ficava coberta pela nossa mesa. Com pecofence_compat=1 (e o Explorador no fundo), uma
 /// cerca visível atrás da nossa mesa faz o Explorador dar a mesa até o PecoFence sair. Dock e barra seguem do WacOS.
@@ -4951,13 +5057,14 @@ fn tick() {
     if !workspace_transition_deferred() && desk_exists() && now.wrapping_sub(st.last_wall_check) > 1000 {
         // papel de parede trocado sem aviso (o Ajustes troca pelo Explorador): confere o registro
         st.last_wall_check = now;
-        let key = wall_key(&read_wall());
-        if st.last_wall.is_empty() {
-            st.last_wall = key;
-        } else if key != st.last_wall {
-            st.last_wall = key;
-            log!("mesa: papel de parede mudou; recarregando");
-            load_wallpapers();
+        if let Some(key) = wall_key_fora_da_interface() {
+            if st.last_wall.is_empty() {
+                st.last_wall = key;
+            } else if key != st.last_wall {
+                st.last_wall = key;
+                log!("mesa: papel de parede mudou; recarregando");
+                load_wallpapers();
+            }
         }
     }
     if UWP_WANT.load(Ordering::Relaxed) {
@@ -5112,7 +5219,7 @@ unsafe fn reload_logo(h: HWND) {
         RELEU_AT.store(now, Ordering::Relaxed);
         let _ = KillTimer(h, 2);
         if desk_exists() {
-            reload();
+            reload_se_mudou();
         }
     } else {
         SetTimer(h, 2, 100, None);
@@ -5128,7 +5235,7 @@ unsafe extern "system" fn ctl_proc(h: HWND, m: u32, wp: WPARAM, l: LPARAM) -> LR
                     let _ = KillTimer(h, 2);
                     RELEU_AT.store(GetTickCount(), Ordering::Relaxed);
                     if desk_exists() {
-                        reload();
+                        reload_se_mudou();
                     }
                 }
                 7 => {
@@ -5164,6 +5271,7 @@ unsafe extern "system" fn ctl_proc(h: HWND, m: u32, wp: WPARAM, l: LPARAM) -> LR
                 // o Lixo cheio/vazio manda UPDATEIMAGE a cada exclusão: apagar os ícones fazia a mesa inteira sumir por um
                 // instante até eles voltarem. Os antigos ficam na tela até os novos chegarem
                 renova_icones();
+                PASTAS_VISTAS.store(0, Ordering::Relaxed);
             }
             reload_logo(h);
             return LRESULT(0);
@@ -6278,5 +6386,11 @@ mod desktop_wallpaper_tests {
             assert_eq!(GetWindowLongW(h, GWL_EXSTYLE) as u32 & WS_EX_NOACTIVATE.0, 0);
             DestroyWindow(h).unwrap();
         }
+    }
+    #[test]
+    fn rename_is_noop_skips_identical_leaf_but_allows_case_change() {
+        assert!(rename_is_noop("Metin Belgesi.txt", "Metin Belgesi.txt"));
+        assert!(!rename_is_noop("metin belgesi.txt", "Metin Belgesi.txt"));
+        assert!(!rename_is_noop("New Name.txt", "Metin Belgesi.txt"));
     }
 }

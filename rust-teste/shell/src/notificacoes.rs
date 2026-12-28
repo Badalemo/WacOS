@@ -2502,7 +2502,7 @@ fn open_app(nt: &Note) -> bool {
         return true;
     }
     if let Some(a) = apps::list().iter_mut().find(|a| a.name.eq_ignore_ascii_case(&nt.app)) {
-        apps::launch(a, "");
+        apps::activate(a); // sem janela: o QQ e o WeChat voltam pelo ícone da bandeja, os outros abrem
         return true;
     }
     let alvo = app_do_aviso(nt);
@@ -2510,14 +2510,18 @@ fn open_app(nt: &Note) -> bool {
         log!("notificação: app de {} ({}) não achado na pasta Aplicativos; nada aberto", nt.app, nt.aumid);
         return false;
     }
+    let exe = exe_do_item(&alvo);
     if alvo != nt.aumid {
         log!("notificação: {} -> app {alvo}", nt.aumid);
-        let exe = exe_do_item(&alvo);
         let id = format!("aumid:{alvo}");
         if let Some(a) = apps::list().iter_mut().find(|a| !a.wins.is_empty() && (a.id.eq_ignore_ascii_case(&id) || (!exe.is_empty() && a.exe.eq_ignore_ascii_case(&exe)))) {
             apps::activate(a); // o app já está aberto: traz as janelas
             return true;
         }
+    }
+    // aberto só na bandeja e fora do Dock: abrir o atalho começava uma segunda instância
+    if apps::abrir_da_bandeja(&exe) {
+        return true;
     }
     let t = format!("shell:AppsFolder\\{alvo}");
     if !apps::activate_packaged(&t, "") {

@@ -1684,3 +1684,7 @@
 { L"Ctrl+V cola · Enter abre · Del tira · arraste para fora|Ctrl+V pastes · Enter opens · Del removes · drag out", L"Strg+V fügt ein · Enter öffnet · Entf entfernt · nach außen ziehen" },
 { L"processos|processes", L"Prozesse" },
 { L"Enter de novo para encerrar todos|Press Enter again to kill all", L"Erneut Enter, um alle zu beenden" },
+{ L"Nem sempre", L"Nicht immer" },
+{ L"O Windows não deixou bloquear a tela. Este computador continua desbloqueado.", L"Windows hat das Sperren des Bildschirms nicht zugelassen. Dieser Computer ist weiterhin entsperrt." },
+{ L"A tela não foi bloqueada", L"Der Bildschirm wurde nicht gesperrt" },
+{ L"Não consegui bloquear a tela", L"Ich konnte den Bildschirm nicht sperren" },

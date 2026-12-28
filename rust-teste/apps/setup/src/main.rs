@@ -512,6 +512,66 @@ fn task_logon_nivel(name: &str, exe: &str, desc: &str, alto: bool) -> bool {
     })()
     .is_ok()
 }
+/// o programa da primeira ação de uma tarefa agendada e se ela está ligada
+fn task_exec_path(name: &str) -> Option<(String, bool)> {
+    let (_, root) = task_root()?;
+    unsafe {
+        let t = root.GetTask(&BSTR::from(name)).ok()?;
+        let on = t.Enabled().map(|b| b.as_bool()).unwrap_or(true);
+        let a: IExecAction = t.Definition().ok()?.Actions().ok()?.get_Item(1).ok()?.cast().ok()?;
+        let mut p = BSTR::new();
+        a.Path(&mut p).ok()?;
+        Some((p.to_string(), on))
+    }
+}
+/// os nossos programas que alguma versão já pôs para abrir ao entrar no Windows
+const AUTOSTART_EXES: [&str; 4] = ["wacosshell.exe", "sequoiashell.exe", "wacostroca.exe", "wacostitlebars.exe"];
+/// `cmd` (o programa de uma tarefa ou o valor Shell do Winlogon) abre um dos nossos programas, mas não `want`. Discord
+/// (build-73): depois de reiniciar o WacOS voltava a uma build velha. A atualização ia para esta pasta e o login abria
+/// outra cópia (outra pasta, Programs\WacOS-Rust, o WacOSTroca do beta que ficou no bin). Com variável de ambiente
+/// no caminho, não mexe.
+fn autostart_stale(cmd: &str, want: &str) -> bool {
+    let c = cmd.trim().trim_start_matches('"').to_lowercase();
+    if c.contains('%') {
+        return false;
+    }
+    let Some(i) = c.find(".exe") else { return false };
+    let path = &c[..i + 4];
+    let leaf = path.rsplit('\\').next().unwrap_or(path);
+    AUTOSTART_EXES.contains(&leaf) && path != want.to_lowercase()
+}
+/// a tarefa do login, a das barras e o Shell do Windows (Winlogon) que abrem outra cópia passam a abrir esta
+/// instalação; as tarefas das edições velhas que abrem outra cópia saem (só com a tarefa WacOS no lugar). Os ajustes
+/// não mudam e uma tarefa desligada fica como está.
+fn fix_stale_autostart(dest: &str) {
+    let shell = format!("{dest}\\bin\\WacOSShell.exe");
+    let bars = format!("{dest}\\bin\\WacOSTitleBars.exe");
+    let shell_desc = format!("Starts {} at sign-in (WacOSSetup removes it)", comum::edicao::NOME);
+    for (name, want, desc) in [(comum::edicao::TAREFA, &shell, shell_desc.as_str()), (comum::edicao::TAREFA_BARRAS, &bars, "Mac title bars on other apps, without the WacOS Shell (WacOSSetup removes it)")] {
+        let Some((path, on)) = task_exec_path(name) else { continue };
+        if on && exists(want) && autostart_stale(&path, want) {
+            let ok = task_logon(name, want, desc);
+            anota(&format!("tarefa agendada {name} abria outra cópia: {path} -> {want}{}", if ok { "" } else { " (FALHOU)" }));
+        }
+    }
+    if comum::edicao::UNICA && task_exists(comum::edicao::TAREFA) {
+        for name in ["WacOS-Rust", "WacOS-Rust Title Bars", "WacOS-Rust volta automatica", "SequoiaShell"] {
+            if let Some((path, _)) = task_exec_path(name) {
+                if autostart_stale(&path, &shell) {
+                    task_delete(name);
+                    anota(&format!("tarefa agendada velha removida: {name} ({path})"));
+                }
+            }
+        }
+    }
+    let wl = "Software\\Microsoft\\Windows NT\\CurrentVersion\\Winlogon";
+    let v = reg_get_str(HKEY_CURRENT_USER, wl, Some("Shell"));
+    if exists(&shell) && autostart_stale(&v, &shell) {
+        let novo = format!("\"{shell}\"");
+        let ok = reg_set_str(HKEY_CURRENT_USER, wl, Some("Shell"), &novo);
+        anota(&format!("shell do Windows (Winlogon) abria outra cópia: {v} -> {novo}{}", if ok { "" } else { " (FALHOU)" }));
+    }
+}
 
 // ============================================================ o que dá para instalar
 struct AppInfo {
@@ -1098,6 +1158,11 @@ fn do_install_impl(update: bool, defer_done: bool) -> bool {
         write_text(&format!("{dest}\\modo.txt"), &tx);
         anota(&format!("modo: {}", MODE_ID[mode_idx(ch.mode)]));
     }
+    // o WacOS completo (sem modo.txt: as instalações antigas, que eram todas completas)
+    let modo = read_text(&format!("{dest}\\modo.txt"));
+    if matches!(modo.trim_start_matches('\u{feff}').lines().next().map(str::trim), None | Some("") | Some("completo")) {
+        fix_stale_autostart(&dest);
+    }
     register_uninstall();
     if update {
         // Música/QuickTime já registrados por esta instalação: registra de novo (nomes em inglês desde a issue #2)
@@ -1656,9 +1721,24 @@ fn http_get(host: &str, path: &str, accept: &str, out_file: Option<&str>, prog_:
     body
 }
 fn json_str(j: &str, key: &str, from: usize) -> Option<(String, usize)> {
-    let pk = j[from..].find(&format!("\"{key}\""))? + from;
-    let p_ = j[pk..].find(':')? + pk;
-    let q = j[p_..].find('"')? + p_;
+    let needle = format!("\"{key}\"");
+    let mut search = from;
+    let colon = loop {
+        let rel = j.get(search..)?.find(&needle)?;
+        let pk = search + rel;
+        let after_key = j.get(pk + needle.len()..)?;
+        let ws = after_key.bytes().take_while(|b| b.is_ascii_whitespace()).count();
+        if after_key.as_bytes().get(ws) == Some(&b':') {
+            break pk + needle.len() + ws;
+        }
+        search = pk + needle.len();
+    };
+    let after_colon = j.get(colon + 1..)?;
+    let ws = after_colon.bytes().take_while(|b| b.is_ascii_whitespace()).count();
+    if after_colon.as_bytes().get(ws) != Some(&b'"') {
+        return None;
+    }
+    let q = colon + 1 + ws;
     let mut out = String::new();
     let b: Vec<char> = j[q + 1..].chars().collect();
     let mut i = 0;
@@ -1719,6 +1799,16 @@ fn raw_release_pins_package_and_rejects_stale_manifests() {
     }
     assert!(raw_release(&j.replace("sha256:", "bad:"), "").is_none());
     assert!(raw_release(&j.replace("WacOS-build", "AuthUX-build"), "").is_none());
+}
+
+#[test]
+fn json_str_returns_none_for_null_and_non_string_values() {
+    let j = r#"{"digest": null, "count": 3, "next": "value", "tag_name": "build-74"}"#;
+    assert_eq!(json_str(j, "digest", 0), None);
+    assert_eq!(json_str(j, "count", 0), None);
+    assert_eq!(json_str(j, "tag_name", 0).map(|x| x.0), Some("build-74".into()));
+    let embedded = r#"{"note": "\"tag_name\":\"fake\"", "tag_name": "build-75"}"#;
+    assert_eq!(json_str(embedded, "tag_name", 0).map(|x| x.0), Some("build-75".into()));
 }
 
 fn check_github() {
@@ -1913,6 +2003,18 @@ mod tests {
     use super::{app_required, format_modo_txt, is_excluded_bin_path, package_matches, parse_modo_excluded_exes, select_release_zip, AppInfo, Mode, APP_LIST};
     const GOOD: &str = "debe85f48db809eaf93ae180e251699262a856ecc9ac49dda41976708137bd3b";
     const ORIG: &str = "https://github.com/renzyxreal/WacOS/releases/download/";
+    #[test]
+    fn autostart_pointing_at_another_copy_is_stale() {
+        let want = r"C:\Users\a\AppData\Local\Programs\WacOS\bin\WacOSShell.exe";
+        assert!(!super::autostart_stale(want, want));
+        assert!(!super::autostart_stale(&format!("\"{}\"", want.to_uppercase()), want));
+        assert!(super::autostart_stale(r"C:\Users\a\AppData\Local\Programs\WacOS-Rust\bin\WacOSShell.exe", want));
+        assert!(super::autostart_stale(r"C:\Users\a\AppData\Local\Programs\WacOS\bin\WacOSTroca.exe", want));
+        assert!(super::autostart_stale(r#""C:\Users\a\Downloads\WacOS-build-67\bin\WacOSShell.exe" --x"#, want));
+        assert!(!super::autostart_stale("explorer.exe", want));
+        assert!(!super::autostart_stale("", want));
+        assert!(!super::autostart_stale(r"%LOCALAPPDATA%\Programs\WacOS\bin\WacOSShell.exe", want));
+    }
     #[test]
     fn copies_in_one_directory_do_not_share_staging_or_backup_names() {
         let path = r"C:\WacOS\bin\app.exe";
@@ -2236,7 +2338,12 @@ fn do_update() {
     });
     if ok.is_empty() {
         let code = HTTP_CODE.load(Ordering::SeqCst);
-        fail(&if code > 0 && code != 200 { cf!(t("O download falhou (HTTP %lu). Tente de novo.", "The download failed (HTTP %lu). Try again."), code as i32) } else { t("O download falhou (sem conexão com o GitLab). Tente de novo.", "The download failed (couldn't reach GitLab). Try again.") });
+        fail(&if code > 0 && code != 200 {
+            cf!(t("O download falhou (HTTP %lu). Tente de novo.", "The download failed (HTTP %lu). Try again."), code as i32)
+        } else {
+            // the translated text names GitLab; show the host the download really used
+            t("O download falhou (sem conexão com o GitLab). Tente de novo.", "The download failed (couldn't reach GitLab). Try again.").replace("GitLab", &host)
+        });
         shell_delete(&tmp);
         done(false);
         return;

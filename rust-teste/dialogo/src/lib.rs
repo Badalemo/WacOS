@@ -103,6 +103,10 @@ fn allowed() -> bool {
     if !shell_rodando() {
         return false;
     }
+    // issue #1083: com "Abrir pastas no Finder" desligado, o diálogo original volta nos apps também
+    if comum::ajustes::setting("finder_padrao", "1") == "0" {
+        return false;
+    }
     // Adobe Illustrator (issue #486): o Salvar Como abria as duas janelas, a do Windows e o Finder; fica a original
     if exe == "illustrator.exe" {
         return false;
@@ -288,7 +292,7 @@ struct Estado {
     file_name: String,
     ok_label: String,
     def_ext: String,
-    events: Option<IFileDialogEvents>,
+    events: Vec<(u32, IFileDialogEvents)>,
     // o que foi escolhido no Finder
     chosen: bool,
     results: Vec<String>,
@@ -479,20 +483,27 @@ impl IModalWindow_Impl for $t {
                     }
                 }
                 let _ = self.inner.SetFileName(pc(&wz(&nomes_do_campo(&st.results))));
-                let ev = st.events.clone();
+                let evs: Vec<IFileDialogEvents> = st.events.iter().map(|(_, e)| e.clone()).collect();
                 let tipo_mudou = !st.types.is_empty() && st.type_index != tipo_antes;
+                let tipo_novo = st.type_index;
                 drop(st);
-                if let Some(ev) = ev {
+                if !evs.is_empty() {
                     if let Ok(me) = self.cast::<IFileDialog>() {
                         // Discord (build-66): o Photoshop/Illustrator e outros só trocam o formato no OnTypeChange, como no
                         // diálogo do Windows. Sem ele, "Salvar uma cópia" em PDF continuava PSD (pedia para substituir o
                         // .psd) e o "Salvar como" com outro tipo voltava para a extensão antiga
                         if tipo_mudou {
-                            log(&format!("  OnTypeChange: tipo {tipo_antes} -> {}", self.st.borrow().type_index));
-                            let _ = ev.OnTypeChange(&me);
+                            log(&format!("  OnTypeChange: tipo {tipo_antes} -> {tipo_novo}"));
+                            for ev in &evs {
+                                let _ = ev.OnTypeChange(&me);
+                            }
                         }
-                        let result = (Interface::vtable(&ev).OnFileOk)(Interface::as_raw(&ev), Interface::as_raw(&me));
-                        return finish_file_ok(&self.st, result, || self.inner.Show(owner));
+                        for ev in &evs {
+                            let result = (Interface::vtable(ev).OnFileOk)(Interface::as_raw(ev), Interface::as_raw(&me));
+                            if result != S_OK {
+                                return finish_file_ok(&self.st, result, || self.inner.Show(owner));
+                            }
+                        }
                     }
                 }
                 Ok(())
@@ -503,15 +514,18 @@ impl IModalWindow_Impl for $t {
 impl IFileDialog_Impl for $t {
     fn SetFileTypes(&self, n: u32, s: *const COMDLG_FILTERSPEC) -> Result<()> {
         crate::guarda_com(|| {
+            if n > 0 && s.is_null() {
+                return Err(Error::from(E_POINTER));
+            }
+            let specs = if n == 0 { &[] } else { unsafe { std::slice::from_raw_parts(s, n as usize) } };
             let mut st = self.st.borrow_mut();
             st.types.clear();
-            for i in 0..n as usize {
-                let f = unsafe { &*s.add(i) };
+            for f in specs {
                 let name = if f.pszName.is_null() { String::new() } else { unsafe { f.pszName.to_string().unwrap_or_default() } };
                 let spec = if f.pszSpec.is_null() { "*.*".to_string() } else { unsafe { f.pszSpec.to_string().unwrap_or_default() } };
                 st.types.push((name, spec));
             }
-            unsafe { self.inner.SetFileTypes(std::slice::from_raw_parts(s, n as usize)) }
+            unsafe { self.inner.SetFileTypes(specs) }
         })
     }
     fn SetFileTypeIndex(&self, i: u32) -> Result<()> {
@@ -531,16 +545,18 @@ impl IFileDialog_Impl for $t {
     }
     fn Advise(&self, e: Option<&IFileDialogEvents>) -> Result<u32> {
         crate::guarda_com(|| {
+            let cookie = unsafe { self.inner.Advise(e)? };
             if let Some(e) = e {
-                self.st.borrow_mut().events = Some(e.clone());
+                self.st.borrow_mut().events.push((cookie, e.clone()));
             }
-            unsafe { self.inner.Advise(e) }
+            Ok(cookie)
         })
     }
     fn Unadvise(&self, c: u32) -> Result<()> {
         crate::guarda_com(|| {
-            self.st.borrow_mut().events = None;
-            unsafe { self.inner.Unadvise(c) }
+            let r = unsafe { self.inner.Unadvise(c) };
+            self.st.borrow_mut().events.retain(|(k, _)| *k != c);
+            r
         })
     }
     fn SetOptions(&self, o: FILEOPENDIALOGOPTIONS) -> Result<()> {
@@ -1045,6 +1061,9 @@ impl IClassFactory_Impl for Factory_Impl {
 #[no_mangle]
 pub unsafe extern "system" fn DllGetClassObject(clsid: *const GUID, iid: *const GUID, o: *mut *mut core::ffi::c_void) -> HRESULT {
     crate::guarda(E_UNEXPECTED, || {
+        if clsid.is_null() || iid.is_null() || o.is_null() {
+            return E_POINTER;
+        }
         let clsid = *clsid;
         if clsid != CLSID_OPEN && clsid != CLSID_SAVE {
             return CLASS_E_CLASSNOTAVAILABLE;
@@ -1142,5 +1161,17 @@ mod testes {
     fn um_nome_ou_varios_entre_aspas() {
         assert_eq!(nomes_do_campo(&[r"C:\a\x.png".into()]), "x.png");
         assert_eq!(nomes_do_campo(&[r"C:\a\x.png".into(), r"C:\a\y z.jpg".into()]), r#""x.png" "y z.jpg""#);
+    }
+    #[test]
+    fn dll_get_class_object_rejects_null_pointers() {
+        use comum::windows::core::GUID;
+        use comum::windows::Win32::Foundation::E_POINTER;
+        unsafe {
+            let mut out: *mut core::ffi::c_void = std::ptr::null_mut();
+            let g = GUID::zeroed();
+            assert_eq!(crate::DllGetClassObject(std::ptr::null(), &g, &mut out), E_POINTER);
+            assert_eq!(crate::DllGetClassObject(&g, std::ptr::null(), &mut out), E_POINTER);
+            assert_eq!(crate::DllGetClassObject(&g, &g, std::ptr::null_mut()), E_POINTER);
+        }
     }
 }

@@ -998,6 +998,8 @@ extern "system" fn proc_(h: HWND, m: u32, w_: WPARAM, l: LPARAM) -> LRESULT {
                     let _ = DestroyWindow(h);
                 }
             }
+            // sair da conta ou desligar: sem responder, o Windows encerra com o texto por salvar
+            WM_QUERYENDSESSION => return LRESULT(can_close() as isize),
             WM_DESTROY => PostQuitMessage(0),
             _ => return DefWindowProcW(h, m, w_, l),
         }

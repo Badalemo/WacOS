@@ -783,14 +783,18 @@ extern "system" fn proc_(h: HWND, m: u32, w_: WPARAM, l: LPARAM) -> LRESULT {
             }
             WM_SCAN => {
                 let mut nv = *Box::from_raw(l.0 as *mut Vec<Song>);
-                let qp: Vec<String> = a().queue.iter().map(|&i| a().songs[i].path.clone()).collect();
+                let caminhos = |v: &[usize]| -> Vec<String> { v.iter().map(|&i| a().songs[i].path.clone()).collect() };
+                // as duas filas guardam índices da lista antiga (a ordem de antes do aleatório também)
+                let (qp, op) = (caminhos(&a().queue), caminhos(&a().orig));
                 for s in &a().songs {
                     if !nv.iter().any(|n| n.path.eq_ignore_ascii_case(&s.path)) {
                         nv.push(s.clone());
                     }
                 }
                 a().songs = nv;
-                a().queue = qp.iter().filter_map(|p| a().songs.iter().position(|s| s.path.eq_ignore_ascii_case(p))).collect();
+                let indices = |v: &[String]| -> Vec<usize> { v.iter().filter_map(|p| a().songs.iter().position(|s| s.path.eq_ignore_ascii_case(p))).collect() };
+                a().queue = indices(&qp);
+                a().orig = indices(&op);
                 a().scanning = false;
                 build_rows();
                 invalidate();

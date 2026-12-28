@@ -4,7 +4,7 @@ mod cache;
 mod gpu;
 
 use std::collections::HashSet;
-use std::sync::atomic::{AtomicIsize, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Condvar, Mutex};
 
 use comum::windows::core::*;
@@ -47,6 +47,7 @@ pub struct Request {
 
 #[derive(Default)]
 struct Queue {
+    target: Option<(isize, u32)>,
     pending: Vec<Request>,
     wanted: HashSet<String>,
     running: HashSet<String>,
@@ -71,8 +72,6 @@ impl Queue {
 static Q: std::sync::LazyLock<Mutex<Queue>> = std::sync::LazyLock::new(|| Mutex::new(Queue::default()));
 static CV: Condvar = Condvar::new();
 static GEN: AtomicU32 = AtomicU32::new(0);
-static NOTIFY: AtomicIsize = AtomicIsize::new(0);
-static MSG: AtomicU32 = AtomicU32::new(0);
 
 pub fn ext(path: &str) -> String {
     let name = path.rsplit('\\').next().unwrap_or(path);
@@ -358,14 +357,15 @@ fn still_wanted(r: &Request) -> bool {
 }
 
 fn work() {
-    unsafe {
-        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
-    }
+    let initialized = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED).is_ok() };
     loop {
         let r = {
             let mut q = Q.lock().unwrap();
-            while q.pending.is_empty() {
+            while q.target.is_some() && q.pending.is_empty() {
                 q = CV.wait(q).unwrap();
+            }
+            if q.target.is_none() {
+                break;
             }
             let r = q.pending.pop().unwrap();
             if r.cached {
@@ -391,27 +391,62 @@ fn work() {
             render(r.gen, &r.path, &r.key, r.px)
         };
         if let Some(res) = result {
+            let mut q = Q.lock().unwrap();
+            let Some((hwnd, msg)) = q.target else { break };
+            if r.gen != GEN.load(Ordering::Relaxed) {
+                continue;
+            }
             let raw = Box::into_raw(Box::new(res));
             unsafe {
-                if PostMessageW(HWND(NOTIFY.load(Ordering::Relaxed) as *mut _), MSG.load(Ordering::Relaxed), WPARAM(r.cached as usize), LPARAM(raw as isize)).is_err() {
+                if PostMessageW(HWND(hwnd as *mut _), msg, WPARAM(r.cached as usize), LPARAM(raw as isize)).is_err() {
                     drop(Box::from_raw(raw));
                     if r.cached {
-                        finish(r.gen, &r.key);
+                        q.running.remove(&r.key);
                     }
                 }
             }
         }
     }
+    if initialized {
+        unsafe { CoUninitialize() };
+    }
 }
+
+pub struct Workers(Vec<std::thread::JoinHandle<()>>);
+
+impl Workers {
+    pub fn wait(&self, ms: u32) -> bool {
+        use std::os::windows::io::AsRawHandle;
+        use comum::windows::Win32::System::Threading::WaitForMultipleObjects;
+        let handles: Vec<_> = self.0.iter().map(|t| HANDLE(t.as_raw_handle())).collect();
+        unsafe { WaitForMultipleObjects(&handles, true, ms) == WAIT_OBJECT_0 }
+    }
+
+    pub fn shutdown(self) {
+        stop();
+        // A shell extension may be busy inside a thumbnail request.
+        // Bound the entire wait, outside WM_DESTROY and without the queue lock.
+        if !self.wait(250) {
+            eprintln!("Finder: thumbnail shutdown timed out");
+        }
+    }
+}
+
+pub fn stop() {
+    let mut q = Q.lock().unwrap();
+    q.target = None;
+    q.pending.clear();
+    q.wanted.clear();
+    q.running.clear();
+    CV.notify_all();
+}
+
 /// Os resultados usam wParam para identificar pedidos da área visível e lParam para Box<Resultado>.
-pub fn start(notify: HWND, msg: u32) {
-    NOTIFY.store(notify.0 as isize, Ordering::Relaxed);
-    MSG.store(msg, Ordering::Relaxed);
+pub fn start(notify: HWND, msg: u32) -> Workers {
+    Q.lock().unwrap().target = Some((notify.0 as isize, msg));
     // 2 a 4 threads (metade dos núcleos): pastas de fotos e vídeos se enchem mais rápido
     let n = (std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4) / 2).clamp(2, 4);
-    for _ in 0..n {
-        std::thread::spawn(work);
-    }
+    Workers((0..n).map(|_| std::thread::spawn(work)).collect())
 }
 /// descarta pedidos de pastas anteriores
 pub fn set_generation(gen: u32) {

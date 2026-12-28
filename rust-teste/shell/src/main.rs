@@ -251,9 +251,6 @@ fn main() {
         }
     }
     // o Shell de verdade (barras, ganchos, janelas); os módulos que faltam portar estão em pendente.rs (sem efeito)
-    tempo_tela::iniciar();
-    semwin::agendar();
-    sf_baixar::iniciar();
     std::process::exit(principal::rodar(&args));
 }
 

@@ -1684,3 +1684,7 @@
 { L"Ctrl+V cola · Enter abre · Del tira · arraste para fora|Ctrl+V pastes · Enter opens · Del removes · drag out", L"Ctrl+V 붙여넣기 · Enter 열기 · Del 제거 · 밖으로 드래그" },
 { L"processos|processes", L"프로세스" },
 { L"Enter de novo para encerrar todos|Press Enter again to kill all", L"모두 종료하려면 Enter를 다시 누르기" },
+{ L"Nem sempre", L"항상은 아님" },
+{ L"O Windows não deixou bloquear a tela. Este computador continua desbloqueado.", L"Windows에서 화면 잠금을 허용하지 않았습니다. 이 컴퓨터는 아직 잠겨 있지 않습니다." },
+{ L"A tela não foi bloqueada", L"화면이 잠기지 않았습니다" },
+{ L"Não consegui bloquear a tela", L"화면을 잠글 수 없었습니다" },

@@ -1442,13 +1442,51 @@ fn add_city(scr: POINT) {
         }
     }
 }
+/// "7:30", "0730", "19h30", "7 pm": the time in 24 hours
 fn parse_time(s: &str) -> Option<(i32, i32)> {
-    let d: String = s.chars().filter(|c| c.is_ascii_digit()).collect();
-    if d.is_empty() {
-        return None;
+    let s = s.trim().to_lowercase();
+    let parts: Vec<&str> = s.split(|c: char| !c.is_ascii_digit()).filter(|p| !p.is_empty()).collect();
+    let (mut hh, mm): (i32, i32) = match parts[..] {
+        [d] if d.len() <= 2 => (d.parse().ok()?, 0),
+        [d] => (d[..d.len() - 2].parse().ok()?, d[d.len() - 2..].parse().ok()?),
+        [h, m, ..] => (h.parse().ok()?, m.parse().ok()?), // "7:30:00": the seconds don't matter
+        [] => return None,
+    };
+    // the half of the day used to be ignored: "7:30 pm" set the alarm for 7:30 in the morning
+    let has = |marks: &[&str]| marks.iter().any(|m| s.contains(m));
+    let (am, pm) = (has(&["am", "a.m", "上午", "午前", "오전"]), has(&["pm", "p.m", "下午", "午後", "오후"]));
+    if pm && (1..12).contains(&hh) {
+        hh += 12;
+    } else if am && hh == 12 {
+        hh = 0;
+    } else if (am && hh > 12) || (pm && hh == 0) {
+        return None; // "15:00 am", "0:30 pm"
     }
-    let (hh, mm) = if d.len() <= 2 { (d.parse().ok()?, 0) } else { (d[..d.len() - 2].parse().ok()?, d[d.len() - 2..].parse().ok()?) };
     ((0..24).contains(&hh) && (0..60).contains(&mm)).then_some((hh, mm))
+}
+#[cfg(test)]
+mod alarm_time_tests {
+    use super::parse_time;
+
+    #[test]
+    fn the_half_of_the_day_counts() {
+        for (text, time) in [("7:30 pm", (19, 30)), ("7:30PM", (19, 30)), ("7 p.m.", (19, 0)), ("730pm", (19, 30)), ("7:30 am", (7, 30)), ("12 am", (0, 0)), ("12:15 pm", (12, 15)), ("下午7:30", (19, 30)), ("19:30 pm", (19, 30))] {
+            assert_eq!(parse_time(text), Some(time), "{text}");
+        }
+        for text in ["15:00 am", "0:30 pm", "13:75 pm"] {
+            assert_eq!(parse_time(text), None, "{text}");
+        }
+    }
+
+    #[test]
+    fn times_in_24_hours_read_as_before() {
+        for (text, time) in [("7", (7, 0)), ("19", (19, 0)), ("730", (7, 30)), ("0730", (7, 30)), ("7:30", (7, 30)), ("19h30", (19, 30)), ("7:05", (7, 5)), ("7:5", (7, 5)), ("7:30:00", (7, 30))] {
+            assert_eq!(parse_time(text), Some(time), "{text}");
+        }
+        for text in ["", "abc", "24:00", "7:60", "99999999999"] {
+            assert_eq!(parse_time(text), None, "{text}");
+        }
+    }
 }
 fn edit_alarm_time(k: i32) {
     let Some(h) = a().hits.iter().find(|h| h.kind == H::AlarmTime && h.arg == k).copied() else { return };

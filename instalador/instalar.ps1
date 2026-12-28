@@ -264,6 +264,42 @@ if ($modo -like 'apps*') {
 Set-Content -Encoding utf8 $modoArq (@($modo) + @($escolhidos | ForEach-Object { $_.Exe }))
 Anota ("modo: $modo " + (($escolhidos | ForEach-Object { $_.Exe }) -join ','))
 
+# 1e. O login abrindo outra cópia (Discord, build-73: depois de reiniciar o WacOS voltava a uma build velha): a tarefa
+#     do login, a das barras e o Shell do Windows (Winlogon) que abrem um programa nosso fora desta pasta passam a abrir
+#     o desta instalação; as tarefas das edições velhas que abrem outra cópia saem (só com a tarefa WacOS no lugar)
+function OutraCopia($cmd, $quer) {
+    if (-not $cmd -or $cmd.Contains('%')) { return $false }
+    $c = $cmd.Trim().TrimStart('"'); $i = $c.ToLower().IndexOf('.exe'); if ($i -lt 0) { return $false }
+    $p = $c.Substring(0, $i + 4)
+    ((Split-Path $p -Leaf).ToLower() -in 'wacosshell.exe', 'sequoiashell.exe', 'wacostroca.exe', 'wacostitlebars.exe') -and ($p -ne $quer)
+}
+if ($completo) {
+    $exeLogin = Join-Path $dest 'bin\WacOSShell.exe'
+    foreach ($par in @(@('WacOS', $exeLogin), @('WacOS Title Bars', (Join-Path $dest 'bin\WacOSTitleBars.exe')))) {
+        $t = Get-ScheduledTask -TaskName $par[0] -ErrorAction SilentlyContinue
+        if ($t -and $t.State -ne 'Disabled' -and (Test-Path $par[1]) -and (OutraCopia $t.Actions[0].Execute $par[1])) {
+            try {
+                Set-ScheduledTask -TaskName $par[0] -Action (New-ScheduledTaskAction -Execute $par[1] -WorkingDirectory (Split-Path $par[1])) -ErrorAction Stop | Out-Null
+                Anota "tarefa agendada $($par[0]) abria outra cópia: $($t.Actions[0].Execute) -> $($par[1])"
+            } catch { Anota "tarefa agendada $($par[0]) abre outra cópia ($($t.Actions[0].Execute)) e não foi trocada: $_" }
+        }
+    }
+    if (Get-ScheduledTask -TaskName 'WacOS' -ErrorAction SilentlyContinue) {
+        foreach ($n in 'WacOS-Rust', 'WacOS-Rust Title Bars', 'WacOS-Rust volta automatica', 'SequoiaShell') {
+            $t = Get-ScheduledTask -TaskName $n -ErrorAction SilentlyContinue
+            if ($t -and (OutraCopia $t.Actions[0].Execute $exeLogin)) {
+                try { Unregister-ScheduledTask -TaskName $n -Confirm:$false -ErrorAction Stop; Anota "tarefa agendada velha removida: $n ($($t.Actions[0].Execute))" } catch { }
+            }
+        }
+    }
+    $wl = 'HKCU:\Software\Microsoft\Windows NT\CurrentVersion\Winlogon'
+    $s = (Get-ItemProperty $wl -Name Shell -ErrorAction SilentlyContinue).Shell
+    if ((Test-Path $exeLogin) -and (OutraCopia $s $exeLogin)) {
+        Set-ItemProperty $wl -Name Shell -Value "`"$exeLogin`""
+        Anota "shell do Windows (Winlogon) abria outra cópia: $s -> `"$exeLogin`""
+    }
+}
+
 if ($Atualizar) {  # só os arquivos; o resto (ajustes, fontes, cursor, atalho, início automático) fica como estava
     # Música/QuickTime já registrados por esta instalação: registra de novo (nomes em inglês desde a issue #2 do GitHub)
     foreach ($r in @(@('SequoiaMusic.Audio', 'musica-registrar.ps1', 'WacOSMusic.exe'), @('SequoiaQuickTime.Video', 'quicktime-registrar.ps1', 'WacOSQuickTime.exe'))) {

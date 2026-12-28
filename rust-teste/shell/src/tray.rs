@@ -710,14 +710,32 @@ fn retorno_no_explorador(hwnd: HWND, uid: u32) -> u32 {
 /// processo, como o clique no ícone da barra de menus, e a janela que já existe volta. `exe`: o caminho do app (ou só o
 /// nome do .exe). true = havia um ícone desse processo e ele recebeu o clique.
 pub fn abrir_pelo_icone(exe: &str) -> bool {
+    let Some((achado, por_nome, alvo_nome)) = achar_icone(exe) else { return false };
+    let Some((i, _)) = achado.or(por_nome) else { return false };
+    let mut p = POINT::default();
+    unsafe {
+        let _ = GetCursorPos(&mut p);
+    }
+    log!("dock: {} só na bandeja; abrindo pelo ícone dela (sem abrir outra instância)", alvo_nome);
+    click(i, WM_LBUTTONUP, p);
+    true
+}
+/// o processo dono do ícone da bandeja do app, sem clicar nele; só pelo caminho inteiro do .exe (o nome sozinho, como
+/// "launcher.exe", pode ser de outro app)
+pub fn icone_do_exe(exe: &str) -> Option<u32> {
+    achar_icone(exe)?.0.map(|(_, pid)| pid)
+}
+/// o ícone do processo do app: (pelo caminho inteiro, só pelo nome do .exe, o nome), cada um (índice, pid)
+#[allow(clippy::type_complexity)]
+fn achar_icone(exe: &str) -> Option<(Option<(usize, u32)>, Option<(usize, u32)>, String)> {
     let alvo = exe.trim().trim_matches('"').replace('/', "\\").to_lowercase();
     if alvo.is_empty() {
-        return false;
+        return None;
     }
     let nome = |p: &str| p.rsplit('\\').next().unwrap_or(p).to_string();
     let alvo_nome = nome(&alvo);
-    let mut por_nome: Option<usize> = None;
-    let mut achado: Option<usize> = None;
+    let mut por_nome: Option<(usize, u32)> = None;
+    let mut achado: Option<(usize, u32)> = None;
     for (i, c) in s().icons.iter().enumerate() {
         if c.hidden || !unsafe { IsWindow(c.hwnd).as_bool() } {
             continue;
@@ -732,21 +750,14 @@ pub fn abrir_pelo_icone(exe: &str) -> bool {
             continue;
         }
         if dono == alvo {
-            achado = Some(i);
+            achado = Some((i, pid));
             break;
         }
         if por_nome.is_none() && nome(&dono) == alvo_nome {
-            por_nome = Some(i);
+            por_nome = Some((i, pid));
         }
     }
-    let Some(i) = achado.or(por_nome) else { return false };
-    let mut p = POINT::default();
-    unsafe {
-        let _ = GetCursorPos(&mut p);
-    }
-    log!("dock: {} só na bandeja; abrindo pelo ícone dela (sem abrir outra instância)", alvo_nome);
-    click(i, WM_LBUTTONUP, p);
-    true
+    Some((achado, por_nome, alvo_nome))
 }
 pub fn click(i: usize, button: u32, p: POINT) {
     let Some(c) = s().icons.get(i).cloned() else { return };

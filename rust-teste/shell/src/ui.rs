@@ -226,6 +226,11 @@ pub struct Surface {
     pub scale: f32,
     /// modo foto: onde a janela estaria (px de tela)
     pub foto_pos: (f32, f32),
+    /// desenhar na CPU (D2D1_RENDER_TARGET_TYPE_SOFTWARE). O alvo de DC padrão desenha na GPU e, no EndDraw, lê o
+    /// resultado de volta para o DIB esperando a GPU terminar tudo o que está na fila (vidro real, jogo): numa
+    /// superfície redesenhada na thread da interface (a barra de menus) isso travava 40-100 ms e todas as animações
+    /// do Shell pulavam quadros. Uma faixa fina com texto e ícones sai rápido na CPU e nunca espera a GPU
+    pub software: bool,
 }
 pub fn begin(s: &mut Surface, w: i32, h: i32, scale: f32) -> Option<ID2D1RenderTarget> {
     let (w, h) = (w.max(1), h.max(1));
@@ -239,20 +244,40 @@ pub fn begin(s: &mut Surface, w: i32, h: i32, scale: f32) -> Option<ID2D1RenderT
         }
         if s.w != w || s.h != h || s.mem.is_invalid() {
             s.rt = None;
-            if !s.dib.is_invalid() {
-                let _ = DeleteObject(s.dib);
-            }
             if s.mem.is_invalid() {
                 s.mem = CreateCompatibleDC(None);
             }
+            if s.mem.is_invalid() {
+                return None;
+            }
             let bi = BITMAPINFO { bmiHeader: BITMAPINFOHEADER { biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32, biWidth: w, biHeight: -h, biPlanes: 1, biBitCount: 32, biCompression: BI_RGB.0, ..Default::default() }, ..Default::default() };
-            s.dib = CreateDIBSection(s.mem, &bi, DIB_RGB_COLORS, &mut s.bits, None, 0).unwrap_or_default();
-            SelectObject(s.mem, s.dib);
+            let mut new_bits = std::ptr::null_mut();
+            let Ok(new_dib) = CreateDIBSection(s.mem, &bi, DIB_RGB_COLORS, &mut new_bits, None, 0) else { return None };
+            if new_dib.is_invalid() || new_bits.is_null() {
+                if !new_dib.is_invalid() {
+                    let _ = DeleteObject(new_dib);
+                }
+                return None;
+            }
+            let old_dib = s.dib;
+            // Select the new bitmap before deleting the old one so GDI frees it instead of failing silently.
+            SelectObject(s.mem, new_dib);
+            if !old_dib.is_invalid() {
+                let _ = DeleteObject(old_dib);
+            }
+            s.dib = new_dib;
+            s.bits = new_bits;
             s.w = w;
             s.h = h;
         }
         if s.rt.is_none() {
-            let props = D2D1_RENDER_TARGET_PROPERTIES { pixelFormat: D2D1_PIXEL_FORMAT { format: DXGI_FORMAT_B8G8R8A8_UNORM, alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED }, dpiX: 96.0, dpiY: 96.0, ..Default::default() };
+            let props = D2D1_RENDER_TARGET_PROPERTIES {
+                r#type: if s.software { D2D1_RENDER_TARGET_TYPE_SOFTWARE } else { D2D1_RENDER_TARGET_TYPE_DEFAULT },
+                pixelFormat: D2D1_PIXEL_FORMAT { format: DXGI_FORMAT_B8G8R8A8_UNORM, alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED },
+                dpiX: 96.0,
+                dpiY: 96.0,
+                ..Default::default()
+            };
             let rt = d2d().CreateDCRenderTarget(&props).ok()?;
             rt.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
             s.rt = Some(rt);
@@ -298,11 +323,12 @@ pub fn end(s: &mut Surface, layered: bool, pos: POINT) {
 pub fn free(s: &mut Surface) {
     unsafe {
         s.rt = None;
-        if !s.dib.is_invalid() {
-            let _ = DeleteObject(s.dib);
-        }
+        // DeleteDC first so s.dib is no longer selected when DeleteObject runs.
         if !s.mem.is_invalid() {
             let _ = DeleteDC(s.mem);
+        }
+        if !s.dib.is_invalid() {
+            let _ = DeleteObject(s.dib);
         }
     }
     let h = s.hwnd;
@@ -2213,6 +2239,7 @@ pub fn bitmap(rt: &ID2D1RenderTarget, w: u32, h: u32, bgra: &[u8]) -> Option<ID2
 }
 // ---------------------------------------------------------------------------
 // imagens do shell
+#[derive(Clone)]
 pub struct Img {
     pub w: u32,
     pub h: u32,
@@ -2561,12 +2588,17 @@ pub fn pasta_do_pacote(familia: &str) -> Option<String> {
         Some(from_w(&p))
     }
 }
+fn logo_do_manifesto_attr<'a>(man: &'a str, app_id: &str) -> Option<&'a str> {
+    // o Square44x44Logo da <Application Id="..."> deste app (ou o primeiro do manifesto); o Id pode vir em minúsculas (#1271)
+    let man_low = man.to_ascii_lowercase();
+    let alvo = format!("id=\"{}\"", app_id.to_ascii_lowercase());
+    let bloco = man_low.find(&alvo).map(|i| &man[i..]).unwrap_or(man);
+    let k = bloco.to_ascii_lowercase().find("square44x44logo=\"")? + "square44x44logo=\"".len();
+    Some(&bloco[k..k + bloco[k..].find('"')?])
+}
 fn logo_do_manifesto(man: &str, app_id: &str, dir: &str, px: i32) -> Option<Img> {
     let dir = dir.to_string();
-    // o Square44x44Logo da <Application Id="..."> deste app (ou o primeiro do manifesto)
-    let bloco = man.find(&format!("Id=\"{app_id}\"")).map(|i| &man[i..]).unwrap_or(&man);
-    let k = bloco.find("Square44x44Logo=\"")? + "Square44x44Logo=\"".len();
-    let logo = &bloco[k..k + bloco[k..].find('"')?];
+    let logo = logo_do_manifesto_attr(man, app_id)?;
     let (pasta, nome) = match logo.rfind(['\\', '/']) {
         Some(i) => (format!("{dir}\\{}", &logo[..i].replace('/', "\\")), &logo[i + 1..]),
         None => (dir.clone(), logo),
@@ -3547,5 +3579,14 @@ mod normalize_tests {
         normalize_mac_icon(&mut img);
         let (_, y0, _, y1) = solid_bbox(&img);
         assert!(y0 <= 4 && y1 >= 251, "y0={y0}, y1={y1}");
+    }
+
+    #[test]
+    fn logo_do_manifesto_ignora_maiusculas_no_app_id() {
+        let man = r#"<Applications>
+            <Application Id="First.App"><uap:VisualElements Square44x44Logo="Assets\First.png" /></Application>
+            <Application Id="Microsoft.Windows.ImmersiveControlPanel"><uap:VisualElements Square44x44Logo="Assets\Settings.png" /></Application>
+        </Applications>"#;
+        assert_eq!(logo_do_manifesto_attr(man, "microsoft.windows.immersivecontrolpanel"), Some(r"Assets\Settings.png"));
     }
 }

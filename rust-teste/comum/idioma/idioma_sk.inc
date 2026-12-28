@@ -3476,3 +3476,7 @@
 { L"Pausa", L"Prestávka" },
 { L"Tempo de Descanso", L"Čas v pokoji" },
 { L"Limite de Tempo", L"Časový limit" },
+{ L"Nem sempre", L"Nie vždy" },
+{ L"O Windows não deixou bloquear a tela. Este computador continua desbloqueado.", L"Windows nedovolil zamknúť obrazovku. Tento počítač zostáva odomknutý." },
+{ L"A tela não foi bloqueada", L"Obrazovka nebola zamknutá" },
+{ L"Não consegui bloquear a tela", L"Nepodarilo sa mi zamknúť obrazovku" },
