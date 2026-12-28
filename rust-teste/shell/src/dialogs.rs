@@ -973,6 +973,23 @@ fn q(s: &str) -> String {
     r.push('"');
     r
 }
+// Mesmo protocolo do Finder e de dialogo/src/lib.rs. Uma reserva travada ainda tem
+// HWND e processo válidos. Testar antes de enfileirar o pedido de Abrir/Salvar.
+unsafe fn pedir_reserva(spare: HWND, cd: &COPYDATASTRUCT) -> bool {
+    if SendMessageTimeoutW(spare, WM_NULL, WPARAM(0), LPARAM(0), SMTO_ABORTIFHUNG, 1000, None).0 == 0 {
+        return false;
+    }
+    SetLastError(WIN32_ERROR(0));
+    let mut ok = 0usize;
+    let sent = SendMessageTimeoutW(spare, WM_COPYDATA, WPARAM(0), LPARAM(cd as *const _ as isize), SMTO_ABORTIFHUNG, 30000, Some(&mut ok));
+    if sent.0 != 0 {
+        return ok != 0;
+    }
+    // A reserva pode ter aceitado e aberto a janela antes de responder (Ableton).
+    // Não esperar para sempre pelo processo de uma reserva ainda escondida (#1285).
+    GetLastError() == ERROR_TIMEOUT && IsWindowVisible(spare).as_bool()
+}
+
 /// atende a janela e, se a mesma thread abriu outra enquanto isso (aninhada), depois atende aquela
 fn serve(r: Request) {
     let mut proxima = Some(r);
@@ -1025,15 +1042,7 @@ fn serve_um(mut r: Request) -> Option<Request> {
             let cw = wz(&cmd);
             let cd = COPYDATASTRUCT { dwData: 0x4152_5156, cbData: (cw.len() * 2) as u32, lpData: cw.as_ptr() as *mut _ }; // 'ARQV'
             if !proc_.is_invalid() {
-                // reserva ocupada (ainda se preparando): o pedido fica na fila dela; esgotar o tempo não é recusa (antes
-                // apareciam DUAS janelas de salvar no Ableton)
-                SetLastError(WIN32_ERROR(0));
-                let mut ok = 0usize;
-                let sent = SendMessageTimeoutW(spare, WM_COPYDATA, WPARAM(0), LPARAM(&cd as *const _ as isize), SMTO_ABORTIFHUNG, 3000, Some(&mut ok)).0 != 0;
-                let tarde = !sent && GetLastError() == ERROR_TIMEOUT && IsWindow(spare).as_bool();
-                if tarde {
-                    log!("  reserva do Finder demorou; o pedido segue com ela");
-                } else if !sent || ok == 0 {
+                if !pedir_reserva(spare, &cd) {
                     let _ = CloseHandle(proc_);
                     proc_ = HANDLE::default();
                 }
@@ -1048,7 +1057,8 @@ fn serve_um(mut r: Request) -> Option<Request> {
         }
         let mut via_spare = !proc_.is_invalid();
         if proc_.is_invalid() {
-            let mut c = wz(&cmd);
+            // O Finder novo também encaminha para a reserva por padrão. Não repetir a tentativa.
+            let mut c = wz(&format!("{cmd} --new-instance"));
             let si = STARTUPINFOW { cb: std::mem::size_of::<STARTUPINFOW>() as u32, ..Default::default() };
             let mut pi = PROCESS_INFORMATION::default();
             if CreateProcessW(None, PWSTR(c.as_mut_ptr()), None, None, false, PROCESS_CREATION_FLAGS(0), None, None, &si, &mut pi).is_ok() {
@@ -1442,6 +1452,28 @@ pub fn stop() {
 #[cfg(test)]
 mod dialogs_tests {
     use super::*;
+
+    #[test]
+    fn unresponsive_spare_does_not_take_the_picker_request() {
+        let (ready, hwnd) = std::sync::mpsc::channel();
+        let (done, wait) = std::sync::mpsc::channel();
+        let thread = std::thread::spawn(move || unsafe {
+            let instance = comum::windows::Win32::System::LibraryLoader::GetModuleHandleW(None).unwrap();
+            let h = CreateWindowExW(
+                WINDOW_EX_STYLE::default(), w!("STATIC"), w!("Hidden spare"), WS_POPUP,
+                0, 0, 1, 1, None, None, instance, None,
+            ).unwrap();
+            ready.send(hk(h)).unwrap();
+            // Não bombeia mensagens, mas continua viva e com HWND válido.
+            let _ = wait.recv_timeout(Duration::from_secs(5));
+            DestroyWindow(h).unwrap();
+        });
+        let spare = hw(hwnd.recv().unwrap());
+        let accepted = unsafe { pedir_reserva(spare, &COPYDATASTRUCT::default()) };
+        done.send(()).unwrap();
+        thread.join().unwrap();
+        assert!(!accepted);
+    }
 
     #[test]
     fn file_view_control_types_accept_list_datagrid_and_table() {
