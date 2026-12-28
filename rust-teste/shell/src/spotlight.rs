@@ -1018,6 +1018,7 @@ fn load_apps() {
                     let Some(item) = it[0].take() else { break };
                     let (Ok(name), Ok(parse)) = (item.GetDisplayName(SIGDN_NORMALDISPLAY), item.GetDisplayName(SIGDN_PARENTRELATIVEPARSING)) else { continue };
                     let (n, p) = (from_w(name.as_wide()), from_w(parse.as_wide()));
+                    let n = launchpad::nome_apps_folder(n, &p);
                     CoTaskMemFree(Some(name.0 as *const c_void));
                     CoTaskMemFree(Some(parse.0 as *const c_void));
                     // atalho do Menu Iniciar para um programa que não existe mais: fica de fora
@@ -1042,7 +1043,7 @@ fn load_apps() {
         }
         let le = exe.to_lowercase();
         let nm = tr(name);
-        // o app do Windows com o mesmo nome (Relógio, Terminal) sai: ficava duas vezes no Apps (Discord, Saar)
+        // o app do Windows com o mesmo nome (Relógio) sai: ficava duas vezes no Apps (Discord, Saar)
         let ln = fold(&nm);
         found.retain(|a| a.parsing.to_lowercase() != le && a.lower != ln);
         found.push(LApp { lower: fold(&nm), name: nm, parsing: exe, words: fold(&format!("{words} {name}")), ..Default::default() });
