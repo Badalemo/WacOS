@@ -1159,10 +1159,21 @@ pub fn lead_w(i: &Info) -> f32 {
 pub fn vazio_a_mostra(i: &mut Info) -> bool {
     i.vazio_x1 > i.vazio_x0 && !(unsafe { GetAsyncKeyState(VK_LBUTTON.0 as i32) } < 0 && ponteiro_na_barra(i))
 }
+/// altura (pt) da área desenhada da barra própria, reservando a última linha de 1 px para o separador inferior
+pub fn bar_content_h(i: &Info, hh: f32) -> f32 {
+    bar_content_h_pt(i.custom, i.bar_h, scale(i.owner), hh)
+}
+fn bar_content_h_pt(custom: bool, bar_h: i32, sc: f32, hh: f32) -> f32 {
+    if custom && bar_h > 1 {
+        ((bar_h - 1) as f32 / sc).min(hh)
+    } else {
+        hh
+    }
+}
 /// altura (pt) do centro dos botões: no meio da barra do app (a linha das abas no Chrome, como no Mac)
 pub fn lights_y(i: &Info, hh: f32) -> f32 {
     if i.custom && i.bar_h != 0 {
-        return i.bar_h as f32 / scale(i.owner) / 2.0;
+        return bar_content_h(i, hh) / 2.0;
     }
     hh / 2.0
 }
@@ -1646,15 +1657,16 @@ unsafe fn paint_conteudo(i: &mut Info, rt: &ID2D1RenderTarget, b: &ID2D1SolidCol
         } else {
             0.0
         };
+        let ch = bar_content_h(i, hh);
         if !i.sem_botoes_dir && patch_left(i) > 0.0 {
             // gancho das abas: até depois do traço separador do Chrome, e com a linha de 1 px do topo dele por cima,
             // para a faixa não parecer uma caixa à parte na linha das abas
             let pl = patch_left(i) + i.sep_ext.max(0) as f32 / sc;
             if i.borda_topo != CLR_INVALID && i.borda_topo != i.left_color && !i.phoenix {
-                fill(i.borda_topo, rf(borda, borda, pl, hh), true);
-                fill(i.left_color, rf(borda, borda + 1.0 / sc, pl, hh), true);
+                fill(i.borda_topo, rf(borda, borda, pl, ch), true);
+                fill(i.left_color, rf(borda, borda + 1.0 / sc, pl, ch), true);
             } else {
-                fill(i.left_color, rf(borda, borda, pl, hh), true);
+                fill(i.left_color, rf(borda, borda, pl, ch), true);
             }
         }
         // por cima dos botões do Windows: canto reto. Quem arredonda a janela é o DWM; o nosso arco de 8 pt não casava com o
@@ -1664,10 +1676,10 @@ unsafe fn paint_conteudo(i: &mut Info, rt: &ID2D1RenderTarget, b: &ID2D1SolidCol
             // Zen sem botões do Windows à direita: a cor do próprio topo é a medida à esquerda
             let c = if i.sem_botoes_dir { i.left_color } else { i.right_color };
             if i.phoenix {
-                fill(c, rf(ww - pr, borda, ww - borda, hh), false);
+                fill(c, rf(ww - pr, borda, ww - borda, ch), false);
             } else {
                 b.SetColor(&cor_d2d(c, 1.0));
-                rt.FillRectangle(&rf(ww - pr, 0.0, ww, hh), b);
+                rt.FillRectangle(&rf(ww - pr, 0.0, ww, ch), b);
             }
         }
         // Edge: o vazio da linha das abas entre o "+" e a faixa da direita ele não desenha (preto puro, medido na
@@ -1675,9 +1687,8 @@ unsafe fn paint_conteudo(i: &mut Info, rt: &ID2D1RenderTarget, b: &ID2D1SolidCol
         if vazio_a_mostra(i) {
             let fr = frame_rect(owner);
             let ox = (fr.left - r.left) as f32 / sc;
-            let bh = if i.bar_h > 0 { i.bar_h as f32 / sc } else { hh };
             b.SetColor(&cor_d2d(i.left_color, 1.0));
-            rt.FillRectangle(&rf(ox + i.vazio_x0 as f32 / sc, 0.0, ox + i.vazio_x1 as f32 / sc, bh.min(hh)), b);
+            rt.FillRectangle(&rf(ox + i.vazio_x0 as f32 / sc, 0.0, ox + i.vazio_x1 as f32 / sc, ch), b);
         }
         if i.filho {
             // o grupo movido e o ˅ (cópias da foto do app), no lugar deles na faixa
@@ -1808,6 +1819,10 @@ unsafe fn paint_conteudo(i: &mut Info, rt: &ID2D1RenderTarget, b: &ID2D1SolidCol
     let st = i.style as u32;
     let can = [true, st & WS_MINIMIZEBOX.0 != 0, st & WS_MAXIMIZEBOX.0 != 0];
     let (_, _, lr) = lights_layout(i);
+    let clip_lights = i.custom && i.bar_h > 1;
+    if clip_lights {
+        rt.PushAxisAlignedClip(&rf(0.0, 0.0, ww, bar_content_h(i, hh)), D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+    }
     for k in 0..3 {
         let c = pt(light_x(i, k, ww), lights_y(i, hh));
         let lit = (i.active || i.hover_lights) && can[k];
@@ -1856,6 +1871,9 @@ unsafe fn paint_conteudo(i: &mut Info, rt: &ID2D1RenderTarget, b: &ID2D1SolidCol
         } else {
             comum::draw_strokes(rt, b, &[(pt(c.x - 3.2, c.y), pt(c.x + 3.2, c.y)), (pt(c.x, c.y - 3.2), pt(c.x, c.y + 3.2))], 1.3, None);
         }
+    }
+    if clip_lights {
+        rt.PopAxisAlignedClip();
     }
     // título centralizado
     let t = window_text(owner);
@@ -2899,5 +2917,19 @@ mod testes_menu_local {
             DestroyWindow(normal).unwrap();
             UnregisterClassW(classe, inst).unwrap();
         }
+    }
+
+    #[test]
+    fn bar_content_h_reserva_separador_de_1px() {
+        // 150% scaling: bar_h = 42 px (28 pt), botoes_h = 44 px (29.33 pt) -> conteúdo fica em 41 px (27.33 pt)
+        let ch = bar_content_h_pt(true, 42, 1.5, 44.0 / 1.5);
+        assert!((ch * 1.5 - 41.0).abs() < 0.01);
+        // 100% scaling: bar_h = 32 px, hh = 32 pt -> 31 px
+        assert!((bar_content_h_pt(true, 32, 1.0, 32.0) - 31.0).abs() < 0.01);
+        // não passa de hh quando a janela já é mais baixa
+        assert!((bar_content_h_pt(true, 48, 1.5, 28.0) - 28.0).abs() < 0.01);
+        // barras nativas (não custom) e bar_h <= 1 ficam inalteradas
+        assert!((bar_content_h_pt(false, 42, 1.5, 44.0 / 1.5) - 44.0 / 1.5).abs() < 0.01);
+        assert!((bar_content_h_pt(true, 0, 1.5, 32.0) - 32.0).abs() < 0.01);
     }
 }
