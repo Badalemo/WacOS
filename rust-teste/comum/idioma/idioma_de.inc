@@ -1686,3 +1686,7 @@
 { L"Enter de novo para encerrar todos|Press Enter again to kill all", L"Erneut Enter, um alle zu beenden" },
 { L"Liquid Glass leve", L"Leichtes Liquid Glass" },
 { L"No Modo leve, o vidro mostra e dobra o que está atrás, como o vidro real. Quem desenha é o Windows, então quase não usa o processador; usa um pouco mais a placa de vídeo do que o vidro fosco.", L"Im Leichtmodus zeigt und bricht das Glas, was dahinter liegt, wie echtes Glas. Windows zeichnet es, daher wird der Prozessor kaum belastet; die Grafikkarte wird etwas stärker genutzt als bei mattiertem Glas." },
+{ L"Nem sempre", L"Nicht immer" },
+{ L"O Windows não deixou bloquear a tela. Este computador continua desbloqueado.", L"Windows hat das Sperren des Bildschirms nicht zugelassen. Dieser Computer ist weiterhin entsperrt." },
+{ L"A tela não foi bloqueada", L"Der Bildschirm wurde nicht gesperrt" },
+{ L"Não consegui bloquear a tela", L"Ich konnte den Bildschirm nicht sperren" },

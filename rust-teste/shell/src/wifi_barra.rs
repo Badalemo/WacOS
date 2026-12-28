@@ -1545,7 +1545,7 @@ fn paint() {
     }
     let k = sc();
     let (wpx, hpx) = ((st.mw * k).round() as i32, (panel_h() * k).round() as i32);
-    let mo = anim::panel_in(anim::now() - st.open_at);
+    let mo = anim::painel_barra(anim::now() - st.open_at);
     let Some(dc) = ui::gpu_begin(&mut st.g.s, wpx, hpx, k) else { return };
     unsafe { paint_on(&dc, mo.fade) };
     ui::gpu_end(&mut st.g.s);
@@ -1724,7 +1724,7 @@ unsafe extern "system" fn proc_(h: HWND, m: u32, w_: WPARAM, l: LPARAM) -> LRESU
             }
 
             paint();
-            let anim_busy = !anim::panel_in(now - st.open_at).done
+            let anim_busy = !anim::painel_barra(now - st.open_at).done
                 || (sw_target - st.sw_pos).abs() > 0.005
                 || (st.scroll_target - st.scroll_y).abs() > 0.3
                 || st.connecting_ssid.is_some();

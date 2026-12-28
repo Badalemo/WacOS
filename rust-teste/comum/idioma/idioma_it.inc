@@ -1686,3 +1686,7 @@
 { L"Enter de novo para encerrar todos|Press Enter again to kill all", L"Invio di nuovo per terminarli tutti" },
 { L"Liquid Glass leve", L"Liquid Glass leggero" },
 { L"No Modo leve, o vidro mostra e dobra o que está atrás, como o vidro real. Quem desenha é o Windows, então quase não usa o processador; usa um pouco mais a placa de vídeo do que o vidro fosco.", L"In modalità leggera, il vetro mostra e curva ciò che c’è dietro, come il vetro reale. Lo disegna Windows, quindi usa pochissimo il processore; usa la scheda grafica un po’ più del vetro smerigliato." },
+{ L"Nem sempre", L"Non sempre" },
+{ L"O Windows não deixou bloquear a tela. Este computador continua desbloqueado.", L"Windows non ha consentito di bloccare lo schermo. Questo computer è ancora sbloccato." },
+{ L"A tela não foi bloqueada", L"Lo schermo non è stato bloccato" },
+{ L"Não consegui bloquear a tela", L"Non sono riuscito a bloccare lo schermo" },

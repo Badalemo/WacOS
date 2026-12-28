@@ -106,7 +106,10 @@ fn b64(bytes: &[u8]) -> String {
 }
 pub fn ps_encoded(script: &str) -> String {
     let bytes: Vec<u8> = script.encode_utf16().flat_map(|c| c.to_le_bytes()).collect();
-    format!("-NoProfile -NonInteractive -ExecutionPolicy Bypass -WindowStyle Hidden -EncodedCommand {}", b64(&bytes))
+    // Callers already hide the console via CREATE_NO_WINDOW (ps_saida) or SW_HIDE (admin_ps_result).
+    // Passing `-WindowStyle Hidden` on powershell.exe's command line is redundant and causes security
+    // software / AV heuristics to terminate the process immediately (exit -1), breaking Windows Update checks.
+    format!("-NoProfile -NonInteractive -ExecutionPolicy Bypass -EncodedCommand {}", b64(&bytes))
 }
 /// roda um script do PowerShell como administrador (o Windows mostra o pedido de permissão), espera numa thread e
 /// refaz a página no fim
@@ -172,17 +175,23 @@ impl Escondido for std::process::Command {
             v
         });
         let t0 = std::time::Instant::now();
+        let mut timed_out = false;
         loop {
             if let Ok(Some(_)) = ch.try_wait() {
                 break;
             }
             if t0.elapsed().as_millis() as u32 > ms {
+                timed_out = true;
                 let _ = ch.kill();
+                let _ = ch.wait();
                 break;
             }
             std::thread::sleep(std::time::Duration::from_millis(50));
         }
         let v = leitor.join().ok()?;
+        if timed_out {
+            return None;
+        }
         Some(String::from_utf8_lossy(&v).trim_start_matches('\u{feff}').to_string())
     }
 }
@@ -242,4 +251,16 @@ pub fn nome_exe(caminho: &str) -> String {
         }
     }
     base
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ps_encoded_omits_windowstyle_hidden_flag() {
+        let args = ps_encoded("Write-Output OK");
+        assert!(!args.contains("-WindowStyle"));
+        assert!(args.starts_with("-NoProfile -NonInteractive -ExecutionPolicy Bypass -EncodedCommand "));
+    }
 }

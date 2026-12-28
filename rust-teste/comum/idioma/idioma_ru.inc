@@ -1690,3 +1690,7 @@
 { L"Enter de novo para encerrar todos|Press Enter again to kill all", L"Нажмите Enter ещё раз, чтобы завершить все" },
 { L"Liquid Glass leve", L"Облегчённое Liquid Glass" },
 { L"No Modo leve, o vidro mostra e dobra o que está atrás, como o vidro real. Quem desenha é o Windows, então quase não usa o processador; usa um pouco mais a placa de vídeo do que o vidro fosco.", L"В облегчённом режиме стекло показывает и преломляет то, что находится за ним, как настоящее стекло. Его рисует Windows, поэтому процессор почти не используется, а видеокарта нагружается немного больше, чем с матовым стеклом." },
+{ L"Nem sempre", L"Не всегда" },
+{ L"O Windows não deixou bloquear a tela. Este computador continua desbloqueado.", L"Windows не разрешила заблокировать экран. Этот компьютер по-прежнему разблокирован." },
+{ L"A tela não foi bloqueada", L"Экран не заблокирован" },
+{ L"Não consegui bloquear a tela", L"Не удалось заблокировать экран" },

@@ -588,7 +588,7 @@ fn configurar(id: u32, ctl: ICoreWebView2Controller) {
                         return Ok(());
                     }
                     paginas_com_erro().remove(&id);
-                    crate::log(&format!("aba {id}: navegando para {u}"));
+                    crate::log(&format!("aba {id}: navegando para {}", dados::para_log(&u, a().privado)));
                     postar(Ev::Navegando(id, u));
                 }
                 Ok(())
@@ -649,7 +649,7 @@ fn configurar(id: u32, ctl: ICoreWebView2Controller) {
                         }
                     }
                     let fonte = w.as_ref().map(|w| texto_de(|p| w.Source(p))).unwrap_or_default();
-                    crate::log(&format!("aba {id}: navegação terminou {} (erro {}, http {http}) em {fonte}", if ok.as_bool() { "bem" } else { "MAL" }, st.0));
+                    crate::log(&format!("aba {id}: navegação terminou {} (erro {}, http {http}) em {}", if ok.as_bool() { "bem" } else { "MAL" }, st.0, dados::para_log(&fonte, a().privado)));
                     // a página de erro do motor (com o desenho do Edge) nunca aparece: no lugar, a do Safari. Não
                     // para navegações trocadas por outra (a página foi para outro endereço) nem canceladas
                     let atual = ultima_navegacao().get(&id).copied().unwrap_or(nav) == nav;
@@ -867,7 +867,7 @@ fn configurar(id: u32, ctl: ICoreWebView2Controller) {
                     }
                     let pagina = a().aba(id).map(|t| t.url.clone()).unwrap_or_default();
                     let Some(r) = dados::rastreador_de(&u).map(str::to_string) else { return Ok(()) };
-                    crate::log(&format!("aba {id}: rastreador bloqueado {u} (página {pagina})"));
+                    crate::log(&format!("aba {id}: rastreador bloqueado {} (página {})", dados::para_log(&u, a().privado), dados::para_log(&pagina, a().privado)));
                     if let Some(env) = a().env.clone() {
                         let frase = wz("Blocked");
                         let cab = wz("");

@@ -235,7 +235,7 @@ struct App {
     done_expr: Vec<Tok>,
     ans: f64,
     rep_op: String,
-    rep_val: f64,
+    rep_val: V,
     rep_ok: bool,
     mem: f64,
     stack: Vec<f64>,
@@ -307,7 +307,7 @@ fn parse_toks(s: &str) -> Vec<Tok> {
         .collect()
 }
 fn save_history() {
-    if app2d::modo_foto() {
+    if cfg!(test) || app2d::modo_foto() {
         return;
     }
     let linhas: Vec<String> = a().hist.iter().map(|h| format!("{:e}\t{}", h.val, serialize_toks(&h.toks))).collect();
@@ -420,7 +420,11 @@ fn gamma(x: f64) -> f64 {
         s += g / (x + i as f64);
     }
     let t = x + 7.5;
-    (2.0 * PI).sqrt() * t.powf(x + 0.5) * (-t).exp() * s
+    if x >= 171.0 {
+        return f64::INFINITY;
+    }
+    let half_power = t.powf((x + 0.5) * 0.5);
+    (2.0 * PI).sqrt() * s * (half_power * (-t).exp()) * half_power
 }
 fn func(f: &str, x: f64) -> f64 {
     func_in_units(f, x, a().rad)
@@ -515,6 +519,9 @@ fn keeps_small_scientific_results_and_exact_degree_axes() {
     assert!(func_in_units("sin", -1e-20, false) < 0.0);
 }
 fn yroot(x: f64, y: f64) -> f64 {
+    if y == 0.0 {
+        return f64::NAN;
+    }
     if x < 0.0 && y.abs() % 2.0 == 1.0 {
         -(-x).powf(1.0 / y)
     } else {
@@ -546,7 +553,7 @@ struct Parser<'a> {
     i: usize,
     err: bool,
 }
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Default)]
 struct V {
     v: f64,
     pct: bool,
@@ -653,7 +660,10 @@ impl<'a> Parser<'a> {
         }
     }
 }
-fn eval(mut t: Vec<Tok>) -> Option<f64> {
+fn eval(t: Vec<Tok>) -> Option<f64> {
+    eval_value(t).map(|result| result.v)
+}
+fn eval_value(mut t: Vec<Tok>) -> Option<V> {
     loop {
         let Some(b) = t.last() else { return None };
         if matches!(b.k, TK::Op | TK::Neg | TK::Pow | TK::YRoot | TK::LogY | TK::Func | TK::LP) || (b.k == TK::Num && (b.s == "-" || b.s.is_empty())) {
@@ -667,7 +677,7 @@ fn eval(mut t: Vec<Tok>) -> Option<f64> {
     while p.i < t.len() && t[p.i].k == TK::RP {
         p.i += 1;
     }
-    (!p.err && p.i >= t.len()).then_some(v.v)
+    (!p.err && p.i >= t.len()).then_some(v)
 }
 fn has_operation(t: &[Tok]) -> bool {
     t.len() >= 2 && t.iter().any(|k| !matches!(k.k, TK::Num | TK::Val | TK::Neg))
@@ -1518,8 +1528,16 @@ fn std_equals() {
         if !a.rep_ok || !a.ans.is_finite() {
             return;
         }
-        let e = vec![tk(TK::Val, "", a.ans, false), tk(TK::Op, &a.rep_op, 0.0, false), tk(TK::Val, "", a.rep_val, false)];
-        a.ans = bin(&a.rep_op.clone(), a.ans, a.rep_val);
+        let mut e = vec![tk(TK::Val, "", a.ans, false), tk(TK::Op, &a.rep_op, 0.0, false)];
+        let mut rhs = a.rep_val.v;
+        if a.rep_val.pct && matches!(a.rep_op.as_str(), "+" | "−") {
+            e.push(tk(TK::Val, "", rhs * 100.0, false));
+            e.push(tk(TK::Post, "%", 0.0, false));
+            rhs *= a.ans;
+        } else {
+            e.push(tk(TK::Val, "", rhs, false));
+        }
+        a.ans = bin(&a.rep_op, a.ans, rhs);
         a.done_expr = e.clone();
         add_history(e, self::a().ans);
         return;
@@ -1535,7 +1553,7 @@ fn std_equals() {
             TK::RP => d += 1,
             TK::LP => d -= 1,
             TK::Op if d == 0 && i > 0 => {
-                if let Some(rv) = eval(a.toks[i + 1..].to_vec()) {
+                if let Some(rv) = eval_value(a.toks[i + 1..].to_vec()) {
                     a.rep_ok = true;
                     a.rep_op = a.toks[i].s.clone();
                     a.rep_val = rv;
@@ -1632,12 +1650,19 @@ fn std_press(id: i32) {
                 return;
             }
             if b.k == TK::Op {
-                b.s = op.into();
+                if id == K_SUB {
+                    t.push(tk(TK::Neg, "", 0.0, false));
+                } else {
+                    b.s = op.into();
+                }
                 return;
             }
             if b.k == TK::Neg {
                 if id != K_SUB {
                     t.pop();
+                    if let Some(previous) = t.last_mut().filter(|p| p.k == TK::Op) {
+                        previous.s = op.into();
+                    }
                 }
                 return;
             }
@@ -2880,8 +2905,41 @@ fn char_key(c: char) -> i32 {
         _ => -1,
     }
 }
+fn pasted_chars(t: &str, decimal: char, group: char) -> Option<Vec<char>> {
+    let is_mark = |c: char| matches!(c, '.' | ',');
+    let mut chars = t.chars().take(200).peekable();
+    let mut result = Vec::new();
+    while let Some(c) = chars.next() {
+        let starts_number = c.is_ascii_digit() || (is_mark(c) && chars.peek().is_some_and(|n| n.is_ascii_digit()));
+        if !starts_number {
+            if !is_mark(c) {
+                result.push(c);
+            }
+            continue;
+        }
+        let mut number = String::from(c);
+        while let Some(&next) = chars.peek() {
+            let mut ahead = chars.clone();
+            ahead.next();
+            let joins = next.is_ascii_digit() || (is_mark(next) && ahead.peek().is_some_and(|n| n.is_ascii_digit() || is_mark(*n)));
+            if !joins {
+                break;
+            }
+            number.push(next);
+            chars.next();
+        }
+        let normalized = unidades::normalized_number(&number, group)?;
+        result.extend(normalized.chars().map(|c| if c == '.' { decimal } else { c }));
+    }
+    Some(result)
+}
 fn paste_text(t: &str) {
-    let ch: Vec<char> = t.chars().take(200).collect();
+    let ch: Vec<char> = if a().mode == Mode::Prog {
+        t.chars().take(200).collect()
+    } else {
+        let Some(chars) = pasted_chars(t, a().dec, a().grp) else { return };
+        chars
+    };
     for i in 0..ch.len() {
         let c = ch[i];
         if c == a().grp && a().grp != a().dec && a().mode != Mode::Prog {
@@ -2896,7 +2954,9 @@ fn paste_text(t: &str) {
             press(k);
         }
     }
-    invalidate();
+    if !cfg!(test) {
+        invalidate();
+    }
 }
 fn set_mode(m: Mode) {
     if m == a().mode {
@@ -3557,7 +3617,7 @@ fn main() {
         done_expr: Vec::new(),
         ans: 0.0,
         rep_op: String::new(),
-        rep_val: 0.0,
+        rep_val: V::default(),
         rep_ok: false,
         mem: 0.0,
         stack: Vec::new(),
@@ -3735,7 +3795,7 @@ mod testes {
             done_expr: Vec::new(),
             ans: 0.0,
             rep_op: String::new(),
-            rep_val: 0.0,
+            rep_val: V::default(),
             rep_ok: false,
             mem: 0.0,
             stack: Vec::new(),
@@ -3759,10 +3819,63 @@ mod testes {
         });
     }
     #[test]
+    fn roots_and_factorials_respect_numeric_limits() {
+        for value in [0.0, 1.0, 8.0, -8.0] {
+            assert!(yroot(value, 0.0).is_nan());
+            assert!(yroot(value, -0.0).is_nan());
+        }
+        assert!((yroot(-8.0, 3.0) + 2.0).abs() < 1e-12);
+        assert!(yroot(-8.0, 2.0).is_nan());
+        for (x, expected) in [(150.5, 7.014914303781553e263), (170.5, 9.483367566824801e307)] {
+            assert!((func_in_units("!", x, false) / expected - 1.0).abs() < 1e-12);
+        }
+        assert!(func_in_units("!", 171.0, false).is_infinite());
+    }
+    #[test]
+    fn operator_after_unary_minus_replaces_the_pending_operator() {
+        assert_eq!(calc("5*-+2="), 7.0);
+        assert_eq!(calc("5+-*2="), 10.0);
+        assert_eq!(calc("8/-/2="), 4.0);
+        assert_eq!(calc("5*-2="), -10.0);
+    }
+    #[test]
+    fn pasted_punctuation_is_not_part_of_a_number() {
+        let pasted = |t: &str| pasted_chars(t, '.', ',').map(|c| c.into_iter().collect::<String>());
+        assert_eq!(pasted("Total, 500").as_deref(), Some("Total 500"));
+        assert_eq!(pasted("1,234.56, paid").as_deref(), Some("1234.56 paid"));
+        assert_eq!(pasted("12,34,567").as_deref(), Some("1234567"));
+        assert_eq!(pasted(".5+2.").as_deref(), Some(".5+2"));
+        assert_eq!(pasted("1,23,45"), None);
+        assert_eq!(pasted("1..2"), None);
+    }
+    #[test]
     fn contas() {
         assert_eq!(calc("2+3×4="), 14.0);
         assert_eq!(calc("(2+3)×4="), 20.0);
         assert_eq!(calc("50+10%="), 55.0);
+        for (expr, expected) in [
+            ("200+10%==", 242.0), ("200-10%==", 162.0), ("50+10%==", 60.5),
+            ("200*10%==", 2.0), ("200/10%==", 20000.0), ("2+3==", 8.0),
+            ("3*-2=", -6.0), ("3/-2=", -1.5), ("3--2=", 5.0), ("3+-2=", 1.0),
+            ("3*-(2+1)=", -9.0), ("3*-2^2=", -12.0),
+        ] {
+            assert_eq!(calc(expr), expected, "{expr}");
+            assert_eq!(eval(a().done_expr.clone()), Some(expected), "{expr}");
+        }
+        for (decimal, group, expr, expected) in [
+            (',', '.', "10.25*4", 41.0), ('.', ',', "3,14", 3.14),
+            (',', '.', "1.500", 1500.0), ('.', ',', "1.500", 1.5),
+            (',', '.', "0.001", 0.001), (',', '.', "2.5e-2", 0.025),
+            ('.', ',', "1.234,56+1,234.56", 2469.12), (',', '.', "3*-2", -6.0),
+        ] {
+            main_estado();
+            a().dec = decimal;
+            a().grp = group;
+            paste_text(expr);
+            assert_eq!(current_value(), expected, "{expr}");
+            paste_text("+1..2");
+            assert_eq!(current_value(), expected, "{expr}");
+        }
         assert_eq!(calc("2^10="), 1024.0);
         assert_eq!(calc("5!="), 120.0);
         assert!((calc("π") - PI).abs() < 1e-12);

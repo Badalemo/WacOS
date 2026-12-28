@@ -1929,3 +1929,7 @@
 { L"Enter de novo para encerrar todos|Press Enter again to kill all", L"اضغط Enter مرة أخرى لإنهاء الكل" },
 { L"Liquid Glass leve", L"Liquid Glass خفيف" },
 { L"No Modo leve, o vidro mostra e dobra o que está atrás, como o vidro real. Quem desenha é o Windows, então quase não usa o processador; usa um pouco mais a placa de vídeo do que o vidro fosco.", L"في الوضع الخفيف، يُظهر الزجاج ما خلفه ويكسره مثل الزجاج الحقيقي. يتولى Windows الرسم، لذا لا يكاد يستخدم المعالج، ويستخدم بطاقة الرسومات أكثر قليلًا من الزجاج الضبابي." },
+{ L"Nem sempre", L"ليس دائمًا" },
+{ L"O Windows não deixou bloquear a tela. Este computador continua desbloqueado.", L"لم يسمح Windows بقفل الشاشة. لا يزال هذا الكمبيوتر غير مقفل." },
+{ L"A tela não foi bloqueada", L"لم يتم قفل الشاشة" },
+{ L"Não consegui bloquear a tela", L"لم أتمكن من قفل الشاشة" },

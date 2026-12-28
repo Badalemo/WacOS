@@ -58,6 +58,28 @@ const HEAD_H: f32 = 28.0;
 const TILE: f32 = 86.0;
 const TILE_GAP: f32 = 10.0;
 const MAX_LIST_H: f32 = 470.0;
+/// space kept between the panel and the edges of the free area (menu bar, Dock)
+const EDGE_GAP: f32 = 12.0;
+/// The tallest list that fits a free area of `free_h` with `head` above the list. Issue #1328: on a small screen the full
+/// height didn't fit between the menu bar and the Dock, and the Apps panel covered the Dock
+fn list_height_that_fits(free_h: f32, head: f32) -> f32 {
+    (free_h - head - 2.0 * EDGE_GAP).clamp(160.0, MAX_LIST_H)
+}
+#[cfg(test)]
+mod list_height_tests {
+    use super::*;
+
+    #[test]
+    fn the_panel_stays_between_the_menu_bar_and_the_dock() {
+        let head = 97.0; // Golden Gate: the field, the line and the gap
+        assert_eq!(list_height_that_fits(900.0, head), MAX_LIST_H);
+        // 1366 x 768 at 125 %: 614 pt high, less the menu bar and the Dock
+        let free = 614.0 - 26.0 - 74.0;
+        let list = list_height_that_fits(free, head);
+        assert!(list < MAX_LIST_H && head + list + 2.0 * EDGE_GAP <= free);
+        assert_eq!(list_height_that_fits(100.0, head), 160.0); // still usable on an absurdly small area
+    }
+}
 const CHIPS_H: f32 = 42.0;
 const GG_BAR_W: f32 = 520.0;
 const LEO_ROW: f32 = 20.0;
@@ -381,6 +403,8 @@ struct S {
     field_h: f32,
     card_h: f32,
     win_h: f32,
+    /// the tallest the list can be on this monitor
+    list_max: f32,
     circ_gap: f32,
     gg_gap: f32,
     h: f32,
@@ -487,6 +511,7 @@ fn s() -> &'static mut S {
         field_h: 60.0,
         card_h: 66.0,
         win_h: 60.0 + 1.0 + MAX_LIST_H,
+        list_max: MAX_LIST_H,
         circ_gap: 12.0,
         gg_gap: 0.0,
         h: 60.0,
@@ -611,7 +636,22 @@ fn metricas() {
         st.field_h = 34.0;
         st.card_h = 20.0;
     }
-    st.win_h = st.field_h + 1.0 + st.gg_gap + MAX_LIST_H;
+    let head = st.field_h + 1.0 + st.gg_gap;
+    st.list_max = if st.foto.is_some() { MAX_LIST_H } else { list_height_that_fits(free_height(), head) };
+    st.win_h = head + st.list_max;
+}
+/// the height, in points, between the menu bar and the Dock on the monitor where the panel opens (the one of the pointer)
+fn free_height() -> f32 {
+    unsafe {
+        let mut c = POINT::default();
+        let _ = GetCursorPos(&mut c);
+        let hm = MonitorFromPoint(c, MONITOR_DEFAULTTOPRIMARY);
+        let mut mi = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
+        if !GetMonitorInfoW(hm, &mut mi).as_bool() {
+            return f32::MAX;
+        }
+        (mi.rcWork.bottom - mi.rcWork.top) as f32 / ui::scale_mon(hm)
+    }
 }
 // ---- texto
 /// sem acentos, para "configuracoes" achar "Configurações"
@@ -2362,7 +2402,7 @@ fn panel_h() -> f32 {
         return st.field_h;
     }
     let lt = list_top();
-    lt + (MAX_LIST_H - (lt - st.field_h - 1.0)).min(layout())
+    lt + (st.list_max - (lt - st.field_h - 1.0)).min(layout())
 }
 fn sc() -> f32 {
     if s().foto.is_some() {
@@ -3170,6 +3210,11 @@ unsafe fn paint_on(dc: &ID2D1DeviceContext, in_glass: bool, fade: f32, scale: f3
             dc.FillRectangle(&rf(cx + 0.5, fh / 2.0 - 16.0, cx + 2.5, fh / 2.0 + 16.0), &br);
         }
     }
+    if st.query.is_empty() && st.caret_on {
+        // the empty field already has the keyboard: the cursor blinks before the placeholder, as on the Mac (issue #1324)
+        br.SetColor(&p.sel);
+        dc.FillRectangle(&rf(field.left - 2.5, fh / 2.0 - 16.0, field.left - 0.5, fh / 2.0 + 16.0), &br);
+    }
     if mode_panel() && st.query.is_empty() && st.mode == 1 {
         // botão ⋯ (grade ou lista)
         let mr = if gg { fpw - 48.0 } else { w_ - 20.0 };
@@ -3516,7 +3561,7 @@ fn place_rect() -> RECT {
         } else {
             // issue #88: a 125 % (1080p) o painel Apps passava da área livre e caía em cima do Dock: sobe o que faltar
             let wk = mi.rcWork;
-            let folga = (12.0 * k).round() as i32;
+            let folga = (EDGE_GAP * k).round() as i32;
             if y + hpx > wk.bottom - folga {
                 y = (wk.top + folga).max(wk.bottom - folga - hpx);
             }
@@ -4004,25 +4049,8 @@ fn open_row_ex(rowi: i32, reveal: bool, admin: bool) {
                 }
             } else if reveal && r.target.contains(":\\") {
                 show_in_finder(&r.target);
-            } else if !admin && (shell::open_calculator(&target) || apps::launch_no_occlusion(&target, "", "") || apps::activate_packaged(&target, "")) {
             } else {
-                unsafe {
-                    let tw = wz(&target);
-                    let mut pidl: *mut ITEMIDLIST = std::ptr::null_mut();
-                    if SHParseDisplayName(pc(&tw), None, &mut pidl, 0, None).is_ok() {
-                        let pasta = wz(&shell::pasta_do_app(&target)); // jogos que só abrem a partir da pasta deles (issue #38)
-                        let mut se = SHELLEXECUTEINFOW { cbSize: std::mem::size_of::<SHELLEXECUTEINFOW>() as u32, fMask: SEE_MASK_IDLIST, lpIDList: pidl as *mut c_void, nShow: SW_SHOWNORMAL.0, ..Default::default() };
-                        let vw = if admin { Some(wz("runas")) } else { None };
-                        if let Some(ref vw_) = vw {
-                            se.lpVerb = pc(vw_);
-                        }
-                        if pasta.len() > 1 {
-                            se.lpDirectory = pc(&pasta);
-                        }
-                        let _ = ShellExecuteExW(&mut se);
-                        CoTaskMemFree(Some(pidl as *const c_void));
-                    }
-                }
+                apps::abrir_item(&target, admin);
             }
         }
         Kind::Setting => {

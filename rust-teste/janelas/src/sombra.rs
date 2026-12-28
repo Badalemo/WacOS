@@ -62,18 +62,33 @@ impl Sombra {
         !self.wnd.0.is_null()
     }
     fn rebuild(&mut self, w_: i32, h: i32, win: RECT, scale: f32, active: bool) {
+        if w_ <= 0 || h <= 0 {
+            return;
+        }
         unsafe {
-            if !self.dib.is_invalid() {
-                let _ = DeleteObject(self.dib);
-                self.dib = HBITMAP::default();
-            }
             if self.mem.is_invalid() {
                 self.mem = CreateCompatibleDC(None);
             }
+            if self.mem.is_invalid() {
+                return;
+            }
             let bi = BITMAPINFO { bmiHeader: BITMAPINFOHEADER { biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32, biWidth: w_, biHeight: -h, biPlanes: 1, biBitCount: 32, ..Default::default() }, ..Default::default() };
-            let Ok(dib) = CreateDIBSection(None, &bi, DIB_RGB_COLORS, &mut self.bits, None, 0) else { return };
-            self.dib = dib;
-            SelectObject(self.mem, dib);
+            let mut new_bits = std::ptr::null_mut();
+            let Ok(new_dib) = CreateDIBSection(None, &bi, DIB_RGB_COLORS, &mut new_bits, None, 0) else { return };
+            if new_dib.is_invalid() || new_bits.is_null() {
+                if !new_dib.is_invalid() {
+                    let _ = DeleteObject(new_dib);
+                }
+                return;
+            }
+            let old_dib = self.dib;
+            // Select the new bitmap before deleting the old one so GDI frees it instead of leaking.
+            SelectObject(self.mem, new_dib);
+            if !old_dib.is_invalid() {
+                let _ = DeleteObject(old_dib);
+            }
+            self.dib = new_dib;
+            self.bits = new_bits;
         }
         // ativa: mais escura e maior, caindo para baixo (como no Mac); inativa: mais suave
         let (mut sigma, mut amount, mut dy) = if active { (20.0 * scale, 0.50, 16.0 * scale) } else { (16.0 * scale, 0.42, 12.0 * scale) };
@@ -170,11 +185,11 @@ impl Sombra {
             if !self.wnd.0.is_null() {
                 let _ = DestroyWindow(self.wnd);
             }
-            if !self.dib.is_invalid() {
-                let _ = DeleteObject(self.dib);
-            }
             if !self.mem.is_invalid() {
                 let _ = DeleteDC(self.mem);
+            }
+            if !self.dib.is_invalid() {
+                let _ = DeleteObject(self.dib);
             }
         }
         self.wnd = HWND::default();

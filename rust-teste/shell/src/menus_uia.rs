@@ -71,10 +71,13 @@ impl IUIAutomationEventHandler_Impl for Ouvinte_Impl {
         // nada de esperar dentro do aviso: uma thread por menu
         let ptr = Agil(menu);
         std::thread::spawn(move || unsafe {
-            let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+            let hr = CoInitializeEx(None, COINIT_MULTITHREADED);
             let p = ptr;
             trata(&p.0);
-            CoUninitialize();
+            drop(p);
+            if hr.is_ok() {
+                CoUninitialize();
+            }
         });
         Ok(())
     }

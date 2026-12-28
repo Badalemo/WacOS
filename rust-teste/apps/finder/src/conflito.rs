@@ -130,19 +130,13 @@ pub fn executa_shell(dono: HWND, paths: &[String], pasta: &str, mover: bool, e: 
     if e == Escolha::Parar {
         return;
     }
-    unsafe {
-        let Ok(op) = CoCreateInstance::<_, IFileOperation>(&FileOperation, None, CLSCTX_ALL) else { return };
-        let _ = op.SetOwnerWindow(dono);
-        let mut flags = FOF_ALLOWUNDO | FOF_NOCONFIRMMKDIR;
-        if e == Escolha::Substituir {
-            flags |= FOF_NOCONFIRMATION;
-        }
-        let _ = op.SetOperationFlags(flags);
-        let pw = wz(pasta);
-        let Ok(dir) = SHCreateItemFromParsingName::<_, _, IShellItem>(PCWSTR(pw.as_ptr()), None) else { return };
-        for p in paths {
-            let w = wz(p);
-            let Ok(it) = SHCreateItemFromParsingName::<_, _, IShellItem>(PCWSTR(w.as_ptr()), None) else { continue };
+    let mut flags = FOF_ALLOWUNDO | FOF_NOCONFIRMMKDIR;
+    if e == Escolha::Substituir {
+        flags |= FOF_NOCONFIRMATION;
+    }
+    let pedidos = paths
+        .iter()
+        .map(|p| {
             let nome = file_name(p);
             // Manter Ambos: o que chega ganha " 2" (" 3"...), como no Mac
             let novo = if e == Escolha::ManterAmbos && std::fs::symlink_metadata(join(pasta, &nome)).is_ok() {
@@ -151,14 +145,102 @@ pub fn executa_shell(dono: HWND, paths: &[String], pasta: &str, mover: bool, e: 
                     st += &ex;
                     ex.clear();
                 }
-                Some(wz(&free_name(pasta, &st, &ex)))
+                Some(free_name(pasta, &st, &ex))
             } else {
                 None
             };
+            Pedido { origem: p.clone(), pasta: pasta.to_string(), novo, mover }
+        })
+        .collect();
+    em_segundo_plano(dono, flags, pedidos);
+}
+
+/// um item para o IFileOperation: copiar (ou mover) `origem` para `pasta`, com outro nome se `novo`
+pub struct Pedido {
+    pub origem: String,
+    pub pasta: String,
+    pub novo: Option<String>,
+    pub mover: bool,
+}
+
+/// WM_APP_FILEOP com este wParam: a cópia/mudança do Windows (em_segundo_plano) terminou e a pasta é relida
+pub const FIM_DO_WINDOWS: usize = 2;
+
+/// Copia/move pelo IFileOperation numa thread própria (Discord: o Finder parava de responder enquanto copiava ou
+/// movia). PerformOperations só volta quando tudo acabou; na thread da janela ela ficava sem mensagens o tempo inteiro.
+/// O Windows desenha o próprio progresso (dono = a janela do Finder) e no fim a janela recebe WM_APP_FILEOP para reler.
+pub fn em_segundo_plano(dono: HWND, flags: FILEOPERATION_FLAGS, pedidos: Vec<Pedido>) {
+    if pedidos.is_empty() {
+        return;
+    }
+    let janela = if crate::estado::s_pronto() && !crate::estado::s().hwnd.0.is_null() { crate::estado::s().hwnd } else { dono };
+    let (dono_i, janela_i) = (dono.0 as isize, janela.0 as isize);
+    let pedidos = std::sync::Arc::new(pedidos);
+    let p2 = pedidos.clone();
+    let t = std::thread::Builder::new().name("finder-copia".into()).spawn(move || unsafe {
+        let com = CoInitializeEx(None, COINIT_APARTMENTTHREADED).is_ok();
+        opera(HWND(dono_i as *mut _), flags, &p2);
+        if com {
+            CoUninitialize();
+        }
+        let _ = PostMessageW(HWND(janela_i as *mut _), crate::fileops::WM_APP_FILEOP, WPARAM(FIM_DO_WINDOWS), LPARAM(0));
+    });
+    if t.is_err() {
+        // sem thread: como antes, aqui mesmo
+        opera(dono, flags, &pedidos);
+        reload();
+    }
+}
+
+fn opera(dono: HWND, flags: FILEOPERATION_FLAGS, pedidos: &[Pedido]) {
+    unsafe {
+        let Ok(op) = CoCreateInstance::<_, IFileOperation>(&FileOperation, None, CLSCTX_ALL) else { return };
+        let _ = op.SetOwnerWindow(dono);
+        let _ = op.SetOperationFlags(flags);
+        for p in pedidos {
+            let (pw, w) = (wz(&p.pasta), wz(&p.origem));
+            let Ok(dir) = SHCreateItemFromParsingName::<_, _, IShellItem>(PCWSTR(pw.as_ptr()), None) else { continue };
+            let Ok(it) = SHCreateItemFromParsingName::<_, _, IShellItem>(PCWSTR(w.as_ptr()), None) else { continue };
+            let novo = p.novo.as_deref().map(wz);
             let n = novo.as_ref().map(|v| PCWSTR(v.as_ptr())).unwrap_or(PCWSTR::null());
-            let _ = if mover { op.MoveItem(&it, &dir, n, None) } else { op.CopyItem(&it, &dir, n, None) };
+            let _ = if p.mover { op.MoveItem(&it, &dir, n, None) } else { op.CopyItem(&it, &dir, n, None) };
         }
         let _ = op.PerformOperations();
     }
-    reload();
+}
+
+#[cfg(test)]
+mod testes {
+    use super::*;
+
+    /// a cópia roda noutra thread: quem pediu continua livre para tratar as mensagens e recebe o aviso do fim
+    #[test]
+    fn copia_fora_da_thread_e_avisa_no_fim() {
+        unsafe {
+            let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+            let dir = std::env::temp_dir().join(format!("wacos-copia-fundo-{}", std::process::id()));
+            let (orig, dest) = (dir.join("orig"), dir.join("dest"));
+            std::fs::create_dir_all(&orig).unwrap();
+            std::fs::create_dir_all(&dest).unwrap();
+            std::fs::write(orig.join("a.bin"), vec![7u8; 4 << 20]).unwrap();
+            let h = CreateWindowExW(WINDOW_EX_STYLE(0), w!("STATIC"), w!(""), WINDOW_STYLE(0), 0, 0, 0, 0, HWND_MESSAGE, None, None, None).unwrap();
+            let pedido = Pedido { origem: orig.join("a.bin").to_string_lossy().into_owned(), pasta: dest.to_string_lossy().into_owned(), novo: Some("b.bin".into()), mover: false };
+            let quem = GetCurrentThreadId();
+            em_segundo_plano(h, FOF_SILENT | FOF_NOCONFIRMATION | FOF_NOERRORUI | FOF_NOCONFIRMMKDIR, vec![pedido]);
+            let mut m = MSG::default();
+            let t0 = std::time::Instant::now();
+            let mut fim = false;
+            while !fim && t0.elapsed().as_secs() < 30 {
+                while PeekMessageW(&mut m, None, 0, 0, PM_REMOVE).as_bool() {
+                    fim |= m.message == crate::fileops::WM_APP_FILEOP && m.wParam.0 == FIM_DO_WINDOWS && GetCurrentThreadId() == quem;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            let copiado = std::fs::metadata(dest.join("b.bin")).map(|m| m.len()).unwrap_or(0);
+            let _ = DestroyWindow(h);
+            let _ = std::fs::remove_dir_all(&dir);
+            assert!(fim, "sem o aviso do fim");
+            assert_eq!(copiado, 4 << 20);
+        }
+    }
 }

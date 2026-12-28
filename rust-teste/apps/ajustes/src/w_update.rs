@@ -91,7 +91,7 @@ fn valid_id(id: &str) -> bool {
 
 // Nunca interpolar o título, o texto da licença ou outro texto livre no script elevado.
 fn parse_updates(out: &str) -> Option<Vec<Update>> {
-    if out.lines().last()? != "OK" {
+    if out.lines().rev().find(|l| !l.trim().is_empty())?.trim() != "OK" {
         return None;
     }
     out.lines().filter_map(|l| l.strip_prefix("P\t")).map(|line| {
@@ -115,15 +115,17 @@ $q=(New-Object -ComObject Microsoft.Update.Session).CreateUpdateSearcher()
 $q.Online = -not $remove
 $criteria=if($remove){'IsInstalled=1'}else{'IsInstalled=0 and IsHidden=0'}
 $r=$q.Search($criteria)
-if($r.ResultCode -ne 2){exit 1}
+if($r.ResultCode -ne 2 -and !($r.ResultCode -eq 3 -and $r.Updates.Count -gt 0)){exit 1}
 foreach($u in $r.Updates){
     if($remove -and !$u.IsUninstallable){continue}
-    $behavior=if($remove){$u.UninstallationBehavior}else{$u.InstallationBehavior}
+    $behavior=$null
+    try { $behavior=if($remove){$u.UninstallationBehavior}else{$u.InstallationBehavior} } catch {}
     $optional=$u.BrowseOnly -or $u.Type -eq 2
-    $interactive=$behavior.CanRequestUserInput
+    $interactive=$false
+    try { if($behavior){$interactive=[bool]$behavior.CanRequestUserInput} } catch { $interactive=$true }
     $terms=''
     if(!$remove -and !$u.EulaAccepted){
-        $terms=$u.EulaText -replace '[\t\r\n]+',' '
+        try { $terms=$u.EulaText -replace '[\t\r\n]+',' ' } catch { $terms='' }
         if(!$terms){$interactive=$true}
     }
     'P', $u.Identity.UpdateID, $u.Identity.RevisionNumber, [int]$optional, [int]$interactive, ($u.Title -replace '[\t\r\n]+',' '), $terms -join [char]9
@@ -573,6 +575,7 @@ mod tests {
         assert!(parse_updates(&format!("P\t{ID}\t4\t0\t0\tTest\t\n")).is_none());
         assert!(parse_updates("P\tbad'id\t4\t0\t0\tTest\t\nOK\n").is_none());
         assert_eq!(parse_updates("OK\r\n"), Some(Vec::new()));
+        assert_eq!(parse_updates("OK\r\n\r\n"), Some(Vec::new()));
     }
 
     #[test]

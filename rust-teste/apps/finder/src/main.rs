@@ -1821,10 +1821,7 @@ unsafe extern "system" fn wnd_proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRE
             return LRESULT(0);
         }
         WM_RELEASE_RESERVE => {
-            if release_spare(em_reserva(), IsWindowVisible(h).as_bool()) {
-                RESERVA.store(false, Ordering::Relaxed);
-                PostQuitMessage(0);
-            }
+            retire_spare(h);
             return LRESULT(0);
         }
         WM_APP_LIST => {
@@ -1878,6 +1875,8 @@ unsafe extern "system" fn wnd_proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRE
             return LRESULT(0);
         }
         WM_DESTROY => {
+            RESERVA.store(false, Ordering::Relaxed);
+            thumbs::stop();
             busca::bump_search_gen();
             listing::cancel();
             listing::cancel_tag_view();
@@ -2675,6 +2674,15 @@ struct Launch {
 const RESERVA_TITLE: &str = "\u{200B}ArquivosReserva";
 const COPY_LAUNCH: usize = 0x4152_5156; // 'ARQV'
 static RESERVA: AtomicBool = AtomicBool::new(false);
+// Do not save an unused reserve's layout via WM_CLOSE. Destroy its window
+// on the owning thread so WM_DESTROY revokes drag/drop before OLE shuts down.
+unsafe fn retire_spare(h: HWND) {
+    if release_spare(em_reserva(), IsWindowVisible(h).as_bool()) {
+        RESERVA.store(false, Ordering::Relaxed);
+        let _ = DestroyWindow(h);
+    }
+}
+
 fn release_spare(reserve: bool, visible: bool) -> bool {
     reserve && !visible
 }
@@ -2685,6 +2693,48 @@ fn release_never_closes_a_claimed_or_visible_finder() {
     assert!(!release_spare(true, true));
     assert!(!release_spare(false, false));
     assert!(!release_spare(false, true));
+}
+
+#[cfg(test)]
+#[test]
+#[ignore = "requires a Windows desktop"]
+fn reserve_shutdown_destroys_only_an_unclaimed_window() {
+    let _guard = estado::TEST_UI.lock().unwrap_or_else(|e| e.into_inner());
+    assert!(app2d::init());
+    let (fonts, ui, icons, body) = create_formats();
+    estado::init(fonts, ui, icons, body);
+    unsafe {
+        let hi: HINSTANCE = GetModuleHandleW(None).unwrap().into();
+        let wc = WNDCLASSEXW {
+            cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+            hInstance: hi,
+            lpfnWndProc: Some(wnd_proc),
+            lpszClassName: w!("FinderTestSpareExit"),
+            ..Default::default()
+        };
+        assert_ne!(RegisterClassExW(&wc), 0);
+        let h = CreateWindowExW(WS_EX_NOREDIRECTIONBITMAP, wc.lpszClassName, w!(""), WS_OVERLAPPEDWINDOW, 0, 0, 960, 640, None, None, hi, None).unwrap();
+        s().hwnd = h;
+        app2d::s().wnd = h;
+        let workers = thumbs::start(h, WM_APP_THUMB);
+        RESERVA.store(false, Ordering::Relaxed);
+        SendMessageW(h, WM_RELEASE_RESERVE, WPARAM(0), LPARAM(0));
+        assert!(IsWindow(h).as_bool(), "stale release closed a claimed window");
+        RESERVA.store(true, Ordering::Relaxed);
+        SendMessageW(h, WM_RELEASE_RESERVE, WPARAM(0), LPARAM(0));
+        let destroyed = !IsWindow(h).as_bool();
+        let stopped = workers.wait(2000);
+        if !destroyed {
+            DestroyWindow(h).unwrap();
+        }
+        let mut msg = MSG::default();
+        assert!(PeekMessageW(&mut msg, None, WM_QUIT, WM_QUIT, PM_REMOVE).as_bool());
+        s().hwnd = HWND::default();
+        app2d::s().wnd = HWND::default();
+        assert!(destroyed, "reserve skipped WM_DESTROY before quitting");
+        assert!(stopped, "thumbnail workers still waiting after WM_DESTROY");
+        assert!(!em_reserva());
+    }
 }
 
 pub fn em_reserva() -> bool {
@@ -2727,7 +2777,7 @@ unsafe fn on_launch_request(cd: &COPYDATASTRUCT) -> LRESULT {
         comum::idioma::reload();
         if comum::idioma::current() != antes {
             eprintln!("reserva: o idioma mudou desde que ela abriu; saindo para o Shell preparar outra");
-            PostQuitMessage(0);
+            retire_spare(s().hwnd);
             return LRESULT(0);
         }
     }
@@ -3611,7 +3661,7 @@ fn main() {
         apply_window_theme();
         SetTimer(h, T_TAHOE, 1500, None);
         let _ = SetWindowPos(h, None, 0, 0, 0, 0, SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
-        thumbs::start(h, WM_APP_THUMB);
+        let workers = thumbs::start(h, WM_APP_THUMB);
         media::init(h, WM_APP_MEDIA);
         lateral::build_sidebar();
         let drop = drop::DropTarget::new(h);
@@ -3637,13 +3687,21 @@ fn main() {
             SetTimer(h, T_WARMUP, 300, None); // menus pré-carregados logo depois de abrir (em outra thread)
         }
         let mut msg = MSG::default();
-        while GetMessageW(&mut msg, None, 0, 0).as_bool() {
+        while GetMessageW(&mut msg, None, 0, 0).0 > 0 {
             if archive_browser::translate_message(&msg) {
                 continue;
             }
             let _ = TranslateMessage(&msg);
             DispatchMessageW(&msg);
         }
+        // Shell can also post WM_QUIT directly to the unused reserve.
+        if em_reserva() {
+            retire_spare(h);
+        }
+        workers.shutdown();
+        pasta::release_images();
+        s().pack_bmps.clear();
+        std::mem::drop(GFX.get().take());
         drop_ole(drop);
         comum::modernos::encerrar();
         if ole_iniciado {

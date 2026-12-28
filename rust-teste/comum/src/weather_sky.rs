@@ -49,6 +49,16 @@ impl Sky {
         self != Self::Unknown && !(self == Self::Clear && day)
     }
 
+    /// Time between frames, by how fast the sky moves: the photo drifts at most 2 dip/s and the fog 11 dip/s (soft
+    /// blobs), so more frames would not be visible. Rain, snow and lightning keep 25 per second.
+    pub fn frame_ms(self) -> u32 {
+        match self {
+            Self::Clear | Self::Clouds(_) | Self::Unknown => 200,
+            Self::Fog => 100,
+            Self::Rain(_) | Self::Snow(_) | Self::Storm => 40,
+        }
+    }
+
     pub fn colors(self, day: bool) -> (Cor, Cor) {
         let (top, horizon) = match (self, day) {
             (Self::Clear | Self::Clouds(1..=2), true) => ((22, 81, 148), (50, 124, 165)),
@@ -297,6 +307,23 @@ mod tests {
         assert!(Sky::Clear.moves(false));
         assert!(Sky::Fog.moves(false));
         assert!(!Sky::Unknown.moves(true));
+    }
+
+    #[test]
+    fn slow_skies_use_fewer_frames() {
+        for code in [0, 1, 2, 3] {
+            let sky = Sky::from_code(code);
+            assert_eq!(sky.frame_ms(), 200);
+            // the photo in the medium widget (356 x 170) must move less than half a dip per frame
+            let (_, _, travel) = sky.photo(false).unwrap();
+            let scale = (1440.0_f32 / 356.0).min(1024.0 / 170.0) / (1.0 + travel * 2.2);
+            let sway = ((1440.0 - 356.0 * scale) * 0.5).min(1440.0 * travel) / scale;
+            assert!(sway * 0.039 * 0.2 < 0.5);
+        }
+        assert_eq!(Sky::Fog.frame_ms(), 100);
+        for sky in [Sky::Rain(2), Sky::Snow(1), Sky::Storm] {
+            assert_eq!(sky.frame_ms(), 40);
+        }
     }
 
     #[test]

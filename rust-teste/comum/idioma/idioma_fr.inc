@@ -1686,3 +1686,7 @@
 { L"Enter de novo para encerrar todos|Press Enter again to kill all", L"Entrée à nouveau pour tout forcer à quitter" },
 { L"Liquid Glass leve", L"Liquid Glass léger" },
 { L"No Modo leve, o vidro mostra e dobra o que está atrás, como o vidro real. Quem desenha é o Windows, então quase não usa o processador; usa um pouco mais a placa de vídeo do que o vidro fosco.", L"En mode léger, le verre montre et courbe ce qui se trouve derrière, comme le verre réel. C’est Windows qui le dessine : il n’utilise presque pas le processeur, et un peu plus la carte graphique que le verre dépoli." },
+{ L"Nem sempre", L"Pas toujours" },
+{ L"O Windows não deixou bloquear a tela. Este computador continua desbloqueado.", L"Windows n’a pas permis de verrouiller l’écran. Cet ordinateur est toujours déverrouillé." },
+{ L"A tela não foi bloqueada", L"L’écran n’a pas été verrouillé" },
+{ L"Não consegui bloquear a tela", L"Je n’ai pas pu verrouiller l’écran" },

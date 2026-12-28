@@ -1686,3 +1686,7 @@
 { L"Enter de novo para encerrar todos|Press Enter again to kill all", L"모두 종료하려면 Enter를 다시 누르기" },
 { L"Liquid Glass leve", L"가벼운 Liquid Glass" },
 { L"No Modo leve, o vidro mostra e dobra o que está atrás, como o vidro real. Quem desenha é o Windows, então quase não usa o processador; usa um pouco mais a placa de vídeo do que o vidro fosco.", L"라이트 모드에서 유리가 실제 유리처럼 뒤에 있는 내용을 보여 주고 굴절시킵니다. Windows가 그리기 때문에 프로세서를 거의 사용하지 않으며, 그래픽 카드는 불투명 유리보다 조금 더 사용합니다." },
+{ L"Nem sempre", L"항상은 아님" },
+{ L"O Windows não deixou bloquear a tela. Este computador continua desbloqueado.", L"Windows에서 화면 잠금을 허용하지 않았습니다. 이 컴퓨터는 아직 잠겨 있지 않습니다." },
+{ L"A tela não foi bloqueada", L"화면이 잠기지 않았습니다" },
+{ L"Não consegui bloquear a tela", L"화면을 잠글 수 없었습니다" },

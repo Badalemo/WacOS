@@ -3394,6 +3394,16 @@ extern "system" fn wnd_proc(h: HWND, m: u32, w_: WPARAM, l: LPARAM) -> LRESULT {
                     _ => {}
                 }
             }
+            // sair da conta ou desligar: grava o que o temporizador ainda não gravou
+            WM_QUERYENDSESSION => {
+                if a().focus == Focus::Rename {
+                    commit_rename();
+                }
+                reler_aberta();
+                save_all_dirty();
+                save_state();
+                return LRESULT(1);
+            }
             WM_CLOSE => {
                 if a().focus == Focus::Rename {
                     commit_rename();

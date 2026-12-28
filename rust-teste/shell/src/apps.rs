@@ -123,19 +123,62 @@ fn our_canonical(path: &str) -> String {
         path.into()
     }
 }
+/// pid -> (quando o processo nasceu, caminho do .exe)
+type Caminhos = Mutex<HashMap<u32, (u64, String)>>;
+static CAMINHOS: std::sync::LazyLock<Caminhos> = std::sync::LazyLock::new(Default::default);
+/// O caminho já lido deste processo, ou `le`. O Windows reaproveita os pids: vale só com a mesma hora de criação (0 = não
+/// deu para saber). `le` roda sem a trava, porque pode demorar.
+fn caminho_guardado(cache: &Caminhos, pid: u32, nasc: u64, le: impl FnOnce() -> String) -> String {
+    if let Some((_, c)) = cache.lock().unwrap().get(&pid).filter(|g| nasc != 0 && g.0 == nasc) {
+        return c.clone();
+    }
+    let c = le();
+    if nasc != 0 && !c.is_empty() {
+        let mut g = cache.lock().unwrap();
+        if g.len() >= 1024 {
+            g.clear();
+        }
+        g.insert(pid, (nasc, c.clone()));
+    }
+    c
+}
+/// O modo jogo pergunta isto a cada 2 s, na thread da interface, sobre a janela da frente. O QueryFullProcessImageNameW às
+/// vezes espera segundos (até 7 s no shell.log), então cada processo é perguntado uma vez só.
 fn exe_of_process(pid: u32) -> String {
     let mut out = String::new();
     unsafe {
         if let Ok(hp) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) {
-            let mut buf = [0u16; 520];
-            let mut n = buf.len() as u32;
-            if QueryFullProcessImageNameW(hp, PROCESS_NAME_WIN32, PWSTR(buf.as_mut_ptr()), &mut n).is_ok() {
-                out = String::from_utf16_lossy(&buf[..n as usize]);
-            }
+            let mut t = [FILETIME::default(); 4];
+            let [criado, saiu, nucleo, usuario] = &mut t;
+            let nasc = if GetProcessTimes(hp, criado, saiu, nucleo, usuario).is_ok() { (t[0].dwHighDateTime as u64) << 32 | t[0].dwLowDateTime as u64 } else { 0 };
+            out = caminho_guardado(&CAMINHOS, pid, nasc, || {
+                let mut buf = [0u16; 520];
+                let mut n = buf.len() as u32;
+                let ok = QueryFullProcessImageNameW(hp, PROCESS_NAME_WIN32, PWSTR(buf.as_mut_ptr()), &mut n).is_ok();
+                if ok { String::from_utf16_lossy(&buf[..n as usize]) } else { String::new() }
+            });
             let _ = CloseHandle(hp);
         }
     }
     our_canonical(&out)
+}
+#[cfg(test)]
+#[test]
+fn process_path_is_read_once_and_not_reused_for_another_process() {
+    let cache = Caminhos::default();
+    let le = |c: &str| { let c = c.to_string(); move || c };
+    assert_eq!(caminho_guardado(&cache, 7, 100, le("a.exe")), "a.exe");
+    assert_eq!(caminho_guardado(&cache, 7, 100, || panic!("lido de novo")), "a.exe");
+    assert_eq!(caminho_guardado(&cache, 7, 200, le("b.exe")), "b.exe"); // o mesmo pid, outro processo
+    assert_eq!(caminho_guardado(&cache, 8, 0, le("c.exe")), "c.exe"); // sem a hora de criação não guarda
+    assert_eq!(caminho_guardado(&cache, 8, 0, le("d.exe")), "d.exe");
+    assert_eq!(caminho_guardado(&cache, 9, 300, le("")), ""); // a falha não fica guardada
+    assert_eq!(caminho_guardado(&cache, 9, 300, le("e.exe")), "e.exe");
+
+    let eu = std::env::current_exe().unwrap().to_string_lossy().to_lowercase();
+    for _ in 0..2 {
+        assert_eq!(exe_of_process(std::process::id()).to_lowercase(), eu);
+    }
 }
 /// o .exe de um processo (caminho completo)
 pub fn exe_of_pid(pid: u32) -> String {
@@ -581,14 +624,14 @@ pub fn id_of_window(h: HWND) -> String {
         return fe;
     }
     let cls = shell::class_name(h);
-    // "Só o Dock e a barra de menus": o Explorador continua sendo o gerenciador de arquivos e aparece como ele mesmo; só as
-    // janelas do próprio Finder contam para o ícone do Finder
-    if (cls == "ArquivosJanela" || (cls == "CabinetWClass" && !shell::so_dock())) && !fe.is_empty() {
+    // "Só o Dock e a barra de menus" ou Finder desligado (finder_padrao=0, #1083): o Explorador continua sendo o
+    // gerenciador de arquivos e aparece como ele mesmo; só as janelas do próprio Finder contam para o ícone do Finder
+    if (cls == "ArquivosJanela" || (cls == "CabinetWClass" && !shell::so_dock() && shell::setting("finder_padrao", "1") == "1")) && !fe.is_empty() {
         return fe; // janela do Explorador conta como do Finder
     }
     let a = aumid_of_window(h);
     if !a.is_empty() {
-        return format!("aumid:{}", lower(&a));
+        return format!("aumid:{}", lower(sem_perfil_de_sistema(&a)));
     }
     exe
 }
@@ -660,6 +703,28 @@ fn is_taskbar_window(h: HWND) -> bool {
 }
 pub fn is_app_window(h: HWND) -> bool {
     is_taskbar_window(h)
+}
+/// a janela em uso agora é deste app?
+pub fn em_uso(id: &str) -> bool {
+    let h = unsafe { GetForegroundWindow() };
+    !h.0.is_null() && of_window(h).is_some_and(|a| a.id == id)
+}
+/// um pedido de atenção (HSHELL_FLASH) começa a pular? Não com o app já em uso, como no Mac: o pedido só terminava quando
+/// o app ia para a frente, e ele já estava lá, então o ícone pulava sem parar. dock_pulo_mac: um novo pedido não recomeça a
+/// contagem; sem ele, no máximo um a cada 30 s
+pub fn comeca_atencao(attention_at: f64, agora: f64, pulo_mac: bool, em_uso: bool) -> bool {
+    !em_uso && (attention_at == 0.0 || (!pulo_mac && agora - attention_at > 30000.0))
+}
+#[cfg(test)]
+#[test]
+fn attention_never_starts_for_the_app_in_use() {
+    for mac in [false, true] {
+        assert!(comeca_atencao(0.0, 50_000.0, mac, false));
+        assert!(!comeca_atencao(0.0, 50_000.0, mac, true));
+    }
+    assert!(comeca_atencao(1.0, 50_000.0, false, false));
+    assert!(!comeca_atencao(1.0, 50_000.0, false, true));
+    assert!(!comeca_atencao(1.0, 50_000.0, true, false)); // já está pulando
 }
 pub fn of_window(h: HWND) -> Option<&'static mut App> {
     if let Some(i) = list().iter().position(|a| a.wins.iter().any(|w| w.hwnd == h)) {
@@ -745,6 +810,12 @@ pub fn load(finder_exe: &str) {
         log!("dock: {} apps fixos", l.len() - 1);
         let mut healed = false;
         for a in l.iter_mut() {
+            let (id, launch) = (sem_perfil_de_sistema(&a.id).to_string(), sem_perfil_de_sistema(&a.launch).to_string());
+            if id != a.id || launch != a.launch {
+                log!("dock: {} estava fixado pela janela de escolha de perfil; corrigido", a.name);
+                (a.id, a.launch) = (id, launch);
+                healed = true;
+            }
             healed |= heal(a);
         }
         if mapas_no_dock() {
@@ -1086,7 +1157,7 @@ pub fn refresh() -> bool {
         let mut x = App { id: id.clone(), exe: exe_of.get(id).cloned().unwrap_or_default(), wins: found[id].clone(), ..Default::default() };
         chrome_icone(&mut x, &mut dirty_icons, &mut salvar_perfis);
         let pacote = id.starts_with("aumid:");
-        x.launch = if pacote { format!("shell:AppsFolder\\{}", aumid_of_window(x.wins[0].hwnd)) } else { exe_of_window(x.wins[0].hwnd) };
+        x.launch = if pacote { format!("shell:AppsFolder\\{}", sem_perfil_de_sistema(&aumid_of_window(x.wins[0].hwnd))) } else { exe_of_window(x.wins[0].hwnd) };
         let mut arq = our_name(if pacote { &x.exe } else { &x.launch });
         if arq.is_empty() {
             arq = base_name(if pacote { &x.exe } else { &x.launch }).to_string();
@@ -1150,7 +1221,7 @@ pub fn refresh() -> bool {
     }
     recent().clear();
     let now_anim = crate::anim::now();
-    list().retain(|a| a.pinned || !a.wins.is_empty() || (a.launched_at > 0.0 && now_anim - a.launched_at <= 20000.0));
+    reter_apps(list(), |a| a.pinned || !a.wins.is_empty() || (a.launched_at > 0.0 && now_anim - a.launched_at <= 20000.0));
     let (p, o): (Vec<App>, Vec<App>) = std::mem::take(list()).into_iter().partition(|a| a.pinned);
     *list() = p.into_iter().chain(o).collect();
     static PERFIS_ANTES: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(-1);
@@ -1711,20 +1782,43 @@ fn invalidar_tentativas_icone(id: &str) {
         .retain(|k| !k.starts_with(&prefixo));
     ICONES_FALHAS.lock().unwrap_or_else(|e| e.into_inner()).retain(|x| !x.0.starts_with(&prefixo));
 }
+/// tira da lista os apps que não passam em `fica`. O ícone lido sai junto com a entrada: esquece também as tentativas,
+/// senão o app reaberto ficava sem ícone no Dock até reiniciar o WacOS
+fn reter_apps(lista: &mut Vec<App>, fica: impl Fn(&App) -> bool) {
+    lista.retain(|a| {
+        let ok = fica(a);
+        if !ok {
+            invalidar_tentativas_icone(&a.id);
+        }
+        ok
+    });
+}
+#[test]
+fn app_fechado_e_reaberto_le_o_icone_de_novo() {
+    let app = |id: &str, pinned: bool| App { id: id.into(), pinned, ..Default::default() };
+    ICONES_TENTADOS.lock().unwrap().extend(["t-fechado|256".to_string(), "t-fixo|256".to_string()]);
+    let mut lista = vec![app("t-fixo", true), app("t-fechado", false)];
+    reter_apps(&mut lista, |a| a.pinned);
+    let tentados = ICONES_TENTADOS.lock().unwrap();
+    assert_eq!(lista.len(), 1);
+    assert!(!tentados.contains(&"t-fechado|256".to_string()), "a entrada nova ficaria sem ícone");
+    assert!(tentados.contains(&"t-fixo|256".to_string()));
+}
 /// issue #1089: as leituras que falharam (id|px, tentativas, quando pode tentar de novo). Antes a primeira falha ia
 /// direto para ICONES_TENTADOS e o ícone ficava vazio a sessão inteira (o Weixin fixo e apps abertos no login, com o
 /// disco ocupado logo depois da atualização). Agora tenta de novo com espera crescente e só desiste depois de
 /// ICONES_MAX_TENTATIVAS
 static ICONES_FALHAS: std::sync::Mutex<Vec<(String, u32, u32)>> = std::sync::Mutex::new(Vec::new());
 const ICONES_MAX_TENTATIVAS: u32 = 6;
+const ICONES_COOLDOWN_LONGO_MS: u32 = 60_000;
 /// uma leitura do ícone `chave` não achou nada: agenda outra (1,5 s, 3 s, 6 s...) e, na hora, faz o Dock e os outros
-/// pedirem o ícone de novo; depois de ICONES_MAX_TENTATIVAS desiste até os ícones serem recarregados
+/// pedirem o ícone de novo; depois de ICONES_MAX_TENTATIVAS mantém espera longa sem bloquear a sessão inteira
 fn icone_falhou(chave: String, id: String) {
     let agora = unsafe { GetTickCount() };
     let mut f = ICONES_FALHAS.lock().unwrap_or_else(|e| e.into_inner());
     let n = match f.iter_mut().find(|x| x.0 == chave) {
         Some(x) => {
-            x.1 += 1;
+            x.1 = x.1.saturating_add(1);
             x.1
         }
         None => {
@@ -1733,9 +1827,9 @@ fn icone_falhou(chave: String, id: String) {
         }
     };
     if n >= ICONES_MAX_TENTATIVAS {
-        f.retain(|x| x.0 != chave);
-        drop(f);
-        ICONES_TENTADOS.lock().unwrap_or_else(|e| e.into_inner()).push(chave);
+        if let Some(x) = f.iter_mut().find(|x| x.0 == chave) {
+            x.2 = agora.wrapping_add(ICONES_COOLDOWN_LONGO_MS);
+        }
         return;
     }
     let espera = 1500u32 << (n - 1).min(5);
@@ -1868,6 +1962,13 @@ fn ler_icone(a: &App, px: i32, chave: String, trocar: bool) {
         }));
     });
 }
+/// Ignora bitmaps vazios ou totalmente transparentes para que o fallback continue em vez de gravar um slot invisível.
+fn icone_visivel(img: &ui::Img) -> bool {
+    let Some(expected) = (img.w as usize).checked_mul(img.h as usize).and_then(|p| p.checked_mul(4)) else {
+        return false;
+    };
+    expected > 0 && img.px.len() == expected && img.px.chunks_exact(4).any(|p| p[3] > 24)
+}
 fn ensure_icon_agora(a: &mut App, px: i32) {
     if chrome_browser(&a.id, &a.exe) && custom_icon(&a.name, &a.exe).is_empty() {
         // PR #355: o ícone do perfil do Chrome (com a foto ou a letra da pessoa)
@@ -1896,24 +1997,42 @@ fn ensure_icon_agora(a: &mut App, px: i32) {
     // PR #498 (shawn89890916): alguns apps publicam na janela o recurso exato que representa o grupo na barra de tarefas
     for w in &a.wins {
         let res = window_property(w.hwnd, &PKEY_AppUserModel_RelaunchIconResource);
-        if let Some(mut i) = icone_do_recurso(&res, px) {
+        if let Some(mut i) = icone_do_recurso(&res, px).filter(icone_visivel) {
             ui::trim_to_square(&mut i);
             (a.iw, a.ih, a.icon) = (i.w, i.h, i.px);
             return;
         }
     }
-    if let Some(mut i) = iphone_mirror_window_icon(a) {
+    if let Some(mut i) = iphone_mirror_window_icon(a).filter(icone_visivel) {
         ui::trim_to_square(&mut i);
         (a.iw, a.ih, a.icon, a.mac) = (i.w, i.h, i.px, false);
         return;
     }
+    let aumid_af = a.id.strip_prefix("aumid:").filter(|x| !x.is_empty()).map(|x| format!("shell:AppsFolder\\{x}"));
     let img = ui::shell_image(&a.launch, px, true)
-        .or_else(|| ui::shell_image(&a.launch, px, false))
-        .or_else(|| if app_da_web(&a.id, &a.exe) { a.wins.iter().find_map(|w| crate::espacos::icon_px(w.hwnd)) } else { None })
-        .or_else(|| if a.exe.is_empty() { None } else { ui::shell_image(&a.exe, px, true).or_else(|| ui::shell_image(&a.exe, px, false)) });
+        .filter(icone_visivel)
+        .or_else(|| ui::shell_image(&a.launch, px, false).filter(icone_visivel))
+        .or_else(|| {
+            // issue #1271: atalho quebrado ou incompleto com id "aumid:" tenta shell:AppsFolder\<aumid>
+            let af = aumid_af.as_deref().filter(|af| !a.launch.eq_ignore_ascii_case(af))?;
+            ui::shell_image(af, px, true).filter(icone_visivel).or_else(|| ui::shell_image(af, px, false).filter(icone_visivel))
+        })
+        .or_else(|| if app_da_web(&a.id, &a.exe) { a.wins.iter().find_map(|w| crate::espacos::icon_px(w.hwnd).filter(icone_visivel)) } else { None })
+        .or_else(|| {
+            if a.exe.is_empty() {
+                None
+            } else {
+                ui::shell_image(&a.exe, px, true)
+                    .filter(icone_visivel)
+                    .or_else(|| ui::shell_image(&a.exe, px, false).filter(icone_visivel))
+            }
+        })
+        .or_else(|| a.wins.iter().find_map(|w| crate::espacos::icon_px(w.hwnd).filter(icone_visivel)));
     if let Some(mut i) = img {
         ui::trim_to_square(&mut i);
-        (a.iw, a.ih, a.icon) = (i.w, i.h, i.px);
+        if icone_visivel(&i) {
+            (a.iw, a.ih, a.icon) = (i.w, i.h, i.px);
+        }
     }
 }
 fn is_iphone_mirror(exe: &str, windows: &[AppWin]) -> bool {
@@ -2024,6 +2143,16 @@ pub(crate) fn activate_packaged_retry(target: &str) -> bool {
 
 // O item instalado pelo navegador guarda o perfil e o identificador do site.
 // Deixe o Windows executar esse item com os parâmetros originais (#673).
+/// a janela "Quem está usando o Chrome?" (e a do Edge, Brave…) se identifica como "Chrome.UserData.SystemProfile", que
+/// não é um app instalado: guardado no Dock, o ícone não abria mais (ShellExecuteW: 2). Vale o ID do navegador
+fn sem_perfil_de_sistema(id: &str) -> &str {
+    const PERFIL: &str = ".userdata.systemprofile";
+    match id.len().checked_sub(PERFIL.len()) {
+        Some(n) if id.as_bytes()[n..].eq_ignore_ascii_case(PERFIL.as_bytes()) => &id[..n],
+        _ => id,
+    }
+}
+
 fn browser_app_target(id: &str, exe: &str) -> bool {
     let id = lower(id);
     id.contains("._crx_") || id.contains("._app_") || (matches!(lower(base_name(exe)).as_str(), "msedge.exe" | "msedge_proxy.exe") && id.contains('!') && !id.contains("microsoftedge"))
@@ -2100,6 +2229,54 @@ fn activate_packaged_inner(target: &str, args: &str, allow_explorer: bool) -> bo
     });
     true
 }
+/// abre um item da pasta Aplicativos (Spotlight, Launchpad) numa thread, como o clique no Dock. O ShellExecute só volta
+/// depois de o processo ser criado (o antivírus confere o .exe antes): na thread da interface, tudo parava por ~1 s
+pub fn abrir_item(target: &str, admin: bool) {
+    if shell::foto() || (!admin && shell::open_calculator(target)) {
+        return;
+    }
+    // a lista de apps é da thread da interface: o .exe é procurado aqui
+    let hint = list().iter().find(|a| a.launch == target && !a.exe.is_empty()).map(|a| a.exe.clone()).unwrap_or_default();
+    let target = target.to_string();
+    unsafe {
+        let _ = AllowSetForegroundWindow(ASFW_ANY);
+    }
+    std::thread::spawn(move || unsafe {
+        let ci = CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
+        if admin || !(launch_no_occlusion(&target, "", &hint) || activate_packaged(&target, "")) {
+            abrir_pelo_pidl(&target, admin);
+        }
+        if ci.is_ok() {
+            CoUninitialize();
+        }
+    });
+}
+unsafe fn abrir_pelo_pidl(target: &str, admin: bool) {
+    let tw = wz(target);
+    let mut pidl = std::ptr::null_mut();
+    if SHParseDisplayName(pc(&tw), None, &mut pidl, 0, None).is_err() {
+        log!("abrir: {target} não achado na pasta Aplicativos");
+        return;
+    }
+    let pasta = wz(&shell::pasta_do_app(target)); // jogos que só abrem a partir da pasta deles (issue #38)
+    let mut se = SHELLEXECUTEINFOW {
+        cbSize: std::mem::size_of::<SHELLEXECUTEINFOW>() as u32,
+        fMask: SEE_MASK_IDLIST | SEE_MASK_NOASYNC, // a thread acaba logo depois
+        lpIDList: pidl as *mut c_void,
+        nShow: SW_SHOWNORMAL.0,
+        ..Default::default()
+    };
+    if admin {
+        se.lpVerb = w!("runas");
+    }
+    if pasta.len() > 1 {
+        se.lpDirectory = pc(&pasta);
+    }
+    if let Err(e) = ShellExecuteExW(&mut se) {
+        log!("abrir: não abriu {target} (0x{:08X})", e.code().0 as u32);
+    }
+    CoTaskMemFree(Some(pidl as *const c_void));
+}
 /// apps Chromium/Electron: abre sem a "oclusão" (a miniatura do Mission Control fica viva)
 pub fn launch_no_occlusion(target: &str, args: &str, exe_hint: &str) -> bool {
     if shell::setting("chromium_sem_oclusao", "1") != "1" {
@@ -2107,12 +2284,7 @@ pub fn launch_no_occlusion(target: &str, args: &str, exe_hint: &str) -> bool {
     }
     let (mut exe, mut cmd_args, mut dir) = (String::new(), String::new(), String::new());
     let mut t = target.to_string();
-    let mut hint = exe_hint.to_string();
-    if hint.is_empty() {
-        if let Some(a) = list().iter().find(|a| a.launch == target && !a.exe.is_empty()) {
-            hint = a.exe.clone();
-        }
-    }
+    let hint = exe_hint.to_string();
     unsafe {
         if let Some(id) = target.strip_prefix("shell:AppsFolder\\") {
             if browser_app_target(id, &hint) {
@@ -2437,6 +2609,14 @@ thread_local! {
 }
 
 #[test]
+fn tray_click_counts_only_new_windows() {
+    assert!(!respondeu_ao_clique(&[1, 2], &[2, 1]));
+    assert!(!respondeu_ao_clique(&[1, 2], &[1]));
+    assert!(respondeu_ao_clique(&[1, 2], &[1, 2, 3]));
+    assert!(respondeu_ao_clique(&[], &[7]));
+}
+
+#[test]
 fn launch_retry_stops_after_input_switch_or_timeout() {
     let v = VigiaAbertura { timer: 1, h: HWND::default(), entrada: 99, inicio: 100, switches: 2 };
     assert!(v.vigente(3100, Some(99), 2));
@@ -2726,8 +2906,9 @@ fn force_foreground(h: HWND) {
         let fg = GetForegroundWindow();
         let ft = if fg.0.is_null() { 0 } else { GetWindowThreadProcessId(fg, None) };
         let me = GetCurrentThreadId();
-        let junto = ft != 0 && ft != me && AttachThreadInput(me, ft, true).as_bool();
-        let _ = BringWindowToTop(h);
+        let parada = IsHungAppWindow(h).as_bool() || (!fg.0.is_null() && IsHungAppWindow(fg).as_bool());
+        let junto = !parada && ft != 0 && ft != me && AttachThreadInput(me, ft, true).as_bool();
+        let _ = SetWindowPos(h, HWND_TOP, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS);
         let _ = SetForegroundWindow(h);
         if junto {
             let _ = AttachThreadInput(me, ft, false);
@@ -2757,19 +2938,110 @@ pub fn is_hidden(h: HWND) -> bool {
 /// traz todas as janelas para frente (ou abre)
 /// apps de conversa que "fecham" para a bandeja e aceitam várias instâncias: sem janela visível, o .exe de novo abre um
 /// segundo app ("já conectado"); a janela que já existe volta pelo ícone da bandeja (tray::abrir_pelo_icone)
-const SO_NA_BANDEJA: &[&str] = &["weixin.exe", "wechat.exe", "wechatappex.exe", "qq.exe", "tim.exe", "wxwork.exe", "dingtalk.exe", "feishu.exe", "lark.exe"];
+const SO_NA_BANDEJA: &[&str] = &["weixin.exe", "wechat.exe", "wechatappex.exe", "qq.exe", "tim.exe", "wxwork.exe", "dingtalk.exe", "feishu.exe", "lark.exe", "cloudmusic.exe"];
 fn vive_na_bandeja(exe: &str) -> bool {
     let e = exe.trim_matches('"').to_lowercase();
     let nome = e.rsplit(['\\', '/']).next().unwrap_or(&e);
     SO_NA_BANDEJA.contains(&nome)
 }
+/// o app de conversa que está só na bandeja volta pelo ícone dela. false = não é um deles ou não está aberto
+pub fn abrir_da_bandeja(exe: &str) -> bool {
+    if !vive_na_bandeja(exe) {
+        return false;
+    }
+    crate::memoria::acordar_exe(exe, "volta da bandeja");
+    crate::tray::abrir_pelo_icone(exe)
+}
+#[cfg(test)]
+#[test]
+fn only_chat_apps_come_back_from_the_tray() {
+    for exe in ["D:\\QQ\\QQ.exe", "d:\\weixin\\weixin.exe", "\"C:/Program Files/Tencent/WXWork/WXWork.exe\"", "qq.exe"] {
+        assert!(vive_na_bandeja(exe), "{exe}");
+    }
+    for exe in ["", "C:\\Windows\\notepad.exe", "C:\\QQ\\QQMusic.exe", "C:\\qq.exe\\outro.exe"] {
+        assert!(!vive_na_bandeja(exe), "{exe}");
+        assert!(!abrir_da_bandeja(exe), "{exe}");
+    }
+}
+/// GitHub #1275: qualquer app que roda só na bandeja (fechou a janela, o processo ficou) volta pelo ícone dele, não só os
+/// da lista. O NetEase Cloud Music aberto de novo pelo Dock virava uma segunda instância que travava (e levou o Shell
+/// junto). Fora da lista, o clique no ícone pode não fazer nada (há apps que só abrem com o clique duplo): se nenhuma
+/// janela nova do processo aparecer em ESPERA_BANDEJA_MS, o Dock abre o app como antes.
+const ESPERA_BANDEJA_MS: u32 = 2500;
+struct EsperaBandeja {
+    timer: usize,
+    exe: String,
+    pid: u32,
+    antes: Vec<isize>,
+}
+thread_local! {
+    static ESPERA_BANDEJA: std::cell::RefCell<Option<EsperaBandeja>> = const { std::cell::RefCell::new(None) };
+}
+/// as janelas visíveis de nível de cima de um processo (a janela, o menu ou o painel que o clique na bandeja trouxe)
+fn janelas_visiveis(pid: u32) -> Vec<isize> {
+    unsafe extern "system" fn cb(h: HWND, l: LPARAM) -> BOOL {
+        let v = &mut *(l.0 as *mut (u32, Vec<isize>));
+        let mut p = 0;
+        GetWindowThreadProcessId(h, Some(&mut p));
+        if p == v.0 && IsWindowVisible(h).as_bool() {
+            v.1.push(h.0 as isize);
+        }
+        TRUE
+    }
+    let mut v = (pid, Vec::new());
+    unsafe {
+        let _ = EnumWindows(Some(cb), LPARAM(&mut v as *mut _ as isize));
+    }
+    v.1
+}
+fn respondeu_ao_clique(antes: &[isize], agora: &[isize]) -> bool {
+    agora.iter().any(|h| !antes.contains(h))
+}
+unsafe extern "system" fn espera_bandeja_fim(_: HWND, _: u32, id: usize, _: u32) {
+    let _ = KillTimer(None, id);
+    let Some(e) = ESPERA_BANDEJA.with(|c| c.borrow_mut().take_if(|e| e.timer == id)) else { return };
+    if respondeu_ao_clique(&e.antes, &janelas_visiveis(e.pid)) {
+        return;
+    }
+    if let Some(a) = list().iter_mut().find(|a| a.exe == e.exe && a.wins.is_empty()) {
+        log!("dock: {} não respondeu ao clique na bandeja; abrindo o app", a.name);
+        launch(a, "");
+    }
+}
+/// fora da lista: o app roda com um ícone na bandeja e nenhuma janela. O clique vai ao ícone e o temporizador confere se
+/// alguma janela nova apareceu. true = clicado (o Dock não abre outra instância agora)
+fn tenta_pela_bandeja(a: &App) -> bool {
+    if a.finder || a.exe.is_empty() || vive_na_bandeja(&a.exe) {
+        return false;
+    }
+    let Some(pid) = crate::tray::icone_do_exe(&a.exe) else { return false };
+    let antes = janelas_visiveis(pid);
+    if !crate::tray::abrir_pelo_icone(&a.exe) {
+        return false;
+    }
+    // já clicado: sem o temporizador, só não há a volta para o launch (melhor que uma segunda instância)
+    let timer = unsafe { SetTimer(None, 0, ESPERA_BANDEJA_MS, Some(espera_bandeja_fim)) };
+    if timer != 0 {
+        if let Some(v) = ESPERA_BANDEJA.with(|c| c.borrow_mut().replace(EsperaBandeja { timer, exe: a.exe.clone(), pid, antes })) {
+            unsafe {
+                let _ = KillTimer(None, v.timer);
+            }
+        }
+    }
+    true
+}
 pub fn activate(a: &mut App) {
     crate::memoria::acordar_exe(&a.exe, "clique no Dock");
+    if shell::setting("dock_pulo_mac", "0") == "1" {
+        a.attention_at = 0.0; // atendido: não espera a janela aparecer para parar de pular
+    }
     if a.wins.is_empty() {
-        if vive_na_bandeja(&a.exe) && crate::tray::abrir_pelo_icone(&a.exe) {
+        if abrir_da_bandeja(&a.exe) {
             return;
         }
-        launch(a, "");
+        if !tenta_pela_bandeja(a) {
+            launch(a, "");
+        }
         return;
     }
     cancel_launch_focus();
@@ -3014,7 +3286,7 @@ pub fn set_pinned(id: &str, pin: bool) {
         }
         a.pinned = pin;
         if !pin && a.wins.is_empty() {
-            list().retain(|x| x.id != id);
+            reter_apps(list(), |x| x.id != id);
         }
     }
     let (p, o): (Vec<App>, Vec<App>) = std::mem::take(list()).into_iter().partition(|a| a.pinned);
@@ -3144,7 +3416,7 @@ pub fn pin_apps_folder(parsing: &str, name: &str, at: i32) -> bool {
 }
 pub fn forget_recent(id: &str) {
     recent().retain(|r| r != id);
-    list().retain(|x| !(x.id == id && !x.pinned && x.wins.is_empty()));
+    reter_apps(list(), |x| !(x.id == id && !x.pinned && x.wins.is_empty()));
 }
 pub fn move_app(from: usize, to: usize) {
     let n = list().len();
@@ -3321,6 +3593,15 @@ mod dock_match_tests {
     }
 
     #[test]
+    fn janela_de_escolha_de_perfil_vale_como_o_navegador() {
+        assert_eq!(sem_perfil_de_sistema("aumid:chrome.userdata.systemprofile"), "aumid:chrome");
+        assert_eq!(sem_perfil_de_sistema(r"shell:AppsFolder\Chrome.UserData.SystemProfile"), r"shell:AppsFolder\Chrome");
+        assert_eq!(sem_perfil_de_sistema("MSEdge.UserData.SystemProfile"), "MSEdge");
+        assert_eq!(sem_perfil_de_sistema("Chrome.UserData.Profile1"), "Chrome.UserData.Profile1");
+        assert_eq!(sem_perfil_de_sistema("Chrome"), "Chrome");
+    }
+
+    #[test]
     fn browser_app_targets_keep_their_registered_launch_command() {
         assert!(browser_app_target("MSEdge._crx_example", ""));
         assert!(browser_app_target("Example_abc!App", r"C:\Edge\msedge.exe"));
@@ -3424,5 +3705,28 @@ mod dock_match_tests {
             r"c:\program files\google\chrome\application\chrome.exe",
             r"c:\program files\google\chrome\application\130.0.0.0\chrome.exe"
         ));
+    }
+
+    #[test]
+    fn icone_visivel_rejects_empty_and_transparent_images() {
+        assert!(!icone_visivel(&ui::Img { w: 0, h: 0, px: vec![] }));
+        assert!(!icone_visivel(&ui::Img { w: 2, h: 2, px: vec![0; 16] }));
+        assert!(!icone_visivel(&ui::Img { w: 1, h: 1, px: vec![255, 255, 255, 24] }));
+        assert!(!icone_visivel(&ui::Img { w: 2, h: 2, px: vec![255; 8] }));
+        assert!(icone_visivel(&ui::Img { w: 1, h: 1, px: vec![10, 20, 30, 25] }));
+    }
+
+    #[test]
+    fn icone_falhou_uses_long_cooldown_instead_of_permanent_blacklist() {
+        let id = "__icone_falhou_test__".to_string();
+        let key = format!("{id}|128");
+        ICONES_TENTADOS.lock().unwrap_or_else(|e| e.into_inner()).retain(|k| k != &key);
+        ICONES_FALHAS.lock().unwrap_or_else(|e| e.into_inner()).retain(|x| x.0 != key);
+        // Prime to ICONES_MAX_TENTATIVAS - 1 so no wakeup threads are spawned by this unit test.
+        ICONES_FALHAS.lock().unwrap_or_else(|e| e.into_inner()).push((key.clone(), ICONES_MAX_TENTATIVAS - 1, 0));
+        icone_falhou(key.clone(), id.clone());
+        assert!(!ICONES_TENTADOS.lock().unwrap_or_else(|e| e.into_inner()).contains(&key));
+        assert!(icone_esperando(&key));
+        ICONES_FALHAS.lock().unwrap_or_else(|e| e.into_inner()).retain(|x| x.0 != key);
     }
 }

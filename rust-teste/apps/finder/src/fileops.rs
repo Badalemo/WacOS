@@ -134,12 +134,19 @@ fn preserve_tags_and_mtime(src: &Path, dst: &Path) {
 
 fn stream_copy_with_cancel(src: &Path, dst: &Path, cancel: &AtomicBool, on_bytes: &mut impl FnMut(u64)) -> io::Result<()> {
     let mut in_f = File::open(src)?;
-    let mut out_f = File::create(dst)?;
+    let out_f = File::create(dst)?;
+    let r = stream_into(&mut in_f, out_f, cancel, on_bytes);
+    // cópia pela metade (disco cheio, leitura que falhou, cancelada) não fica com o nome do arquivo
+    if r.is_err() {
+        let _ = fs::remove_file(dst);
+    }
+    r
+}
+
+fn stream_into(in_f: &mut File, mut out_f: File, cancel: &AtomicBool, on_bytes: &mut impl FnMut(u64)) -> io::Result<()> {
     let mut buf = vec![0u8; 256 * 1024];
     loop {
         if cancel.load(Ordering::Relaxed) {
-            drop(out_f);
-            let _ = fs::remove_file(dst);
             return Err(io::Error::new(io::ErrorKind::Interrupted, "cancelled"));
         }
         let n = in_f.read(&mut buf)?;
@@ -470,6 +477,10 @@ pub unsafe fn on_fileop_msg(dono: HWND, w: WPARAM, l: LPARAM) {
         if let Some(txt) = progress_text() {
             flash(&txt);
         }
+        return;
+    }
+    if w.0 == crate::conflito::FIM_DO_WINDOWS {
+        crate::pasta::reload();
         return;
     }
     if l.0 == 0 {

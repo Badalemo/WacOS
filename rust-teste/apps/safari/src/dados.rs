@@ -438,6 +438,65 @@ pub fn frequentes(h: &[Link], n: usize) -> Vec<Link> {
     v.into_iter().take(n).map(|x| x.1).collect()
 }
 
+/// (esquema, máquina, porta) de um endereço http(s), em minúsculas; None para o resto. A máquina IPv6 fica com os colchetes
+fn partes(url: &str) -> Option<(String, String, u16)> {
+    let (esquema, resto) = url.split_once("://")?;
+    let esquema = esquema.to_ascii_lowercase();
+    let padrao = match esquema.as_str() {
+        "https" => 443,
+        "http" => 80,
+        _ => return None,
+    };
+    let h = resto.split(['/', '\\', '?', '#']).next()?;
+    let h = h.rsplit('@').next()?;
+    let (maq, porta) = if h.starts_with('[') {
+        let fim = h.find(']')?;
+        (&h[..=fim], h[fim + 1..].strip_prefix(':'))
+    } else {
+        h.split_once(':').map_or((h, None), |(m, p)| (m, Some(p)))
+    };
+    let porta = match porta {
+        None | Some("") => padrao,
+        Some(p) => p.parse().ok()?,
+    };
+    (!maq.is_empty()).then(|| (esquema, maq.to_lowercase(), porta))
+}
+/// a origem como o location.origin da página a escreve (sem a porta padrão)
+pub fn origem(url: &str) -> Option<String> {
+    let (esquema, maq, porta) = partes(url)?;
+    let padrao = if esquema == "https" { 443 } else { 80 };
+    Some(if porta == padrao { format!("{esquema}://{maq}") } else { format!("{esquema}://{maq}:{porta}") })
+}
+/// a chave de um site no cofre de senhas. HTTPS na porta padrão: só o domínio, sem "www." (o que o cofre sempre
+/// guardou). HTTP ou outra porta: a origem inteira, para a senha de https://banco.com nunca servir em http://banco.com
+/// (qualquer um na mesma rede lê a página sem cifra) nem em banco.com:8443
+pub fn site_da_senha(url: &str) -> Option<String> {
+    let (esquema, maq, porta) = partes(url)?;
+    if esquema == "https" && porta == 443 {
+        return Some(maq.strip_prefix("www.").unwrap_or(&maq).to_string());
+    }
+    origem(url)
+}
+/// o endereço para o log: nada numa janela privada; nas outras, sem o que vem depois do caminho (buscas, códigos de
+/// entrada e outros segredos vão no "?" e no "#")
+pub fn para_log(url: &str, privado: bool) -> String {
+    if privado {
+        return "(janela privada)".into();
+    }
+    match url.split_once(':') {
+        Some(("data" | "blob" | "javascript", _)) => format!("{}:...", url.split(':').next().unwrap_or("")),
+        _ => match origem(url) {
+            // a origem sai refeita: sem o "usuario:senha@" que um endereço pode trazer
+            Some(o) => {
+                let resto = url.split_once("://").map_or("", |x| x.1);
+                let resto = resto.split(['?', '#']).next().unwrap_or("");
+                format!("{o}{}", resto.find('/').map_or("", |i| &resto[i..]))
+            }
+            None => url.split(['?', '#']).next().unwrap_or("").to_string(),
+        },
+    }
+}
+
 /// "https://www.exemplo.com/a" -> "exemplo.com"
 pub fn dominio(url: &str) -> String {
     let s = url.split("://").nth(1).unwrap_or(url);
@@ -854,6 +913,28 @@ mod testes {
         assert_eq!(dominio("https://www.apple.com/mac"), "apple.com");
         assert_eq!(termo_da_busca("https://www.google.com/search?q=gato+preto&x=1").as_deref(), Some("gato preto"));
         assert_eq!(rastreador_de("https://stats.g.doubleclick.net/x"), Some("doubleclick.net"));
+    }
+    #[test]
+    fn senha_so_no_mesmo_site() {
+        let s = |u: &str| site_da_senha(u);
+        assert_eq!(s("https://www.banco.com/entrar?x=1").as_deref(), Some("banco.com"));
+        assert_eq!(s("https://BANCO.com:443/").as_deref(), Some("banco.com"));
+        assert_eq!(s("http://banco.com/entrar").as_deref(), Some("http://banco.com"));
+        assert_eq!(s("https://banco.com:8443/").as_deref(), Some("https://banco.com:8443"));
+        assert_eq!(s("https://banco.com@outro.net/").as_deref(), Some("outro.net"));
+        assert_ne!(s("https://[2001:db8::1]/"), s("https://[2001:db8::2]/"));
+        assert_eq!(s("https://[2001:db8::1]:8443/").as_deref(), Some("https://[2001:db8::1]:8443"));
+        assert_eq!(s("file:///C:/x.html"), None);
+        assert_eq!(s("https:///x"), None);
+        assert_eq!(origem("https://www.banco.com:443/a").as_deref(), Some("https://www.banco.com"));
+    }
+    #[test]
+    fn log_sem_segredos() {
+        assert_eq!(para_log("https://x.org/a?token=1#b", true), "(janela privada)");
+        assert_eq!(para_log("https://x.org/a?token=1#b", false), "https://x.org/a");
+        assert_eq!(para_log("https://eu:segredo@x.org/a", false), "https://x.org/a");
+        assert_eq!(para_log("https://x.org?token=1", false), "https://x.org");
+        assert_eq!(para_log("data:text/html,segredo", false), "data:...");
     }
 }
 

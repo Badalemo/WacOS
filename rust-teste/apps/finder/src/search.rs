@@ -745,7 +745,9 @@ fn load(ix: &mut Option<Arc<Ix>>) -> bool {
         return ix.is_some();
     }
     let ns = std::mem::size_of::<Node>();
-    let need = 24 + n as usize * ns + c as usize * 2;
+    let Some(nodes_bytes) = (n as usize).checked_mul(ns) else { return ix.is_some() };
+    let Some(names_bytes) = (c as usize).checked_mul(2) else { return ix.is_some() };
+    let Some(need) = 24usize.checked_add(nodes_bytes).and_then(|x| x.checked_add(names_bytes)) else { return ix.is_some() };
     if b.len() < need {
         return ix.is_some();
     }
@@ -775,7 +777,8 @@ fn fold(c: u16) -> u16 {
 fn path_of(ix: &Ix, id: u32) -> String {
     let mut chain = Vec::new();
     let mut i = id;
-    while i != u32::MAX && (i as usize) < ix.nodes.len() {
+    let max_depth = ix.nodes.len();
+    while i != u32::MAX && (i as usize) < ix.nodes.len() && chain.len() < max_depth {
         chain.push(i);
         i = ix.nodes[i as usize].parent;
     }
@@ -785,9 +788,29 @@ fn path_of(ix: &Ix, id: u32) -> String {
             p.push('\\');
         }
         let n = ix.nodes[*k as usize];
-        p += &String::from_utf16_lossy(&ix.names[n.name as usize..n.name as usize + n.len as usize]);
+        let start = n.name as usize;
+        let Some(end) = start.checked_add(n.len as usize) else { continue };
+        if let Some(slice) = ix.names.get(start..end) {
+            p += &String::from_utf16_lossy(slice);
+        }
     }
     p
+}
+#[cfg(test)]
+mod path_of_tests {
+    use super::*;
+    #[test]
+    fn path_of_handles_cycles_and_oob_names() {
+        let ix = Ix {
+            nodes: vec![
+                Node { parent: 1, name: 0, len: 100, dir: 0, mtime: 0 },
+                Node { parent: 0, name: u32::MAX, len: 10, dir: 0, mtime: 0 },
+            ],
+            names: vec![b'a' as u16],
+            loaded: std::time::UNIX_EPOCH,
+        };
+        assert_eq!(path_of(&ix, 0), "");
+    }
 }
 static FOLD: std::sync::OnceLock<Vec<u16>> = std::sync::OnceLock::new();
 /// o índice do Spotlight do Shell (nomes de tudo, instantâneo); -1 se não houver índice

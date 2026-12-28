@@ -3765,3 +3765,7 @@
 { L"Enter de novo para encerrar todos|Press Enter again to kill all", L"再按一次 Enter 以全部結束" },
 { L"Liquid Glass leve", L"輕量 Liquid Glass" },
 { L"No Modo leve, o vidro mostra e dobra o que está atrás, como o vidro real. Quem desenha é o Windows, então quase não usa o processador; usa um pouco mais a placa de vídeo do que o vidro fosco.", L"在輕量模式下，玻璃會像真實玻璃一樣顯示並折射後面的內容。由 Windows 負責繪製，幾乎不佔用處理器；顯示卡用量比磨砂玻璃略高。" },
+{ L"Nem sempre", L"並非總是" },
+{ L"O Windows não deixou bloquear a tela. Este computador continua desbloqueado.", L"Windows 不允許鎖定螢幕。這台電腦仍未鎖定。" },
+{ L"A tela não foi bloqueada", L"螢幕未鎖定" },
+{ L"Não consegui bloquear a tela", L"我無法鎖定螢幕" },

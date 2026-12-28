@@ -1696,6 +1696,10 @@ fn fixo_proprio(rt: &ID2D1RenderTarget, nome: &str) -> Option<ID2D1Bitmap> {
     d().bmps.insert(bk, b.clone());
     b
 }
+/// uma tentativa por app e tamanho: o app que só tem ícone de 48 px não é relido a cada quadro, mas é limpo quando o
+/// ícone é invalidado ou recarregado
+static ICON_TENTOU: std::sync::Mutex<Vec<(String, i32)>> = std::sync::Mutex::new(Vec::new());
+
 fn icon_bitmap(rt: &ID2D1RenderTarget, a: &mut App) -> Option<ID2D1Bitmap> {
     reset_bmps(rt);
     let pk = format!("proprio:{}", a.id);
@@ -1723,10 +1727,8 @@ fn icon_bitmap(rt: &ID2D1RenderTarget, a: &mut App) -> Option<ID2D1Bitmap> {
     // guardado é menor que o Dock precisa: outra parte (notificações, Alt+Tab, Palco) pode ter lido o ícone em 64 px e o
     // Dock ampliava esse
     let precisa = (d().large * sc()).min(256.0).round() as i32;
-    // uma tentativa por app e tamanho: o app que só tem ícone de 48 px não é relido a cada quadro
-    static TENTOU: std::sync::Mutex<Vec<(String, i32)>> = std::sync::Mutex::new(Vec::new());
-    let pequeno = !a.mac && (a.iw.max(a.ih) as i32) < precisa && {
-        let mut t = TENTOU.lock().unwrap();
+    let pequeno = !a.icon.is_empty() && !a.mac && (a.iw.max(a.ih) as i32) < precisa && {
+        let mut t = ICON_TENTOU.lock().unwrap_or_else(|e| e.into_inner());
         let novo = !t.iter().any(|(id, px)| id == &a.id && *px == precisa);
         if novo {
             t.push((a.id.clone(), precisa));
@@ -2157,6 +2159,13 @@ unsafe fn dock_liq(w: i32, h: i32, rad: f32, k: f32) -> bool {
     m.light_spill = 0.0; // o fundo de fora puxado para dentro da borda
     m.rim_base = 1.0; // o aro sem o lado aceso: uniforme
     m.shadow_tint = 0.0; // a sombra sem a cor da luz que passou
+    // Discord (build-73): "Opacidade do vidro" e "Cor do vidro" (Personalizar o Dock > Fundo) não mudavam nada com as
+    // animações líquidas: este vidro sai do shader do rust-glass, que só usa a tinta do material, e a do Dock
+    // (glass_tint, passada abaixo) ficava só para o desenho de sempre. Só quando a pessoa mexeu num dos dois
+    if st.vidro_opac >= 0.0 || st.vidro_cor != 0 {
+        let t = glass_tint();
+        m.tint = Some(comum::liquido::cor4(t.r, t.g, t.b, t.a));
+    }
     let v = Vidro::new(bar, Corner::Radius(rad), m).darkness(ui::dark() as u32 as f32);
     let pcs = [backdrop::Piece { r: rf(0.0, 0.0, w as f32, h as f32), radius: rad * k, camadas: vec![backdrop::Camada::Vidro(v, 0)], ..Default::default() }];
     backdrop::set_pieces(st.back, w as f32, h as f32, &pcs, glass_tint(), 0.0);
@@ -4044,14 +4053,20 @@ pub(crate) fn files_of(dobj: Option<&IDataObject>) -> Vec<String> {
     unsafe {
         let fe = FORMATETC { cfFormat: CF_HDROP.0, ptd: std::ptr::null_mut(), dwAspect: DVASPECT_CONTENT.0, lindex: -1, tymed: TYMED_HGLOBAL.0 as u32 };
         if let Ok(mut sm) = dobj.GetData(&fe) {
-            let hd = HDROP(comum::windows::Win32::System::Memory::GlobalLock(sm.u.hGlobal));
-            let n = DragQueryFileW(hd, 0xFFFF_FFFF, None);
-            for kk in 0..n {
-                let mut f = [0u16; 520];
-                DragQueryFileW(hd, kk, Some(&mut f));
-                files.push(from_w(&f));
+            let locked = comum::windows::Win32::System::Memory::GlobalLock(sm.u.hGlobal);
+            if !locked.is_null() {
+                let hd = HDROP(locked);
+                let n = DragQueryFileW(hd, 0xFFFF_FFFF, None);
+                for kk in 0..n {
+                    let len = DragQueryFileW(hd, kk, None) as usize;
+                    if len > 0 {
+                        let mut f = vec![0u16; len + 1];
+                        DragQueryFileW(hd, kk, Some(&mut f));
+                        files.push(from_w(&f));
+                    }
+                }
+                let _ = comum::windows::Win32::System::Memory::GlobalUnlock(sm.u.hGlobal);
             }
-            let _ = comum::windows::Win32::System::Memory::GlobalUnlock(sm.u.hGlobal);
             ReleaseStgMedium(&mut sm);
         }
     }
@@ -4578,6 +4593,14 @@ unsafe fn icons_proc_v(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT {
             return LRESULT(0);
         }
         WM_TIMER if w.0 == TIMER_ATENCAO => {
+            // o app foi para a frente sem o aviso chegar (a janela ainda não estava na lista)
+            for id in apps::list().iter().filter(|a| a.attention_at != 0.0).map(|a| a.id.clone()).collect::<Vec<_>>() {
+                if apps::em_uso(&id) {
+                    if let Some(a) = apps::find_by_id(&id) {
+                        a.attention_at = 0.0;
+                    }
+                }
+            }
             if !st.pulo_mac || !apps::list().iter().any(|a| a.attention_at != 0.0) {
                 let _ = KillTimer(h, TIMER_ATENCAO);
                 paint();
@@ -4881,6 +4904,7 @@ fn evict_icons_v(ids: &[String]) {
         return;
     }
     d().bmps.retain(|k, _| !ids.iter().any(|id| k.ends_with(&format!(":{id}"))));
+    ICON_TENTOU.lock().unwrap_or_else(|e| e.into_inner()).retain(|(id, _)| !ids.contains(id));
     for id in ids {
         d().custom_icon.remove(id);
     }
@@ -4888,6 +4912,7 @@ fn evict_icons_v(ids: &[String]) {
 fn clear_icons_v() {
     d().bmps.clear();
     d().custom_icon.clear();
+    ICON_TENTOU.lock().unwrap_or_else(|e| e.into_inner()).clear();
 }
 pub fn reload_settings() {
     each(reload_settings_v); // PR #355: em todos os Docks
@@ -5766,5 +5791,23 @@ mod dock_apple_curves_tests {
         assert_eq!(pulo_mac_fase(122_000.0), Some(2_000.0));
         assert_eq!(pulo_mac_fase(124_000.0), None);
         assert_eq!(pulo_mac_fase(180_500.0), Some(500.0));
+    }
+
+    #[test]
+    fn icon_tentou_clears_per_id_and_globally() {
+        let id = "__dock_tentou_test__".to_string();
+        let other = "__dock_tentou_other__".to_string();
+        {
+            let mut t = ICON_TENTOU.lock().unwrap_or_else(|e| e.into_inner());
+            t.push((id.clone(), 128));
+            t.push((other.clone(), 128));
+        }
+        ICON_TENTOU.lock().unwrap_or_else(|e| e.into_inner()).retain(|(x, _)| x != &id);
+        {
+            let t = ICON_TENTOU.lock().unwrap_or_else(|e| e.into_inner());
+            assert!(!t.iter().any(|(x, _)| x == &id));
+            assert!(t.iter().any(|(x, _)| x == &other));
+        }
+        ICON_TENTOU.lock().unwrap_or_else(|e| e.into_inner()).retain(|(x, _)| x != &other);
     }
 }

@@ -2235,3 +2235,7 @@
 { L"Remover Divisória", L"Ayırıcıyı Kaldır" },
 { L"Liquid Glass leve", L"Hafif Liquid Glass" },
 { L"No Modo leve, o vidro mostra e dobra o que está atrás, como o vidro real. Quem desenha é o Windows, então quase não usa o processador; usa um pouco mais a placa de vídeo do que o vidro fosco.", L"Hafif modda cam, gerçek cam gibi arkasındakini gösterir ve büker. Çizimi Windows yapar, bu yüzden işlemciyi neredeyse hiç kullanmaz; ekran kartını buzlu camdan biraz daha fazla kullanır." },
+{ L"Nem sempre", L"Her zaman değil" },
+{ L"O Windows não deixou bloquear a tela. Este computador continua desbloqueado.", L"Windows ekranın kilitlenmesine izin vermedi. Bu bilgisayarın kilidi hâlâ açık." },
+{ L"A tela não foi bloqueada", L"Ekran kilitlenmedi" },
+{ L"Não consegui bloquear a tela", L"Ekranı kilitleyemedim" },

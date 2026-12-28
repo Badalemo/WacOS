@@ -25,7 +25,7 @@ pub mod rg {
     use comum::windows::Win32::UI::Accessibility::{SetWinEventHook, HWINEVENTHOOK};
     use comum::windows::Win32::UI::WindowsAndMessaging::*;
     use std::sync::atomic::{AtomicBool, AtomicI32, AtomicIsize, AtomicU64, Ordering};
-    use std::sync::{Arc, Mutex, Weak};
+    use std::sync::{Arc, Mutex, OnceLock, Weak};
 
     const WM_RG_FRAME: u32 = WM_APP + 140;
     const T_RG: usize = 1;
@@ -179,6 +179,8 @@ pub mod rg {
         preto: AtomicI32,
         /// intervalo mínimo entre quadros pedido à captura, ms
         ritmo: AtomicI32,
+        /// já há um pedido de ritmo cheio na fila da thread do ritmo
+        ritmo_na_fila: AtomicBool,
         /// último quadro que mudou atrás de alguma peça
         toque_at: AtomicU64,
         /// GitHub #9/#140 (o Shell travava e era reiniciado ao trocar de área de trabalho): o FrameArrived roda dentro do
@@ -197,10 +199,26 @@ pub mod rg {
         }
         /// volta ao ritmo cheio já (sem esperar o próximo quadro, que no ritmo de "fora das peças" demora até 250 ms):
         /// a janela vai aparecer atrás do vidro agora (veio para a frente, ou o seletor do Alt+Tab vai abrir em cima)
-        fn ritmo_cheio(&self) {
+        ///
+        /// Issue #1397: the interface thread never makes the capture call itself. SetMinUpdateInterval holds a lock of
+        /// the session while it waits for the capture service, and that COM wait delivers window events on the calling
+        /// thread. A foreground change arriving then (on_win_change) asked for the full rate again, from inside the first
+        /// call, and waited for that same lock forever. ritmo_thread has no windows or event hooks, so nothing re-enters
+        fn ritmo_cheio(self: &Arc<Self>) {
             self.toque_at.store(tick64(), Ordering::Relaxed);
             self.relevant.store(true, Ordering::Relaxed);
-            let ms = if crate::leve::economia() && !SEM_RITMO.load(Ordering::Relaxed) { 33 } else { 0 };
+            if self.ritmo.load(Ordering::Relaxed) == ritmo_cheio_ms() || self.ritmo_na_fila.swap(true, Ordering::AcqRel) {
+                return; // already at the full rate, or already asked for
+            }
+            if !ritmo_thread().is_some_and(|tx| tx.send(Arc::downgrade(self)).is_ok()) {
+                self.ritmo_na_fila.store(false, Ordering::Release);
+            }
+        }
+        /// the capture call of ritmo_cheio, only on ritmo_thread
+        fn aplica_ritmo_cheio(&self) {
+            // cleared before reading the state: a request made from here on is queued again instead of being lost
+            self.ritmo_na_fila.store(false, Ordering::Release);
+            let ms = ritmo_cheio_ms();
             if self.ritmo.load(Ordering::Relaxed) == ms {
                 return;
             }
@@ -236,12 +254,45 @@ pub mod rg {
         }
     }
 
+    /// the shortest interval between frames: none, or 33 ms when saving power
+    fn ritmo_cheio_ms() -> i32 {
+        if crate::leve::economia() && !SEM_RITMO.load(Ordering::Relaxed) {
+            33
+        } else {
+            0
+        }
+    }
+    /// the thread that asks the captures for the full rate (see WinCap::ritmo_cheio); it starts with the first request
+    fn ritmo_thread() -> Option<&'static std::sync::mpsc::Sender<Weak<WinCap>>> {
+        static TX: OnceLock<Option<std::sync::mpsc::Sender<Weak<WinCap>>>> = OnceLock::new();
+        TX.get_or_init(|| {
+            let (tx, rx) = std::sync::mpsc::channel::<Weak<WinCap>>();
+            let run = move || {
+                unsafe {
+                    let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+                }
+                for c in rx {
+                    if let Some(c) = c.upgrade() {
+                        c.aplica_ritmo_cheio();
+                    }
+                }
+            };
+            std::thread::Builder::new().name("vidro-ritmo".into()).spawn(run).ok().map(|_| tx)
+        })
+        .as_ref()
+    }
+
     // ---- o estado da thread da interface
     #[derive(Default)]
     struct Rg {
         tried: bool,
         ok: bool,
         active: bool,
+        /// ligado, mas as peças ainda no fosco: espera o primeiro quadro das janelas atrás delas (pode_mostrar)
+        aquecendo: bool,
+        /// quando começou a aquecer (ms) e se a lista de janelas já foi lida desde então
+        aquece_em: f64,
+        aquece_listou: bool,
         sem_captura: bool,
         cap_ja_funcionou: bool,
         app_recusada: bool,
@@ -356,7 +407,7 @@ pub mod rg {
         let r = rg();
         let motivo = r.d3d.as_ref().and_then(|d| unsafe { d.GetDeviceRemovedReason() }.err()).map(|e| e.code().0 as u32).unwrap_or(0);
         log!("vidro real: dispositivo gráfico caído ({code:08X}, motivo {motivo:08X}); recriando");
-        let estava = r.active;
+        let (estava, aquecia) = (r.active, r.aquecendo);
         set_active(false); // fecha as capturas (os pools são do dispositivo morto) e as peças voltam ao fosco
         gpu::reiniciar();
         r.ok = false;
@@ -390,6 +441,7 @@ pub mod rg {
             e.ws_glass_cache.clear();
         }
         if estava {
+            r.aquecendo = aquecia; // ainda aquecendo: o poll chama o reload quando os quadros chegarem
             set_active(true); // init() refaz o dispositivo; as peças passam para o vidro novo
             if r.active {
                 ALL_DIRTY.store(true, Ordering::SeqCst);
@@ -729,6 +781,7 @@ pub mod rg {
                 mesa,
                 preto: AtomicI32::new(-1),
                 ritmo: AtomicI32::new(0),
+                ritmo_na_fila: AtomicBool::new(false),
                 toque_at: AtomicU64::new(tick64()),
                 uso: Arc::new(Mutex::new(())),
             });
@@ -867,14 +920,18 @@ pub mod rg {
     const COMPOSE_MARGIN: i32 = 64;
     /// Peça escondida atrás de um app em tela cheia (YouTube/F11/jogo): cada quadro do vídeo remontava o vidro dela
     fn covered_by_fullscreen(piece: HWND) -> bool {
-        static C: Global<(u32, isize, isize, bool)> = Global::new((0, 0, 0, false));
-        let c = C.get();
+        static POR_PECA: Global<Vec<(u32, isize, isize, bool)>> = Global::new(Vec::new());
+        let todas = POR_PECA.get();
         unsafe {
             let fg = GetForegroundWindow();
-            if tick().wrapping_sub(c.0) < 100 && fg.0 as isize == c.1 && piece.0 as isize == c.2 {
-                return c.3;
+            if let Some(c) = todas.iter().find(|c| c.2 == piece.0 as isize) {
+                if tick().wrapping_sub(c.0) < 100 && fg.0 as isize == c.1 {
+                    return c.3;
+                }
             }
-            *c = (tick(), fg.0 as isize, piece.0 as isize, false);
+            todas.retain(|c| c.2 != piece.0 as isize && tick().wrapping_sub(c.0) < 5000);
+            todas.push((tick(), fg.0 as isize, piece.0 as isize, false));
+            let c = todas.last_mut().unwrap();
             if fg.0.is_null() || fg == piece || !IsWindowVisible(fg).as_bool() || IsIconic(fg).as_bool() || cloaked(fg) {
                 return false;
             }
@@ -1072,7 +1129,7 @@ pub mod rg {
             }
         }
         for e in st().entries.values() {
-            if !e.real || !unsafe { IsWindowVisible(e.hwnd).as_bool() } || covered_by_fullscreen(e.hwnd) {
+            if !(e.real || r_.aquecendo) || !unsafe { IsWindowVisible(e.hwnd).as_bool() } || covered_by_fullscreen(e.hwnd) {
                 continue;
             }
             let r = offset(win_rect(e.hwnd), -r_.mon.left, -r_.mon.top);
@@ -1151,7 +1208,7 @@ pub mod rg {
             }
         }
         let mut want: Vec<isize> = Vec::new();
-        let any_glass = menu.is_some() || !MANTER.lock().unwrap().is_empty() || st().entries.values().any(|e| e.real && unsafe { IsWindowVisible(e.hwnd).as_bool() });
+        let any_glass = menu.is_some() || !MANTER.lock().unwrap().is_empty() || st().entries.values().any(|e| (e.real || r.aquecendo) && unsafe { IsWindowVisible(e.hwnd).as_bool() });
         if any_glass {
             // As SEMPRE de cima ficam sempre (o Alt+Tab traz uma delas e o vidro já tem o quadro); das outras, só as que
             // aparecem atrás de alguma peça de vidro (não cobertas ali pelas janelas opacas de cima)
@@ -1756,6 +1813,22 @@ pub mod rg {
         let t0 = crate::anim::now();
         if refresh {
             refresh_windows(menu.as_deref_mut());
+            r.aquece_listou = true;
+        }
+        if r.aquecendo && r.aquece_listou {
+            let sem_quadro = r.caps.iter().filter(|c| c.m.lock().unwrap().frame.is_none()).count();
+            let ms = crate::anim::now() - r.aquece_em;
+            if aquecido(r.pending.len(), sem_quadro, ms) {
+                r.aquecendo = false;
+                CAP_DIRTY.store(true, Ordering::SeqCst); // a montagem deste poll já sai com todos os quadros
+                ALL_DIRTY.store(true, Ordering::SeqCst);
+                log!("vidro real: fundo pronto em {ms:.0} ms ({} janelas, {sem_quadro} sem quadro)", r.caps.len());
+                // agora as peças passam para o vidro real; o Dock parado refaz a margem da sombra
+                shell::na_interface(Box::new(|| {
+                    super::reload();
+                    crate::dock::paint();
+                }));
+            }
         }
         // uma peça apareceu ou cresceu para fora da área montada
         if glass_areas(menu.as_deref()).iter().any(|a| !inside(a, &r.composed)) {
@@ -1964,6 +2037,40 @@ pub mod rg {
         r.ok
     }
 
+    /// as janelas atrás das peças já têm quadro? Uma que não manda nenhum não segura o vidro além de AQUECE_MAX_MS
+    fn aquecido(pedidas: usize, sem_quadro: usize, ms: f64) -> bool {
+        const AQUECE_MAX_MS: f64 = 700.0;
+        (pedidas == 0 && sem_quadro == 0) || ms >= AQUECE_MAX_MS
+    }
+    /// as peças podem passar para o vidro real? Desligado, liga as capturas e responde não: quando os quadros chegarem,
+    /// o poll chama o reload de novo
+    pub(super) fn pode_mostrar() -> bool {
+        let r = rg();
+        if r.active {
+            return !r.aquecendo;
+        }
+        r.aquecendo = true;
+        r.aquece_em = crate::anim::now();
+        r.aquece_listou = false;
+        set_active(true);
+        if !r.active {
+            r.aquecendo = false; // sem captura ou sem dispositivo: segue como antes
+        }
+        !r.aquecendo
+    }
+    #[cfg(test)]
+    mod aquecer_tests {
+        use super::aquecido;
+
+        #[test]
+        fn espera_todas_as_janelas_mas_nao_para_sempre() {
+            assert!(!aquecido(2, 0, 10.0)); // capturas ainda abrindo
+            assert!(!aquecido(0, 1, 50.0)); // aberta, sem o primeiro quadro
+            assert!(aquecido(0, 0, 50.0));
+            assert!(aquecido(1, 1, 700.0));
+        }
+    }
+
     pub fn set_active(on: bool) {
         let r = rg();
         if on && r.sem_captura {
@@ -1976,6 +2083,7 @@ pub mod rg {
             return;
         }
         r.active = on;
+        r.aquecendo &= on;
         if on {
             *SEG_INICIO.get() = Some(crate::anim::now());
             *SEG_MS.get() = 0.0;

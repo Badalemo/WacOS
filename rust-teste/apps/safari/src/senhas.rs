@@ -2,7 +2,7 @@
 //!
 //! - Arquivo `senhas.dat` no perfil, cifrado com o DPAPI (CryptProtectData: só a conta atual do Windows abre).
 //! - Na página, um script avisa quando um formulário com senha é enviado (chrome.webview.postMessage); o Safari pergunta
-//!   se guarda. Ao carregar uma página do mesmo site, preenche usuário e senha.
+//!   se guarda. Numa página do mesmo site, preenche usuário e senha quando o usuário clica no formulário.
 //! - Ajustes > Senhas mostra a lista só depois do Windows Hello (rosto, digital ou PIN) ou da senha da conta.
 //! - Importar: o CSV que o Chrome, o Edge e o Firefox exportam (name,url,username,password). As senhas guardadas no
 //!   próprio Chrome ficam com ele: desde o Chrome 127 elas são cifradas para o Chrome ("app-bound").
@@ -31,7 +31,7 @@ use crate::{a, dados};
 pub struct Senha {
     /// identidade estável (para sincronizar entre PCs sem duplicar)
     pub id: String,
-    /// o site (domínio, sem "www.")
+    /// o site (dados::site_da_senha: o domínio sem "www."; fora do HTTPS na porta padrão, a origem inteira)
     pub site: String,
     pub usuario: String,
     pub senha: String,
@@ -144,10 +144,10 @@ pub fn mensagem(origem: &str, j: &Value) {
     if a().privado || !a().ajustes.autofill_senhas || !origem.starts_with("https://") && !origem.starts_with("http://") {
         return;
     }
-    let site = dados::dominio(origem);
+    let Some(site) = dados::site_da_senha(origem) else { return };
     let usuario = j.get("u").and_then(|v| v.as_str()).unwrap_or_default().trim().to_string();
     let senha = j.get("p").and_then(|v| v.as_str()).unwrap_or_default().to_string();
-    if site.is_empty() || senha.is_empty() || senha.len() > 512 || usuario.len() > 256 {
+    if senha.is_empty() || senha.len() > 512 || usuario.len() > 256 {
         return;
     }
     let chave = (site.clone(), usuario.clone(), senha.clone());
@@ -173,22 +173,31 @@ pub fn perguntar_salvar(site: &str, usuario: &str, senha: &str) {
     }
 }
 
-/// página carregada: preenche usuário e senha guardados para o site (o de uso mais recente)
+/// página carregada: deixa pronto o preenchimento do usuário e da senha guardados para o site (o de uso mais recente).
+/// Só preenche quando o usuário clica (ou chega com o Tab) num campo do formulário: um script escondido na página não
+/// recebe a senha sozinho. O script confere a origem de novo: a página pode ter mudado entre o aviso e ele rodar
 pub fn preencher(wv: &webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2, url: &str) {
-    if a().privado || !a().ajustes.autofill_senhas || !url.starts_with("http") {
+    if a().privado || !a().ajustes.autofill_senhas {
         return;
     }
-    let site = dados::dominio(url);
+    let (Some(site), Some(origem)) = (dados::site_da_senha(url), dados::origem(url)) else { return };
     let Some(s) = todas().into_iter().filter(|s| s.site == site).max_by_key(|s| s.mudado) else { return };
-    let d = json!({ "u": s.usuario, "p": s.senha }).to_string();
-    let js = format!(
-        r#"(d=>{{const vis=x=>x.offsetParent!==null;const p=[...document.querySelectorAll('input[type=password]')].find(x=>!x.value&&vis(x));if(!p)return;
-const set=(el,v)=>{{const s=Object.getOwnPropertyDescriptor(HTMLInputElement.prototype,'value').set;s.call(el,v);el.dispatchEvent(new Event('input',{{bubbles:true}}));el.dispatchEvent(new Event('change',{{bubbles:true}}))}};
-const ins=[...document.querySelectorAll('input')];for(let k=ins.indexOf(p)-1;k>=0;k--){{const x=ins[k];if(/^(text|email|tel|)$/.test(x.type)&&vis(x)){{if(!x.value&&d.u)set(x,d.u);break}}}}
-set(p,d.p)}})({d})"#
-    );
-    crate::web::script(wv, &js, |_| {});
+    let d = json!({ "u": s.usuario, "p": s.senha, "o": origem }).to_string();
+    crate::web::script(wv, &PREENCHE_JS.replace("__DADOS__", &d), |_| {});
 }
+/// `isTrusted`: só o clique e a tecla de verdade (os que a página inventa não valem)
+const PREENCHE_JS: &str = r#"(d=>{if(location.origin!==d.o)return;
+const vis=x=>x.offsetParent!==null;
+const set=(el,v)=>{const s=Object.getOwnPropertyDescriptor(HTMLInputElement.prototype,'value').set;s.call(el,v);el.dispatchEvent(new Event('input',{bubbles:true}));el.dispatchEvent(new Event('change',{bubbles:true}))};
+const quer=e=>{if(!e.isTrusted)return;const el=e.type==='keyup'?document.activeElement:e.composedPath()[0];
+if(!(el instanceof HTMLInputElement)||e.type==='keyup'&&e.key!=='Tab')return;
+const ins=[...document.querySelectorAll('input')];const p=ins.find(x=>x.type==='password'&&!x.value&&vis(x));if(!p)return;
+let u=null;for(let k=ins.indexOf(p)-1;k>=0;k--){const x=ins[k];if(/^(text|email|tel|)$/.test(x.type)&&vis(x)){u=x;break}}
+if(el!==p&&el!==u)return;
+if(u&&u.value&&d.u&&u.value.trim()!==d.u)return;
+removeEventListener('pointerup',quer,true);removeEventListener('keyup',quer,true);
+if(u&&!u.value&&d.u)set(u,d.u);set(p,d.p)};
+addEventListener('pointerup',quer,true);addEventListener('keyup',quer,true)})(__DADOS__)"#;
 
 // ------------------------------------------------------------------ CSV (Chrome, Edge, Firefox)
 /// uma linha de CSV com aspas ("a,b" e "" dentro)
@@ -252,8 +261,10 @@ pub fn importar_csv(caminho: &str) -> usize {
         let url = f.get(cu).cloned().unwrap_or_default();
         let senha = f.get(cs).cloned().unwrap_or_default();
         let usuario = cn.and_then(|k| f.get(k).cloned()).unwrap_or_default();
-        let site = dados::dominio(&url);
-        if site.is_empty() || senha.is_empty() {
+        // alguns gerenciadores exportam só o domínio ("exemplo.com"): conta como HTTPS
+        let url = if url.contains("://") || url.is_empty() { url } else { format!("https://{url}") };
+        let Some(site) = dados::site_da_senha(&url) else { continue };
+        if senha.is_empty() {
             continue;
         }
         if let Some(x) = v.iter_mut().find(|x| x.site == site && x.usuario == usuario) {

@@ -3478,3 +3478,7 @@
 { L"Limite de Tempo", L"Časový limit" },
 { L"Liquid Glass leve", L"Ľahké Liquid Glass" },
 { L"No Modo leve, o vidro mostra e dobra o que está atrás, como o vidro real. Quem desenha é o Windows, então quase não usa o processador; usa um pouco mais a placa de vídeo do que o vidro fosco.", L"V úspornom režime sklo zobrazuje a láme to, čo je za ním, ako skutočné sklo. Kreslí ho Windows, takže takmer nezaťažuje procesor; grafickú kartu využíva o niečo viac než matné sklo." },
+{ L"Nem sempre", L"Nie vždy" },
+{ L"O Windows não deixou bloquear a tela. Este computador continua desbloqueado.", L"Windows nedovolil zamknúť obrazovku. Tento počítač zostáva odomknutý." },
+{ L"A tela não foi bloqueada", L"Obrazovka nebola zamknutá" },
+{ L"Não consegui bloquear a tela", L"Nepodarilo sa mi zamknúť obrazovku" },

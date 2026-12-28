@@ -888,8 +888,11 @@ fn ssid() -> String {
                 conectado = true;
                 let (mut sz, mut ca) = (0u32, std::ptr::null_mut::<c_void>());
                 if WlanQueryInterface(h, &info.InterfaceGuid, wlan_intf_opcode_current_connection, None, &mut sz, &mut ca, None) == 0 && !ca.is_null() {
-                    let s = &(*(ca as *const WLAN_CONNECTION_ATTRIBUTES)).wlanAssociationAttributes.dot11Ssid;
-                    r = String::from_utf8_lossy(&s.ucSSID[..s.uSSIDLength as usize]).into_owned();
+                    if sz as usize >= std::mem::size_of::<WLAN_CONNECTION_ATTRIBUTES>() {
+                        let s = &(*(ca as *const WLAN_CONNECTION_ATTRIBUTES)).wlanAssociationAttributes.dot11Ssid;
+                        let len = (s.uSSIDLength as usize).min(s.ucSSID.len());
+                        r = String::from_utf8_lossy(&s.ucSSID[..len]).into_owned();
+                    }
                     WlanFreeMemory(ca);
                 }
             }
@@ -1341,14 +1344,25 @@ fn mon_pedir(i: usize, v: f32) {
     if hmonitor_dev(unsafe { MonitorFromPoint(POINT::default(), MONITOR_DEFAULTTOPRIMARY) }) == m.dev {
         with_st(|s| s.bright = v);
     }
-    if shell::foto() || OCUPADO.swap(true, Ordering::Relaxed) {
+    if shell::foto() || OCUPADO.swap(true, Ordering::SeqCst) {
         return;
     }
     std::thread::spawn(|| unsafe {
         let ci = CoInitializeEx(None, COINIT_MULTITHREADED);
         let mut sv: Option<IWbemServices> = None;
         loop {
-            let Some((dev, wmi, v)) = PEDIDOS.lock().unwrap().pop() else { break };
+            let item = {
+                let mut p = PEDIDOS.lock().unwrap();
+                match p.pop() {
+                    Some(x) => Some(x),
+                    None => {
+                        // Clear OCUPADO while holding PEDIDOS so a concurrent push cannot be stranded.
+                        OCUPADO.store(false, Ordering::SeqCst);
+                        None
+                    }
+                }
+            };
+            let Some((dev, wmi, v)) = item else { break };
             if wmi {
                 if sv.is_none() {
                     sv = wmi_abre();
@@ -1361,7 +1375,7 @@ fn mon_pedir(i: usize, v: f32) {
             if let Some(h) = hmonitors().into_iter().find(|&h| hmonitor_dev(h) == dev) {
                 com_fisico(h, |ph| {
                     let (mut mn, mut cur, mut mx) = (0u32, 0u32, 100u32);
-                    if GetMonitorBrightness(ph, &mut mn, &mut cur, &mut mx) != 0 {
+                    if GetMonitorBrightness(ph, &mut mn, &mut cur, &mut mx) != 0 && mx >= mn {
                         SetMonitorBrightness(ph, mn + (v * (mx - mn) as f32).round() as u32);
                     }
                 });
@@ -1371,7 +1385,6 @@ fn mon_pedir(i: usize, v: f32) {
         if ci.is_ok() {
             CoUninitialize();
         }
-        OCUPADO.store(false, Ordering::Relaxed);
     });
 }
 fn read_fast_agora() {
@@ -5171,8 +5184,9 @@ unsafe extern "system" fn proc_(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESUL
             return LRESULT(0);
         }
         WM_MOUSEWHEEL => {
-            if !cs.open {
-                return LRESULT(0);
+            // issue #1417: só com a Central aberta e o ponteiro em cima dela (ver som::roda_no_painel)
+            if !crate::som::roda_e_do_painel(h, cs.open && !cs.closing, l) {
+                return crate::som::roda_adiante(h, w, l);
             }
             let v = with_st(|s| s.volume);
             let dz = ((w.0 >> 16) as u16 as i16) as f32 / 120.0;

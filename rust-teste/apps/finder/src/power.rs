@@ -179,10 +179,29 @@ pub fn execute_bulk_rename(plan: &[(String, String)]) -> Result<usize, String> {
     if changed.is_empty() {
         return Ok(0);
     }
+    let srcs: std::collections::HashSet<String> = changed.iter().map(|(s, _)| s.to_lowercase()).collect();
+    let mut dsts: std::collections::HashSet<String> = std::collections::HashSet::with_capacity(changed.len());
+    for (_, dst) in &changed {
+        let key = dst.to_lowercase();
+        if !dsts.insert(key.clone()) {
+            return Err(format!("Duplicate destination path: {dst}"));
+        }
+        if !srcs.contains(&key) && std::path::Path::new(dst).exists() {
+            return Err(format!("Destination already exists: {dst}"));
+        }
+    }
     let stamp = std::process::id();
     let mut temps: Vec<(String, String, String)> = Vec::with_capacity(changed.len());
     for (idx, (src, dst)) in changed.iter().enumerate() {
-        let tmp = join(&parent(src), &format!(".wacos-ren-{stamp}-{idx}.tmp"));
+        let dir = parent(src);
+        let mut nonce = 0u32;
+        let tmp = loop {
+            let cand = join(&dir, &format!(".wacos-ren-{stamp}-{idx}-{nonce}.tmp"));
+            if !std::path::Path::new(&cand).exists() {
+                break cand;
+            }
+            nonce = nonce.wrapping_add(1);
+        };
         if let Err(e) = fs::rename(src, &tmp) {
             for (_, old, t) in temps.into_iter().rev() {
                 let _ = fs::rename(&t, &old);
@@ -867,6 +886,28 @@ mod tests {
 
         let cur = WORKER_GEN.load(Ordering::Relaxed);
         assert_eq!(folder_size_bounded(&root, cur), Some(6));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn bulk_rename_refuses_overwrite_and_preserves_existing_tmp() {
+        let root = tmp_dir("bulk-no-clobber");
+        let a = root.join("a.txt");
+        let b = root.join("b.txt");
+        let existing_tmp = root.join(format!(".wacos-ren-{}-0-0.tmp", std::process::id()));
+        fs::write(&a, b"src").unwrap();
+        fs::write(&b, b"keep").unwrap();
+        fs::write(&existing_tmp, b"tmp").unwrap();
+
+        let err = execute_bulk_rename(&[(a.to_string_lossy().into(), b.to_string_lossy().into())]);
+        assert!(err.is_err());
+        assert_eq!(fs::read(&b).unwrap(), b"keep");
+
+        let c = root.join("c.txt");
+        assert_eq!(execute_bulk_rename(&[(a.to_string_lossy().into(), c.to_string_lossy().into())]).unwrap(), 1);
+        assert_eq!(fs::read(&c).unwrap(), b"src");
+        assert_eq!(fs::read(&existing_tmp).unwrap(), b"tmp");
+
         let _ = fs::remove_dir_all(&root);
     }
 }
