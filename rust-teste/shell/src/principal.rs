@@ -2099,23 +2099,25 @@ pub fn quit(why: &str) {
     if shell::foto() {
         return;
     }
-    if why != "reiniciar" {
-        // sair é na hora: o vigia da mesa fica sabendo agora (não reabre o Shell se a saída travar) e, se a saída
-        // normal passar de 3 s, a barra do Windows volta e o processo acaba
-        mesa::sinalizar_saida();
-        std::thread::spawn(|| {
-            std::thread::sleep(std::time::Duration::from_millis(3000));
+    // Avise o vigia antes da limpeza, mesmo quando outra instância vai assumir a mesa.
+    mesa::sinalizar_saida();
+    let reiniciando = why == "reiniciar";
+    std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_secs(3));
+        if !reiniciando {
             log!("saída demorou mais de 3 s: encerrando agora");
-            // numa thread à parte: se ela também prender (a trava da lista das barras), o processo acaba mesmo assim
+            // Só restaure o Explorer na saída normal.
             std::thread::spawn(|| {
                 show_taskbars();
                 mesa::explorer_na_saida_forcada();
             });
             std::thread::sleep(std::time::Duration::from_millis(800));
-            unsafe {
-                let _ = TerminateProcess(GetCurrentProcess(), 0);
-            }
-        });
+        }
+        unsafe {
+            let _ = TerminateProcess(GetCurrentProcess(), 0);
+        }
+    });
+    if !reiniciando {
         comum::cantos_dwm::pedir_parada(0); // o WacOSCantos devolve o raio do Windows e sai (sem esperar)
         sai_por_inteiro();
         crate::sem_windows::devolver_tudo(); // os valores do registro de antes (telas do Windows, DontShowUI)
@@ -2939,14 +2941,14 @@ unsafe extern "system" fn msg_proc(h: HWND, m: u32, w_: WPARAM, l: LPARAM) -> LR
                 return LRESULT(0);
             }
         };
-        // A instância nova espera este PID e o mutex; só confirmamos a saída após ela sobreviver à janela de falha inicial.
+        // A nova instância avisa quando abre o processo antigo. Mantenha os 2 s para versões sem aviso.
         match std::process::Command::new(&exe).arg("--depois-de").arg(GetCurrentProcessId().to_string()).current_dir(shell::dir()).spawn() {
             Ok(mut child) => {
                 let janela = h.0 as isize;
                 let pronto = reg_msg("ShellReiniciarConfirmado");
                 std::thread::spawn(move || {
                     let inicio = std::time::Instant::now();
-                    loop {
+                    while REINICIO_PENDENTE.load(Ordering::Acquire) {
                         match child.try_wait() {
                             // Ex.: SequoiaShell.exe migrando para WacOSShell.exe e saindo com código 0 logo em seguida.
                             Ok(Some(status)) if status.success() => break,
@@ -2964,7 +2966,7 @@ unsafe extern "system" fn msg_proc(h: HWND, m: u32, w_: WPARAM, l: LPARAM) -> LR
                             Ok(None) => std::thread::sleep(std::time::Duration::from_millis(50)),
                         }
                     }
-                    if unsafe { PostMessageW(HWND(janela as *mut _), pronto, WPARAM(0), LPARAM(0)) }.is_err() {
+                    if REINICIO_PENDENTE.load(Ordering::Acquire) && unsafe { PostMessageW(HWND(janela as *mut _), pronto, WPARAM(0), LPARAM(0)) }.is_err() {
                         REINICIO_PENDENTE.store(false, Ordering::Release);
                         log!("reiniciar: não foi possível confirmar a troca; o Shell atual continua aberto");
                     }
@@ -2978,7 +2980,7 @@ unsafe extern "system" fn msg_proc(h: HWND, m: u32, w_: WPARAM, l: LPARAM) -> LR
         return LRESULT(0);
     }
     if m == reg_msg("ShellReiniciarConfirmado") {
-        if !REINICIO_PENDENTE.load(Ordering::Acquire) {
+        if !REINICIO_PENDENTE.swap(false, Ordering::AcqRel) {
             return LRESULT(0);
         }
         mesa::no_explorer_on_exit();
@@ -3659,6 +3661,14 @@ pub fn rodar(args: &[String]) -> i32 {
             // reinício: espera o Shell antigo sair (até 20 s)
             if let Some(pid) = args.get(i + 1).and_then(|p| p.parse().ok()) {
                 if let Ok(old) = OpenProcess(PROCESS_SYNCHRONIZE, false, pid) {
+                    // Confirme apenas ao Shell cujo processo vamos aguardar.
+                    if let Ok(janela) = FindWindowW(w!("ShellMensagens"), None) {
+                        let mut dono = 0;
+                        GetWindowThreadProcessId(janela, Some(&mut dono));
+                        if dono == pid {
+                            let _ = PostMessageW(janela, reg_msg("ShellReiniciarConfirmado"), WPARAM(0), LPARAM(0));
+                        }
+                    }
                     WaitForSingleObject(old, 20000);
                     let _ = CloseHandle(old);
                 }
