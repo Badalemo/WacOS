@@ -138,7 +138,8 @@ struct S {
     sub_from: u32,
     sub_idx: i32,
     sub_try: i32,
-    choose_native: HWND,
+    choose_from: u32,
+    choose_id: u32,
     choose_pos: u32,
     choose_idx: i32,
     choose_try: i32,
@@ -1009,6 +1010,31 @@ fn our_settings_page(native: HWND, it: &Item) -> &'static str {
         _ => "",
     }
 }
+// #1434: o programa pode reconstruir o menu enquanto esperamos a tecla.
+fn comando_ativo(menu: HMENU, pos: u32) -> Option<u32> {
+    let mut mi = MENUITEMINFOW {
+        cbSize: std::mem::size_of::<MENUITEMINFOW>() as u32,
+        fMask: MIIM_ID | MIIM_STATE | MIIM_FTYPE | MIIM_SUBMENU,
+        ..Default::default()
+    };
+    unsafe { GetMenuItemInfoW(menu, pos, true, &mut mi).ok()? };
+    (mi.hSubMenu.is_invalid() && mi.fType.0 & MFT_SEPARATOR.0 == 0
+        && mi.fState.0 & (MFS_DISABLED.0 | MFS_GRAYED.0) == 0).then_some(mi.wID)
+}
+
+#[test]
+fn comando_ativo_ignora_itens_inativos() {
+    unsafe {
+        let menu = CreatePopupMenu().unwrap();
+        AppendMenuW(menu, MF_STRING, 23, w!("Abrir")).unwrap();
+        AppendMenuW(menu, MF_STRING | MF_GRAYED, 24, w!("Salvar")).unwrap();
+        assert_eq!(comando_ativo(menu, 0), Some(23));
+        assert_eq!(comando_ativo(menu, 1), None);
+        assert_eq!(comando_ativo(menu, 2), None);
+        DestroyMenu(menu).unwrap();
+    }
+}
+
 fn choose(li: usize, idx: i32) {
     let st = s();
     let it = st.levels[li].items[idx as usize].clone();
@@ -1039,8 +1065,14 @@ fn choose(li: usize, idx: i32) {
     paint(l);
     // alguns programas ignoram a tecla (Omnisphere): se o menu ainda estiver aberto em 250 ms, o clique interno
     log!("menu: escolhido \"{}\"", it.label);
+    let comando = comando_ativo(l.menu, it.pos);
     native_key(l.native, VK_RETURN);
-    st.choose_native = l.native;
+    let Some(id) = comando else {
+        unsafe { let _ = KillTimer(st.host, T_CHOOSECHECK); }
+        return;
+    };
+    st.choose_from = l.id;
+    st.choose_id = id;
     st.choose_pos = it.pos;
     st.choose_idx = idx;
     st.choose_try = 0;
@@ -1543,10 +1575,12 @@ unsafe extern "system" fn host_proc(h: HWND, m: u32, w_: WPARAM, l: LPARAM) -> L
             }
             T_CHOOSECHECK => {
                 let _ = KillTimer(h, T_CHOOSECHECK);
-                let nat = st.choose_native;
-                // fechou (o programa recebeu) ou o mouse já está em outro item: não insiste
-                let Some(li) = level_idx_of(nat) else { return LRESULT(0) };
-                if !IsWindow(nat).as_bool() || !IsWindowVisible(nat).as_bool() || st.levels[li].hover != st.choose_idx {
+                let Some(li) = level_by_id(st.choose_from) else { return LRESULT(0) };
+                let l = &st.levels[li];
+                let nat = l.native;
+                if !IsWindow(nat).as_bool() || !IsWindowVisible(nat).as_bool() || l.hover != st.choose_idx
+                    || comando_ativo(l.menu, st.choose_pos) != Some(st.choose_id)
+                {
                     return LRESULT(0);
                 }
                 st.choose_try += 1;
