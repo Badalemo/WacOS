@@ -980,6 +980,18 @@ fn serve(r: Request) {
         proxima = serve_um(r);
     }
 }
+fn devolver_sem_finder(dlg: HWND) {
+    let pos = shared(|s| s.orig_pos.get(&hk(dlg)).copied());
+    let (x, y) = pos.map_or((100, 100), |r| (r.left, r.top));
+    unsafe {
+        if IsWindow(dlg).as_bool() {
+            mark(dlg, false);
+            let _ = SetLayeredWindowAttributes(dlg, COLORREF(0), 255, LWA_ALPHA);
+            let _ = SetWindowPos(dlg, HWND_TOP, x, y, 0, 0, SWP_NOSIZE | SWP_SHOWWINDOW | SWP_ASYNCWINDOWPOS);
+            let _ = SetForegroundWindow(dlg);
+        }
+    }
+}
 fn serve_um(mut r: Request) -> Option<Request> {
     let mut dlg = hw(r.dlg);
     let finder = format!("{}\\{}", shell::dir(), comum::nomes::EXE_FINDER);
@@ -1115,18 +1127,20 @@ fn serve_um(mut r: Request) -> Option<Request> {
             if code == 0 {
                 (paths, ty) = ler_resultado(&res);
             }
-        } else {
-            // sem Finder: devolve a janela original para a tela
-            let _ = SetWindowPos(dlg, None, 100, 100, 0, 0, SWP_NOSIZE | SWP_NOZORDER);
-            let _ = SetLayeredWindowAttributes(dlg, COLORREF(0), 255, LWA_ALPHA);
         }
     }
     let _ = std::fs::remove_file(&res);
     if STOPPING.load(Ordering::SeqCst) {
         return None; // a original já foi devolvida à tela por stop: fica com o usuário
     }
-    finish(&r, &paths, ty);
-    log!("  {}", paths.first().map(|s| s.as_str()).unwrap_or("cancelado"));
+    if proc_.is_invalid() {
+        // Falha ao iniciar não é Cancelar. finish com a lista vazia fecharia a janela devolvida.
+        log!("  Finder indisponível; de volta ao diálogo original");
+        devolver_sem_finder(dlg);
+    } else {
+        finish(&r, &paths, ty);
+        log!("  {}", paths.first().map(|s| s.as_str()).unwrap_or("cancelado"));
+    }
     shared(|s| {
         s.busy.remove(&r.dlg);
         s.orig_pos.remove(&r.dlg);
@@ -1372,7 +1386,9 @@ unsafe extern "system" fn aberta_cb(h: HWND, l: LPARAM) -> BOOL {
     TRUE
 }
 pub fn start() {
-    if shell::setting("dialogo_por_fora", "1") != "1" {
+    if shell::setting("dialogo_por_fora", "1") != "1"
+        || !std::path::Path::new(&shell::dir()).join(comum::nomes::EXE_FINDER).is_file()
+    {
         return;
     }
     SELF_PID.store(unsafe { GetCurrentProcessId() }, Ordering::Relaxed);
@@ -1451,6 +1467,27 @@ mod dialogs_tests {
         assert!(!is_file_view_control_type(UIA_ComboBoxControlTypeId.0));
         assert!(!is_file_view_control_type(UIA_TreeControlTypeId.0));
         assert!(!is_file_view_control_type(UIA_EditControlTypeId.0));
+    }
+
+    #[test]
+    fn missing_finder_leaves_native_dialog_open() {
+        unsafe {
+            let instance = comum::windows::Win32::System::LibraryLoader::GetModuleHandleW(None).unwrap();
+            let dlg = CreateWindowExW(
+                WS_EX_LAYERED, w!("STATIC"), w!("Save test"), WS_POPUP | WS_CAPTION,
+                -32000, -32000, 240, 180, None, None, instance, None,
+            ).unwrap();
+            SetLayeredWindowAttributes(dlg, COLORREF(0), 0, LWA_ALPHA).unwrap();
+            mark(dlg, true);
+            devolver_sem_finder(dlg);
+            let mut rect = RECT::default();
+            GetWindowRect(dlg, &mut rect).unwrap();
+            let visible = IsWindowVisible(dlg).as_bool();
+            let unmarked = GetPropW(dlg, w!("ShellDialogoPorFora")).0.is_null();
+            DestroyWindow(dlg).unwrap();
+            assert!(visible && unmarked);
+            assert_eq!((rect.left, rect.top), (100, 100));
+        }
     }
 
     #[test]
