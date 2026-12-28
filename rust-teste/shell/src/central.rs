@@ -2196,6 +2196,10 @@ fn paint() {
     if !cs.open && !cs.closing && cs.foto.is_none() {
         return;
     }
+    // Só as molas desenhadas neste quadro podem pedir o próximo. Antes uma
+    // troca de tema ou a saída do Espelhamento deixava o relógio ligado.
+    cs.liq.movendo = false;
+    cs.esp_movendo = false;
     if tahoe() {
         paint_tahoe();
         return;
@@ -3401,7 +3405,6 @@ unsafe fn paint_tahoe_on(dc: &ID2D1DeviceContext, k: f32, w_: f32, fade: f32, pi
     if liq {
         let l = &mut c().liq;
         l.dt = l.rel.dt();
-        l.movendo = false;
         // cada bloco anda na própria histerese (Context::backdrop, adaptável): passo aqui, medida em liq_piece
         for (i, a) in l.adapta.iter_mut().enumerate() {
             if let Some((m, d)) = comum::liquido_gpu::medida(LIQ_CHAVE + i as u64) {
@@ -4572,6 +4575,12 @@ fn run_extra(id: &str) {
 }
 fn hide_now() {
     let cs = c();
+    // Também no fechamento sem animação e quando o botão sobe fora da janela.
+    ui::frame_clock(cs.wnd, WM_CC_FRAME, false);
+    cs.liq.rel.parar();
+    cs.esp_rel.parar();
+    cs.press = pt(-1.0, -1.0);
+    cs.liq.desceu = false;
     cs.closing = false;
     if cs.detail == Some(Det::Espelhar) {
         crate::espelhar::parar();
@@ -4589,7 +4598,6 @@ fn hide_now() {
 fn fechar_ja() {
     close();
     if c().closing {
-        ui::frame_clock(c().wnd, WM_CC_FRAME, false);
         hide_now();
     }
 }
@@ -4974,6 +4982,12 @@ unsafe extern "system" fn proc_(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESUL
             return LRESULT(0);
         }
         WM_CC_FRAME => {
+            // WM_MOUSELEAVE ou um quadro já na fila depois de SW_HIDE.
+            if !cs.open && !cs.closing {
+                ui::frame_clock(h, WM_CC_FRAME, false);
+                ui::frame_ack(h, WM_CC_FRAME);
+                return LRESULT(0);
+            }
             let mut knobs = step_knobs();
             let now = anim::now();
             knobs |= cs.luz.passo(cs.hover.x, cs.hover.y, ((now - cs.luz_at) / 1000.0) as f32);
@@ -4981,7 +4995,6 @@ unsafe extern "system" fn proc_(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESUL
             paint();
             if cs.closing && motion().done {
                 hide_now();
-                ui::frame_clock(h, WM_CC_FRAME, false);
             } else if cs.open && motion().done && !knobs && !(cs.detail.is_some() && anim::now() - cs.detail_at < 450.0) && cs.press.x < 0.0 && (press_grow() < 0.001 || liq_on()) && !cs.liq.movendo && !cs.esp_movendo && !esp_anima() {
                 ui::frame_clock(h, WM_CC_FRAME, false);
                 cs.liq.rel.parar();
@@ -5063,7 +5076,7 @@ unsafe extern "system" fn proc_(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESUL
         }
         WM_MOUSELEAVE => {
             cs.hover = pt(-1.0, -1.0);
-            if tahoe() {
+            if cs.open && tahoe() {
                 paint();
                 ui::frame_clock(h, WM_CC_FRAME, true);
             }
