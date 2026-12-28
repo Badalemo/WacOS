@@ -2534,6 +2534,19 @@ fn ime_usa_alt_crase() -> bool {
         matches!(lang, 0x11 | 0x12 | 0x04)
     }
 }
+fn alvo_do_ciclo(pilha: &[HWND], para_tras: bool) -> Option<HWND> {
+    let [frente, proxima, ..] = pilha else { return None };
+    let ultima = *pilha.last()?;
+    if para_tras {
+        return Some(ultima);
+    }
+    // A janela da frente pode estar travada. A mudança de ordem vai para a
+    // fila do app sem prender o laço de mensagens da mesa, da barra e do Dock.
+    unsafe {
+        let _ = SetWindowPos(*frente, ultima, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS);
+    }
+    Some(*proxima)
+}
 /// GitLab #12: a próxima janela do app da frente (Alt+`), como o Cmd+` do Mac. Para a frente, a de cima vai para baixo
 /// das outras do app e a seguinte sobe; para trás, a de baixo sobe. Uma janela só: nada.
 fn cicla_janelas_do_app(para_tras: bool) {
@@ -2553,15 +2566,7 @@ fn cicla_janelas_do_app(para_tras: bool) {
             }
             w = GetWindow(w, GW_HWNDNEXT).unwrap_or_default();
         }
-        if pilha.len() < 2 {
-            return;
-        }
-        let alvo = if para_tras {
-            *pilha.last().unwrap()
-        } else {
-            let _ = SetWindowPos(pilha[0], *pilha.last().unwrap(), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
-            pilha[1]
-        };
+        let Some(alvo) = alvo_do_ciclo(&pilha, para_tras) else { return };
         shell::traz_pra_frente(alvo);
         log!("Alt+`: {} janelas do app, {}", pilha.len(), if para_tras { "para trás" } else { "para a frente" });
     }
@@ -4095,4 +4100,48 @@ mod testes_tela_cheia {
         assert!(ajuste_sensivel("Atualiza_Url"));
         assert!(!ajuste_sensivel("tema"));
     }
+}
+
+#[cfg(test)]
+#[test]
+fn cycle_does_not_wait_for_the_front_window() {
+    use std::sync::mpsc::channel;
+    use std::time::{Duration, Instant};
+
+    // Três janelas irmãs: testa a ordem sem mexer na pilha dos outros apps.
+    let (ready, windows) = channel();
+    let (resume, wait) = channel();
+    let owner = std::thread::spawn(move || unsafe {
+        let p = CreateWindowExW(WS_EX_TOOLWINDOW, w!("STATIC"), None, WS_POPUP, 0, 0, 8, 8, None, None, None, None).unwrap();
+        let child = || CreateWindowExW(WINDOW_EX_STYLE(0), w!("STATIC"), None, WS_CHILD, 0, 0, 8, 8, p, None, None, None).unwrap();
+        let children = [child(), child(), child()];
+        let order = || {
+            let a = GetWindow(p, GW_CHILD).unwrap();
+            let b = GetWindow(a, GW_HWNDNEXT).unwrap();
+            [a, b, GetWindow(b, GW_HWNDNEXT).unwrap()]
+        };
+        let [a, b, c] = order();
+        assert!(children.contains(&a));
+        ready.send([a, b, c].map(|h| h.0 as usize)).unwrap();
+        let mut returned = wait.recv_timeout(Duration::from_secs(2)).is_ok();
+        let blocked = !returned;
+        let start = Instant::now();
+        while !returned || order() != [b, c, a] {
+            assert!(start.elapsed() < Duration::from_secs(3), "wrong stacking order");
+            returned |= wait.try_recv().is_ok();
+            let mut msg = MSG::default();
+            while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
+                DispatchMessageW(&msg);
+            }
+            std::thread::yield_now();
+        }
+        DestroyWindow(p).unwrap();
+        blocked
+    });
+    let stack = windows.recv().unwrap().map(|h| HWND(h as _));
+    assert_eq!(alvo_do_ciclo(&stack[..1], false), None);
+    assert_eq!(alvo_do_ciclo(&stack, true), Some(stack[2]));
+    assert_eq!(alvo_do_ciclo(&stack, false), Some(stack[1]));
+    resume.send(()).unwrap();
+    assert!(!owner.join().unwrap(), "Shell waited for window reorder");
 }
