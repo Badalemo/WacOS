@@ -454,6 +454,7 @@ static KEY_CMDS: &[KeyCmd] = &[
     KeyCmd { id: 1040, label: "Voltar", shortcut: "Alt+←", keys: &[ALT, 0x25] },
     KeyCmd { id: 1041, label: "Avançar", shortcut: "Alt+→", keys: &[ALT, 0x27] },
     KeyCmd { id: 1042, label: "Pasta Superior", shortcut: "Ctrl+↑", keys: &[CTRL, 0x26] },
+    KeyCmd { id: 1044, label: "Rede", shortcut: "Ctrl+K", keys: &[CTRL, k(b'K')] },
     KeyCmd { id: 1043, label: "Ir para a Pasta…", shortcut: "Ctrl+Shift+G", keys: &[CTRL, SHIFT, k(b'G')] },
     KeyCmd { id: 1050, label: "Ajuda", shortcut: "F1", keys: &[0x70] },
     KeyCmd { id: 1051, label: "Ajustes…", shortcut: "Ctrl+,", keys: &[CTRL, 0xBC] },
@@ -2899,7 +2900,7 @@ fn generic_menu(title: &str, app: Option<&App>) -> Vec<Item> {
         return vec![kc(1030), kc(1031), kc(1032), kc(1033), sep(), hid, kc(1034)];
     }
     if title == tr("Ir") {
-        return vec![kc(1040), kc(1041), kc(1042), sep(), kc(1043), sep(), it(&tr("Recentes"), 1100), it(&tr("Documentos"), 1101), it(&tr("Mesa"), 1102), it(&tr("Downloads"), 1103), it(&tr("Início"), 1104), it(&tr("Este Computador"), 1105), it(&tr("Aplicativos"), 1106)];
+        return vec![kc(1040), kc(1041), kc(1042), sep(), kc(1043), kc(1044), sep(), it(&tr("Recentes"), 1100), it(&tr("Documentos"), 1101), it(&tr("Mesa"), 1102), it(&tr("Downloads"), 1103), it(&tr("Início"), 1104), it(&tr("Este Computador"), 1105), it(&tr("Aplicativos"), 1106)];
     }
     if title == tr("Janela") {
         let mut v = pre;

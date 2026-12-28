@@ -1051,6 +1051,10 @@ fn handle_key(mut vk: u16, lparam: isize) -> bool {
     if painel::go_key(vk, shift, ctrl) {
         return true; // Ir para a Pasta aberto
     }
+    if ctrl && !shift && vk == b'K' as u16 && !s().search_focus && !s().pick.on {
+        shell_open("explorer.exe", Some("shell:NetworkPlacesFolder"));
+        return true;
+    }
     if ctrl && shift && vk == b'G' as u16 {
         painel::go_open(true);
         return true;
