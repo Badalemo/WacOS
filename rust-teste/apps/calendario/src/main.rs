@@ -1281,10 +1281,34 @@ fn import_ics() {
         }
     }
     let mut n = 0;
+    import_events(&un, |mut event| {
+        event.id = a().next_id;
+        a().next_id += 1;
+        a().ev.push(event);
+        n += 1;
+    });
+    save();
+    message_box(&cf!(tr("%d eventos importados."), n), &tr("Calendário"), MB_OK | MB_ICONINFORMATION);
+    invalidate();
+}
+
+fn import_events(un: &[String], mut on_event: impl FnMut(Ev)) {
+    let mut in_alarm = false;
     let mut cur = Ev::default();
     let mut duration = None;
     let mut dentro = false;
-    for l in &un {
+    for l in un {
+        // SUMMARY e DURATION de VALARM pertencem ao lembrete, não ao evento.
+        if l == "BEGIN:VALARM" && dentro {
+            in_alarm = true;
+            continue;
+        }
+        if l == "END:VALARM" || l == "END:VEVENT" || l == "BEGIN:VEVENT" {
+            in_alarm = false;
+        }
+        if in_alarm {
+            continue;
+        }
         let (key, val) = ics_split(l);
         let k = key.split(';').next().unwrap_or("");
         if l == "BEGIN:VEVENT" {
@@ -1294,8 +1318,6 @@ fn import_ics() {
         } else if l == "END:VEVENT" && dentro {
             dentro = false;
             if cur.start != 0 {
-                cur.id = a().next_id;
-                a().next_id += 1;
                 if cur.end == 0 {
                     if let Some((days, minutes)) = duration {
                         if days <= 365_000 && minutes <= 525_600_000 {
@@ -1308,8 +1330,7 @@ fn import_ics() {
                 if cur.end == 0 || cur.end <= cur.start {
                     cur.end = if cur.all_day { add_days(cur.start, 1) } else { cur.start + 60 };
                 }
-                a().ev.push(cur.clone());
-                n += 1;
+                on_event(std::mem::take(&mut cur));
             }
         } else if dentro && k == "DTSTART" {
             let (t, ad) = ics_property_time(key, val);
@@ -1334,9 +1355,15 @@ fn import_ics() {
             cur.title = t;
         }
     }
-    save();
-    message_box(&cf!(tr("%d eventos importados."), n), &tr("Calendário"), MB_OK | MB_ICONINFORMATION);
-    invalidate();
+}
+
+#[test]
+fn nested_alarm_summary_does_not_replace_event_title() {
+    let data = "BEGIN:VEVENT\nDTSTART:20270115T093000Z\nSUMMARY:Meeting\nBEGIN:VALARM\nACTION:EMAIL\nSUMMARY:Reminder\nTRIGGER:-PT15M\nEND:VALARM\nEND:VEVENT";
+    let mut events = Vec::new();
+    let lines: Vec<_> = data.lines().map(str::to_string).collect();
+    import_events(&lines, |event| events.push(event));
+    assert_eq!(events[0].title, "Meeting");
 }
 
 fn rename_cal(r: RectF, id: i32, nome: &str) {
