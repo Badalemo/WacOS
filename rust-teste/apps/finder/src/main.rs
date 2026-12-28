@@ -3708,7 +3708,22 @@ fn main() {
             OleUninitialize();
         }
     }
-    std::process::exit(if s().pick.on { s().exit_code } else { 0 });
+    let code = if s().pick.on { s().exit_code } else { 0 };
+    use std::io::Write;
+    let _ = std::io::stdout().flush();
+    let _ = std::io::stderr().flush();
+    // Windows.Data.Pdf.dll (loaded for PDF thumbnails / Quick Look) releases a cached D3D11/DXGI
+    // device inside DllMain(DLL_PROCESS_DETACH), raising 0x0000087a (DXGI_ERROR_INVALID_CALL) during
+    // ExitProcess on some GPU drivers. That turned a successful --escolher Save (exit code 0) into a
+    // crash/cancel and triggered WER. All Finder state, options, and --resultado files are already
+    // flushed above, so exit cleanly via TerminateProcess (matching shell/src/principal.rs).
+    unsafe {
+        let _ = comum::windows::Win32::System::Threading::TerminateProcess(
+            comum::windows::Win32::System::Threading::GetCurrentProcess(),
+            code as u32,
+        );
+    }
+    std::process::exit(code);
 }
 fn drop_ole(_d: IDropTarget) {}
 fn _uso(_: &COPYDATASTRUCT) {}
