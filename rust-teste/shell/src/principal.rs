@@ -2226,6 +2226,25 @@ fn preload_apps() {
         log!("pré-carga: {} KB dos apps no cache", total / 1024);
     });
 }
+// #1413: jogos em janela sem borda podem conservar WS_CAPTION. Aceite a pequena
+// diferença de escala só para o jogo detectado, com a janela e o cliente do tamanho da tela.
+fn jogo_cobre_monitor(janela: RECT, cliente: RECT, monitor: RECT) -> bool {
+    let perto = |r: RECT| {
+        r.left.abs_diff(monitor.left) <= 2 && r.top.abs_diff(monitor.top) <= 2
+            && r.right.abs_diff(monitor.right) <= 2 && r.bottom.abs_diff(monitor.bottom) <= 2
+    };
+    perto(janela) && perto(cliente)
+}
+
+#[test]
+fn jogo_com_titulo_sem_perder_a_area_da_barra() {
+    let m = RECT { left: -3840, top: 80, right: 0, bottom: 2240 };
+    let cliente = RECT { top: 81, right: -2, ..m };
+    assert!(jogo_cobre_monitor(m, cliente, m));
+    assert!(!jogo_cobre_monitor(m, RECT { top: 125, ..cliente }, m));
+    assert!(!jogo_cobre_monitor(RECT { left: -3852, ..m }, cliente, m));
+}
+
 /// app da frente cobrindo o monitor inteiro (vídeo, jogo, F11): Dock e barra de menus somem, como no Mac
 pub(crate) fn is_fullscreen(mut fg: HWND) -> bool {
     unsafe {
@@ -2292,7 +2311,8 @@ pub(crate) fn is_fullscreen(mut fg: HWND) -> bool {
                 && w.right >= m.right - 2
                 && w.bottom >= m.bottom - 2
                 && (moldura || (folga(r.left, m.left) && folga(r.top, m.top) && folga(r.right, m.right) && folga(r.bottom, m.bottom)));
-            if !quase && (com_titulo || !comum::ampliacao::tela_cheia_com_menu(fg, m, r)) {
+            let jogo_sem_borda = com_titulo && jogo::e_do_jogo(fg) && GetWindowRect(fg, &mut w).is_ok() && jogo_cobre_monitor(w, r, m);
+            if !quase && !jogo_sem_borda && (com_titulo || !comum::ampliacao::tela_cheia_com_menu(fg, m, r)) {
                 return false;
             }
         }
