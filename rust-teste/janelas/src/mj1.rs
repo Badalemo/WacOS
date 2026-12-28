@@ -711,6 +711,12 @@ pub fn mode(h: HWND, showing: bool) -> i32 {
     if class_name(h) == "#32770" && unsafe { FindWindowExW(h, None, w!("msctls_progress32"), None) }.is_ok_and(|c| !c.0.is_null()) {
         return 0;
     }
+    // Paint.NET guarda cada painel (Werkzeuge, Farben, Verlauf, Ebenen) na própria janela, presa à principal: a barra do
+    // Mac ia parar em cima do cabeçalho de cada painel e sobrava no desktop quando a janela principal saía (28/12/2026).
+    // Painel = janela com dono ou sem o fechar; só a janela principal do programa ganha a barra
+    if exe_name() == "paintdotnet.exe" && (!owner_of(h).0.is_null() || st & WS_SYSMENU.0 == 0) {
+        return 0;
+    }
     // janela de ferramenta: só a que tem barra de título e dono (plug-in do Ableton) ou, sem dono, com o fechar (Cubase)
     let caption = st & WS_CAPTION.0 == WS_CAPTION.0;
     if ex & WS_EX_TOOLWINDOW.0 != 0 && (!caption || (owner_of(h).0.is_null() && st & WS_SYSMENU.0 == 0)) {
