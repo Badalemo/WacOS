@@ -4483,6 +4483,8 @@ unsafe fn icons_proc_v(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT {
                 return LRESULT(0);
             }
             let it = st.items[i as usize];
+            // veio de um programa sem administrador (ver mouse_atalhos): só fecha, nunca abre nada
+            let repassado = w.0 == crate::mouse_atalhos::MEIO_REPASSADO;
             match it.kind {
                 Kind::MinWin if middle_click_closes_one() => {
                     let hw = it.win;
@@ -4506,9 +4508,8 @@ unsafe fn icons_proc_v(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT {
                             }
                         }
                     }
-                    let repassado = w.0 == crate::mouse_atalhos::MEIO_REPASSADO;
                     if repassado && !middle_click_closes_windows() {
-                        return LRESULT(0); // veio de um programa sem administrador: só fecha, nunca abre um app
+                        return LRESULT(0);
                     }
                     if middle_click_closes_windows() {
                         let (app_name, wins): (String, Vec<(HWND, String)>) = {
@@ -4554,6 +4555,7 @@ unsafe fn icons_proc_v(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT {
                         ui::frame_clock(st.icons, WM_DOCKFRAME, true);
                     }
                 }
+                _ if repassado => {}
                 Kind::Trash => open_finder("shell:RecycleBinFolder"),
                 Kind::Downloads => open_finder("shell:Downloads"),
                 _ => {}
