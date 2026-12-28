@@ -485,6 +485,8 @@ struct S {
     prev: Mode,
     mode_at: f64,
     frame_at: f64,
+    /// quanto levou o quadro anterior, em ms (0 = a animação acabou de começar)
+    frame_ms: f64,
     w: Spr,
     /// 18/12/2026 ("a animação na ilha precisa ser refeita"): como a Dynamic Island do iPhone, UMA mola (resposta
     /// 0,5 s, amortecimento 0,8) leva a forma inteira (largura, altura e cantos juntos) de `de` até o alvo (w/h/rt/rb.t);
@@ -608,6 +610,7 @@ fn s() -> &'static mut S {
         prev: Mode::Hidden,
         mode_at: 0.0,
         frame_at: 0.0,
+        frame_ms: 0.0,
         w: Spr::default(),
         mola: comum::liquido::Spring::new(1.0),
         de: Size { w: 0.0, h: 0.0, rt: 0.0, rb: 0.0 },
@@ -3050,6 +3053,34 @@ mod top_hitbox_tests {
         assert!(!point_in_top_span(960, 40, 860, 1060, 0, 32, 8));
     }
 }
+#[cfg(test)]
+mod quadro_tests {
+    use super::quadro_ms;
+
+    fn anda(quadro: f64, n: usize) -> f32 {
+        let mut anterior = 0.0;
+        (0..n)
+            .map(|_| {
+                let d = quadro_ms(quadro, anterior);
+                anterior = quadro;
+                d
+            })
+            .sum()
+    }
+
+    #[test]
+    fn slow_frames_keep_real_time_and_a_single_hitch_does_not_jump() {
+        assert!((anda(8.0, 100) - 800.0).abs() < 0.1);
+        // 10 quadros de 120 ms = 1,2 s: só o primeiro é limitado
+        assert!((anda(120.0, 10) - 1130.0).abs() < 0.1);
+        // um engasgo sozinho no meio de quadros normais
+        assert_eq!(quadro_ms(400.0, 8.0), 50.0);
+        assert_eq!(quadro_ms(8.0, 400.0), 8.0);
+        // nunca anda mais que 250 ms de uma vez, nem para trás
+        assert_eq!(quadro_ms(5000.0, 5000.0), 250.0);
+        assert_eq!(quadro_ms(-3.0, 0.0), 1.0);
+    }
+}
 fn start_frames() {
     let st = s();
     if st.running || st.foto.is_some() {
@@ -3057,6 +3088,7 @@ fn start_frames() {
     }
     st.running = true;
     st.frame_at = anim::now();
+    st.frame_ms = 0.0;
     ui::frame_clock(st.wnd, WM_IL_FRAME, true);
 }
 /// aberta: liga o relógio que espera o clique fora (uma vez só; o SetTimer repetido adiaria o disparo)
@@ -8519,7 +8551,7 @@ fn mola_passo(now: f64, dt_ms: f32) -> bool {
         st.cont = comum::liquido::Spring::new(c);
         mexe |= c < 1.0;
     } else {
-        let dt = dt_ms * anim::rapidez() / 1000.0;
+        let dt = dt_ms / 1000.0; // a mola do rust-glass já conta a "Velocidade das animações"
         let tu = ilha_mola();
         mexe |= st.mola.step_within(1.0, tu, dt, 0.0005);
         mexe |= st.cont.step_within(1.0, tu, dt, 0.0005);
@@ -8893,11 +8925,18 @@ unsafe fn paint_on(dc: &ID2D1DeviceContext) {
         }
     }
 }
+/// quanto a animação anda neste quadro, em ms. Um engasgo sozinho anda no máximo 50 ms (sem salto); quadros lentos
+/// seguidos andam o tempo de verdade, senão a animação ficava em câmera lenta num PC que desenha devagar (issue #1399)
+fn quadro_ms(durou: f64, anterior: f64) -> f32 {
+    durou.clamp(1.0, anterior.clamp(50.0, 250.0)) as f32
+}
 fn frame() {
     let st = s();
     let now = anim::now();
-    let dt = (now - st.frame_at).clamp(1.0, 50.0) as f32;
+    let durou = now - st.frame_at;
+    let dt = quadro_ms(durou, st.frame_ms);
     st.frame_at = now;
+    st.frame_ms = durou;
     let mut moving = mola_passo(now, dt);
     // a segunda atividade (gota ao lado): música tocando com o timer correndo, a ilha fechada. Sai da pílula na mola
     // dela (como no iOS) e o conteúdo dela segue a regra de aparecer/sumir da ilha
@@ -8905,7 +8944,7 @@ fn frame() {
     if anim::reduce_motion() {
         st.dupla = comum::liquido::Spring::new(st.dupla_alvo);
     } else {
-        moving |= st.dupla.step(st.dupla_alvo, ILHA_MOLA, dt * anim::rapidez() / 1000.0);
+        moving |= st.dupla.step(st.dupla_alvo, ILHA_MOLA, dt / 1000.0);
     }
     // saindo por cima, some um pouco depois de subir; voltando, desce com um quique leve
     let saindo = st.sobe.t > 0.5;
