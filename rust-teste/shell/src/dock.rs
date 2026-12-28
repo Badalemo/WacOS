@@ -1385,7 +1385,8 @@ fn pack_bitmap(rt: &ID2D1RenderTarget, name: &str) -> Option<ID2D1Bitmap> {
     b
 }
 // ---- Downloads "como Pilha": os arquivos mais novos empilhados em vez da pasta (imagens lidas numa thread)
-static STACK_NEW: Mutex<Option<Vec<(String, ui::Img)>>> = Mutex::new(None);
+type StackPreview = (Vec<String>, Vec<(String, ui::Img)>);
+static STACK_NEW: Mutex<Option<StackPreview>> = Mutex::new(None);
 static STACK_BUSY: AtomicBool = AtomicBool::new(false);
 fn stack_mode() -> bool {
     // foto --exemplo: a pasta Downloads, não a pilha com os arquivos baixados da pessoa
@@ -1397,27 +1398,31 @@ fn refresh_stack(px: i32) {
         return;
     }
     d().stack_at = now.max(1);
-    let paths = pilhas::recentes(3);
-    if paths == d().stack_paths {
-        return;
-    }
-    d().stack_paths = paths.clone();
-    let carrega = move || -> Vec<(String, ui::Img)> { paths.iter().filter_map(|p| ui::mac_folder_image(p, px).or_else(|| ui::file_image(p, px)).map(|i| (p.clone(), i))).collect() };
+    let anteriores = d().stack_paths.clone();
+    let ordem = shell::setting("pilha_ordem", "adicao");
+    let carrega = move |pasta: &str| {
+        let paths = pilhas::listar_downloads(3, &ordem, pasta);
+        if paths == anteriores {
+            return false;
+        }
+        let imgs = paths.iter().filter_map(|p| ui::mac_folder_image(p, px).or_else(|| ui::file_image(p, px)).map(|i| (p.clone(), i))).collect();
+        *STACK_NEW.lock().unwrap() = Some((paths, imgs));
+        true
+    };
     if shell::foto() {
-        *STACK_NEW.lock().unwrap() = Some(carrega());
+        carrega(&shell::setting("pilha_pasta_teste", ""));
         return;
     }
     STACK_BUSY.store(true, Ordering::Relaxed);
     let w = d().icons.0 as isize;
     std::thread::spawn(move || unsafe {
         let co = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
-        let v = carrega();
+        let mudou = carrega("");
         if co.is_ok() {
             CoUninitialize();
         }
-        *STACK_NEW.lock().unwrap() = Some(v);
         STACK_BUSY.store(false, Ordering::Relaxed);
-        if w != 0 {
+        if mudou && w != 0 {
             let _ = PostMessageW(HWND(w as *mut c_void), WM_DOCKSTACK, WPARAM(0), LPARAM(0));
         }
     });
@@ -1433,7 +1438,8 @@ unsafe fn draw_stack(rt: &ID2D1RenderTarget, ir: RectF) -> bool {
         d().stack_rt = k;
         d().stack_style = st;
     }
-    if let Some(v) = STACK_NEW.lock().unwrap().take() {
+    if let Some((paths, v)) = STACK_NEW.lock().unwrap().take() {
+        d().stack_paths = paths;
         d().stack = v.into_iter().map(|(p, i)| (p, i, None)).collect();
     }
     if d().stack.is_empty() {
