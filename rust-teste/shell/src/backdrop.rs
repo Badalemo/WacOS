@@ -1126,6 +1126,25 @@ pub fn set_pieces_alerta(h: HWND, w: f32, hgt: f32, pieces: &[Piece], tint: Cor,
     }
     set_pieces(h, w, hgt, pieces, tint, min_frost);
 }
+/// Central de Notificações: sem peças, set_pieces desenharia vidro na janela
+/// inteira. Na rolagem, só as peças mudam, sem remontar o material a cada quadro.
+pub fn set_scrolling_pieces(h: HWND, w: f32, hgt: f32, pieces: &[Piece], tint: Cor, min_frost: f32) {
+    let Some(e) = entry(h) else { return };
+    let _ = e.root.SetIsVisible(!pieces.is_empty());
+    if pieces.is_empty() {
+        return;
+    }
+    if e.has_set && e.real && !e.pieces.is_empty() && e.w == w && e.h == hgt
+        && e.piece_tint == tint && e.piece_frost == min_frost && !rg::trocou_monitor(e)
+        && (e.pieces.len() != pieces.len() || e.pieces.iter().zip(pieces).any(|(a, b)| a.r != b.r || a.radius != b.radius))
+    {
+        e.pieces.clear();
+        e.pieces.extend_from_slice(pieces);
+        rg::redraw(e);
+        return;
+    }
+    set_pieces(h, w, hgt, pieces, tint, min_frost);
+}
 /// várias peças de vidro soltas numa janela só (módulos da Central): cada uma com a tinta; o contorno é de quem desenha
 pub fn set_pieces(h: HWND, w: f32, hgt: f32, pieces: &[Piece], tint: Cor, min_frost: f32) {
     // System 1: as peças de vidro viram caixas brancas opacas de canto reto
