@@ -670,6 +670,49 @@ fn navigate_original_dir(dlg: HWND, edit: HWND, dir: &str) -> bool {
     log!("  original na pasta escolhida: {} (está em '{}')", if ja_nela { "sim" } else { "não (vai o caminho inteiro)" }, current_folder(dlg, None));
     ja_nela
 }
+/// Escolhe o item do tipo na própria combo pela automação: é o caminho do usuário, e é o que muda o índice do tipo
+/// que o programa lê quando a caixa fecha (nas janelas novas o índice vive no modelo da caixa, e um CB_SETCURSEL com
+/// o aviso WM_COMMAND não o alcança - Word e CorelDRAW salvavam no formato de sempre, issue #975). Falso quando a
+/// caixa não expõe os itens; aí fica só o caminho de antes.
+fn escolhe_tipo_pela_automacao(combo: HWND, ty: i32) -> bool {
+    if ty < 0 {
+        return false;
+    }
+    unsafe {
+        let co = CoInitializeEx(None, COINIT_MULTITHREADED);
+        let mut ok = false;
+        if let Ok(uia) = CoCreateInstance::<_, IUIAutomation>(&CUIAutomation, None, CLSCTX_INPROC_SERVER) {
+            if let Ok(el) = uia.ElementFromHandle(combo) {
+                if let Ok(tudo) = uia.CreateTrueCondition() {
+                    for tentativa in 0..2 {
+                        if let Ok(itens) = el.FindAll(TreeScope_Children, &tudo) {
+                            if let Ok(item) = itens.GetElement(ty as u32) {
+                                if let Ok(sp) = item.GetCurrentPatternAs::<IUIAutomationSelectionItemPattern>(UIA_SelectionItemPatternId) {
+                                    ok = sp.Select().is_ok();
+                                }
+                            }
+                        }
+                        if ok {
+                            break;
+                        }
+                        // combo fechada e sem os itens na árvore: abre (o que o usuário faz), escolhe e fecha de novo
+                        let Ok(ec) = el.GetCurrentPatternAs::<IUIAutomationExpandCollapsePattern>(UIA_ExpandCollapsePatternId) else { break };
+                        if tentativa == 0 {
+                            let _ = ec.Expand();
+                            std::thread::sleep(Duration::from_millis(30));
+                        } else {
+                            let _ = ec.Collapse();
+                        }
+                    }
+                }
+            }
+        }
+        if co.is_ok() {
+            CoUninitialize();
+        }
+        ok
+    }
+}
 fn finish(r: &Request, paths: &[String], ty: i32) {
     let dlg = hw(r.dlg);
     unsafe {
@@ -735,6 +778,10 @@ fn finish(r: &Request, paths: &[String], ty: i32) {
             let raw_id = GetDlgCtrlID(combo) as usize & 0xFFFF;
             let id = if raw_id == 0 && target == dlg { 1136 } else { raw_id };
             let _ = SendMessageTimeoutW(target, WM_COMMAND, WPARAM(id | ((CBN_SELCHANGE as usize) << 16)), LPARAM(combo.0 as isize), SMTO_NORMAL, 3000, None);
+            // e o tipo é escolhido na própria combo pela automação, como quando é o usuário: nas janelas novas (Word,
+            // CorelDRAW) o índice do tipo vive no modelo da caixa, e o CB_SETCURSEL com o aviso não o muda; o programa
+            // lia o tipo de antes e salvava no formato de sempre (issue #975)
+            let _ = escolhe_tipo_pela_automacao(combo, ty);
         }
     }
     let mut edit = name_edit(dlg);
