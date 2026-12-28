@@ -3613,7 +3613,7 @@ unsafe extern "system" fn msg_proc(h: HWND, m: u32, w_: WPARAM, l: LPARAM) -> LR
     DefWindowProcW(h, m, w_, l)
 }
 /// o processo roda com direitos de administrador (ficha elevada)?
-fn esta_elevado() -> bool {
+pub(crate) fn esta_elevado() -> bool {
     use comum::windows::Win32::Security::{GetTokenInformation, TokenElevation, TOKEN_ELEVATION, TOKEN_QUERY};
     unsafe {
         let mut tok = HANDLE::default();

@@ -4484,6 +4484,8 @@ unsafe fn icons_proc_v(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT {
                 return LRESULT(0);
             }
             let it = st.items[i as usize];
+            // veio de um programa sem administrador (ver mouse_atalhos): só fecha, nunca abre nada
+            let repassado = w.0 == crate::mouse_atalhos::MEIO_REPASSADO;
             match it.kind {
                 Kind::App => {
                     // opção do Dock (desligada por padrão): o botão do meio fecha o app
@@ -4498,6 +4500,9 @@ unsafe fn icons_proc_v(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT {
                             }
                         }
                     }
+                    if repassado {
+                        return LRESULT(0);
+                    }
                     let Some(a) = apps::list().get_mut(it.app as usize) else { return LRESULT(0) };
                     let exe = a.exe.rsplit('\\').next().unwrap_or("").to_lowercase();
                     let chromium = ["chrome.exe", "msedge.exe", "brave.exe", "vivaldi.exe", "opera.exe", "thorium.exe"].contains(&exe.as_str());
@@ -4509,6 +4514,7 @@ unsafe fn icons_proc_v(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT {
                     log!("dock: nova janela de {} (botão do meio)", a.name);
                     ui::frame_clock(st.icons, WM_DOCKFRAME, true);
                 }
+                _ if repassado => {}
                 Kind::Trash => open_finder("shell:RecycleBinFolder"),
                 Kind::Downloads => open_finder("shell:Downloads"),
                 _ => {}
