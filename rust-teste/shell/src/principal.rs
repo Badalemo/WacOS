@@ -1677,20 +1677,47 @@ unsafe extern "system" fn on_barra_windows(_: HWINEVENTHOOK, _: u32, h: HWND, ob
         v.push(h.0 as isize);
     }
 }
+// #1380: o Explorer decide a ordem da barra em relação à janela em tela cheia.
+// Só devolva a visibilidade, sem ativar, levantar ou redimensionar a barra.
+fn mostrar_barra_flags(pid: u32, nosso: u32, classe: &str) -> Option<SET_WINDOW_POS_FLAGS> {
+    if pid == 0 || pid == nosso || !matches!(classe, "Shell_TrayWnd" | "Shell_SecondaryTrayWnd") {
+        return None;
+    }
+    Some(SWP_SHOWWINDOW | SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE | SWP_ASYNCWINDOWPOS)
+}
+
+unsafe fn mostrar_barra_windows(h: HWND) {
+    // O Explorer pode ter reiniciado e o antigo HWND agora ser de outro app.
+    let mut pid = 0;
+    GetWindowThreadProcessId(h, Some(&mut pid));
+    if let Some(flags) = mostrar_barra_flags(pid, GetCurrentProcessId(), &shell::class_name(h)) {
+        if SetWindowPos(h, None, 0, 0, 0, 0, flags).is_err() {
+            let _ = ShowWindowAsync(h, SW_SHOWNA);
+        }
+    }
+}
+
+#[test]
+fn devolver_barra_sem_mudar_ordem_ou_foco() {
+    for classe in ["Shell_TrayWnd", "Shell_SecondaryTrayWnd"] {
+        let flags = mostrar_barra_flags(1, 2, classe).unwrap();
+        assert!(flags.contains(SWP_SHOWWINDOW | SWP_NOZORDER | SWP_NOACTIVATE));
+        assert!(flags.contains(SWP_NOMOVE | SWP_NOSIZE | SWP_ASYNCWINDOWPOS));
+        assert!(mostrar_barra_flags(2, 2, classe).is_none());
+        assert!(mostrar_barra_flags(0, 2, classe).is_none());
+    }
+    assert!(mostrar_barra_flags(1, 2, "Notepad").is_none());
+}
+
 fn show_taskbars() {
     unsafe {
         for h in HIDDEN_BARS.lock().unwrap().drain(..) {
-            let h = HWND(h as *mut _);
-            if IsWindow(h).as_bool() {
-                let _ = ShowWindowAsync(h, SW_SHOWNOACTIVATE);
-            }
+            mostrar_barra_windows(HWND(h as *mut _));
         }
         // issue #37: o Explorador que reiniciou com o Shell aberto cria uma barra nova: toda barra escondida volta
         unsafe extern "system" fn cb(h: HWND, _: LPARAM) -> BOOL {
-            let mut pid = 0;
-            GetWindowThreadProcessId(h, Some(&mut pid));
-            if is_win_bar(h) && !IsWindowVisible(h).as_bool() && pid != GetCurrentProcessId() {
-                let _ = ShowWindowAsync(h, SW_SHOWNOACTIVATE);
+            if !IsWindowVisible(h).as_bool() {
+                mostrar_barra_windows(h);
             }
             TRUE
         }
