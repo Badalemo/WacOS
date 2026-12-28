@@ -682,6 +682,22 @@ fn chrome_da_google() -> bool {
     G.load(Ordering::Relaxed) == 1
 }
 
+// Durante a criação o Spotify pode ainda anunciar a altura de uma barra do Windows.
+// Retirar WS_SYSMENU nesse instante muda a origem do cliente antes da primeira pintura.
+fn spotify_em_transicao(cls: &str, exe: &str, estilo: u32) -> bool {
+    let principal = WS_THICKFRAME.0 | WS_MAXIMIZEBOX.0;
+    cls == "Chrome_WidgetWin_1" && exe == "spotify.exe" && estilo & principal == principal
+}
+
+#[test]
+fn spotify_preserva_origem_do_cliente() {
+    let estilo = WS_THICKFRAME.0 | WS_MAXIMIZEBOX.0 | WS_CAPTION.0;
+    assert!(spotify_em_transicao("Chrome_WidgetWin_1", "spotify.exe", estilo));
+    assert!(!spotify_em_transicao("Chrome_WidgetWin_1", "spotify.exe", WS_CAPTION.0));
+    assert!(!spotify_em_transicao("#32770", "spotify.exe", estilo));
+    assert!(!spotify_em_transicao("Chrome_WidgetWin_1", "chrome.exe", estilo));
+}
+
 /// 0: não mexe; 1: barra padrão do Windows; 2: barra desenhada pelo próprio app (Chromium/Electron e afins).
 /// showing: chamada no WM_SHOWWINDOW, antes de ficar visível
 pub fn mode(h: HWND, showing: bool) -> i32 {
@@ -728,6 +744,9 @@ pub fn mode(h: HWND, showing: bool) -> i32 {
     // o Office desenha botões próprios na barra de título: os semáforos cobriam o Salvar do Word e, sem os botões
     // do Windows, a direita ficava vazia. Fica a barra do Windows (o mesmo do quadro UWP, 07/12/2026)
     if caption && !jogos::classe_office(&class_name(h)) && cap as f32 >= 20.0 * sc && cap as f32 <= 90.0 * sc {
+        if spotify_em_transicao(&class_name(h), &exe_name(), st) {
+            return 0; // reavaliada na próxima enumeração, quando a faixa própria estiver pronta
+        }
         return 1;
     }
     if caption && unified_bar(h) > 0 {
