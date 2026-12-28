@@ -830,7 +830,7 @@ fn confirm_original(r: &Request, paths: &[String], edit: HWND) {
     // Um diálogo minimizado pode ignorar o OK. Restaure-o ainda sob o véu, antes do comando.
     unsafe {
         if IsIconic(dlg).as_bool() {
-            let _ = ShowWindowAsync(dlg, SW_RESTORE);
+            let _ = SendMessageTimeoutW(dlg, WM_SYSCOMMAND, WPARAM(SC_RESTORE as usize), LPARAM(0), SMTO_ABORTIFHUNG, 1000, None);
         }
     }
     post_ok(dlg);
@@ -895,7 +895,7 @@ fn confirm_original(r: &Request, paths: &[String], edit: HWND) {
             log!("  a original não fechou depois do OK; de volta à tela");
             mark(dlg, false);
             if IsIconic(dlg).as_bool() {
-                let _ = ShowWindowAsync(dlg, SW_RESTORE);
+                let _ = SendMessageTimeoutW(dlg, WM_SYSCOMMAND, WPARAM(SC_RESTORE as usize), LPARAM(0), SMTO_ABORTIFHUNG, 1000, None);
             }
             let _ = SetLayeredWindowAttributes(dlg, COLORREF(0), 255, LWA_ALPHA);
             let _ = SetWindowPos(dlg, HWND_TOP, x, y, 0, 0, SWP_NOSIZE | SWP_SHOWWINDOW | SWP_ASYNCWINDOWPOS);
