@@ -1027,6 +1027,24 @@ fn assinatura() -> String {
     }
     s_
 }
+// O ScanSnap Home mantém janelas de serviço com título mesmo sem a interface aberta.
+fn auxiliar_scansnap(exe_lower: &str) -> bool {
+    let Some((dir, nome)) = exe_lower.rsplit_once('\\') else { return false };
+    matches!(nome, "pfussmon.exe" | "pfusshimgmonitor.exe" | "pfusshimgproc.exe" | "sshcloudmonitor.exe")
+        && dir.ends_with(r"\pfu\scansnap\home")
+}
+
+#[test]
+fn dock_scansnap() {
+    let dir = r"c:\program files (x86)\pfu\scansnap\home";
+    for nome in ["pfussmon.exe", "pfusshimgmonitor.exe", "pfusshimgproc.exe", "sshcloudmonitor.exe"] {
+        assert!(auxiliar_scansnap(&format!(r"{dir}\{nome}")));
+        assert!(!auxiliar_scansnap(&format!(r"c:\outro\{nome}")));
+    }
+    assert!(!auxiliar_scansnap(&format!(r"{dir}\pfusshmain.exe")));
+    assert!(!auxiliar_scansnap(&format!(r"{dir}\outro-pfussmon.exe")));
+}
+
 /// relê as janelas; true se algo mudou
 pub fn refresh() -> bool {
     let mut found: BTreeMap<String, Vec<AppWin>> = BTreeMap::new();
@@ -1046,8 +1064,11 @@ pub fn refresh() -> bool {
         if !is_taskbar_window(h) {
             continue;
         }
-        let mut id = id_of_window(h);
         let exe = lower(&exe_of_window(h));
+        if auxiliar_scansnap(&exe) {
+            continue;
+        }
+        let mut id = id_of_window(h);
         let id_fixo = list().iter().any(|a| a.id == id && a.pinned);
         if !id_fixo {
             if chrome_exe(&exe) {
