@@ -569,8 +569,18 @@ fn vquoted(s: &str) -> String {
     }
     String::from_utf8_lossy(&o).replace("\r\n", " ").replace(['\r', '\n'], " ")
 }
+// O LABEL do vCard 4 pode incluir dois-pontos dentro de aspas.
+fn vfield_separator(line: &str) -> Option<usize> {
+    let mut quoted = false;
+    line.find(|c| {
+        if c == '"' {
+            quoted = !quoted;
+        }
+        c == ':' && !quoted
+    })
+}
 fn vquoted_key(line: &str) -> bool {
-    line.split(':').next().unwrap_or("").to_uppercase().contains("QUOTED-PRINTABLE")
+    line[..vfield_separator(line).unwrap_or(line.len())].to_uppercase().contains("QUOTED-PRINTABLE")
 }
 /// the contacts of a .vcf file (without ids), whichever program wrote it
 fn parse_vcf(lines: Vec<String>) -> Vec<Contact> {
@@ -593,7 +603,7 @@ fn parse_vcf(lines: Vec<String>) -> Vec<Contact> {
     let mut cur = Contact::default();
     let mut dentro = false;
     for l in &un {
-        let Some(c) = l.find(':') else { continue };
+        let Some(c) = vfield_separator(l) else { continue };
         let key = &l[..c];
         let raw = if vquoted_key(l) { vquoted(&l[c + 1..]) } else { l[c + 1..].to_string() };
         let val = vunesc(&raw);
@@ -641,6 +651,14 @@ mod vcf_tests {
 
     fn parse(t: &str) -> Vec<Contact> {
         parse_vcf(t.lines().map(str::to_string).collect())
+    }
+
+    #[test]
+    fn quoted_label_does_not_become_the_contact_address() {
+        let data = "BEGIN:VCARD\nVERSION:4.0\nFN:Li\nitem1.ADR;LABEL=\"Home: Beijing; CN\":;;Street 1;Beijing;;;CN\nitem2.TEL;TYPE=cell;VALUE=uri:tel:+1234\nEND:VCARD";
+        let cards = parse_vcf(data.lines().map(str::to_string).collect());
+        assert_eq!(cards[0].f[F_ADDRESS], "Street 1 Beijing CN");
+        assert_eq!(cards[0].f[F_PHONE], "+1234");
     }
 
     #[test]
