@@ -2293,28 +2293,6 @@ unsafe fn render_on(rt: &ID2D1RenderTarget, bar: HWND, wd: f32, hd: f32, sc: f32
     if s1 {
         rt.PushAxisAlignedClip(&rf(r, 0.0, ww, hh), D2D1_ANTIALIAS_MODE_ALIASED);
     }
-    // #342: a letra da música à esquerda do relógio (a linha que está tocando, cortada se for longa). Sem faixa ou sem
-    // letra nada ocupa o lugar; barra_letra=0 tira
-    if shell::setting("barra_letra", "1") != "0" {
-        let mut t = ilha::letra_texto();
-        if !t.is_empty() {
-            const MAX_W: f32 = 260.0;
-            if ui::text_width(&tf_n, &t) > MAX_W {
-                let mut corte: Vec<char> = t.chars().collect();
-                while !corte.is_empty() && ui::text_width(&tf_n, &format!("{}…", corte.iter().collect::<String>())) > MAX_W {
-                    corte.pop();
-                }
-                t = format!("{}…", corte.iter().collect::<String>());
-            }
-            let w_ = ui::text_width(&tf_n, &t).min(MAX_W) + 2.0 * padd;
-            if r - w_ > lim_d {
-                add(rf(r - w_, 0.0, r, hh), Kind::Letra, 0);
-                br.SetColor(&fg_or_lit());
-                txt(rt, &t, &tf_n, rf(r - w_ + padd, 0.0, r - padd, hh), &br);
-                r -= w_;
-            }
-        }
-    }
     // microfone/câmera em uso (issue #8): a bolinha laranja (microfone) ou verde (câmera) no vão antes da data/hora
     if shell::setting("barra_privacidade", "1") != "0" {
         let pv = ilha::privacidade();
@@ -2767,7 +2745,49 @@ unsafe fn render_on(rt: &ID2D1RenderTarget, bar: HWND, wd: f32, hd: f32, sc: f32
         txt(rt, t, &tf_n, rf(x + menu_pad, 0.0, x + w_, hh), &br);
         x += w_;
     }
+    // A letra usa só a sobra entre menus, Ilha e ícones. A linha da música
+    // não pode deslocar a bandeja para baixo da Ilha (#1514).
+    if !s1 && shell::setting("barra_letra", "1") != "0" {
+        let letra = ilha::letra_texto();
+        if !letra.is_empty() {
+            let mut wr = RECT::default();
+            let ilha_d = if GetWindowRect(bar, &mut wr).is_ok() {
+                ilha::limite_letra(wr).map_or(0.0, |d| (d - wr.left) as f32 / sc)
+            } else {
+                0.0
+            };
+            let livre = r - x.max(lim_d).max(ilha_d) - 8.0 - 2.0 * padd;
+            let t = ajustar_letra(&letra, livre.min(260.0), |v| ui::text_width(&tf_n, v));
+            if !t.is_empty() {
+                let w_ = ui::text_width(&tf_n, &t) + 2.0 * padd;
+                add(rf(r - w_, 0.0, r, hh), Kind::Letra, 0);
+                br.SetColor(&fg_or_lit());
+                txt(rt, &t, &tf_n, rf(r - w_ + padd, 0.0, r - padd, hh), &br);
+            }
+        }
+    }
 }
+fn ajustar_letra(t: &str, largura: f32, medir: impl Fn(&str) -> f32) -> String {
+    if largura <= 0.0 || t.is_empty() {
+        return String::new();
+    }
+    if medir(t) <= largura {
+        return t.to_string();
+    }
+    let cortes: Vec<_> = t.char_indices().map(|(i, _)| i).collect();
+    let n = cortes.partition_point(|&i| medir(&format!("{}…", &t[..i])) <= largura);
+    if n < 2 { String::new() } else { format!("{}…", &t[..cortes[n - 1]]) }
+}
+
+#[test]
+fn letra_cabe_sem_deslocar_icones() {
+    let medir = |s: &str| s.chars().count() as f32;
+    assert_eq!(ajustar_letra("音乐测试", 3.0, medir), "音乐…");
+    assert_eq!(ajustar_letra("ação", 4.0, medir), "ação");
+    assert_eq!(ajustar_letra("texto", 1.0, medir), "");
+    assert_eq!(ajustar_letra("texto", -5.0, medir), "");
+}
+
 // ---- menus
 /// menus próprios para os apps sem menu Win32 (os itens mandam o atalho do Windows do app); 0 = separador
 struct MenuDef {

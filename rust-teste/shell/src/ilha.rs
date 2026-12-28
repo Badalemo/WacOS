@@ -3005,6 +3005,23 @@ pub fn barra_revelada(on: bool) {
     }
     update();
 }
+/// Borda direita da Ilha em pixels da tela, apenas se ela cruza esta barra.
+pub fn limite_letra(barra: RECT) -> Option<i32> {
+    let st = s();
+    if !st.on || !st.shown || st.wnd.0.is_null() || st.foto.is_some() || st.mode == Mode::Hidden {
+        return None;
+    }
+    let mut wr = RECT::default();
+    unsafe { GetWindowRect(st.wnd, &mut wr).ok()? };
+    let k = sc();
+    let b = box_of(st.mode);
+    let right = wr.left + (b.right * k).ceil() as i32;
+    let left = wr.left + (b.left * k).floor() as i32;
+    let top = wr.top + (b.top * k).floor() as i32;
+    let bottom = wr.top + (b.bottom * k).ceil() as i32;
+    (left < barra.right && right > barra.left && top < barra.bottom && bottom > barra.top).then_some(right)
+}
+
 fn point_in_top_span(px: i32, py: i32, left: i32, right: i32, top: i32, bottom: i32, margin: i32) -> bool {
     px >= left - margin && px <= right + margin && py >= top - 2 && py <= bottom
 }
