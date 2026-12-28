@@ -1171,6 +1171,11 @@ fn windows_zone_minutes(name: &str, date: &chrono::NaiveDateTime) -> Option<i64>
     }
     None
 }
+fn set_ics_start(event: &mut Ev, key: &str, value: &str) {
+    // O valor já distingue DATE de DATE-TIME, que têm o mesmo prefixo.
+    (event.start, event.all_day) = ics_property_time(key, value);
+}
+
 fn ics_property_time(key: &str, value: &str) -> (i64, bool) {
     use chrono::TimeZone;
     let zone = key.split(';').find_map(|part| part.strip_prefix("TZID="));
@@ -1223,6 +1228,20 @@ mod ics_zone_tests {
         assert_eq!(ics_split("SUMMARY:Lunch: noon"), ("SUMMARY", "Lunch: noon"));
         assert_eq!(ics_split("BEGIN"), ("BEGIN", ""));
     }
+}
+
+#[test]
+fn explicit_date_time_is_not_an_all_day_event() {
+    let import = |start: &str| {
+        let (key, value) = ics_split(start);
+        let mut event = Ev::default();
+        set_ics_start(&mut event, key, value);
+        event
+    };
+    let explicit = import("DTSTART;VALUE=DATE-TIME:20270115T093000Z");
+    assert!(!explicit.all_day);
+    assert_eq!(explicit.start, import("DTSTART:20270115T093000Z").start);
+    assert!(import("DTSTART;VALUE=DATE:20270115").all_day);
 }
 
 fn ics_time(v: &str) -> (i64, bool) {
@@ -1312,9 +1331,7 @@ fn import_ics() {
                 n += 1;
             }
         } else if dentro && k == "DTSTART" {
-            let (t, ad) = ics_property_time(key, val);
-            cur.start = t;
-            cur.all_day = ad || key.contains("VALUE=DATE");
+            set_ics_start(&mut cur, key, val);
         } else if dentro && k == "DTEND" {
             cur.end = ics_property_time(key, val).0;
         } else if dentro && k == "DURATION" {
