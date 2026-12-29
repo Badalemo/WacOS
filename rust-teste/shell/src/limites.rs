@@ -42,6 +42,7 @@ struct S {
     timer: usize,
     feitas: Vec<isize>,
     antes: HashMap<isize, (RECT, i32, u32)>,
+    antes_wa: HashMap<isize, RECT>,
     era_max: Vec<isize>,
     // acabou de sair de maximizada: com barra de título e do tamanho do monitor não é tela cheia (é o tamanho "normal" que o
     // app guardou), então volta para a área de trabalho mesmo cobrindo o monitor inteiro. Vale até o tique guardado.
@@ -49,7 +50,7 @@ struct S {
 }
 static SS: Global<Option<S>> = Global::new(None);
 fn s() -> &'static mut S {
-    SS.get().get_or_insert_with(|| S { hook_move: HWINEVENTHOOK::default(), hook_show: HWINEVENTHOOK::default(), rechecks: Vec::new(), timer: 0, feitas: Vec::new(), antes: HashMap::new(), era_max: Vec::new(), saiu_max: HashMap::new() })
+    SS.get().get_or_insert_with(|| S { hook_move: HWINEVENTHOOK::default(), hook_show: HWINEVENTHOOK::default(), rechecks: Vec::new(), timer: 0, feitas: Vec::new(), antes: HashMap::new(), antes_wa: HashMap::new(), era_max: Vec::new(), saiu_max: HashMap::new() })
 }
 /// jogo em "tela cheia sem borda" (Discord, build 69: Rocket League e quase todo jogo sem borda, em um ou mais monitores):
 /// sem barra de título e cobrindo o monitor inteiro, pela janela ou pela área do app. Quem guarda o WS_THICKFRAME sem
@@ -364,6 +365,30 @@ mod tests {
     }
 
     #[test]
+    fn max_retry_preserves_attempts_for_same_work_area_and_reapplies_once() {
+        assert_eq!(super::decide_max_retry(0, false, 0, false), super::MaxRetry::SetPos);
+        assert_eq!(super::decide_max_retry(1, true, 100, false), super::MaxRetry::Wait);
+        assert_eq!(super::decide_max_retry(1, true, 400, false), super::MaxRetry::ReapplyWorkArea);
+        assert_eq!(super::decide_max_retry(2, true, 400, false), super::MaxRetry::GiveUp);
+        assert_eq!(super::decide_max_retry(1, true, 400, true), super::MaxRetry::GiveUp);
+        assert_eq!(super::decide_max_retry(3, false, 400, false), super::MaxRetry::GiveUp);
+
+        let mut antes = std::collections::HashMap::new();
+        let mut antes_wa = std::collections::HashMap::new();
+        let mut feitas = vec![42isize];
+        let wa1 = super::RECT { left: 0, top: 24, right: 1920, bottom: 1080 };
+        let wa2 = super::RECT { left: 0, top: 28, right: 1920, bottom: 1080 };
+        antes.insert(42, (wa1, 1, 100));
+        antes_wa.insert(42, wa1);
+        super::sync_work_area_tracking(&mut antes, &mut antes_wa, &mut feitas, 42, wa1);
+        assert_eq!(antes.get(&42).map(|x| x.1), Some(1));
+        assert!(feitas.contains(&42));
+        super::sync_work_area_tracking(&mut antes, &mut antes_wa, &mut feitas, 42, wa2);
+        assert!(!antes.contains_key(&42));
+        assert!(!feitas.contains(&42));
+    }
+
+    #[test]
     fn captioned_borderless_fullscreen_game_is_never_moved() {
         // Discord: jogo sem borda com WS_CAPTION e a moldura tirada pelo próprio jogo, maximizado no monitor inteiro
         let mon = super::RECT { left: 0, top: 0, right: 1920, bottom: 1080 };
@@ -479,9 +504,8 @@ pub fn clamp_agora() {
     if shell::foto() || shell::setting("limitar_janelas", "1") != "1" {
         return;
     }
-    let st = s();
-    st.feitas.clear();
-    st.antes.clear();
+    // Keep st.antes / st.feitas when a window's monitor work area hasn't changed (#1605), so scheduled rechecks
+    // don't reset the retry counter after Win+L unlock. maximizada() resets entries when wa changes or unmaximizes.
     unsafe extern "system" fn enum_snap(h: HWND, _: LPARAM) -> BOOL {
         if IsZoomed(h).as_bool() {
             maximizada(h);
@@ -552,6 +576,7 @@ pub fn stop() {
     }
     st.rechecks.clear();
     st.antes.clear();
+    st.antes_wa.clear();
     st.saiu_max.clear();
     st.era_max.clear();
     st.feitas.clear();
@@ -598,6 +623,38 @@ fn decide_maximized_action(sem_titulo: bool, cliente: RECT, fb: RECT, wa: RECT, 
     MaxAction::Ignore
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MaxRetry {
+    Wait,
+    SetPos,
+    ReapplyWorkArea,
+    GiveUp,
+}
+
+fn decide_max_retry(attempts: i32, same_rect: bool, elapsed_ms: u32, sem_titulo: bool) -> MaxRetry {
+    if attempts > 0 && same_rect && elapsed_ms < 300 {
+        return MaxRetry::Wait;
+    }
+    if attempts >= 3 || (attempts >= 2 && same_rect) || (attempts >= 1 && same_rect && sem_titulo) {
+        return MaxRetry::GiveUp;
+    }
+    if attempts == 1 && same_rect && !sem_titulo {
+        return MaxRetry::ReapplyWorkArea;
+    }
+    MaxRetry::SetPos
+}
+
+fn sync_work_area_tracking(antes: &mut HashMap<isize, (RECT, i32, u32)>, antes_wa: &mut HashMap<isize, RECT>, feitas: &mut Vec<isize>, k: isize, wa: RECT) {
+    if antes_wa.get(&k) != Some(&wa) {
+        feitas.retain(|x| *x != k);
+        antes.remove(&k);
+        if antes_wa.len() > 64 {
+            antes_wa.clear();
+        }
+        antes_wa.insert(k, wa);
+    }
+}
+
 /// maximizada por cima da barra de menus e do Dock (issue #24): volta para a área de trabalho, com as bordas invisíveis
 /// para fora; até 3 vezes a cada maximizar, e quem volta exatamente para onde estava insiste no lugar dele
 pub fn maximizada(h: HWND) {
@@ -632,9 +689,10 @@ pub fn maximizada(h: HWND) {
             tira_recorte(h);
             st.feitas.retain(|x| *x != k);
             st.antes.remove(&k);
+            st.antes_wa.remove(&k);
             return;
         }
-        if !IsWindowVisible(h).as_bool() || apps::is_shell_window(h) || st.feitas.contains(&k) {
+        if !IsWindowVisible(h).as_bool() || apps::is_shell_window(h) {
             return;
         }
         // como no clamp: o que o Organizador estacionou fora da tela e os programas em que o WacOS não toca (#550)
@@ -649,6 +707,10 @@ pub fn maximizada(h: HWND) {
         let sem_titulo = GetWindowLongW(h, GWL_STYLE) as u32 & WS_CAPTION.0 != WS_CAPTION.0;
         let hm = MonitorFromWindow(h, MONITOR_DEFAULTTONEAREST);
         let wa = principal::work_area_for(hm);
+        sync_work_area_tracking(&mut st.antes, &mut st.antes_wa, &mut st.feitas, k, wa);
+        if st.feitas.contains(&k) {
+            return;
+        }
         let mut wr = RECT::default();
         // fora da tela de propósito (o alerta do Mac esconde a caixa original em -32000)
         if GetWindowRect(h, &mut wr).is_err() || wr.left <= -30000 || wr.top <= -30000 {
@@ -713,17 +775,25 @@ pub fn maximizada(h: HWND) {
         }
         let now = GetTickCount();
         let a = st.antes.entry(k).or_insert((RECT::default(), 0, 0));
-        if a.1 > 0 && a.0 == wr && now.wrapping_sub(a.2) < 300 {
-            return; // a correção ainda não chegou
-        }
-        if a.1 >= 3 || (a.1 > 0 && a.0 == wr) {
-            st.feitas.push(k);
-            log!("limites: maximizada '{}' fica onde o programa quer (insistiu)", shell::class_name(h));
-            return;
-        }
-        *a = (wr, a.1 + 1, now);
         let (dl, dt, dr, db) = (fb.left - wr.left, fb.top - wr.top, wr.right - fb.right, wr.bottom - fb.bottom);
-        let _ = SetWindowPos(h, None, wa.left - dl, wa.top - dt, (wa.right - wa.left) + dl + dr, (wa.bottom - wa.top) + dt + db, SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOOWNERZORDER | SWP_ASYNCWINDOWPOS);
-        log!("limites: maximizada '{}' por cima da barra/do Dock: volta para a área de trabalho", shell::class_name(h));
+        match decide_max_retry(a.1, a.0 == wr, now.wrapping_sub(a.2), sem_titulo) {
+            MaxRetry::Wait => return,
+            MaxRetry::GiveUp => {
+                st.feitas.push(k);
+                log!("limites: maximizada '{}' fica onde o programa quer (insistiu)", shell::class_name(h));
+                return;
+            }
+            MaxRetry::ReapplyWorkArea => {
+                *a = (wr, a.1 + 1, now);
+                let _ = PostMessageW(h, WM_SETTINGCHANGE, WPARAM(SPI_SETWORKAREA.0 as usize), LPARAM(0));
+                let _ = SetWindowPos(h, None, wa.left - dl, wa.top - dt, (wa.right - wa.left) + dl + dr, (wa.bottom - wa.top) + dt + db, SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOOWNERZORDER | SWP_FRAMECHANGED | SWP_ASYNCWINDOWPOS);
+                log!("limites: maximizada '{}' não moveu; reaplicando área de trabalho", shell::class_name(h));
+            }
+            MaxRetry::SetPos => {
+                *a = (wr, a.1 + 1, now);
+                let _ = SetWindowPos(h, None, wa.left - dl, wa.top - dt, (wa.right - wa.left) + dl + dr, (wa.bottom - wa.top) + dt + db, SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOOWNERZORDER | SWP_ASYNCWINDOWPOS);
+                log!("limites: maximizada '{}' por cima da barra/do Dock: volta para a área de trabalho", shell::class_name(h));
+            }
+        }
     }
 }
