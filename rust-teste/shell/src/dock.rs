@@ -3246,7 +3246,8 @@ unsafe fn paint_on(rt: &ID2D1RenderTarget, k: f32, lbox: Option<LabelBox>) {
             rt.SetTransform(&dock_t);
         }
         // ponto de app aberto; o Finder, como no Mac, está sempre aberto
-        if it.kind == Kind::App && (!l[it.app as usize].wins.is_empty() || l[it.app as usize].finder) && shell::setting("indicadores", "1") == "1" {
+        let app_item = &l[it.app as usize];
+        if it.kind == Kind::App && apps::deve_mostrar_ponto_dock(!app_item.wins.is_empty(), app_item.finder, app_item.na_bandeja) && shell::setting("indicadores", "1") == "1" {
             if leo {
                 // Leopard: a luz azul do app aberto, acesa no tampo junto da borda da frente
                 let lc = pt(it.cx, bg.bottom - tile * 0.13);

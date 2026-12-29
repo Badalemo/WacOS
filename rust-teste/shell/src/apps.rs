@@ -54,6 +54,8 @@ pub struct App {
     /// o Finder (sempre o primeiro)
     pub finder: bool,
     pub recent: bool,
+    /// app rodando só na bandeja (sem janela aberta): o Dock mantém o indicador aceso
+    pub na_bandeja: bool,
     pub wins: Vec<AppWin>,
     pub iw: u32,
     pub ih: u32,
@@ -1016,7 +1018,7 @@ fn exe_de_um_app(exe_lower: &str) -> bool {
 fn assinatura() -> String {
     let mut s_ = String::new();
     for a in list().iter() {
-        s_ += &format!("{}|{}{};", a.id, a.wins.len(), if a.recent { "r" } else { "" });
+        s_ += &format!("{}|{}{}{};", a.id, a.wins.len(), if a.recent { "r" } else { "" }, if a.na_bandeja { "b" } else { "" });
     }
     for a in list().iter() {
         for w_ in &a.wins {
@@ -1129,6 +1131,7 @@ pub fn refresh() -> bool {
             && (is_iphone_mirror(&a.exe, &a.wins) != is_iphone_mirror(&a.exe, new_windows)
                 || new_windows.iter().any(|w| !a.wins.iter().any(|v| v.hwnd == w.hwnd)));
         a.wins = new_windows.to_vec();
+        a.na_bandeja = a.wins.is_empty() && !a.finder && !a.exe.is_empty() && !navegador_para_bandeja(&a.exe) && crate::tray::icone_do_exe(&a.exe).is_some();
         if reler {
             // a janela nova pode trazer outro ícone: lê de novo, com o atual na tela até o novo chegar (PR #1206)
             invalidar_tentativas_icone(&a.id);
@@ -2963,16 +2966,61 @@ fn only_chat_apps_come_back_from_the_tray() {
         assert!(!abrir_da_bandeja(exe), "{exe}");
     }
 }
-/// GitHub #1275: qualquer app que roda só na bandeja (fechou a janela, o processo ficou) volta pelo ícone dele, não só os
-/// da lista. O NetEase Cloud Music aberto de novo pelo Dock virava uma segunda instância que travava (e levou o Shell
-/// junto). Fora da lista, o clique no ícone pode não fazer nada (há apps que só abrem com o clique duplo): se nenhuma
-/// janela nova do processo aparecer em ESPERA_BANDEJA_MS, o Dock abre o app como antes.
-const ESPERA_BANDEJA_MS: u32 = 2500;
+/// GitHub #1275 / #1619: qualquer app que roda só na bandeja (fechou a janela, o processo ficou) volta pelo ícone dele,
+/// não só os da lista. Se o clique simples não abrir nenhuma janela em ESPERA_DUPLO_CLIQUE_MS, tenta um clique duplo
+/// (apps Qt como o KakaoTalk); se continuar sem janela após ESPERA_APOS_DUPLO_MS, abre o app normalmente.
+const ESPERA_DUPLO_CLIQUE_MS: u32 = 350;
+const ESPERA_APOS_DUPLO_MS: u32 = 1200;
+/// Navegadores mantêm ícones de bandeja em segundo plano cujo clique não traz a janela; o ponto do Dock não deve acender por eles.
+fn navegador_para_bandeja(exe: &str) -> bool {
+    let e = exe.trim().trim_matches('"').to_lowercase();
+    let nome = e.rsplit(['\\', '/']).next().unwrap_or(&e);
+    matches!(
+        nome,
+        "chrome.exe"
+            | "msedge.exe"
+            | "brave.exe"
+            | "vivaldi.exe"
+            | "opera.exe"
+            | "opera_gx.exe"
+            | "chromium.exe"
+            | "thorium.exe"
+            | "arc.exe"
+            | "yandex.exe"
+            | "browser.exe"
+            | "aside.exe"
+            | "zephium.exe"
+            | "zen.exe"
+            | "firefox.exe"
+            | "floorp.exe"
+            | "waterfox.exe"
+            | "librewolf.exe"
+    )
+}
+pub(crate) fn deve_mostrar_ponto_dock(tem_janela: bool, finder: bool, na_bandeja: bool) -> bool {
+    tem_janela || finder || na_bandeja
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PassoBandeja {
+    Feito,
+    DuploClique,
+    AbrirApp,
+}
+fn proximo_passo_bandeja(ja_tentou_duplo: bool, respondeu: bool) -> PassoBandeja {
+    if respondeu {
+        PassoBandeja::Feito
+    } else if !ja_tentou_duplo {
+        PassoBandeja::DuploClique
+    } else {
+        PassoBandeja::AbrirApp
+    }
+}
 struct EsperaBandeja {
     timer: usize,
     exe: String,
     pid: u32,
     antes: Vec<isize>,
+    duplo_tentado: bool,
 }
 thread_local! {
     static ESPERA_BANDEJA: std::cell::RefCell<Option<EsperaBandeja>> = const { std::cell::RefCell::new(None) };
@@ -2997,11 +3045,29 @@ fn janelas_visiveis(pid: u32) -> Vec<isize> {
 fn respondeu_ao_clique(antes: &[isize], agora: &[isize]) -> bool {
     agora.iter().any(|h| !antes.contains(h))
 }
+fn agenda_espera_bandeja(exe: String, pid: u32, antes: Vec<isize>, duplo_tentado: bool, ms: u32) {
+    let timer = unsafe { SetTimer(None, 0, ms, Some(espera_bandeja_fim)) };
+    if timer != 0 {
+        if let Some(v) = ESPERA_BANDEJA.with(|c| c.borrow_mut().replace(EsperaBandeja { timer, exe, pid, antes, duplo_tentado })) {
+            unsafe {
+                let _ = KillTimer(None, v.timer);
+            }
+        }
+    }
+}
 unsafe extern "system" fn espera_bandeja_fim(_: HWND, _: u32, id: usize, _: u32) {
     let _ = KillTimer(None, id);
     let Some(e) = ESPERA_BANDEJA.with(|c| c.borrow_mut().take_if(|e| e.timer == id)) else { return };
-    if respondeu_ao_clique(&e.antes, &janelas_visiveis(e.pid)) {
-        return;
+    let respondeu = respondeu_ao_clique(&e.antes, &janelas_visiveis(e.pid));
+    match proximo_passo_bandeja(e.duplo_tentado, respondeu) {
+        PassoBandeja::Feito => return,
+        PassoBandeja::DuploClique => {
+            if crate::tray::duplo_clique_icone(&e.exe) {
+                agenda_espera_bandeja(e.exe, e.pid, e.antes, true, ESPERA_APOS_DUPLO_MS);
+                return;
+            }
+        }
+        PassoBandeja::AbrirApp => {}
     }
     if let Some(a) = list().iter_mut().find(|a| a.exe == e.exe && a.wins.is_empty()) {
         log!("dock: {} não respondeu ao clique na bandeja; abrindo o app", a.name);
@@ -3020,15 +3086,20 @@ fn tenta_pela_bandeja(a: &App) -> bool {
         return false;
     }
     // já clicado: sem o temporizador, só não há a volta para o launch (melhor que uma segunda instância)
-    let timer = unsafe { SetTimer(None, 0, ESPERA_BANDEJA_MS, Some(espera_bandeja_fim)) };
-    if timer != 0 {
-        if let Some(v) = ESPERA_BANDEJA.with(|c| c.borrow_mut().replace(EsperaBandeja { timer, exe: a.exe.clone(), pid, antes })) {
-            unsafe {
-                let _ = KillTimer(None, v.timer);
-            }
-        }
-    }
+    agenda_espera_bandeja(a.exe.clone(), pid, antes, false, ESPERA_DUPLO_CLIQUE_MS);
     true
+}
+#[cfg(test)]
+#[test]
+fn bandeja_tenta_duplo_clique_antes_de_abrir_app_e_acende_ponto() {
+    assert_eq!(proximo_passo_bandeja(false, true), PassoBandeja::Feito);
+    assert_eq!(proximo_passo_bandeja(true, true), PassoBandeja::Feito);
+    assert_eq!(proximo_passo_bandeja(false, false), PassoBandeja::DuploClique);
+    assert_eq!(proximo_passo_bandeja(true, false), PassoBandeja::AbrirApp);
+    assert!(deve_mostrar_ponto_dock(false, false, true));
+    assert!(deve_mostrar_ponto_dock(true, false, false));
+    assert!(deve_mostrar_ponto_dock(false, true, false));
+    assert!(!deve_mostrar_ponto_dock(false, false, false));
 }
 pub fn activate(a: &mut App) {
     crate::memoria::acordar_exe(&a.exe, "clique no Dock");
