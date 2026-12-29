@@ -71,6 +71,8 @@ struct Anim {
     dur: f32,
     /// onde a animação começa (0 = na tela, 1 = no Dock): uma volta no meio sai de onde a outra estava
     inicio: f32,
+    /// posição do Dock ao iniciar a animação (0 = embaixo, 1 = esquerda, 2 = direita)
+    dock_pos: i32,
 }
 #[derive(Clone, Copy)]
 struct Lembrada {
@@ -231,18 +233,63 @@ fn genie_scurve(u: f32) -> f32 {
     let us = clamp01(u).powf(1.22);
     0.5 - 0.5 * (std::f32::consts::PI * us).cos()
 }
-/// onde fica a faixa [v0, v1] da janela (v = 0 no alto, 1 no pé) no instante p (0 = janela na tela, 1 = no Dock)
-pub(crate) fn strip_at(p: f32, v0: f32, v1: f32) -> (f32, f32, f32, f32) {
-    let a = &s().a;
-    if a.escala {
-        let (l, t, w_, h) = scale_rect(p);
-        return (l, l + w_, t + v0 * h, t + v1 * h);
+/// posição do Dock usada pela animação atual (0 = embaixo, 1 = esquerda, 2 = direita)
+pub(crate) fn dock_pos() -> i32 {
+    s().a.dock_pos
+}
+/// onde fica a faixa [u0, u1] da janela no instante p (0 = janela na tela, 1 = no Dock).
+/// Para Dock embaixo (0), u = 0 no alto e 1 no pé; para esquerda (1) e direita (2), u = 0 à esquerda e 1 à direita.
+pub(crate) fn strip_at_for(w_: RECT, sl: RECT, dock_pos: i32, escala: bool, p: f32, u0: f32, u1: f32) -> (f32, f32, f32, f32) {
+    if escala {
+        let (ww, wh) = ((w_.right - w_.left).max(1) as f32, (w_.bottom - w_.top).max(1) as f32);
+        let (sw, sh) = ((sl.right - sl.left).max(1) as f32, (sl.bottom - sl.top).max(1) as f32);
+        let k = (sw / ww).min(sh / wh);
+        let (tw, th) = (ww * k, wh * k);
+        let (tx, ty) = ((sl.left + sl.right) as f32 / 2.0 - tw / 2.0, (sl.top + sl.bottom) as f32 / 2.0 - th / 2.0);
+        let l = w_.left as f32 + (tx - w_.left as f32) * p;
+        let t = w_.top as f32 + (ty - w_.top as f32) * p;
+        let (rw, rh) = (ww + (tw - ww) * p, wh + (th - wh) * p);
+        return if dock_pos == 0 {
+            (l, l + rw, t + u0 * rh, t + u1 * rh)
+        } else {
+            (l + u0 * rw, l + u1 * rw, t, t + rh)
+        };
     }
-    let (w_, sl) = (a.win, a.slot);
-    let (wh, sh) = ((w_.bottom - w_.top) as f32, (sl.bottom - sl.top) as f32);
-    // Fase 1 (0..0.42): as laterais curvam fundo em S em direção ao ícone do Dock enquanto o topo ainda segura
     let f_t = clamp01(p / 0.42);
     let funnel = 0.5 - 0.5 * (std::f32::consts::PI * f_t).cos();
+    if dock_pos == 1 || dock_pos == 2 {
+        let (ww, sw) = ((w_.right - w_.left) as f32, (sl.right - sl.left) as f32);
+        let xpos = |u: f32| {
+            // d = 1 na borda junto ao Dock (entra cedo), 0 na borda oposta (espera o funil abrir)
+            let d = if dock_pos == 1 { 1.0 - u } else { u };
+            let start = 0.34 * (1.0 - d) + 0.06 * d;
+            let end = 1.00 * (1.0 - d) + 0.80 * d;
+            let t = clamp01((p - start) / (end - start));
+            let k = anim::bezier(t, 0.32, 0.0, 0.22, 1.0);
+            let x0 = w_.left as f32 + u * ww;
+            let x1 = sl.left as f32 + u * sw;
+            x0 + (x1 - x0) * k
+        };
+        let (xa, xb) = (xpos(u0), xpos(u1));
+        let xm = (xa + xb) / 2.0;
+        let u_x = if dock_pos == 1 {
+            let x_far = w_.right as f32;
+            let x_dock = (sl.right as f32).min(x_far - 40.0);
+            clamp01((x_far - xm) / (x_far - x_dock))
+        } else {
+            let x_far = w_.left as f32;
+            let x_dock = (sl.left as f32).max(x_far + 40.0);
+            clamp01((xm - x_far) / (x_dock - x_far))
+        };
+        let k = genie_scurve(u_x) * funnel;
+        return (
+            xa,
+            xb,
+            w_.top as f32 + (sl.top - w_.top) as f32 * k,
+            w_.bottom as f32 + (sl.bottom - w_.bottom) as f32 * k,
+        );
+    }
+    let (wh, sh) = ((w_.bottom - w_.top) as f32, (sl.bottom - sl.top) as f32);
     // Fase 2: o pé entra cedo (0.06..0.80) e o topo espera o funil abrir (0.34..1.00), escorrendo com aceleração
     let ypos = |v: f32| {
         let start = 0.34 * (1.0 - v) + 0.06 * v;
@@ -253,13 +300,18 @@ pub(crate) fn strip_at(p: f32, v0: f32, v1: f32) -> (f32, f32, f32, f32) {
         let y1 = sl.top as f32 + v * sh;
         y0 + (y1 - y0) * k
     };
-    let (ya, yb) = (ypos(v0), ypos(v1));
+    let (ya, yb) = (ypos(u0), ypos(u1));
     let ym = (ya + yb) / 2.0;
     let y_top = w_.top as f32;
     let y_bot = (sl.top as f32).max(y_top + 40.0);
     let u_y = clamp01((ym - y_top) / (y_bot - y_top));
     let k = genie_scurve(u_y) * funnel;
     (w_.left as f32 + (sl.left - w_.left) as f32 * k, w_.right as f32 + (sl.right - w_.right) as f32 * k, ya, yb)
+}
+/// onde fica a faixa [v0, v1] da janela no instante p (0 = janela na tela, 1 = no Dock)
+pub(crate) fn strip_at(p: f32, v0: f32, v1: f32) -> (f32, f32, f32, f32) {
+    let a = &s().a;
+    strip_at_for(a.win, a.slot, a.dock_pos, a.escala, p, v0, v1)
 }
 
 // ---------------------------------------------------------------- motor novo: o compositor anima
@@ -1172,6 +1224,23 @@ fn vis1(v: &Option<IDCompositionVisual2>) -> Option<IDCompositionVisual> {
 fn mat4(m11: f32, m21: f32, m41: f32, m22: f32, m24: f32, m42: f32, m44: f32) -> Matrix4x4 {
     Matrix4x4 { M11: m11, M12: 0.0, M13: 0.0, M14: 0.0, M21: m21, M22: m22, M23: 0.0, M24: m24, M31: 0.0, M32: 0.0, M33: 1.0, M34: 0.0, M41: m41, M42: m42, M43: 0.0, M44: m44 }
 }
+fn mat4_vert(m: [f32; 7]) -> Matrix4x4 {
+    Matrix4x4 { M11: m[0], M12: m[1], M13: 0.0, M14: m[2], M21: 0.0, M22: m[3], M23: 0.0, M24: 0.0, M31: 0.0, M32: 0.0, M33: 1.0, M34: 0.0, M41: m[4], M42: m[5], M43: 0.0, M44: m[6] }
+}
+/// Matriz projetiva de coluna vertical [left, left + bw] × [0, lh2] → trapézio (xa, t0..b0) → (xb, t1..b1).
+fn col_matrix(left: f32, bw: f32, lh2: f32, xa: f32, xb: f32, t0: f32, b0: f32, t1: f32, b1: f32) -> [f32; 7] {
+    let h1 = (b1 - t1).max(0.05);
+    let h0 = (b0 - t0).max(0.3 * h1);
+    let hh = (h0 - h1) / h1;
+    let m11 = (xb - xa + hh * xb) / bw;
+    let m12 = (t1 - t0 + hh * t1) / bw;
+    let m14 = hh / bw;
+    let m22 = h0 / lh2;
+    let m41 = xa - m11 * left;
+    let m42 = t0 - m12 * left;
+    let m44 = 1.0 - hh * left / bw;
+    [m11, m12, m14, m22, m41, m42, m44]
+}
 /// true: o compositor está animando (o motor antigo não roda)
 fn comp_start(h: HWND) -> bool {
     if !c().ok {
@@ -1257,6 +1326,7 @@ fn comp_start(h: HWND) -> bool {
     const K: usize = 28; // pontos por curva (Hermite entre eles: curva S profunda sem quebras)
     let mut total = 0;
     let restore = st.a.restore;
+    let dock_pos = st.a.dock_pos;
     let ovr = st.ov_rect;
     for lvl in 0..cm.levels {
         let n = strips_of(lvl);
@@ -1265,7 +1335,9 @@ fn comp_start(h: HWND) -> bool {
         for i in 0..n {
             let (v0, v1) = (i as f32 / n as f32, (i + 1) as f32 / n as f32);
             let (top, bot) = (v0 * lh2, v1 * lh2);
+            let (left, right) = (v0 * lw2, v1 * lw2);
             let bh = bot - top;
+            let bw = right - left;
             unsafe {
                 let Ok(v) = dev.CreateVisual() else {
                     clear();
@@ -1275,59 +1347,82 @@ fn comp_start(h: HWND) -> bool {
                 if let Some(sf) = &c().surf[lvl] {
                     let _ = v.SetContent(sf);
                 }
-                // 1 linha por baixo da seguinte (as bordas batem; mais que isso a perspectiva pode virar do avesso)
-                let clip = D2D_RECT_F { left: 0.0, top, right: lw2, bottom: if i + 1 < n { lh2.min(bot + 1.0) } else { bot } };
+                // 1 linha/coluna por baixo da seguinte (as bordas batem; mais que isso a perspectiva pode virar do avesso)
+                let clip = if dock_pos == 0 {
+                    D2D_RECT_F { left: 0.0, top, right: lw2, bottom: if i + 1 < n { lh2.min(bot + 1.0) } else { bot } }
+                } else {
+                    D2D_RECT_F { left, top: 0.0, right: if i + 1 < n { lw2.min(right + 1.0) } else { right }, bottom: lh2 }
+                };
                 let _ = v.SetClip2(&clip);
-                // cada faixa vira um trapézio exato: em cima de L0 a R0 (altura ya), embaixo de L1 a R1 (yb), as mesmas
-                // bordas das vizinhas: uma perspectiva só na altura
+                // cada faixa vira um trapézio exato: bordas idênticas às vizinhas
                 let mut m = [[0f32; K]; 7];
                 let (mut op, mut op2) = ([0f32; K], [0f32; K]);
                 let (mut fades, mut fades2, mut low) = (false, false, false);
                 for k in 0..K {
                     let t = k as f32 / (K - 1) as f32;
                     let pp = progresso(ritmo(t, escala, s().a.dur), restore, s().a.inicio);
-                    let (mut l0, mut r0, ya, _) = strip_at(pp, v0, v0);
-                    let (mut l1, mut r1, yb, _) = strip_at(pp, v1, v1);
-                    l0 -= ovr.left as f32;
-                    r0 -= ovr.left as f32;
-                    l1 -= ovr.left as f32;
-                    r1 -= ovr.left as f32;
-                    let (ya, yb) = (ya - ovr.top as f32, yb - ovr.top as f32);
-                    let w1 = (r1 - l1).max(0.05);
-                    let w0 = (r0 - l0).max(0.3 * w1);
-                    let hh = (w0 - w1) / w1;
-                    let (a, b, e) = (w0, l1 - l0 + hh * l1, yb - ya + hh * yb);
-                    m[0][k] = a / lw2;
-                    m[1][k] = b / bh;
-                    m[2][k] = l0 - b * top / bh;
-                    m[3][k] = e / bh;
-                    m[4][k] = hh / bh;
-                    m[5][k] = ya - e * top / bh;
-                    m[6][k] = 1.0 - hh * top / bh;
-                    let sxk = (w0 + w1) / 2.0 / lw2;
-                    let syk = ((yb - ya) / bh).max(0.0);
+                    let (sxk, syk) = if dock_pos == 0 {
+                        let (mut l0, mut r0, ya, _) = strip_at(pp, v0, v0);
+                        let (mut l1, mut r1, yb, _) = strip_at(pp, v1, v1);
+                        l0 -= ovr.left as f32;
+                        r0 -= ovr.left as f32;
+                        l1 -= ovr.left as f32;
+                        r1 -= ovr.left as f32;
+                        let (ya, yb) = (ya - ovr.top as f32, yb - ovr.top as f32);
+                        let w1 = (r1 - l1).max(0.05);
+                        let w0 = (r0 - l0).max(0.3 * w1);
+                        let hh = (w0 - w1) / w1;
+                        let (a, b, e) = (w0, l1 - l0 + hh * l1, yb - ya + hh * yb);
+                        m[0][k] = a / lw2;
+                        m[1][k] = b / bh;
+                        m[2][k] = l0 - b * top / bh;
+                        m[3][k] = e / bh;
+                        m[4][k] = hh / bh;
+                        m[5][k] = ya - e * top / bh;
+                        m[6][k] = 1.0 - hh * top / bh;
+                        ((w0 + w1) / 2.0 / lw2, ((yb - ya) / bh).max(0.0))
+                    } else {
+                        let (xa, _, mut t0, mut b0) = strip_at(pp, v0, v0);
+                        let (xb, _, mut t1, mut b1) = strip_at(pp, v1, v1);
+                        t0 -= ovr.top as f32;
+                        b0 -= ovr.top as f32;
+                        t1 -= ovr.top as f32;
+                        b1 -= ovr.top as f32;
+                        let (xa, xb) = (xa - ovr.left as f32, xb - ovr.left as f32);
+                        let cm_ = col_matrix(left, bw, lh2, xa, xb, t0, b0, t1, b1);
+                        for j in 0..7 {
+                            m[j][k] = cm_[j];
+                        }
+                        let h1 = (b1 - t1).max(0.05);
+                        let h0 = (b0 - t0).max(0.3 * h1);
+                        (((xb - xa) / bw).max(0.0), (h0 + h1) / 2.0 / lh2)
+                    };
                     // escala deste nível na tela: abaixo de ~0,5 o filtro do compositor pula pixels; o nível menor assume
-                    // (no efeito escala ele encolhe nas duas direções: vale a menor das duas)
-                    let sk = if escala { sxk.min(syk) } else { sxk };
+                    let sk = if escala { sxk.min(syk) } else if dock_pos == 0 { sxk } else { syk };
                     op2[k] = if lvl + 1 < c().levels { smooth(0.5, 0.65, sk) } else { 1.0 };
-                    // o nível menor só aparece quando o de cima começa a sumir. Antes ficava inteiro por baixo desde o
-                    // começo e, com faixas mais altas (bordas retas entre menos pontos), saía pelos cantos arredondados:
-                    // o canto ficava quadrado no meio do gênio (Proton VPN, gravado em 10/12)
                     if lvl > 0 {
                         op2[k] *= 1.0 - smooth(0.64, 0.67, sk * 0.5);
                     }
-                    // some quando a faixa fica baixa (a média por baixo assume); no efeito escala não há média
-                    op[k] = if escala { op2[k] } else { op2[k] * smooth(0.3, 0.5, syk) };
+                    let thin = if dock_pos == 0 { syk } else { sxk };
+                    op[k] = if escala { op2[k] } else { op2[k] * smooth(0.3, 0.5, thin) };
                     fades2 |= op2[k] < 0.999;
                     fades |= op[k] < 0.999;
-                    low |= !escala && syk < 0.5;
+                    low |= !escala && thin < 0.5;
                 }
                 let (Ok(m3), Ok(fx)) = (dev.CreateMatrixTransform3D(), dev.CreateEffectGroup()) else {
                     clear();
                     return false;
                 };
-                let _ = m3.SetMatrix(&mat4(m[0][0], m[1][0], m[2][0], m[3][0], m[4][0], m[5][0], m[6][0]));
-                let rc = [(0, 0), (1, 0), (3, 0), (1, 1), (1, 3), (3, 1), (3, 3)];
+                if dock_pos == 0 {
+                    let _ = m3.SetMatrix(&mat4(m[0][0], m[1][0], m[2][0], m[3][0], m[4][0], m[5][0], m[6][0]));
+                } else {
+                    let _ = m3.SetMatrix(&mat4_vert([m[0][0], m[1][0], m[2][0], m[3][0], m[4][0], m[5][0], m[6][0]]));
+                }
+                let rc = if dock_pos == 0 {
+                    [(0, 0), (1, 0), (3, 0), (1, 1), (1, 3), (3, 1), (3, 3)]
+                } else {
+                    [(0, 0), (0, 1), (0, 3), (1, 1), (3, 0), (3, 1), (3, 3)]
+                };
                 for j in 0..7 {
                     if let Some(an) = curve(&m[j], d) {
                         let _ = m3.SetMatrixElement(rc[j].0, rc[j].1, &an);
@@ -1557,13 +1652,19 @@ fn frame() {
     }
     let n = st.a.n;
     let shs = st.a.src.bottom - st.a.src.top;
+    let sws = st.a.src.right - st.a.src.left;
     let ovr = st.ov_rect;
     for i in 0..n {
         let (v0, v1) = (i as f32 / n as f32, (i + 1) as f32 / n as f32);
         let (l, r, ya, yb) = strip_at(p, v0, v1);
+        let rc_source = if st.a.dock_pos == 0 {
+            RECT { left: st.a.src.left, top: st.a.src.top + (v0 * shs as f32).round() as i32, right: st.a.src.right, bottom: st.a.src.top + (v1 * shs as f32).round() as i32 }
+        } else {
+            RECT { left: st.a.src.left + (v0 * sws as f32).round() as i32, top: st.a.src.top, right: st.a.src.left + (v1 * sws as f32).round() as i32, bottom: st.a.src.bottom }
+        };
         let tp = DWM_THUMBNAIL_PROPERTIES {
             dwFlags: DWM_TNP_RECTDESTINATION | DWM_TNP_RECTSOURCE | DWM_TNP_VISIBLE | DWM_TNP_OPACITY | DWM_TNP_SOURCECLIENTAREAONLY,
-            rcSource: RECT { left: st.a.src.left, top: st.a.src.top + (v0 * shs as f32).round() as i32, right: st.a.src.right, bottom: st.a.src.top + (v1 * shs as f32).round() as i32 },
+            rcSource: rc_source,
             rcDestination: RECT { left: l.round() as i32 - ovr.left, top: ya.floor() as i32 - ovr.top, right: r.round() as i32 - ovr.left, bottom: yb.ceil() as i32 - ovr.top },
             fVisible: (yb - ya >= 0.2 && r - l >= 1.0).into(),
             opacity: (255.0 * fade_of(p)).round() as u8, // some de todo ao entrar no Dock
@@ -1803,8 +1904,10 @@ fn start(h: HWND, slot: RECT, restore: bool) {
         st.last_min_hwnd = h;
     }
     let escala = shell::setting("minimizar_efeito", "genio") == "escala";
+    let dock_pos = dock::posicao();
+    let span = if dock_pos == 0 { vis.bottom - vis.top } else { vis.right - vis.left };
     GENIO_ALVO.store(h.0 as isize, std::sync::atomic::Ordering::Relaxed);
-    st.a = Anim { target: h, win: vis, slot, src, restore, inset, maxed, escala, dur: DURATION * anim::velocidade(), n: ((vis.bottom - vis.top) / 5).clamp(24, MAX_STRIPS), inicio: volta.unwrap_or(if restore { 1.0 } else { 0.0 }), ..Default::default() };
+    st.a = Anim { target: h, win: vis, slot, src, restore, inset, maxed, escala, dur: DURATION * anim::velocidade(), n: (span / 5).clamp(24, MAX_STRIPS), inicio: volta.unwrap_or(if restore { 1.0 } else { 0.0 }), dock_pos, ..Default::default() };
     let motor = shell::setting("genio_motor", "composicao");
     if !escala && motor == "gpu" && comp_init(shell::inst()) && crate::genio_gpu::start(shell::inst(), h, st.ov_rect, restore) {
         return;
@@ -2349,5 +2452,45 @@ mod testes_fim {
         assert_eq!(vencido((T_END, 1000.0), 1000.0), None); // ainda na folga: é a vez do timer
         assert_eq!(vencido((T_END, 1000.0), 1000.0 + FOLGA_MS), Some(T_END));
         assert_eq!(vencido((T_SETTLE, 1000.0), 5000.0), Some(T_SETTLE));
+    }
+
+    #[test]
+    fn faixas_laterais_convergem_no_slot_e_projetam_quatro_cantos() {
+        let win = RECT { left: 400, top: 150, right: 1200, bottom: 750 };
+        let left_slot = RECT { left: 8, top: 420, right: 64, bottom: 476 };
+        let right_slot = RECT { left: 1856, top: 420, right: 1912, bottom: 476 };
+        let bot_slot = RECT { left: 900, top: 1010, right: 960, bottom: 1070 };
+        for (pos, sl) in [(0, bot_slot), (1, left_slot), (2, right_slot)] {
+            let (l0, r0, t0, b0) = strip_at_for(win, sl, pos, false, 0.0, 0.0, 1.0);
+            assert!((l0 - win.left as f32).abs() < 1e-2 && (r0 - win.right as f32).abs() < 1e-2);
+            assert!((t0 - win.top as f32).abs() < 1e-2 && (b0 - win.bottom as f32).abs() < 1e-2);
+            let (l1, r1, t1, b1) = strip_at_for(win, sl, pos, false, 1.0, 0.0, 1.0);
+            assert!((l1 - sl.left as f32).abs() < 1e-2 && (r1 - sl.right as f32).abs() < 1e-2);
+            assert!((t1 - sl.top as f32).abs() < 1e-2 && (b1 - sl.bottom as f32).abs() < 1e-2);
+            let (lm, rm, tm, bm) = strip_at_for(win, sl, pos, false, 0.5, 0.25, 0.75);
+            assert!([lm, rm, tm, bm].iter().all(|v| v.is_finite()));
+            assert!(rm >= lm && bm >= tm);
+        }
+        // Check mid-animation left/right funnel direction
+        let (l_near, _, _, _) = strip_at_for(win, left_slot, 1, false, 0.5, 0.0, 0.0);
+        let (l_far, _, _, _) = strip_at_for(win, left_slot, 1, false, 0.5, 1.0, 1.0);
+        assert!(l_near < l_far);
+        // Check vertical-column projective matrix maps all 4 corners accurately
+        let (left, bw, lh2) = (200.0f32, 40.0f32, 600.0f32);
+        let (xa, xb, t0, b0, t1, b1) = (320.0f32, 355.0f32, 180.0f32, 620.0f32, 240.0f32, 540.0f32);
+        let m = mat4_vert(col_matrix(left, bw, lh2, xa, xb, t0, b0, t1, b1));
+        let proj = |x: f32, y: f32| {
+            let w = x * m.M14 + y * m.M24 + m.M44;
+            ((x * m.M11 + y * m.M21 + m.M41) / w, (x * m.M12 + y * m.M22 + m.M42) / w)
+        };
+        for ((sx, sy), (ex, ey)) in [
+            ((left, 0.0), (xa, t0)),
+            ((left, lh2), (xa, b0)),
+            ((left + bw, 0.0), (xb, t1)),
+            ((left + bw, lh2), (xb, b1)),
+        ] {
+            let (px, py) = proj(sx, sy);
+            assert!((px - ex).abs() < 1e-2 && (py - ey).abs() < 1e-2, "({sx},{sy}) -> ({px},{py}) != ({ex},{ey})");
+        }
     }
 }

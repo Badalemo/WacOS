@@ -183,6 +183,47 @@ pub fn build_mesh_vertices(
     verts
 }
 
+pub fn build_mesh_vertices_vertical(
+    p: f32,
+    win_w: f32,
+    win_h: f32,
+    margin: f32,
+    ov_left: f32,
+    ov_top: f32,
+    strip_fn: impl Fn(f32, f32, f32) -> (f32, f32, f32, f32),
+) -> [Vertex; (ROWS + 1) * 2] {
+    let mut verts = [Vertex { pos: [0.0; 2], uv: [0.0; 2] }; (ROWS + 1) * 2];
+    let ww = win_w.max(1.0);
+    let wh = win_h.max(1.0);
+    let u_min = -margin / ww;
+    let u_max = 1.0 + margin / ww;
+    let (x0, _, _, _) = strip_fn(p, 0.0, 0.0);
+    let (x1, _, _, _) = strip_fn(p, 1.0, 1.0);
+    let span_x = (x1 - x0).max(1.0);
+    for r in 0..=ROWS {
+        let frac = r as f32 / ROWS as f32;
+        let u_uv = u_min + (u_max - u_min) * frac;
+        let u_clamped = u_uv.clamp(0.0, 1.0);
+        let (x_base, _, t, b) = strip_fn(p, u_clamped, u_clamped);
+        let x = if u_uv < 0.0 {
+            x0 + u_uv * span_x
+        } else if u_uv > 1.0 {
+            x1 + (u_uv - 1.0) * span_x
+        } else {
+            x_base
+        };
+        let sy = ((b - t) / wh).clamp(0.02, 2.0);
+        let m_y = margin * sy;
+        let yt = t - m_y - ov_top;
+        let yb = b + m_y - ov_top;
+        let xp = x - ov_left;
+        let v_margin = margin / wh;
+        verts[2 * r] = Vertex { pos: [xp, yt], uv: [u_uv, -v_margin] };
+        verts[2 * r + 1] = Vertex { pos: [xp, yb], uv: [u_uv, 1.0 + v_margin] };
+    }
+    verts
+}
+
 struct GpuState {
     hwnd: HWND,
     generation: u32,
@@ -691,9 +732,15 @@ fn render_at(p: f32) -> bool {
     else {
         return false;
     };
-    let verts = build_mesh_vertices(p, g.win_w, g.win_h, g.margin, g.ov_left, g.ov_top, |pp, v0, v1| {
-        genio::strip_at(pp, v0, v1)
-    });
+    let verts = if genio::dock_pos() == 0 {
+        build_mesh_vertices(p, g.win_w, g.win_h, g.margin, g.ov_left, g.ov_top, |pp, v0, v1| {
+            genio::strip_at(pp, v0, v1)
+        })
+    } else {
+        build_mesh_vertices_vertical(p, g.win_w, g.win_h, g.margin, g.ov_left, g.ov_top, |pp, u0, u1| {
+            genio::strip_at(pp, u0, u1)
+        })
+    };
     let consts = Consts {
         size: [g.ov_w as f32, g.ov_h as f32],
         // Fade the shadow with the image, only once there is a window
@@ -989,6 +1036,19 @@ mod genio_gpu_tests {
         assert_eq!(verts.len(), (ROWS + 1) * 2);
         assert!(verts.first().unwrap().uv[1] < 0.0);
         assert!(verts.last().unwrap().uv[1] > 1.0);
+        assert!(verts.iter().all(|v| v.pos[0].is_finite() && v.pos[1].is_finite()));
+    }
+
+    #[test]
+    fn build_mesh_vertices_vertical_expand_margin_uvs_and_stay_finite() {
+        let verts = build_mesh_vertices_vertical(0.35, 800.0, 600.0, 28.0, 0.0, 0.0, |p, u0, _| {
+            let x = 200.0 + u0 * 800.0;
+            let inset = p * 80.0 * (1.0 - u0);
+            (x, x, 100.0 + inset, 700.0 - inset)
+        });
+        assert_eq!(verts.len(), (ROWS + 1) * 2);
+        assert!(verts.first().unwrap().uv[0] < 0.0);
+        assert!(verts.last().unwrap().uv[0] > 1.0);
         assert!(verts.iter().all(|v| v.pos[0].is_finite() && v.pos[1].is_finite()));
     }
 
