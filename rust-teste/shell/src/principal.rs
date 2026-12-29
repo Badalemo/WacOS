@@ -2020,6 +2020,7 @@ pub fn apply_work_area() {
     unsafe {
         let _ = EnumWindows(Some(cb2), LPARAM(0));
     }
+    mesa::atualizar_area_explorador();
 }
 fn restore() {
     if QUITTING.swap(true, Ordering::Relaxed) {

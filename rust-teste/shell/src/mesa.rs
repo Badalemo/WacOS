@@ -1915,13 +1915,23 @@ fn casa_mais_perto(livres: &[(i32, i32)], de: (i32, i32)) -> Option<usize> {
 }
 #[cfg(test)]
 mod testes_limpar {
-    use super::casa_mais_perto;
+    use super::{casa_mais_perto, should_notify_explorer_desktop};
     #[test]
     fn limpar_fica_na_casa_ou_na_vizinha_livre() {
         let l = [(0, 0), (0, 1), (3, 2), (5, 5)];
         assert_eq!(casa_mais_perto(&l, (3, 2)), Some(2));
         assert_eq!(casa_mais_perto(&l, (0, 2)), Some(1));
         assert_eq!(casa_mais_perto(&[], (0, 0)), None);
+    }
+
+    #[test]
+    fn atualizar_area_explorador_filtra_host_e_mesa() {
+        assert!(should_notify_explorer_desktop(false, true, "Progman"));
+        assert!(should_notify_explorer_desktop(false, true, "WorkerW"));
+        assert!(!should_notify_explorer_desktop(true, true, "Progman"));
+        assert!(!should_notify_explorer_desktop(false, false, "Progman"));
+        assert!(!should_notify_explorer_desktop(false, true, "Shell_TrayWnd"));
+        assert!(!should_notify_explorer_desktop(false, true, "Shell_SecondaryTrayWnd"));
     }
 }
 fn arrange(forget_saved: bool) {
@@ -3099,6 +3109,29 @@ fn for_each_explorer_icon_view(mut f: impl FnMut(HWND)) {
 // (SysListView32 "FolderView") some; a DefView continua como o Windows deixou.
 fn icon_list(dv: HWND) -> Option<HWND> {
     unsafe { FindWindowExW(dv, None, w!("SysListView32"), None).ok().filter(|h| !h.0.is_null()) }
+}
+fn should_notify_explorer_desktop(desk_exists: bool, has_visible_icon_list: bool, host_class: &str) -> bool {
+    !desk_exists && has_visible_icon_list && matches!(host_class, "Progman" | "WorkerW")
+}
+/// Notifica a mesa do Explorador (Progman/WorkerW, nunca a Shell_TrayWnd) quando a área de trabalho muda ou
+/// após sair de um jogo em tela cheia, para que os ícones não fiquem sob a barra de menus (issue #1638).
+pub fn atualizar_area_explorador() {
+    if desk_exists() {
+        return;
+    }
+    let mut notified: Vec<isize> = Vec::new();
+    for_each_explorer_icon_view(|dv| unsafe {
+        let visible_list = icon_list(dv).is_some_and(|l| IsWindowVisible(l).as_bool());
+        let host = GetParent(dv).unwrap_or_default();
+        if host.0.is_null() || notified.contains(&(host.0 as isize)) {
+            return;
+        }
+        let cls = shell::class_name(host);
+        if should_notify_explorer_desktop(false, visible_list, &cls) {
+            notified.push(host.0 as isize);
+            let _ = PostMessageW(host, WM_SETTINGCHANGE, WPARAM(SPI_SETWORKAREA.0 as usize), LPARAM(0));
+        }
+    });
 }
 fn hide_explorer_icons() -> i32 {
     let mut n = 0;
