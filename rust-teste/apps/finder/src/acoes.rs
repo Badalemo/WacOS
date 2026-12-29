@@ -33,6 +33,22 @@ pub const WM_APP_ZIPDONE: u32 = WM_APP + 30;
 fn ext_lower(p: &str) -> String {
     std::path::Path::new(p).extension().map(|e| format!(".{}", e.to_string_lossy().to_lowercase())).unwrap_or_default()
 }
+fn open_with_flags() -> OPEN_AS_INFO_FLAGS {
+    OAIF_ALLOW_REGISTRATION | OAIF_EXEC
+}
+fn should_fallback_open_with(hr: HRESULT) -> bool {
+    hr != S_OK && hr != HRESULT::from_win32(ERROR_CANCELLED.0)
+}
+#[cfg(test)]
+#[test]
+fn open_with_dialog_flags_and_cancel_handling() {
+    let f = open_with_flags();
+    assert_eq!(f.0 & OAIF_ALLOW_REGISTRATION.0, OAIF_ALLOW_REGISTRATION.0);
+    assert_eq!(f.0 & OAIF_EXEC.0, OAIF_EXEC.0);
+    assert!(!should_fallback_open_with(S_OK));
+    assert!(!should_fallback_open_with(HRESULT::from_win32(ERROR_CANCELLED.0)));
+    assert!(should_fallback_open_with(E_FAIL));
+}
 fn spans_multiple_folders(paths: &[String]) -> bool {
     let Some(first) = paths.first() else { return false };
     let p0 = parent(first).to_lowercase();
@@ -836,7 +852,23 @@ fn show_mac_menu(screen: POINT, folder: &str, paths: &[String]) {
             }
         }
         M_OTHER => {
-            let _ = shellmenu::invoke_verb(hwnd, &base, paths, "openas");
+            unsafe {
+                let _ = AllowSetForegroundWindow(ASFW_ANY);
+            }
+            if paths.len() == 1 {
+                let fw = wz(&paths[0]);
+                let info = OPENASINFO {
+                    pcszFile: pc(&fw),
+                    pcszClass: PCWSTR::null(),
+                    oaifInFlags: open_with_flags(),
+                };
+                let hr = unsafe { SHOpenWithDialog(hwnd, &info) }.err().map(|e| e.code()).unwrap_or(S_OK);
+                if should_fallback_open_with(hr) {
+                    let _ = shellmenu::invoke_verb(hwnd, &base, paths, "openas");
+                }
+            } else {
+                let _ = shellmenu::invoke_verb(hwnd, &base, paths, "openas");
+            }
         }
         M_TRASH => run_verb("delete"),
         M_INFO => get_info(if paths.is_empty() { vec![folder.to_string()] } else { paths.to_vec() }),
