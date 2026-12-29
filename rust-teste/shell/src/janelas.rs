@@ -151,6 +151,8 @@ const EXCLUDED_EXE: &[&str] = &[
     // Outlook novo (WebView2, Discord 06/12/2026): com a DLL a interface saía errada e aparecia "Access denied." no meio
     // da lista de e-mails; só nele
     "olk.exe",
+    // KakaoTalk (Qt, issue #1622): a janela de Configurações fechava imediatamente com a barra do Mac injetada
+    "kakaotalkui.exe",
     // Foxit PDF Reader/Editor (Discord 06/12/2026): a caixa da busca (Ctrl+F) não fechava mais; fechava com o WacOS parado.
     // A janela principal desenha a própria barra (sem os botões do Mac de qualquer jeito)
     "foxitpdfreader.exe", "foxitreader.exe", "foxitpdfeditor.exe", "foxitphantompdf.exe",
@@ -1314,6 +1316,11 @@ pub fn sincronizar_zen() {
 #[cfg(test)]
 mod zen_tests {
     use super::*;
+
+    #[test]
+    fn kakaotalk_esta_excluido_da_barra_do_mac() {
+        assert!(EXCLUDED_EXE.contains(&"kakaotalkui.exe"));
+    }
 
     #[test]
     fn insere_atualiza_e_remove_preservando_conteudo_do_usuario() {
