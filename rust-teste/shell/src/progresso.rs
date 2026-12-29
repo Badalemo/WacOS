@@ -266,12 +266,58 @@ unsafe fn run_cmd(uia: &IUIAutomation, c: &Cmd) {
 fn botao_da_barra(id: &str, name: &str) -> bool {
     id.is_empty() && ["Minimize", "Maximize", "Close", "Restore", "Minimizar", "Maximizar", "Fechar", "Restaurar"].contains(&name)
 }
+fn deve_expandir_detalhes(ja_expandiu: bool, expand_state_collapsed: Option<bool>, viu_detalhes: bool, nome: &str) -> bool {
+    if ja_expandiu {
+        return false;
+    }
+    if let Some(collapsed) = expand_state_collapsed {
+        return collapsed;
+    }
+    let l = nome.trim().to_lowercase();
+    if matches!(
+        l.as_str(),
+        "more details"
+            | "mais detalhes"
+            | "más detalles"
+            | "più dettagli"
+            | "plus de détails"
+            | "mehr details"
+            | "meer details"
+            | "подробнее"
+            | "자세히"
+            | "詳細"
+            | "详细信息"
+            | "詳細資訊"
+    ) {
+        return true;
+    }
+    if matches!(
+        l.as_str(),
+        "fewer details"
+            | "menos detalhes"
+            | "menos detalles"
+            | "meno dettagli"
+            | "moins de détails"
+            | "weniger details"
+            | "minder details"
+            | "кратко"
+            | "간단히"
+            | "詳細を非表示"
+            | "隐藏详细信息"
+            | "隱藏詳細資訊"
+    ) {
+        return false;
+    }
+    !viu_detalhes
+}
 unsafe fn read(uia: &IUIAutomation, cache: &IUIAutomationCacheRequest, all: &IUIAutomationCondition, h: isize, expanded: &mut HashSet<isize>, ditos: &mut HashSet<String>) -> WinSnap {
     let mut s_ = WinSnap { h, visible: IsWindowVisible(hw(h)).as_bool(), interrupted: false, tiles: Vec::new() };
     if !s_.visible {
         return s_;
     }
     let Ok(root) = uia.ElementFromHandle(hw(h)) else { return s_ };
+    let mut display_btn: Option<(IUIAutomationElement, String)> = None;
+    let mut saw_details = false;
     if let Ok(arr) = root.FindAllBuildCache(TreeScope_Descendants, all, cache) {
         for i in 0..arr.Length().unwrap_or(0) {
             let Ok(e) = arr.GetElement(i) else { continue };
@@ -279,12 +325,7 @@ unsafe fn read(uia: &IUIAutomation, cache: &IUIAutomationCacheRequest, all: &IUI
             let id = e.CachedAutomationId().map(|b| b.to_string()).unwrap_or_default();
             let ty = e.CachedControlType().unwrap_or_default();
             if id == "eltDisplayModeBtn" {
-                // "More details": abre os detalhes (tempo e itens restantes) uma vez
-                let l = name.to_lowercase();
-                if !expanded.contains(&h) && (l == "more details" || l == "mais detalhes") {
-                    invoke(&e);
-                }
-                expanded.insert(h);
+                display_btn = Some((e, name));
             } else if id.starts_with("eltTile") {
                 s_.tiles.push(Tile { win: h, id: id.clone(), interrupted: has(&name, "Interrupted") || has(&name, "Interrompid"), group: name, ..Default::default() });
             } else if let Some(cur) = s_.tiles.last_mut() {
@@ -293,9 +334,24 @@ unsafe fn read(uia: &IUIAutomation, cache: &IUIAutomationCacheRequest, all: &IUI
                     "eltFirstLocation" => cur.from = name,
                     "eltSecondLocation" => cur.to = name,
                     "eltSummary" => cur.summary = name,
-                    "eltTimeRemaining" => cur.time = name,
-                    "eltItemsRemaining" => cur.remaining = name,
-                    "eltItemName" => cur.item = name,
+                    "eltTimeRemaining" => {
+                        if !name.is_empty() {
+                            saw_details = true;
+                        }
+                        cur.time = name;
+                    }
+                    "eltItemsRemaining" => {
+                        if !name.is_empty() {
+                            saw_details = true;
+                        }
+                        cur.remaining = name;
+                    }
+                    "eltItemName" => {
+                        if !name.is_empty() {
+                            saw_details = true;
+                        }
+                        cur.item = name;
+                    }
                     "eltPauseButton" => cur.pause_name = name,
                     _ if id.starts_with("eltInterrupt") => cur.interrupted = true,
                     "IdTileKeepSource" => {
@@ -329,8 +385,34 @@ unsafe fn read(uia: &IUIAutomation, cache: &IUIAutomationCacheRequest, all: &IUI
             }
         }
     }
+    if let Some((btn, name)) = display_btn {
+        let collapsed = btn
+            .GetCurrentPatternAs::<IUIAutomationExpandCollapsePattern>(UIA_ExpandCollapsePatternId)
+            .ok()
+            .and_then(|p| p.CurrentExpandCollapseState().ok())
+            .map(|st| st == ExpandCollapseState_Collapsed);
+        if deve_expandir_detalhes(expanded.contains(&h), collapsed, saw_details, &name) {
+            invoke(&btn);
+        }
+        expanded.insert(h);
+    }
     s_.interrupted = s_.tiles.iter().any(|t| t.interrupted);
     s_
+}
+
+#[cfg(test)]
+#[test]
+fn expandir_detalhes_independe_do_idioma() {
+    assert!(deve_expandir_detalhes(false, Some(true), true, "anything"));
+    assert!(!deve_expandir_detalhes(false, Some(false), false, "More details"));
+    assert!(!deve_expandir_detalhes(true, Some(true), false, "More details"));
+    assert!(deve_expandir_detalhes(false, None, false, "Più dettagli"));
+    assert!(deve_expandir_detalhes(false, None, false, "Mehr Details"));
+    assert!(deve_expandir_detalhes(false, None, false, "More details"));
+    assert!(!deve_expandir_detalhes(false, None, false, "Meno dettagli"));
+    assert!(!deve_expandir_detalhes(false, None, false, "Fewer details"));
+    assert!(deve_expandir_detalhes(false, None, false, "Unknown locale label"));
+    assert!(!deve_expandir_detalhes(false, None, true, "Unknown locale label"));
 }
 fn worker() {
     unsafe {
