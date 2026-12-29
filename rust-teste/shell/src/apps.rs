@@ -3008,10 +3008,65 @@ unsafe extern "system" fn espera_bandeja_fim(_: HWND, _: u32, id: usize, _: u32)
         launch(a, "");
     }
 }
+/// Chromium and Firefox-family browsers running in the background (for example with Lightning Reopen v3 or "continue
+/// running background apps") expose a tray icon whose left click opens a popup menu rather than a browser window, so
+/// clicking the Dock icon should launch/open a window directly. Electron apps are intentionally excluded here so apps
+/// like Discord or Slack can still restore from the tray.
+fn navegador_chromium(exe: &str) -> bool {
+    let e = exe.trim().trim_matches('"').to_lowercase();
+    let nome = e.rsplit(['\\', '/']).next().unwrap_or(&e);
+    matches!(
+        nome,
+        "chrome.exe"
+            | "msedge.exe"
+            | "brave.exe"
+            | "vivaldi.exe"
+            | "opera.exe"
+            | "opera_gx.exe"
+            | "chromium.exe"
+            | "thorium.exe"
+            | "arc.exe"
+            | "yandex.exe"
+            | "browser.exe"
+            | "aside.exe"
+            | "zephium.exe"
+            | "zen.exe"
+            | "firefox.exe"
+            | "floorp.exe"
+            | "waterfox.exe"
+            | "librewolf.exe"
+    )
+}
+#[cfg(test)]
+#[test]
+fn navegador_chromium_pula_clique_na_bandeja() {
+    for exe in [
+        r"C:\Program Files\Google\Chrome\Application\chrome.exe",
+        r"C:\Program Files\BraveSoftware\Brave-Browser\Application\brave.exe",
+        r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe",
+        r"C:\Users\u\AppData\Local\Programs\Aside\aside.exe",
+        r"C:\Users\u\AppData\Local\Mozilla Firefox\firefox.exe",
+        "\"C:/Program Files/Vivaldi/Application/vivaldi.exe\"",
+        "zephium.exe",
+        "zen.exe",
+    ] {
+        assert!(navegador_chromium(exe), "{exe}");
+    }
+    for exe in [
+        "",
+        r"C:\Program Files\NetEase\CloudMusic\cloudmusic.exe",
+        r"C:\Users\u\AppData\Local\Discord\app-1.0\Discord.exe",
+        r"C:\Program Files (x86)\Kakao\KakaoTalk\KakaoTalkUI.exe",
+        r"C:\Program Files\Slack\slack.exe",
+        r"C:\WeChat\WeChat.exe",
+    ] {
+        assert!(!navegador_chromium(exe), "{exe}");
+    }
+}
 /// fora da lista: o app roda com um ícone na bandeja e nenhuma janela. O clique vai ao ícone e o temporizador confere se
 /// alguma janela nova apareceu. true = clicado (o Dock não abre outra instância agora)
 fn tenta_pela_bandeja(a: &App) -> bool {
-    if a.finder || a.exe.is_empty() || vive_na_bandeja(&a.exe) {
+    if a.finder || a.exe.is_empty() || vive_na_bandeja(&a.exe) || navegador_chromium(&a.exe) {
         return false;
     }
     let Some(pid) = crate::tray::icone_do_exe(&a.exe) else { return false };
