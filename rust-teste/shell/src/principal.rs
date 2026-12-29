@@ -82,6 +82,7 @@ static WM_SHELLHOOK: AtomicU32 = AtomicU32::new(0);
 static ALT_TAB: AtomicBool = AtomicBool::new(false);
 /// o Alt+Tab deste aperto do Alt ficou com o seletor do Windows
 static ALT_TAB_WIN: AtomicBool = AtomicBool::new(false);
+static ALT_TAB_RAW_AT: AtomicU32 = AtomicU32::new(0);
 static KB_HOOK: AtomicIsize = AtomicIsize::new(0);
 static MAC_KEYS: AtomicBool = AtomicBool::new(true);
 static WIN_H_VOZ: AtomicBool = AtomicBool::new(false);
@@ -1195,6 +1196,21 @@ unsafe fn conserta_nvidia(top: HWND) {
     }
     let _ = EnumChildWindows(top, Some(filho), LPARAM(0));
 }
+fn e_alt_tab_windows(alt_tab_win: bool, alt_down: bool, alt_tab_raw_at: u32, now: u32) -> bool {
+    alt_tab_win || alt_down || (alt_tab_raw_at != 0 && now.wrapping_sub(alt_tab_raw_at) < 1500)
+}
+#[cfg(test)]
+#[test]
+fn e_alt_tab_windows_reconhece_flag_alt_e_raw_input() {
+    assert!(e_alt_tab_windows(true, false, 0, 100));
+    assert!(e_alt_tab_windows(false, true, 0, 100));
+    assert!(e_alt_tab_windows(false, false, 100, 1599));
+    assert!(!e_alt_tab_windows(false, false, 100, 1600));
+    assert!(!e_alt_tab_windows(false, false, 0, 100));
+    // tick wraparound
+    assert!(e_alt_tab_windows(false, false, u32::MAX - 500, 200));
+    assert!(!e_alt_tab_windows(false, false, u32::MAX - 500, 1500));
+}
 unsafe extern "system" fn iniciar_evento(_: HWINEVENTHOOK, _ev: u32, h: HWND, obj: i32, _: i32, _: u32, _: u32) {
     if obj != 0 || h.0.is_null() {
         return;
@@ -1220,7 +1236,7 @@ unsafe extern "system" fn iniciar_evento(_: HWINEVENTHOOK, _ev: u32, h: HWND, ob
     // Visão de Tarefas do Windows (Win+Tab / gesto de 3 dedos para cima): XamlExplorerHostIslandWindow em tela inteira.
     // Fecha ela imediatamente e abre o Mission Control do WacOS (evita sobreposição e engasgo do fundo)
     // O Alt+Tab do Windows usa a mesma janela: com ele em uso (voltando para um jogo) não é a Visão de Tarefas
-    if shell::class_name(h) == "XamlExplorerHostIslandWindow" && !crate::jogo::na_frente() && !ALT_TAB_WIN.load(Ordering::Relaxed) && !visao_pedida(VISAO_DO_WINDOWS_AT.load(Ordering::Relaxed), GetTickCount()) {
+    if shell::class_name(h) == "XamlExplorerHostIslandWindow" && !crate::jogo::na_frente() && !e_alt_tab_windows(ALT_TAB_WIN.load(Ordering::Relaxed), down_now(VK_MENU), ALT_TAB_RAW_AT.load(Ordering::Relaxed), GetTickCount()) && !visao_pedida(VISAO_DO_WINDOWS_AT.load(Ordering::Relaxed), GetTickCount()) {
         let mut wr = RECT::default();
         let mut mi = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
         if GetWindowRect(h, &mut wr).is_ok()
@@ -1293,9 +1309,18 @@ unsafe fn trata_tecla_crua(vkey: u16, solta: bool, dispositivo_real: bool, t: u3
             WIN_SOZINHO.store(false, Ordering::Relaxed);
         }
     }
+    if solta && (vkey == VK_LMENU.0 || vkey == VK_RMENU.0 || vkey == VK_MENU.0) {
+        ALT_TAB_WIN.store(false, Ordering::Relaxed);
+    }
     // teclas falsas (0xFF) e as nossas injetadas (a tecla muda 0xE8) não contam
     if solta || vkey == 0xFF || vkey == 0xE8 || !dispositivo_real {
         return;
+    }
+    let alt_tab = vkey == VK_TAB.0 && GetAsyncKeyState(VK_MENU.0 as i32) < 0;
+    let agora = GetTickCount();
+    if alt_tab {
+        ALT_TAB_RAW_AT.store(agora.max(1), Ordering::Relaxed);
+        ALT_TAB_WIN.store(true, Ordering::Relaxed);
     }
     let visto = GANCHO_VISTO.load(Ordering::Relaxed);
     // o gancho roda antes do Raw Input desta mesma tecla (o Windows só segue com a tecla depois dos ganchos): visto há
@@ -1312,8 +1337,6 @@ unsafe fn trata_tecla_crua(vkey: u16, solta: bool, dispositivo_real: bool, t: u3
     static VISTO_NA_1A: AtomicU32 = AtomicU32::new(0);
     static ULT_LOG: AtomicU32 = AtomicU32::new(0);
     static ULT_POS: AtomicU32 = AtomicU32::new(0);
-    let alt_tab = vkey == VK_TAB.0 && GetAsyncKeyState(VK_MENU.0 as i32) < 0;
-    let agora = GetTickCount();
     let elevada = frente_elevada();
     if let Err(codigo) = elevada {
         if alt_tab && agora.wrapping_sub(ULT_LOG.load(Ordering::Relaxed)) > 10000 {
@@ -1340,7 +1363,8 @@ unsafe fn trata_tecla_crua(vkey: u16, solta: bool, dispositivo_real: bool, t: u3
     // Launchpad/Spotlight; quem só aperta o Win nunca chegava às 8 teclas: um Win perdido já repõe (a cada 10 s no máximo)
     let win = vkey == VK_LWIN.0 || vkey == VK_RWIN.0;
     let morto = (f >= 8 && t.wrapping_sub(FALTA_DESDE.load(Ordering::Relaxed)) >= 2000 && agora.wrapping_sub(ULT_POS.load(Ordering::Relaxed)) > 30000)
-        || (win && agora.wrapping_sub(ULT_POS.load(Ordering::Relaxed)) > 10000);
+        || (win && agora.wrapping_sub(ULT_POS.load(Ordering::Relaxed)) > 10000)
+        || (alt_tab && SELETOR_MAC.load(Ordering::Relaxed) && agora.wrapping_sub(ULT_POS.load(Ordering::Relaxed)) > 10000);
     if morto {
         ULT_POS.store(agora, Ordering::Relaxed);
         FALTAS.store(0, Ordering::Relaxed);
