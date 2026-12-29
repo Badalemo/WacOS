@@ -208,6 +208,7 @@ static LISTA: Mutex<Lista> = Mutex::new(Lista { ready: false, pending: None });
 static SCANNING: AtomicBool = AtomicBool::new(false);
 static SCAN_AGAIN: AtomicBool = AtomicBool::new(false);
 static SEM_REAPROVEITAR: AtomicBool = AtomicBool::new(false);
+static ICONS_WANTED: AtomicBool = AtomicBool::new(false);
 static SCANNED_AT: AtomicU64 = AtomicU64::new(0);
 static WND: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
 
@@ -525,8 +526,12 @@ fn loader() {
         l.ready
     };
     let foto = s().foto.is_some();
+    let load_icons = foto || !usa_spotlight() || ICONS_WANTED.load(Ordering::Relaxed);
+    if load_icons {
+        ICONS_WANTED.store(true, Ordering::Relaxed);
+    }
     for a in found.iter_mut() {
-        if !a.px.is_empty() || (foto && escondido(&a.name, &a.parsing)) {
+        if !load_icons || !a.px.is_empty() || (foto && escondido(&a.name, &a.parsing)) {
             continue;
         }
         a.icon_exe = if a.proprio { exe_de(&a.parsing) } else { apps::apps_folder_icon_exe(&a.parsing) };
@@ -3510,6 +3515,9 @@ pub fn toggle() {
     if st.open && !st.closing {
         close();
         return;
+    }
+    if !ICONS_WANTED.swap(true, Ordering::Relaxed) {
+        scan();
     }
     let r = ui::cursor_monitor_rect();
     unsafe {
