@@ -4926,10 +4926,19 @@ pub fn displays() {
         }
         assenta();
         if !baixo {
-            let alheias = shell::alheias_no_topo();
-            let _ = SetWindowPos(s().bar, HWND_TOPMOST, prim.1.left, prim.1.top, prim.1.right - prim.1.left, height_on(prim.0), SWP_NOACTIVATE);
-            crate::ilha::raise(); // a Ilha fica acima da barra (issue #1056)
-            shell::devolve_alheias(&alheias);
+            // o jogo que volta para a tela cheia exclusiva também manda WM_DISPLAYCHANGE, antes de o Shell ver a tela cheia:
+            // subir a barra por cima dele nessa hora tirava o foco dele, e ele se minimizava de novo. Sem olhar o monitor: na
+            // volta a janela do jogo passa um instante pelo do lado
+            let jogo = janela_de_jogo(GetForegroundWindow());
+            let (x, y, w, h) = (prim.1.left, prim.1.top, prim.1.right - prim.1.left, height_on(prim.0));
+            if jogo {
+                let _ = SetWindowPos(s().bar, None, x, y, w, h, SWP_NOACTIVATE | SWP_NOZORDER);
+            } else {
+                let alheias = shell::alheias_no_topo();
+                let _ = SetWindowPos(s().bar, HWND_TOPMOST, x, y, w, h, SWP_NOACTIVATE);
+                crate::ilha::raise(); // a Ilha fica acima da barra (issue #1056)
+                shell::devolve_alheias(&alheias);
+            }
         }
         // sobrando (monitor desligado): fecha
         while s().extras.len() > others.len() {
