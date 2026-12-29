@@ -6300,6 +6300,14 @@ fn papel_do_windows(key: &mut usize) -> Option<(RECT, Option<(i32, i32, Vec<u8>)
     let bytes: Vec<u8> = p.px.iter().flat_map(|c| c.to_le_bytes()).collect();
     Some((tela, Some((p.w, p.h, bytes))))
 }
+fn release_fallback_wall() {
+    if let Ok(mut fallback) = PAPEL_W.try_lock() {
+        if !fallback.montando && !fallback.px.is_empty() {
+            fallback.px = Vec::new();
+            fallback.sinal.clear();
+        }
+    }
+}
 /// mesa::Papel do C++: o papel de parede da tela principal (BGRA opaco). `key` diz qual já foi entregue: igual, só a
 /// tela volta (sem os pixels)
 pub fn papel(key: &mut usize) -> Option<(RECT, Option<(i32, i32, Vec<u8>)>)> {
@@ -6307,6 +6315,7 @@ pub fn papel(key: &mut usize) -> Option<(RECT, Option<(i32, i32, Vec<u8>)>)> {
     if p.wall.is_invalid() || p.wall_dc.is_invalid() {
         return papel_do_windows(key);
     }
+    release_fallback_wall();
     let tela = p.r;
     let (identity, settled) = mon_wall_identity(p);
     if *key == identity {
