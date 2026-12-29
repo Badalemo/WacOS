@@ -356,6 +356,15 @@ mod tests {
     }
 
     #[test]
+    fn aside_maximized_client_flush_with_frame_over_menu_bar_clips() {
+        // GitHub #1621: Aside (Chromium) rect -8,22,2568,1448 with work area 0,30,2560,1440 and borda=10
+        let mon = super::RECT { left: 0, top: 0, right: 2560, bottom: 1440 };
+        let wa = super::RECT { left: 0, top: 30, right: 2560, bottom: 1440 };
+        let fb = super::RECT { left: -8, top: 22, right: 2568, bottom: 1448 };
+        assert_eq!(super::decide_maximized_action(false, fb, fb, wa, mon, 10), super::MaxAction::ClipToWorkArea);
+    }
+
+    #[test]
     fn normal_maximized_inside_work_area_and_unreserved_monitor_ignore() {
         let mon = super::RECT { left: 0, top: 0, right: 1920, bottom: 1080 };
         let wa = super::RECT { left: 0, top: 28, right: 1920, bottom: 1008 };
@@ -591,8 +600,8 @@ fn decide_maximized_action(sem_titulo: bool, cliente: RECT, fb: RECT, wa: RECT, 
     if fb.top < wa.top - borda || fb.bottom > wa.bottom + borda {
         return MaxAction::MoveToWorkArea;
     }
-    // Frame fits wa, but client area still paints above wa.top / fb.top (custom-chrome meeting bar): clip.
-    if topo_cliente < wa.top && topo_cliente < fb.top {
+    // Frame fits wa, but client area still paints above wa.top / fb.top (custom-chrome meeting bar, #1621): clip.
+    if topo_cliente < wa.top && topo_cliente <= fb.top {
         return MaxAction::ClipToWorkArea;
     }
     MaxAction::Ignore
