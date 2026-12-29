@@ -140,6 +140,8 @@ const EXCLUDED_EXE: &[&str] = &[
     // InDesign e Illustrator (GitLab #13, 05/12/2026): com a DLL, as ferramentas da barra da esquerda não respondiam ao
     // clique (o mesmo quadro do Premiere e do SolidWorks)
     "indesign.exe", "illustrator.exe",
+    // Adobe Acrobat e Photoshop (issues #1572 e #1574): botões da barra sumiam no Acrobat e barra/ferramentas em branco no Photoshop
+    "acrobat.exe", "acrord32.exe", "photoshop.exe",
     // PeaZip (issue #281, Lazarus/LCL): fechava com a barra do Mac
     "peazip.exe", "pea.exe",
     // SolidWorks (issue #369): com a DLL, o painel de propriedades da esquerda não aparecia ao usar uma ferramenta
@@ -1314,6 +1316,13 @@ pub fn sincronizar_zen() {
 #[cfg(test)]
 mod zen_tests {
     use super::*;
+
+    #[test]
+    fn adobe_acrobat_e_photoshop_estao_excluidos_da_barra_do_mac() {
+        for exe in ["acrobat.exe", "acrord32.exe", "photoshop.exe"] {
+            assert!(EXCLUDED_EXE.contains(&exe), "{exe}");
+        }
+    }
 
     #[test]
     fn insere_atualiza_e_remove_preservando_conteudo_do_usuario() {
