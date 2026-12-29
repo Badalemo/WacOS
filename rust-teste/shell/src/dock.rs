@@ -5124,6 +5124,17 @@ pub fn restore_origin(h: HWND) -> RECT {
     }
     minimize_target(h)
 }
+/// the Dock hidden by a full-screen app does not paint, so `build_items` leaves every icon at 0 until it comes back. When
+/// Windows asks for the place before that, the genie ran into the corner of the screen: work the places out here, at rest
+/// (the magnification is frozen as it was when the Dock went away)
+fn place_hidden_icons() {
+    if !d().fullscreen {
+        return;
+    }
+    let mag = std::mem::replace(&mut d().mag_amt, 0.0);
+    layout();
+    d().mag_amt = mag;
+}
 /// tela: onde a janela minimizada vai parar (no ícone do app com dock_minimizar_no_icone)
 pub fn minimize_target(h: HWND) -> RECT {
     // PR #355: com um Dock em cada monitor, o do monitor da janela
@@ -5133,6 +5144,7 @@ pub fn minimize_target(h: HWND) -> RECT {
             return minimize_target(h);
         }
     }
+    place_hidden_icons();
     if d().min_no_icone && !h.0.is_null() {
         let r = app_icon_target(h);
         if r.right > r.left {
@@ -5158,6 +5170,7 @@ pub fn app_icon_target(h: HWND) -> RECT {
         return RECT::default();
     }
     let Some(id) = apps::of_window(h).map(|a| a.id.clone()) else { return RECT::default() };
+    place_hidden_icons();
     for it in d().items.clone().iter() {
         if it.kind == Kind::App && apps::list().get(it.app as usize).is_some_and(|a| a.id == id) {
             return icon_slot_rect(it);
@@ -5515,6 +5528,27 @@ fn label_of_an_app_index_outside_the_list_is_empty() {
 #[cfg(test)]
 mod dock_physics_tests {
     use super::*;
+
+    #[test]
+    fn hidden_dock_still_knows_where_its_icons_are() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut view = new_d();
+        let _view = UseView::new(&mut view as *mut D as usize);
+        view.min_no_icone = false;
+        build_items();
+        layout();
+        let place = |r: RECT| (r.left, r.top, r.right, r.bottom);
+        let shown = place(minimize_target(HWND::default()));
+        // a full-screen app hides the Dock while the pointer magnifies it, and then the list of apps changes
+        view.fullscreen = true;
+        view.magnify = true;
+        view.mag_amt = 1.0;
+        view.last_mouse_x = view.items[0].cx;
+        update_v();
+        assert!(view.items.iter().all(|it| it.cx == 0.0));
+        assert_eq!(place(minimize_target(HWND::default())), shown);
+        assert_eq!(view.mag_amt, 1.0);
+    }
 
     #[test]
     fn fullscreen_dock_ignores_a_frame_already_in_the_queue() {
