@@ -1757,24 +1757,62 @@ fn esconde_anexos(h: HWND) {
         let _ = EnumWindows(Some(esconde_anexo), LPARAM(h.0 as isize));
     }
 }
+fn minimize_ja_em_curso(fase: i32) -> bool {
+    fase == 1
+}
+fn restore_ja_em_curso(fase: i32) -> bool {
+    fase == 2
+}
+#[allow(clippy::too_many_arguments)]
+fn progresso_reverso(
+    running: bool,
+    same_target: bool,
+    old_restore: bool,
+    new_restore: bool,
+    old_real_back: bool,
+    t_norm: f32,
+    escala: bool,
+    dur: f32,
+    inicio: f32,
+) -> Option<f32> {
+    if !running || !same_target || old_restore == new_restore {
+        return None;
+    }
+    if old_restore && old_real_back {
+        return Some(0.0);
+    }
+    Some(progresso(ritmo(t_norm.clamp(0.0, 1.0), escala, dur), old_restore, inicio))
+}
 fn start(h: HWND, slot: RECT, restore: bool) {
     let st = s();
     // a faixa só some depois da foto (comp_start): escondida antes, a foto saía sem ela e o gênio mostrava a
     // barra de título do próprio app (iCloud, 14/12/2026). No motor antigo ela some logo abaixo, antes das faixas
     // "Animações líquidas": minimizar e voltar no meio da outra sai de onde ela estava (interrompível)
-    let volta = if st.running && st.a.target == h && st.a.restore != restore && comum::liquido::em_tudo() {
-        let t = (((anim::now() - st.a.t0) / 1000.0) as f32 / st.a.dur.max(0.05)).min(1.0);
-        Some(progresso(ritmo(t, st.a.escala, st.a.dur), st.a.restore, st.a.inicio))
-    } else {
-        None
-    };
+    let t_prev = (((anim::now() - st.a.t0) / 1000.0) as f32 / st.a.dur.max(0.05)).clamp(0.0, 1.0);
+    let volta = progresso_reverso(
+        st.running,
+        st.a.target == h,
+        st.a.restore,
+        restore,
+        st.a.real_back,
+        t_prev,
+        st.a.escala,
+        st.a.dur,
+        st.a.inicio,
+    );
     if st.running {
+        if st.a.target == h && st.a.restore && !restore {
+            st.a.real_back = true;
+        }
         // uma de cada vez
         if c().active {
             finish_comp();
         } else {
             finish();
         }
+    }
+    if crate::genio_gpu::is_active() {
+        crate::genio_gpu::finish();
     }
     let area = window_area(h);
     let Some((vis, src)) = area.filter(|_| slot.right > slot.left) else {
@@ -1928,7 +1966,7 @@ unsafe fn on_minimize_(_: HWINEVENTHOOK, ev: u32, h: HWND, obj: i32, _: i32, _: 
     if revelar::owns(h) || (oculta && !apps::oculta_com_genio(h)) || paused() {
         return; // Ocultar: só a da frente vai pelo gênio; Win+D: sem o gênio
     }
-    if busy(h) {
+    if minimize_ja_em_curso(phase(h)) {
         log!("gênio: aviso de minimizou {:.1} ms depois do começo", anim::now() - s().a.t0);
         return; // já começou pela pergunta do Windows
     }
@@ -2266,7 +2304,7 @@ pub fn on_min_rect(h: HWND, out: &mut RECT) -> bool {
     if st.ov.0.is_null() || !ligado() || !wanted(h) || revelar::owns(h) || off_screen || paused() {
         return false;
     }
-    if busy(h) {
+    if minimize_ja_em_curso(phase(h)) {
         *out = s().a.slot;
         return true;
     }
@@ -2310,6 +2348,9 @@ pub fn restore(h: HWND, from_slot: RECT) -> bool {
     if s().ov.0.is_null() || !ligado() || is_frameless_overlay(h) || jogo_sem_animacao(h) {
         return false;
     }
+    if restore_ja_em_curso(phase(h)) {
+        return true;
+    }
     start(h, from_slot, true);
     true
 }
@@ -2338,6 +2379,23 @@ mod overlay_tests {
         assert!(!frameless_overlay(WS_THICKFRAME | WS_MINIMIZEBOX, WS_EX_TOPMOST));
         assert!(!frameless_overlay(WS_CAPTION | WS_MINIMIZEBOX, WS_EX_TOPMOST));
         assert!(!frameless_overlay(WS_MINIMIZEBOX, WINDOW_EX_STYLE(0)));
+    }
+
+    #[test]
+    fn clique_rapido_nao_pula_minimizar_nem_duplica_restaurar() {
+        assert!(!minimize_ja_em_curso(0));
+        assert!(minimize_ja_em_curso(1));
+        assert!(!minimize_ja_em_curso(2));
+        assert!(!restore_ja_em_curso(0));
+        assert!(!restore_ja_em_curso(1));
+        assert!(restore_ja_em_curso(2));
+
+        assert_eq!(progresso_reverso(false, true, true, false, false, 0.5, false, 0.3, 1.0), None);
+        assert_eq!(progresso_reverso(true, false, true, false, false, 0.5, false, 0.3, 1.0), None);
+        assert_eq!(progresso_reverso(true, true, true, true, false, 0.5, false, 0.3, 1.0), None);
+        assert_eq!(progresso_reverso(true, true, true, false, true, 0.5, false, 0.3, 1.0), Some(0.0));
+        let mid = progresso_reverso(true, true, true, false, false, 0.5, false, 0.3, 1.0).unwrap();
+        assert!(mid > 0.0 && mid < 1.0);
     }
 }
 #[cfg(test)]
