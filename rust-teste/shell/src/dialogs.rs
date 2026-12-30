@@ -1112,8 +1112,15 @@ fn serve_um(mut r: Request) -> Option<Request> {
             let mut code = 1u32;
             let _ = GetExitCodeProcess(proc_, &mut code);
             let _ = CloseHandle(proc_);
-            if code == 0 {
-                (paths, ty) = ler_resultado(&res);
+            // O Finder grava o resultado só quando a pessoa confirma: cancelar não escreve nada e o arquivo nasce vazio.
+            // Se ele cair ao fechar (Windows.Data.Pdf na saída, #1540), o código não é 0 mas o caminho escolhido está lá:
+            // vale o que está no arquivo, e o código de saída só decide quando o arquivo ficou vazio.
+            let (p, t) = ler_resultado(&res);
+            if !p.is_empty() {
+                if code != 0 {
+                    log!("  o Finder saiu com o código {} mas gravou o resultado: fica com o caminho escolhido", code);
+                }
+                (paths, ty) = (p, t);
             }
         } else {
             // sem Finder: devolve a janela original para a tela
