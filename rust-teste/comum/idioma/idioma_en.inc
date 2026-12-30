@@ -1589,3 +1589,5 @@
 { L"O Windows não deixou bloquear a tela. Este computador continua desbloqueado.", L"Windows did not allow the screen to be locked. This computer is still unlocked." },
 { L"A tela não foi bloqueada", L"The screen was not locked" },
 { L"Não consegui bloquear a tela", L"I couldn't lock the screen" },
+{ L"Desbloqueie a unidade na janela do BitLocker: ", L"Unlock the drive in the BitLocker window: " },
+{ L"Unidade bloqueada pelo BitLocker: ", L"Drive locked by BitLocker: " },

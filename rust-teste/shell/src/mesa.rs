@@ -2101,11 +2101,14 @@ fn ler_discos() {
                     continue;
                 }
                 let mut rotulo = [0u16; 261];
-                if GetVolumeInformationW(pc(&wr), Some(&mut rotulo), None, None, None, None).is_err() {
-                    continue; // sem mídia
-                }
-                let r = from_w(&rotulo);
-                let nome = if r.trim().is_empty() { display_name(&raiz, &raiz) } else { r };
+                let nome = match GetVolumeInformationW(pc(&wr), Some(&mut rotulo), None, None, None, None) {
+                    Ok(()) => {
+                        let r = from_w(&rotulo);
+                        if r.trim().is_empty() { display_name(&raiz, &raiz) } else { r }
+                    }
+                    Err(e) if comum::bitlocker::is_locked_code(e.code().0 as u32) => display_name(&raiz, &raiz),
+                    Err(_) => continue, // sem mídia
+                };
                 v.push(Disco { raiz, nome, tipo });
             }
             let _ = comum::windows::Win32::System::Diagnostics::Debug::SetThreadErrorMode(antes, None);
@@ -3343,6 +3346,9 @@ fn lnk_target(path: &str) -> Option<String> {
 }
 fn open_item(it: &Item) {
     let (mut target, mut dir) = (it.path.clone(), it.dir);
+    if it.disco > 0 && comum::bitlocker::is_locked(&target) && comum::bitlocker::unlock(HWND::default(), &target) {
+        return;
+    }
     if !dir && ext_of(&target) == ".lnk" {
         if let Some(t) = lnk_target(&it.path).filter(|t| std::path::Path::new(t).is_dir()) {
             target = t;

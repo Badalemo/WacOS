@@ -16,6 +16,7 @@ pub mod associacoes; // os apps do WacOS em "Abrir com" e em Aplicativos padrão
 pub mod ajustes;
 pub mod ampliacao;
 pub mod barravideo;
+pub mod bitlocker;
 pub mod btaudio;
 pub mod campo;
 pub mod cantos_dwm; // raio dos cantos do DWM pelo WacOSCantos.exe (apps/cantos)

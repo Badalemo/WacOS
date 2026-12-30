@@ -818,6 +818,15 @@ pub fn navigate_sync(path: &str, push: bool, select_name: &str, keep_columns: bo
     crate::listing::cancel_tag_view();
     s().loading = false;
     let mut a_ = attrs(path);
+    if a_.is_none() && comum::bitlocker::is_drive_root_path(path) && comum::bitlocker::is_locked(path) {
+        let root = comum::bitlocker::drive_root(path).unwrap_or_else(|| path.to_string());
+        if !crate::modo_foto() && comum::bitlocker::unlock(s().hwnd, &root) {
+            flash(&format!("{}{root}", tr("Desbloqueie a unidade na janela do BitLocker: ")));
+        } else {
+            flash(&format!("{}{root}", tr("Unidade bloqueada pelo BitLocker: ")));
+        }
+        return;
+    }
     // raiz de unidade recém-conectada: o Windows ainda está montando o volume; tenta de novo por até ~1,5 s
     if a_.is_none() && path.len() <= 3 && path.len() >= 2 && path.as_bytes()[1] == b':' {
         for _ in 0..6 {
@@ -896,6 +905,46 @@ pub fn navigate_sync(path: &str, push: bool, select_name: &str, keep_columns: bo
 }
 pub fn on_list_result(res: crate::listing::ListResult) {
     match res {
+        crate::listing::ListResult::BitLockerLocked { gen, folder, is_reload, silent } => {
+            if gen != s().list_gen {
+                return;
+            }
+            s().loading = false;
+            s().pending_prev_tags.clear();
+            let opened = if !silent && !crate::modo_foto() {
+                comum::bitlocker::unlock(s().hwnd, &folder)
+            } else {
+                false
+            };
+            let msg = if opened {
+                format!("{}{folder}", tr("Desbloqueie a unidade na janela do BitLocker: "))
+            } else {
+                format!("{}{folder}", tr("Unidade bloqueada pelo BitLocker: "))
+            };
+            if !is_reload && !silent {
+                stop_watching();
+                let prev = std::mem::take(&mut s().prev_folder);
+                if !prev.is_empty() && !same_path(&prev, &folder) {
+                    if s().back.last().is_some_and(|b| same_path(b, &prev)) {
+                        s().back.pop();
+                    }
+                    let tv = crate::vistas::visao_do_hist(&prev);
+                    if tv >= 0 {
+                        crate::vistas::navigate_tag_ex(tv, false);
+                    } else {
+                        navigate(&prev, false, "", false);
+                        s().prev_folder.clear();
+                    }
+                    flash(&msg);
+                    return;
+                }
+                crate::vistas::navigate_tag_ex(VIEW_COMPUTER, false);
+                flash(&msg);
+            } else if !silent {
+                flash(&msg);
+            }
+            crate::invalidate();
+        }
         crate::listing::ListResult::Error { gen, folder, is_reload, silent } => {
             if gen != s().list_gen {
                 return;
