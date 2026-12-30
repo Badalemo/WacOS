@@ -2281,10 +2281,18 @@ pub(crate) fn is_fullscreen(mut fg: HWND) -> bool {
             // Jogo sem borda que guarda o WS_THICKFRAME (SDL, Unreal; Discord, build 69): a janela cobre o monitor e a
             // moldura de redimensionar come a borda da área de conteúdo; também é tela cheia
             let mut w = RECT::default();
+            let tem_w = GetWindowRect(fg, &mut w).is_ok();
+            // Jogo em tela cheia sem borda que o Windows/Unreal pôs no topo da área de trabalho (debaixo da barra de
+            // menus) em vez do topo do monitor (Rocket League em Borderless, build 74): tem o tamanho do monitor, mas
+            // o topo ficou em rcWork.top e o pé fora da tela. Já conta como tela cheia para a barra sumir na hora;
+            // `encaixar_jogo_sem_borda`, chamado por `check_fullscreen`, leva a janela para o monitor inteiro.
+            if tem_w && jogo_deslocado_pela_barra(w, mi.rcWork, m) && jogo_conhecido(fg, &c) {
+                return true;
+            }
             let folga = |a: i32, b: i32| (a - b).abs() <= 2;
             let moldura = GetWindowLongW(fg, GWL_STYLE) as u32 & WS_THICKFRAME.0 != 0;
             let quase = !com_titulo
-                && GetWindowRect(fg, &mut w).is_ok()
+                && tem_w
                 // 2 px de folga: com a escala em 150% o jogo sem borda sem noção de DPI (Terraria) fica com 2559x1599 numa tela
                 // 2560x1600, e a barra de menus, o Dock e a Ilha ficavam por cima dele
                 && w.left <= m.left + 2
@@ -2301,6 +2309,72 @@ pub(crate) fn is_fullscreen(mut fg: HWND) -> bool {
         }
         let u = work_area_for(hm);
         u.right > u.left && u.bottom > u.top && u != m
+    }
+}
+/// Jogo em tela cheia sem borda que o Windows/Unreal posicionou abaixo do topo do monitor (debaixo da barra de menus)
+/// em vez do topo do monitor: mesmo tamanho do monitor, mas o topo ficou abaixo de `rcMonitor.top` e o pé passou do
+/// monitor. Acontece com o Rocket League em Borderless na build 74: a janela nasce em (0,90)-(2560,1690) (ou
+/// (0,45)-(2560,1645) ao ser reativada), numa tela (0,0)-(2560,1600). Qualquer deslocamento vertical para baixo
+/// com o tamanho do monitor é o mesmo caso.
+fn jogo_deslocado_pela_barra(janela: RECT, wa: RECT, m: RECT) -> bool {
+    let largura = m.right - m.left;
+    let altura = m.bottom - m.top;
+    largura > 0
+        && altura > 0
+        && wa.top > m.top + 2
+        && janela.top > m.top + 2
+        && janela.left <= m.left + 2
+        && janela.right >= m.right - 2
+        && janela.right - janela.left >= largura - 2
+        && janela.bottom > m.bottom + 2
+        && janela.bottom - janela.top >= altura - 2
+}
+/// O jogo de verdade: classe de motor, jogo do Modo Jogo ou .exe em pasta de jogo (com caminho legível). Diferente de
+/// `menubar::janela_de_jogo`, não trata qualquer janela sem caminho como jogo: aqui vamos mexer na posição dela.
+fn jogo_conhecido(h: HWND, classe: &str) -> bool {
+    if jogo::e_do_jogo(h) || crate::jogos::classe_de_jogo(classe) {
+        return true;
+    }
+    let mut pid = 0u32;
+    unsafe { GetWindowThreadProcessId(h, Some(&mut pid)) };
+    let path = apps::exe_of_pid(pid);
+    !path.is_empty() && crate::jogos::programa_de_jogo(&path)
+}
+/// Tira o jogo em tela cheia sem borda do topo da área de trabalho (debaixo da barra de menus) e o põe no monitor
+/// inteiro. O `SetWindowPos` é assíncrono para não travar a interface se o jogo estiver ocupado; o aviso de posição
+/// que ele gera chama `check_fullscreen` de novo, que aí vê a janela cobrindo o monitor e esconde a barra.
+fn encaixar_jogo_sem_borda(fg: HWND) {
+    unsafe {
+        if fg.0.is_null() || !IsWindowVisible(fg).as_bool() || IsIconic(fg).as_bool() || apps::is_shell_window(fg) {
+            return;
+        }
+        let c = shell::class_name(fg);
+        if mesa::is_desk_class(&c) || c == "Shell_TrayWnd" {
+            return;
+        }
+        let hm = MonitorFromWindow(fg, MONITOR_DEFAULTTONEAREST);
+        let mut mi = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
+        if !GetMonitorInfoW(hm, &mut mi).as_bool() {
+            return;
+        }
+        let mut wr = RECT::default();
+        let m = mi.rcMonitor;
+        if GetWindowRect(fg, &mut wr).is_err() || !jogo_deslocado_pela_barra(wr, mi.rcWork, m) || !jogo_conhecido(fg, &c) {
+            return;
+        }
+        let _ = SetWindowPos(
+            fg,
+            None,
+            m.left,
+            m.top,
+            m.right - m.left,
+            m.bottom - m.top,
+            SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOOWNERZORDER | SWP_ASYNCWINDOWPOS,
+        );
+        log!(
+            "jogo: '{}' estava em {},{}-{},{} (topo da área de trabalho); volta para a tela inteira {},{}-{},{}",
+            c, wr.left, wr.top, wr.right, wr.bottom, m.left, m.top, m.right, m.bottom
+        );
     }
 }
 /// jogo/vídeo em tela cheia no monitor `mon` (ou o Windows em "não incomodar"): os banners não aparecem
@@ -2372,6 +2446,9 @@ pub(crate) fn check_fullscreen() {
     unsafe {
         let fg = GetForegroundWindow();
         let locked = bloqueio::active();
+        if !locked {
+            encaixar_jogo_sem_borda(fg);
+        }
         let mut lista = telas_cheias_lembradas();
         if locked {
             lista.clear(); // a lista guardada fica: a do outro monitor continua lembrada depois de destravar
@@ -4031,6 +4108,28 @@ mod testes_tela_cheia {
             assert!(!cheia(cx - 3, cy));
             assert!(!cheia(cx, cy - 3));
         }
+    }
+
+    #[test]
+    fn jogo_no_topo_da_area_de_trabalho_e_reconhecido_para_voltar_ao_monitor() {
+        let m = RECT { left: 0, top: 0, right: 2560, bottom: 1600 };
+        let wa = RECT { left: 0, top: 45, right: 2560, bottom: 1600 };
+        // Rocket League em Borderless: 2560x1600 em (0,45), o pé em 1645
+        assert!(jogo_deslocado_pela_barra(RECT { left: 0, top: 45, right: 2560, bottom: 1645 }, wa, m));
+        // No lançamento o Unreal põe a mesma janela em (0,90), dois traços da barra abaixo do topo
+        assert!(jogo_deslocado_pela_barra(RECT { left: 0, top: 90, right: 2560, bottom: 1690 }, wa, m));
+        // 150% de escala: 2559x1599 ainda é o mesmo caso
+        assert!(jogo_deslocado_pela_barra(RECT { left: 0, top: 45, right: 2559, bottom: 1644 }, wa, m));
+        assert!(jogo_deslocado_pela_barra(RECT { left: 0, top: 90, right: 2559, bottom: 1689 }, wa, m));
+        // janela do tamanho da área de trabalho (não passaria do monitor) não é tela cheia sem borda
+        assert!(!jogo_deslocado_pela_barra(RECT { left: 0, top: 45, right: 2560, bottom: 1600 }, wa, m));
+        // já na tela inteira, ou sem barra reservando o topo
+        assert!(!jogo_deslocado_pela_barra(m, wa, m));
+        assert!(!jogo_deslocado_pela_barra(RECT { left: 0, top: 45, right: 2560, bottom: 1645 }, m, m));
+        // segundo monitor acima do principal: coordenadas negativas
+        let m2 = RECT { left: 0, top: -1600, right: 2560, bottom: 0 };
+        let wa2 = RECT { left: 0, top: -1555, right: 2560, bottom: 0 };
+        assert!(jogo_deslocado_pela_barra(RECT { left: 0, top: -1555, right: 2560, bottom: 45 }, wa2, m2));
     }
 
     #[test]
