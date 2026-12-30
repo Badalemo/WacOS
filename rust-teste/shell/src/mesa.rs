@@ -2190,14 +2190,21 @@ fn imagem_disco(tipo: u8, hd: &str, cd: &str, raiz: &str, px: i32) -> Option<ui:
     Some(i)
 }
 // ------------------------------------------------------------------ itens
+fn strip_lnk_name(name: &str) -> String {
+    if name.len() > 4 && name[name.len() - 4..].eq_ignore_ascii_case(".lnk") {
+        name[..name.len() - 4].to_string()
+    } else {
+        name.to_string()
+    }
+}
 fn display_name(path: &str, fallback: &str) -> String {
     unsafe {
         let mut sfi = SHFILEINFOW::default();
         if SHGetFileInfoW(pc(&wz(path)), FILE_FLAGS_AND_ATTRIBUTES(0), Some(&mut sfi), std::mem::size_of::<SHFILEINFOW>() as u32, SHGFI_DISPLAYNAME) != 0 {
-            return from_w(&sfi.szDisplayName);
+            return strip_lnk_name(&from_w(&sfi.szDisplayName));
         }
     }
-    fallback.to_string()
+    strip_lnk_name(fallback)
 }
 /// o nome de exibição de um item da mesa (SHGetFileInfo) pelo cache; sem ele, o nome do arquivo agora e o de verdade
 /// lido numa thread (a mesa se refaz quando chega). Na thread da interface, uma pasta num disco ocupado travava
@@ -2234,7 +2241,7 @@ pub fn nome_na_mesa(path: &str, fname: &str) -> String {
             });
         }
     }
-    fname.to_string()
+    strip_lnk_name(fname)
 }
 pub fn show_hidden() -> bool {
     shell::setting("mesa_ocultos", "0") == "1"
@@ -3363,7 +3370,10 @@ fn open_item(it: &Item) {
     if !dir {
         let alvo = if ext_of(&target) == ".lnk" { lnk_target(&it.path).unwrap_or_default() } else { String::new() };
         let ext_exe = if alvo.is_empty() { ext_of(&target) } else { ext_of(&alvo) };
-        if nomes::confirmar_programa(&ext_exe, &alvo) {
+        // issue #539 / #1610: só pergunta para o que veio da internet (Zone.Identifier), como no Finder
+        let veio_da_rede = |p: &str| std::fs::metadata(format!("{p}:Zone.Identifier")).is_ok();
+        let alvo_real = if alvo.is_empty() { target.as_str() } else { alvo.as_str() };
+        if nomes::confirmar_programa(&ext_exe, &alvo) && veio_da_rede(alvo_real) {
             let icone = if alvo.is_empty() { target.clone() } else { alvo };
             let (p, d) = (it.path.clone(), parent(&it.path));
             crate::alertas::escolher(
