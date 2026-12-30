@@ -180,7 +180,7 @@ float4 ps_vidro(V i) : SV_Target {
         // (sem a luz que a lente concentrava do outro lado: era a borda de baixo acesa)
         // a linha escura logo dentro do contorno leva a cor do corpo inteiro (é onde os raios mais viram)
         float lin = exp(-pow(max(dd - 0.18 * e.x, 0) / max(0.40 * e.x, 0.7), 2));
-        if (lin > 0.01 && h.z > 0) {
+        if (lin > 0.01 && h.z > 0 && g.z < 0.5) {
             float3 cc = vibra(fundo(lerp(base - n * meio, base - cp, 0.8)), 10.0);
             col = lerp(col, cc * 0.5, h.z * lin * (1 - 0.92 * smoothstep(0.1, 0.8, longe)));
         }

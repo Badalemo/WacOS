@@ -3047,9 +3047,10 @@ unsafe fn paint_on(rt: &ID2D1RenderTarget, k: f32, lbox: Option<LabelBox>) {
     }
     let baseline = bg.top + pad_top() + tile;
     let l = apps::list();
-    // ícones de vidro (Transparente/Tingido) com o vidro pela GPU: cada ícone ganha uma lente do shader atrás, na
-    // janela de fundo do Dock (o corpo do ícone é 80 % do quadro, cantos de 22,5 %, como a grade do macOS)
-    let com_lentes = !leo && st.glass && st.foto.is_none() && backdrop::real() && backdrop::vidro_gpu() && matches!(ui::icon_style().as_str(), "transparente" | "tingido");
+    // ícones de vidro (Transparente) com o vidro pela GPU: cada ícone ganha uma lente do shader atrás, na
+    // janela de fundo do Dock (o corpo do ícone é 80 % do quadro, cantos de 22,5 %, como a grade do macOS).
+    // No modo Tingido o próprio ícone já pinta o corpo colorido (ui.rs: `lente = tema.gpu && !tinted`).
+    let com_lentes = !leo && st.glass && st.foto.is_none() && backdrop::real() && backdrop::vidro_gpu() && ui::icon_style() == "transparente";
     let bgw = rect_to_win(bg);
     st.lentes.clear();
     for i in 0..st.items.len() {
@@ -3185,7 +3186,7 @@ unsafe fn paint_on(rt: &ID2D1RenderTarget, k: f32, lbox: Option<LabelBox>) {
         // ícones do pacote já têm a margem do Mac; os do Windows (recortados) ficam com o mesmo corpo visual
         let art = s * if mac { art_pack() } else { art_win() };
         let ir = rf(it.cx - art / 2.0, baseline - (s + art) / 2.0 + dy, it.cx + art / 2.0, baseline - (s - art) / 2.0 + dy);
-        if com_lentes && b.is_some() && matches!(it.kind, Kind::App | Kind::Launchpad) && !(st.dragging && i as i32 == st.press) {
+        if com_lentes && mac && b.is_some() && matches!(it.kind, Kind::App | Kind::Launchpad) && !(st.dragging && i as i32 == st.press) {
             let iw = up(ir);
             let (cx, cy, c) = ((iw.left + iw.right) / 2.0, (iw.top + iw.bottom) / 2.0, s * 0.80 / 2.0);
             let lr = rf((cx - c - bgw.left) * k, (cy - c - bgw.top) * k, (cx + c - bgw.left) * k, (cy + c - bgw.top) * k);
