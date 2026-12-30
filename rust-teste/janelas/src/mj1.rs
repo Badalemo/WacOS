@@ -1310,6 +1310,15 @@ pub fn dc_soltar(i: &mut Info) {
     }
 }
 /// as miniaturas ao vivo (DWM) da própria janela na faixa: o grupo movido e o ˅ do Chrome na ponta direita
+/// espessura da borda fina desenhada pelo DWM (px) quando a faixa solta (!i.filho) fica por cima dela
+fn dwm_border_px(i: &Info) -> i32 {
+    if !(i.phoenix || (!i.filho && !i.capas)) || zoomed(i.owner) {
+        return 0;
+    }
+    let mut v = 0u32;
+    let ok = unsafe { DwmGetWindowAttribute(i.owner, DWMWINDOWATTRIBUTE(37), &mut v as *mut _ as *mut _, 4).is_ok() }; // VISIBLE_FRAME_BORDER_THICKNESS
+    (if ok { v.clamp(1, 4) } else { 1 }) as i32
+}
 pub fn minis(i: &mut Info) {
     unsafe {
         if i.filho {
@@ -1349,12 +1358,15 @@ pub fn minis(i: &mut Info) {
             let t = DWM_THUMBNAIL_PROPERTIES { dwFlags: DWM_TNP_RECTSOURCE | DWM_TNP_RECTDESTINATION | DWM_TNP_VISIBLE | DWM_TNP_OPACITY | DWM_TNP_SOURCECLIENTAREAONLY, rcSource: src, rcDestination: dst, fVisible: TRUE, opacity: 255, fSourceClientAreaOnly: FALSE };
             let _ = DwmUpdateThumbnailProperties(*th, &t);
         };
+        let borda_px = dwm_border_px(i);
+        let ct = i.chunk_top.max(borda_px);
+        let ch = (i.chunk_h - (ct - i.chunk_top)).max(0);
         let (fx, fy, ox, oy) = (f.left - wr.left, f.top - wr.top, f.left - r.left, f.top - r.top);
         put(
             &mut i.th_grupo,
-            i.chunk_w > 0,
-            RECT { left: fx + i.chunk_src, top: fy + i.chunk_top, right: fx + i.chunk_src + i.chunk_w, bottom: fy + i.chunk_top + i.chunk_h },
-            RECT { left: ox + i.chunk_dst, top: oy + i.chunk_top, right: ox + i.chunk_dst + i.chunk_w, bottom: oy + i.chunk_top + i.chunk_h },
+            i.chunk_w > 0 && ch > 0,
+            RECT { left: fx + i.chunk_src, top: fy + ct, right: fx + i.chunk_src + i.chunk_w, bottom: fy + ct + ch },
+            RECT { left: ox + i.chunk_dst, top: oy + ct, right: ox + i.chunk_dst + i.chunk_w, bottom: oy + ct + ch },
         );
         let ww = r.right - r.left;
         let m = (8.0 * scale(owner)).round() as i32;
@@ -1593,6 +1605,9 @@ unsafe fn paint_conteudo(i: &mut Info, rt: &ID2D1RenderTarget, b: &ID2D1SolidCol
     let Some(f) = fab() else { return };
     let owner = i.owner;
     if i.custom {
+        // Faixa solta (!i.filho, ex.: Discord novo ou fallback sem DirectComposition): fica por cima da borda fina e dos
+        // cantos que o DWM desenha (a filha fica por baixo deles): deixa a borda à mostra e acompanha o canto dos dois lados
+        let borda = dwm_border_px(i) as f32 / sc;
         // fundo da cor da barra do app atrás dos botões do Mac, e por cima dos botões do app (cantos da janela)
         let fill = |c: u32, rr_: RectF, left_corner: bool| {
             b.SetColor(&cor_d2d(c, 1.0));
@@ -1604,9 +1619,9 @@ unsafe fn paint_conteudo(i: &mut Info, rt: &ID2D1RenderTarget, b: &ID2D1SolidCol
             } else if i.phoenix {
                 18.0 // a curva da borda dele mede ~16 pt: com folga, o que sobra no canto e o fundo do proprio app
             } else if leopard::on() {
-                4.0
+                (4.0 - borda).max(0.0)
             } else {
-                8.0
+                (8.0 - borda).max(0.0)
             };
             let sqc = i.capas && rad > 0.0;
             let e = if sqc { sq_ext(rad, 1e6, hh) } else { rad };
@@ -1637,20 +1652,11 @@ unsafe fn paint_conteudo(i: &mut Info, rt: &ID2D1RenderTarget, b: &ID2D1SolidCol
                 rt.FillGeometry(&g, b, None);
             }
         };
-        // Discord novo: a faixa solta fica por cima da borda fina e dos cantos que o DWM desenha (a filha fica por baixo
-        // deles): deixa a borda à mostra e acompanha o canto dos dois lados
-        let borda = if i.phoenix && !zoomed(owner) {
-            let mut v = 0u32;
-            let ok = DwmGetWindowAttribute(owner, DWMWINDOWATTRIBUTE(37), &mut v as *mut _ as *mut _, 4).is_ok(); // VISIBLE_FRAME_BORDER_THICKNESS
-            (if ok { v.clamp(1, 4) } else { 1 }) as f32 / sc
-        } else {
-            0.0
-        };
         if !i.sem_botoes_dir && patch_left(i) > 0.0 {
             // gancho das abas: até depois do traço separador do Chrome, e com a linha de 1 px do topo dele por cima,
             // para a faixa não parecer uma caixa à parte na linha das abas
             let pl = patch_left(i) + i.sep_ext.max(0) as f32 / sc;
-            if i.borda_topo != CLR_INVALID && i.borda_topo != i.left_color && !i.phoenix {
+            if i.borda_topo != CLR_INVALID && i.borda_topo != i.left_color && borda == 0.0 {
                 fill(i.borda_topo, rf(borda, borda, pl, hh), true);
                 fill(i.left_color, rf(borda, borda + 1.0 / sc, pl, hh), true);
             } else {
@@ -1663,7 +1669,7 @@ unsafe fn paint_conteudo(i: &mut Info, rt: &ID2D1RenderTarget, b: &ID2D1SolidCol
         if pr > 0.0 {
             // Zen sem botões do Windows à direita: a cor do próprio topo é a medida à esquerda
             let c = if i.sem_botoes_dir { i.left_color } else { i.right_color };
-            if i.phoenix {
+            if borda > 0.0 {
                 fill(c, rf(ww - pr, borda, ww - borda, hh), false);
             } else {
                 b.SetColor(&cor_d2d(c, 1.0));
