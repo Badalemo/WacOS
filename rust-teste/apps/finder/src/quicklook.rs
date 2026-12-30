@@ -40,9 +40,8 @@ pub fn ql_title_h() -> f32 {
     }
 }
 pub fn is_text_file(e: &Entry) -> bool {
-    const EXTS: [&str; 37] = ["txt", "md", "log", "json", "xml", "csv", "ini", "cfg", "yaml", "yml", "cpp", "c", "h", "hpp", "cs", "py", "js", "ts", "tsx", "jsx", "html", "htm", "css", "cmd", "bat", "ps1", "sh", "toml", "rs", "go", "java", "kt", "lua", "sql", "gitignore", "reg", "srt"];
     let ext = ext_of(e);
-    EXTS.contains(&ext.as_str()) || rich::is_rich_text_ext(&ext) || rich::is_zip_ext(&ext) || rich::is_hex_preview_ext(&ext)
+    is_quicklook_text_ext(&ext) || rich::is_rich_text_ext(&ext) || rich::is_zip_ext(&ext) || rich::is_hex_preview_ext(&ext)
 }
 /// Primeiro 1 MB como texto (UTF-16 com BOM, UTF-8 ou a página de código do Windows).
 // issue #117: a leitura rodava dentro do desenho (caminho do WM_PAINT): 1 MB de leitura + decodificação na thread da
