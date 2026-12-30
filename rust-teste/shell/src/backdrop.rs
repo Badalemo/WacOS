@@ -195,6 +195,8 @@ struct Entry {
     liquid_built: bool,
     base_brush: Option<CompositionBrush>,
     host_brush: Option<CompositionBrush>,
+    /// estado do "Efeitos de transparência" do Windows quando o pincel do fosco foi escolhido (attach ou apply)
+    sem_transp: bool,
     sheen: Option<SpriteVisual>,
     sheen_brush: Option<CompositionLinearGradientBrush>,
     rim: Option<ShapeVisual>,
@@ -516,6 +518,23 @@ fn pecas_sem_real(e: &mut Entry, ativo: bool) -> Result<()> {
     }
     e.blur.SetIsVisible(false) // o fosco da janela inteira some
 }
+/// O pincel do fosco é escolhido uma vez, em attach. O "Efeitos de transparência" do Windows pode estar desligado
+/// já nessa hora (antes do primeiro refresh do estilo) ou ser desligado depois (Economia de energia), e o vidro sem
+/// Liquid Glass (o Dock do Sequoia, os painéis) ficava com o pincel antigo: preto até reiniciar o Shell. Aqui o fundo
+/// volta a ser o do estado atual, como o resto do vidro faz desde a issue #335.
+fn atualiza_sem_transp(e: &mut Entry) {
+    if liquid() {
+        return; // no Liquid Glass quem manda no fundo é o base_brush (set_liquid_visible)
+    }
+    let sem = SEM_TRANSP.load(std::sync::atomic::Ordering::Relaxed);
+    if sem == e.sem_transp {
+        return;
+    }
+    e.sem_transp = sem;
+    if let Some(h) = &e.host_brush {
+        let _ = e.blur.SetBrush(&fundo_sequoia(h));
+    }
+}
 fn apply(e: &mut Entry) -> Result<()> {
     if !e.has_set {
         return Ok(());
@@ -827,6 +846,7 @@ pub fn attach(h: HWND) -> bool {
         root.SetRelativeSizeAdjustment(v2(1.0, 1.0))?;
         let blur = comp.CreateSpriteVisual()?;
         blur.SetRelativeSizeAdjustment(v2(1.0, 1.0))?;
+        let sem_transp = SEM_TRANSP.load(std::sync::atomic::Ordering::Relaxed);
         let host: CompositionBrush = comp.CreateHostBackdropBrush()?.cast()?;
         blur.SetBrush(&fundo_sequoia(&host))?;
         let tint = comp.CreateSpriteVisual()?;
@@ -849,6 +869,7 @@ pub fn attach(h: HWND) -> bool {
             liquid_built: false,
             base_brush: None,
             host_brush: Some(host),
+            sem_transp,
             sheen: None,
             sheen_brush: None,
             rim: None,
@@ -1054,6 +1075,7 @@ pub fn set(h: HWND, w: f32, hgt: f32, radius: f32, tint: Cor) {
     // System 1: nenhum vidro — o painel vira uma caixa branca opaca de canto reto
     let (radius, tint) = if STYLE.get().system1 { (0.0, col(1.0, 1.0, 1.0, 1.0)) } else { (radius, tint) };
     let Some(e) = entry(h) else { return };
+    atualiza_sem_transp(e);
     let same_tint = e.tint_in.r == tint.r && e.tint_in.g == tint.g && e.tint_in.b == tint.b && e.tint_in.a == tint.a;
     if e.has_set && e.w == w && e.h == hgt && e.radius == radius && same_tint && e.pieces.is_empty() {
         // abriu noutro monitor: o material (vidro real / fosco) troca já neste quadro
@@ -1137,6 +1159,7 @@ pub fn set_pieces(h: HWND, w: f32, hgt: f32, pieces: &[Piece], tint: Cor, min_fr
         (pieces, tint)
     };
     let Some(e) = entry(h) else { return };
+    atualiza_sem_transp(e);
     let same = e.has_set
         && e.w == w
         && e.h == hgt
