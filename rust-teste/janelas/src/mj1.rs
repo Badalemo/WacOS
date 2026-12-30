@@ -2461,14 +2461,51 @@ pub struct Borda {
     pub in_a: f32,
     pub id: i32,
 }
-pub fn borda_do_tema(dark: bool, sc: f32) -> Borda {
-    if leopard::on() {
+fn borda_para(dark: bool, sc: f32, leopard: bool, golden: bool, tahoe: bool) -> Borda {
+    if leopard {
         return Borda { out_w: 1.0, out_a: if dark { 0.60 } else { 0.38 }, in_w: 0.0, in_a: 0.0, id: 3 };
     }
-    if tema_golden() {
+    if golden {
         return Borda { out_w: (0.5 * sc).clamp(0.75, 1.0), out_a: if dark { 0.95 } else { 0.20 }, in_w: if dark { sc } else { 0.0 }, in_a: if dark { 0.10 } else { 0.0 }, id: 2 };
     }
-    Borda { out_w: 1.0, out_a: if dark { 0.55 } else { 0.22 }, in_w: 1.0, in_a: if dark { 0.16 } else { 0.0 }, id: if tema_tahoe() { 1 } else { 0 } }
+    Borda { out_w: 1.0, out_a: if dark { 0.55 } else { 0.22 }, in_w: if dark { sc.max(1.0) } else { 0.0 }, in_a: if dark { 0.16 } else { 0.0 }, id: if tahoe { 1 } else { 0 } }
+}
+pub fn borda_do_tema(dark: bool, sc: f32) -> Borda {
+    let leo = leopard::on();
+    let golden = !leo && tema_golden();
+    let tahoe = !leo && !golden && tema_tahoe();
+    borda_para(dark, sc, leo, golden, tahoe)
+}
+#[cfg(test)]
+mod testes_borda {
+    use super::*;
+
+    #[test]
+    fn sequoia_e_tahoe_escalam_borda_interna_escura_por_dpi() {
+        let seq_1x = borda_para(true, 1.0, false, false, false);
+        assert_eq!((seq_1x.out_w, seq_1x.in_w, seq_1x.in_a, seq_1x.id), (1.0, 1.0, 0.16, 0));
+
+        let seq_light = borda_para(false, 2.0, false, false, false);
+        assert_eq!((seq_light.out_w, seq_light.in_w, seq_light.in_a, seq_light.id), (1.0, 0.0, 0.0, 0));
+
+        let seq_2x = borda_para(true, 2.0, false, false, false);
+        assert_eq!((seq_2x.out_w, seq_2x.in_w, seq_2x.id), (1.0, 2.0, 0));
+
+        let seq_25x = borda_para(true, 2.5, false, false, false);
+        assert_eq!((seq_25x.out_w, seq_25x.in_w, seq_25x.id), (1.0, 2.5, 0));
+
+        let tahoe_2x = borda_para(true, 2.0, false, false, true);
+        assert_eq!((tahoe_2x.out_w, tahoe_2x.in_w, tahoe_2x.in_a, tahoe_2x.id), (1.0, 2.0, 0.16, 1));
+
+        let seq_low_dpi = borda_para(true, 0.75, false, false, false);
+        assert_eq!(seq_low_dpi.in_w, 1.0);
+
+        let golden_2x = borda_para(true, 2.0, false, true, true);
+        assert_eq!((golden_2x.out_w, golden_2x.in_w, golden_2x.id), (1.0, 2.0, 2));
+
+        let leo_2x = borda_para(true, 2.0, true, false, false);
+        assert_eq!((leo_2x.out_w, leo_2x.in_w, leo_2x.in_a, leo_2x.id), (1.0, 0.0, 0.0, 3));
+    }
 }
 pub fn hide_corners(i: &mut Info) {
     for c in i.corner {
