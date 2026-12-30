@@ -1674,6 +1674,11 @@ fn load_wallpapers() {
         if !initialized {
             any_first_init = true;
         }
+        unsafe {
+            if !IsWindowVisible(m.h).as_bool() {
+                let _ = SetWindowPos(m.h, HWND_BOTTOM, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
+            }
+        }
         invalidate(m);
     }
     s().wall_cache = wall_cache;
@@ -3155,6 +3160,9 @@ fn set_live(on: bool) {
             SetWindowLongW(m.h, GWL_EXSTYLE, if on { ex | WS_EX_LAYERED.0 as i32 } else { ex & !(WS_EX_LAYERED.0 as i32) });
             if on {
                 paint_layered(m);
+                if !IsWindowVisible(m.h).as_bool() {
+                    let _ = SetWindowPos(m.h, HWND_BOTTOM, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
+                }
             } else {
                 if let Some(rt) = &m.rt {
                     rt.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_DEFAULT);
@@ -4859,11 +4867,20 @@ fn create_desk() {
         }
         ReleaseDC(None, screen);
     }
+    if live_wallpaper_now() || crate::papel_din::mostrando() {
+        set_live(true);
+    }
     load_wallpapers();
     unsafe {
         for m in &st.mons {
-            let _ = SetWindowPos(m.h, HWND_BOTTOM, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
-            let _ = UpdateWindow(m.h);
+            // Não mostra a janela opaca preta por cima do papel do Explorador antes da imagem carregar
+            // ou antes do modo transparente (papel animado) ser ativado.
+            let ready = st.live || !m.wall_id.is_empty();
+            let flags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | if ready { SWP_SHOWWINDOW } else { SET_WINDOW_POS_FLAGS(0) };
+            let _ = SetWindowPos(m.h, HWND_BOTTOM, 0, 0, 0, 0, flags);
+            if ready {
+                let _ = UpdateWindow(m.h);
+            }
         }
         if let Some(p) = primary() {
             let helper: Option<IDropTargetHelper> = CoCreateInstance(&CLSID_DragDropHelper, None, CLSCTX_INPROC_SERVER).ok();

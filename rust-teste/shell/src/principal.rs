@@ -3743,6 +3743,8 @@ pub fn rodar(args: &[String]) -> i32 {
             // o vigia sai junto com o Shell: abre de novo pela tarefa (sem UAC); já rodando, não faz nada
             let _ = std::thread::Builder::new().name("cantos_dwm".into()).spawn(comum::cantos_dwm::iniciar);
         }
+        hide_taskbars();
+        SetWinEventHook(EVENT_OBJECT_SHOW, EVENT_OBJECT_SHOW, None, Some(on_barra_windows), 0, 0, WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS);
         boot::progress(0.2);
         let ok = menubar::create(hi) && dock::create(hi) && launchpad::create(hi) && missioncontrol::create(hi) && central::create(hi) && spotlight::create(hi) && alertas::create(hi) && sobre::create(hi) && seletor::create(hi) && som::create(hi);
         // o deslize entre Mesas (opcional, desligado por padrão, GitHub #76) não impede o Shell de subir
@@ -3835,7 +3837,6 @@ pub fn rodar(args: &[String]) -> i32 {
         }
         crate::fixas::start();
         hide_taskbars();
-        SetWinEventHook(EVENT_OBJECT_SHOW, EVENT_OBJECT_SHOW, None, Some(on_barra_windows), 0, 0, WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS);
         if barra_secundaria() {
             secondary_taskbars_on(); // GitHub #14
         } else {
