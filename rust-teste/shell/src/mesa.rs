@@ -119,6 +119,59 @@ struct Item {
     /// disco na mesa (GitHub #10): 0 não é disco, 1 interno, 2 externo (USB, cartão), 3 CD/DVD
     disco: u8,
 }
+const MAX_EXPLORER_RESTARTS: u8 = 3;
+const EXPLORER_RESTART_COOLDOWN_MS: u32 = 30_000;
+const EXPLORER_GONE_GRACE_MS: u32 = 2_000;
+const EXPLORER_STABLE_RESET_MS: u32 = 60_000;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RestartDecision {
+    Wait,
+    Restart(u8),
+    GiveUpOnce,
+    GaveUp,
+}
+
+#[derive(Default)]
+struct ExplorerRestartGuard {
+    last_start: Option<u32>,
+    tries: u8,
+    gave_up_logged: bool,
+}
+
+impl ExplorerRestartGuard {
+    fn note_alive(&mut self, now: u32) {
+        if self.last_start.is_some_and(|t| now.wrapping_sub(t) >= EXPLORER_STABLE_RESET_MS) {
+            self.reset();
+        }
+    }
+
+    fn reset(&mut self) {
+        self.last_start = None;
+        self.tries = 0;
+        self.gave_up_logged = false;
+    }
+
+    fn try_restart(&mut self, now: u32, gone_at: u32) -> RestartDecision {
+        if now.wrapping_sub(gone_at) <= EXPLORER_GONE_GRACE_MS {
+            return RestartDecision::Wait;
+        }
+        if self.tries >= MAX_EXPLORER_RESTARTS {
+            if !self.gave_up_logged {
+                self.gave_up_logged = true;
+                return RestartDecision::GiveUpOnce;
+            }
+            return RestartDecision::GaveUp;
+        }
+        if self.last_start.is_some_and(|t| now.wrapping_sub(t) <= EXPLORER_RESTART_COOLDOWN_MS) {
+            return RestartDecision::Wait;
+        }
+        self.last_start = Some(now);
+        self.tries += 1;
+        RestartDecision::Restart(self.tries)
+    }
+}
+
 struct S {
     hi: HINSTANCE,
     msg_wnd: HWND,
@@ -187,7 +240,8 @@ struct S {
     wall_cache: Vec<CachedWall>,
     last_wall_check: u32,
     last_ghost_check: u32,
-    last_start: u32,
+    restart_guard: ExplorerRestartGuard,
+    last_explorer_setting: Option<String>,
     told: bool,
     tick_n: i32,
     widgets_last: Vec<RECT>,
@@ -265,7 +319,8 @@ fn s() -> &'static mut S {
         wall_cache: Vec::new(),
         last_wall_check: 0,
         last_ghost_check: 0,
-        last_start: 0,
+        restart_guard: ExplorerRestartGuard::default(),
+        last_explorer_setting: None,
         told: false,
         tick_n: 0,
         widgets_last: Vec::new(),
@@ -5043,6 +5098,9 @@ fn tick() {
     }
     // sem o ajuste: fundo (o padrão). Sem Explorador nenhum na sessão o Windows não liga o desfoque
     let mut opt = shell::setting("explorer", "");
+    if st.last_explorer_setting.is_none() {
+        st.last_explorer_setting = Some(opt.clone());
+    }
     if shell::so_dock() {
         opt = "1".into(); // só Dock e barra: a área de trabalho e os ícones são os do Windows
     }
@@ -5182,6 +5240,7 @@ fn tick() {
             destroy_desk();
         }
         st.explorer_gone_at = 0;
+        st.restart_guard.note_alive(now);
         return;
     }
     if standalone {
@@ -5196,13 +5255,20 @@ fn tick() {
     if st.explorer_gone_at == 0 {
         st.explorer_gone_at = now;
     }
-    if (registered || fundo || shell::so_dock()) && now.wrapping_sub(st.explorer_gone_at) > 2000 && (st.last_start == 0 || now.wrapping_sub(st.last_start) > 30000) {
-        st.last_start = now;
-        if desk_exists() {
-            destroy_desk();
+    if registered || fundo || shell::so_dock() {
+        match st.restart_guard.try_restart(now, st.explorer_gone_at) {
+            RestartDecision::Restart(n) => {
+                if desk_exists() && !fundo {
+                    destroy_desk();
+                }
+                start_explorer_em(&format!("explorer=1 com o Shell registrado, tentativa {n}"), true);
+                return;
+            }
+            RestartDecision::GiveUpOnce => {
+                log!("mesa: o Explorador caiu {} vezes seguidas; pausando reinício automático (fica a mesa do Shell)", MAX_EXPLORER_RESTARTS);
+            }
+            RestartDecision::Wait | RestartDecision::GaveUp => {}
         }
-        start_explorer_em("explorer=1 com o Shell registrado", true);
-        return;
     }
     if !desk_exists() && now.wrapping_sub(st.explorer_gone_at) > 3000 {
         log!("mesa: Explorador ausente; mostrando a mesa do Shell");
@@ -5667,7 +5733,16 @@ pub fn depois_do_jogo() {
 pub fn settings_changed() {
     let st = s();
     crate::papel_din::ajustes_mudaram();
+    let exp_cfg = shell::setting("explorer", "");
     log!("mesa: ajustes mudaram (explorer={})", shell::setting("explorer", "1"));
+    match &st.last_explorer_setting {
+        Some(prev) if prev != &exp_cfg => {
+            st.restart_guard.reset();
+            st.last_explorer_setting = Some(exp_cfg);
+        }
+        None => st.last_explorer_setting = Some(exp_cfg),
+        Some(_) => {}
+    }
     if !st.ctl.0.is_null() {
         st.close_tries = 0;
         tick();
@@ -6392,5 +6467,62 @@ mod desktop_wallpaper_tests {
         assert!(rename_is_noop("Metin Belgesi.txt", "Metin Belgesi.txt"));
         assert!(!rename_is_noop("metin belgesi.txt", "Metin Belgesi.txt"));
         assert!(!rename_is_noop("New Name.txt", "Metin Belgesi.txt"));
+    }
+}
+
+#[cfg(test)]
+mod explorer_restart_guard_tests {
+    use super::*;
+
+    #[test]
+    fn stops_after_three_rapid_crashes_and_logs_giveup_once() {
+        let mut g = ExplorerRestartGuard::default();
+        assert_eq!(g.try_restart(1_000, 0), RestartDecision::Wait);
+        assert_eq!(g.try_restart(2_000, 0), RestartDecision::Wait);
+        assert_eq!(g.try_restart(2_001, 0), RestartDecision::Restart(1));
+        assert_eq!(g.try_restart(10_000, 5_000), RestartDecision::Wait);
+        assert_eq!(g.try_restart(32_001, 5_000), RestartDecision::Wait);
+        assert_eq!(g.try_restart(32_002, 5_000), RestartDecision::Restart(2));
+        assert_eq!(g.try_restart(62_003, 35_000), RestartDecision::Restart(3));
+        assert_eq!(g.try_restart(95_000, 65_000), RestartDecision::GiveUpOnce);
+        assert_eq!(g.try_restart(125_000, 65_000), RestartDecision::GaveUp);
+        assert_eq!(g.try_restart(195_000, 65_000), RestartDecision::GaveUp);
+    }
+
+    #[test]
+    fn resets_after_explorer_stays_alive_for_60s() {
+        let mut g = ExplorerRestartGuard::default();
+        assert_eq!(g.try_restart(2_500, 0), RestartDecision::Restart(1));
+        assert_eq!(g.try_restart(32_501, 5_000), RestartDecision::Restart(2));
+        // Explorer stays alive for >= 60s after the 2nd restart.
+        g.note_alive(92_501);
+        assert_eq!(g.try_restart(95_000, 92_502), RestartDecision::Restart(1));
+        assert_eq!(g.try_restart(125_001, 98_000), RestartDecision::Restart(2));
+        assert_eq!(g.try_restart(155_002, 128_000), RestartDecision::Restart(3));
+        assert_eq!(g.try_restart(190_000, 160_000), RestartDecision::GiveUpOnce);
+    }
+
+    #[test]
+    fn keeps_count_if_explorer_dies_before_60s() {
+        let mut g = ExplorerRestartGuard::default();
+        assert_eq!(g.try_restart(2_500, 0), RestartDecision::Restart(1));
+        g.note_alive(5_500);
+        g.note_alive(9_500);
+        assert_eq!(g.try_restart(32_501, 9_600), RestartDecision::Restart(2));
+        g.note_alive(39_501);
+        assert_eq!(g.try_restart(62_502, 39_600), RestartDecision::Restart(3));
+        g.note_alive(69_502);
+        assert_eq!(g.try_restart(92_503, 69_600), RestartDecision::GiveUpOnce);
+    }
+
+    #[test]
+    fn reset_allows_retrying_after_setting_change() {
+        let mut g = ExplorerRestartGuard::default();
+        assert_eq!(g.try_restart(2_500, 0), RestartDecision::Restart(1));
+        assert_eq!(g.try_restart(32_501, 5_000), RestartDecision::Restart(2));
+        assert_eq!(g.try_restart(62_502, 35_000), RestartDecision::Restart(3));
+        assert_eq!(g.try_restart(95_000, 65_000), RestartDecision::GiveUpOnce);
+        g.reset();
+        assert_eq!(g.try_restart(98_000, 95_000), RestartDecision::Restart(1));
     }
 }
