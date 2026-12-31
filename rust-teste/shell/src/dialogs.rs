@@ -283,13 +283,24 @@ fn escolhe_na_arvore(dlg: HWND, path: &str) -> bool {
 fn folder_edit(dlg: HWND) -> HWND {
     dlg_item(dlg, 0x3744)
 }
+fn pick_folders_shape(plain_name_edit: bool, has_combo_name: bool, has_types: bool, has_float_name: bool) -> bool {
+    plain_name_edit && !has_combo_name && !has_types && !has_float_name
+}
+fn is_pick_folders(dlg: HWND) -> bool {
+    let e = dlg_item(dlg, 1152);
+    let plain = !e.0.is_null() && class_of(e) == "Edit" && has_child_class(dlg, "DirectUIHWND");
+    plain && pick_folders_shape(plain, !item(dlg, 1148).0.is_null(), !type_combo(dlg).0.is_null(), !float_combos(dlg).0 .0.is_null())
+}
+fn folder_only(dlg: HWND) -> bool {
+    is_pick_folders(dlg) || (name_edit(dlg).0.is_null() && (!folder_edit(dlg).0.is_null() || is_browse(dlg)))
+}
 /// o modo já dá para saber (o read não devolveria None)? Sem mensagens para o programa: o texto do OK pelo
 /// GetWindowText, que não espera a thread dele
 fn modo_pronto(dlg: HWND) -> bool {
     let mut t = [0u16; 64];
     let n = unsafe { GetWindowTextW(dlg_item(dlg, IDOK_), &mut t) };
     let ok = String::from_utf16_lossy(&t[..n.max(0) as usize]).to_lowercase();
-    initial_mode(&ok, !type_combo(dlg).0.is_null(), name_edit(dlg).0.is_null() && (!folder_edit(dlg).0.is_null() || is_browse(dlg))).is_some()
+    initial_mode(&ok, !type_combo(dlg).0.is_null(), folder_only(dlg)).is_some()
 }
 /// ms desde que a janela nasceu (None: nasceu antes do Shell ou sem o evento)
 fn idade(k: isize) -> Option<u32> {
@@ -545,11 +556,21 @@ fn missing_types_do_not_turn_open_into_a_folder_picker() {
     assert_eq!(initial_mode("сохранить", false, false), Some(1));
 }
 
+#[test]
+fn folder_picker_with_a_save_label_stays_a_folder_picker() {
+    assert!(pick_folders_shape(true, false, false, false));
+    assert_eq!(initial_mode("save", false, pick_folders_shape(true, false, false, false)), Some(2));
+    assert!(!pick_folders_shape(false, false, false, true));
+    assert_eq!(initial_mode("&save", false, pick_folders_shape(false, false, false, true)), Some(1));
+    assert!(!pick_folders_shape(true, false, true, false));
+    assert!(!pick_folders_shape(true, true, false, false));
+}
+
 fn read(dlg: HWND) -> Option<Request> {
     let ok = text(dlg_item(dlg, IDOK_)).to_lowercase();
     let combo = type_combo(dlg);
     let ne = name_edit(dlg);
-    let mode = initial_mode(&ok, !combo.0.is_null(), ne.0.is_null() && (!folder_edit(dlg).0.is_null() || is_browse(dlg)))?;
+    let mode = initial_mode(&ok, !combo.0.is_null(), folder_only(dlg))?;
     let mut r = Request { dlg: hk(dlg), tid: 0, owner: hk(unsafe { GetWindow(dlg, GW_OWNER).unwrap_or_default() }), mode, types: Vec::new(), ty: 0, name: String::new(), folder: String::new() };
     if !combo.0.is_null() {
         // "Imagens (*.png;*.jpg)" → descrição + padrões; com tempo-limite (o combo é do programa que pediu a janela)
