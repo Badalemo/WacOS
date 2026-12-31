@@ -3005,6 +3005,19 @@ fn app_store() -> Option<String> {
     let a = std::path::Path::new(&shell::dir()).join(comum::nomes::EXE_APPSTORE);
     (shell::setting("appstore_padrao", "0") == "1" && a.exists()).then(|| a.to_string_lossy().into_owned())
 }
+/// O protocolo ms-windows-store: só existe com a Microsoft Store instalada (a chave fica presa ao pacote dela).
+/// Sem ele o ShellExecute devolvia o aviso do próprio Windows, "Este ficheiro não tem nenhuma aplicação associada"
+/// (issue #1706). A App Store do WacOS trata esses links, então é ela que abre quando a Store não está aqui.
+fn loja_do_windows() -> bool {
+    let mut k = HKEY::default();
+    let ok = unsafe { RegOpenKeyExW(HKEY_CLASSES_ROOT, w!("ms-windows-store"), 0, KEY_READ, &mut k).is_ok() };
+    if ok {
+        unsafe {
+            let _ = RegCloseKey(k);
+        }
+    }
+    ok
+}
 fn open_finder(args: &str) {
     if let Some(a) = apps::list().iter().find(|a| a.finder) {
         shell::abrir(Some("open"), &a.launch, args, "", SW_SHOWNORMAL);
@@ -3046,10 +3059,21 @@ fn run(id: i32, app: Option<&mut App>) {
             100 => sobre::show(),
             110 => crate::novidades::show(),
             101 => shell::open_settings(""),
-            102 => match app_store() {
-                Some(a) => open(&a, ""),
-                None => open("ms-windows-store:", ""),
-            },
+            102 => {
+                let nossa = std::path::Path::new(&shell::dir()).join(comum::nomes::EXE_APPSTORE);
+                if let Some(a) = app_store() {
+                    open(&a, "");
+                } else if loja_do_windows() {
+                    open("ms-windows-store:", "");
+                } else if nossa.exists() {
+                    // sem a Microsoft Store neste Windows: abre a nossa, que já trata os links ms-windows-store:
+                    log!("apple: a Microsoft Store não está neste Windows; abre a App Store do WacOS");
+                    open(&nossa.to_string_lossy(), "");
+                } else {
+                    // sem nenhuma das duas: o alerta do Mac, em vez do diálogo do Windows
+                    alertas::informar(&tr("Microsoft Store"), &tr("A Microsoft Store não está instalada neste Windows."), icone_pc());
+                }
+            }
             103 => shell::open_force_quit(false),
             104 => bloqueio::repousar(),
             // como no Mac: alerta com o ícone do computador, Cancelar | Reiniciar/Desligar
