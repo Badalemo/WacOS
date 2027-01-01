@@ -6,7 +6,7 @@
 
 use std::collections::VecDeque;
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicIsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
 use std::sync::{Condvar, Mutex, OnceLock};
 
 use comum::app2d::{self, d2d, dw, message_box, pick_file, salvar_png, screen_to_client, wheel_delta};
@@ -145,6 +145,8 @@ struct InfoResult {
 }
 static FILA: OnceLock<(Mutex<Fila>, Condvar)> = OnceLock::new();
 static JANELA: AtomicIsize = AtomicIsize::new(0);
+/// Set once Windows.Data.Pdf is loaded; prevents LdrShutdownProcess from spinning during teardown (#1705).
+static PDF_LOADED: AtomicBool = AtomicBool::new(false);
 fn fila() -> &'static (Mutex<Fila>, Condvar) {
     FILA.get_or_init(|| (Mutex::new(Fila { gen: -1, ..Default::default() }), Condvar::new()))
 }
@@ -421,6 +423,7 @@ fn post_box<T>(m: u32, v: T) {
 }
 fn open_pdf(path: &str) -> Result<PdfDocument> {
     let file = StorageFile::GetFileFromPathAsync(&HSTRING::from(path))?.get()?;
+    PDF_LOADED.store(true, Ordering::Release);
     PdfDocument::LoadFromFileAsync(&file)?.get()
 }
 fn render_page(wic: &IWICImagingFactory, doc: &PdfDocument, page: i32, width: i32) -> Result<Option<(u32, u32, Vec<u8>)>> {
@@ -2551,6 +2554,15 @@ fn main() {
         while GetMessageW(&mut msg, None, 0, 0).as_bool() {
             let _ = TranslateMessage(&msg);
             DispatchMessageW(&msg);
+        }
+        // Windows.Data.Pdf teardown inside LdrShutdownProcess can leave a hidden thread spinning at 100% CPU (#1705).
+        // Matching shell/src/principal.rs, terminate directly once the message loop and close prompts have completed.
+        if PDF_LOADED.load(Ordering::Acquire) {
+            use std::io::Write;
+            let _ = std::io::stdout().flush();
+            let _ = std::io::stderr().flush();
+            use comum::windows::Win32::System::Threading::{GetCurrentProcess, TerminateProcess};
+            let _ = TerminateProcess(GetCurrentProcess(), 0);
         }
     }
 }
