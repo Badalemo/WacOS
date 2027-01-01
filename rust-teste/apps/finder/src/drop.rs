@@ -5,6 +5,8 @@
 #![allow(dead_code, non_snake_case)]
 
 use std::cell::RefCell;
+use std::collections::VecDeque;
+use std::sync::Mutex;
 
 use comum::windows::core::*;
 use comum::windows::Win32::Foundation::*;
@@ -17,7 +19,50 @@ use comum::windows::Win32::System::Memory::*;
 use comum::windows::Win32::System::Ole::*;
 use comum::windows::Win32::System::SystemInformation::GetTickCount;
 use comum::windows::Win32::UI::Shell::*;
+use comum::windows::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_APP};
 use comum::*;
+
+pub const WM_APP_DROP_CONFLICT: u32 = WM_APP + 37;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct PendingDropConflict {
+    hwnd: isize,
+    paths: Vec<String>,
+    rep: Vec<String>,
+    folder: String,
+    mover: bool,
+}
+
+static PENDING_CONFLICTS: Mutex<VecDeque<PendingDropConflict>> = Mutex::new(VecDeque::new());
+
+fn push_pending_conflict(item: PendingDropConflict) {
+    if let Ok(mut q) = PENDING_CONFLICTS.lock() {
+        q.push_back(item);
+    }
+}
+
+fn take_pending_conflict(hwnd: isize) -> Option<PendingDropConflict> {
+    let mut q = PENDING_CONFLICTS.lock().ok()?;
+    let pos = q.iter().position(|c| c.hwnd == hwnd)?;
+    q.remove(pos)
+}
+
+pub fn clear_pending_conflicts(h: HWND) {
+    clear_pending_conflicts_for(h.0 as isize);
+}
+
+fn clear_pending_conflicts_for(hwnd: isize) {
+    if let Ok(mut q) = PENDING_CONFLICTS.lock() {
+        q.retain(|c| c.hwnd != hwnd);
+    }
+}
+
+pub fn on_drop_conflict(h: HWND) {
+    while let Some(c) = take_pending_conflict(h.0 as isize) {
+        let e = crate::conflito::pergunta(h, &c.rep, c.mover);
+        crate::conflito::executa(h, &c.paths, &c.folder, c.mover, e);
+    }
+}
 
 use crate::base::*;
 use crate::estado::*;
@@ -346,9 +391,17 @@ impl IDropTarget_Impl for DropTarget_Impl {
                     if let Some(i) = &inner {
                         let _ = i.DragLeave();
                     }
-                    let e = crate::conflito::pergunta(self.hwnd, &rep, mover);
-                    crate::conflito::executa(self.hwnd, &paths, &sp.path, mover, e);
-                    // o trabalho já foi feito aqui: quem arrastou não apaga nada
+                    push_pending_conflict(PendingDropConflict {
+                        hwnd: self.hwnd.0 as isize,
+                        paths,
+                        rep,
+                        folder: sp.path,
+                        mover,
+                    });
+                    if PostMessageW(self.hwnd, WM_APP_DROP_CONFLICT, WPARAM(0), LPARAM(0)).is_err() {
+                        let _ = take_pending_conflict(self.hwnd.0 as isize);
+                    }
+                    // Devolve o controle ao OLE antes de abrir o diálogo modal: evita travar a origem do arraste e o alerta do Shell (#1716)
                     *eff = DROPEFFECT_NONE;
                     self.reset();
                     return Ok(());
@@ -500,4 +553,59 @@ pub fn start_drag_out() {
         s().own_drag = false;
     }
     set_drop_feedback(&spot());
+}
+
+#[cfg(test)]
+mod drop_conflict_tests {
+    use super::*;
+
+    fn mk(hwnd: isize, name: &str, mover: bool) -> PendingDropConflict {
+        PendingDropConflict {
+            hwnd,
+            paths: vec![format!(r"C:\src\{name}")],
+            rep: vec![format!(r"C:\src\{name}")],
+            folder: r"C:\dst".to_string(),
+            mover,
+        }
+    }
+
+    #[test]
+    fn fifo_per_hwnd_and_isolated_across_windows() {
+        let a = 0x7160_0001isize;
+        let b = 0x7160_0002isize;
+        clear_pending_conflicts_for(a);
+        clear_pending_conflicts_for(b);
+
+        let a1 = mk(a, "one.lnk", true);
+        let b1 = mk(b, "other.lnk", false);
+        let a2 = mk(a, "two.lnk", false);
+        push_pending_conflict(a1.clone());
+        push_pending_conflict(b1.clone());
+        push_pending_conflict(a2.clone());
+
+        assert_eq!(take_pending_conflict(a), Some(a1));
+        assert_eq!(take_pending_conflict(a), Some(a2));
+        assert_eq!(take_pending_conflict(a), None);
+        assert_eq!(take_pending_conflict(b), Some(b1));
+        assert_eq!(take_pending_conflict(b), None);
+    }
+
+    #[test]
+    fn clear_only_drops_entries_for_destroyed_hwnd() {
+        let a = 0x7160_0003isize;
+        let b = 0x7160_0004isize;
+        clear_pending_conflicts_for(a);
+        clear_pending_conflicts_for(b);
+
+        let b1 = mk(b, "keep.lnk", true);
+        push_pending_conflict(mk(a, "drop1.lnk", true));
+        push_pending_conflict(b1.clone());
+        push_pending_conflict(mk(a, "drop2.lnk", false));
+
+        clear_pending_conflicts_for(a);
+
+        assert_eq!(take_pending_conflict(a), None);
+        assert_eq!(take_pending_conflict(b), Some(b1));
+        assert_eq!(take_pending_conflict(b), None);
+    }
 }

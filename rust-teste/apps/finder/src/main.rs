@@ -1778,6 +1778,10 @@ unsafe extern "system" fn wnd_proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRE
             fileops::on_fileop_msg(h, w, l);
             return LRESULT(0);
         }
+        drop::WM_APP_DROP_CONFLICT => {
+            drop::on_drop_conflict(h);
+            return LRESULT(0);
+        }
         WM_APP_WARMUP => {
             let file = s().items.iter().find(|e| !e.dir).map(|e| e.path.clone()).unwrap_or_default();
             shellmenu::warmup_async(profile_or_folder(), file); // sem travar a janela
@@ -1887,6 +1891,7 @@ unsafe extern "system" fn wnd_proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRE
                 sh.destroy();
             }
             let _ = RevokeDragDrop(h);
+            drop::clear_pending_conflicts(h);
             media::close();
             PostQuitMessage(0);
             return LRESULT(0);
