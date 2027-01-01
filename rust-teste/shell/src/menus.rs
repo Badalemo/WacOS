@@ -1701,12 +1701,23 @@ unsafe extern "system" fn mv_tick(_: HWND, _: u32, _: usize, _: u32) {
         st.mv_timer = 0;
     }
 }
+/// Mantém o vidro da animação em mola dentro da janela do menu para não cortar as pontas arredondadas no overshoot.
+fn clamp_glass_rect(shape: RectF, fw: f32, fh: f32, raio: f32) -> (RectF, f32) {
+    let (fw, fh) = (fw.max(0.0), fh.max(0.0));
+    let left = shape.left.clamp(0.0, fw);
+    let right = shape.right.clamp(left, fw);
+    let top = shape.top.clamp(0.0, fh);
+    let bottom = shape.bottom.clamp(top, fh);
+    let r_max = ((right - left).min(bottom - top) * 0.5).max(0.0);
+    (rf(left, top, right, bottom), raio.clamp(0.0, r_max))
+}
 /// um quadro do vidro de um menu de contexto crescendo; false = parou
 fn mv_liq_quadro(v: &mut MenuVidro) -> bool {
     let dt = v.rel.dt();
     let (fw, fh) = (v.w as f32 / v.k, v.h as f32 / v.k);
     let q = v.surgir.passo(true, v.origem, rf(0.0, 0.0, fw, fh), 22.0, dt);
-    let g = comum::liquido::Vidro::new(q.shape, comum::liquido::Corner::Radius(q.raio), comum::liquido::material_popup(q.t)).presence(q.presence).darkness(v.dark as u32 as f32);
+    let (shape, raio) = clamp_glass_rect(q.shape, fw, fh, q.raio);
+    let g = comum::liquido::Vidro::new(shape, comum::liquido::Corner::Radius(raio), comum::liquido::material_popup(q.t)).presence(q.presence).darkness(v.dark as u32 as f32);
     let pcs = [backdrop::Piece { r: rf(0.0, 0.0, v.w as f32, v.h as f32), radius: v.radius as f32, camadas: vec![backdrop::Camada::Vidro(g, 0)], ..Default::default() }];
     backdrop::set_menu(v.back, v.w as f32, v.h as f32, &pcs, clear_menu_tint(v.dark, 0.5), 4.0);
     if !q.movendo {
@@ -1887,5 +1898,23 @@ pub fn foto(tela_w: f32, tela_h: f32) {
             paint_on(&l, &dc);
         }
         ui::gpu_end(&mut l.s);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{clamp_glass_rect, rf};
+
+    #[test]
+    fn clamp_glass_rect_keeps_interior_and_caps_overshoot() {
+        // Inside bounds: untouched
+        let (r, rad) = clamp_glass_rect(rf(10.0, 2.0, 190.0, 38.0), 200.0, 40.0, 16.0);
+        assert_eq!((r.left, r.top, r.right, r.bottom, rad), (10.0, 2.0, 190.0, 38.0, 16.0));
+        // Spring overshoot past all four edges: clamped inside window with pill radius intact
+        let (r, rad) = clamp_glass_rect(rf(-3.5, -1.0, 204.2, 42.5), 200.0, 40.0, 22.0);
+        assert_eq!((r.left, r.top, r.right, r.bottom, rad), (0.0, 0.0, 200.0, 40.0, 20.0));
+        // Degenerate zero-size window: safe
+        let (r, rad) = clamp_glass_rect(rf(-2.0, -2.0, 5.0, 5.0), 0.0, 0.0, 12.0);
+        assert_eq!((r.left, r.top, r.right, r.bottom, rad), (0.0, 0.0, 0.0, 0.0, 0.0));
     }
 }
