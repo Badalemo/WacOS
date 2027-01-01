@@ -1057,6 +1057,9 @@ pub fn on_list_result(res: crate::listing::ListResult) {
                     }
                 }
             }
+            if done {
+                crate::power::on_folder_loaded();
+            }
             crate::invalidate();
         }
     }
