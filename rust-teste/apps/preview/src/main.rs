@@ -1148,6 +1148,22 @@ fn glyph(rt: &ID2D1RenderTarget, br: &ID2D1SolidColorBrush, g: u16, r: RectF) {
     }
     unsafe { rt.DrawText(&[g], &a().tf_icon, &r, br, D2D1_DRAW_TEXT_OPTIONS_NONE, DWRITE_MEASURING_MODE_NATURAL) }
 }
+fn glyph_btn(rt: &ID2D1RenderTarget, br: &ID2D1SolidColorBrush, id: i32, g: u16, r: RectF) {
+    if id == B_ROT {
+        // B_ROT rotates counter-clockwise (matching Ctrl+L and macOS Preview), whereas 0xE7AD / rotate.right points clockwise.
+        // Mirror horizontally around the button center so Segoe, SF Symbols, and the vector fallback all match (#1711).
+        let (cx, cy) = ((r.left + r.right) / 2.0, (r.top + r.bottom) / 2.0);
+        unsafe {
+            let mut old = mat::ident();
+            rt.GetTransform(&mut old);
+            rt.SetTransform(&mat::mul(&mat::scale(-1.0, 1.0, cx, cy), &old));
+            glyph(rt, br, g, r);
+            rt.SetTransform(&old);
+        }
+        return;
+    }
+    glyph(rt, br, g, r);
+}
 fn c2(dark: bool, d: Cor, l: Cor) -> Cor {
     if dark {
         d
@@ -1413,7 +1429,7 @@ fn paint() {
                     draw_polyline(&rt, &br, &[pt(r.right - 17.0, cy - 1.5), pt(r.right - 14.0, cy + 1.5), pt(r.right - 11.0, cy - 1.5)], 1.3, false, None);
                     continue;
                 }
-                glyph(&rt, &br, g, r);
+                glyph_btn(&rt, &br, id, g, r);
             }
         } else {
             for i in (0..a().btns.len()).rev() {
@@ -1438,7 +1454,7 @@ fn paint() {
                 }
                 let off = (id == B_ROT && pdf) || empty;
                 br.SetColor(&c2(dark, col(1.0, 1.0, 1.0, if off { 0.3 } else { 0.82 }), col(0.0, 0.0, 0.0, if off { 0.25 } else { 0.72 })));
-                glyph(&rt, &br, a().btns[i].glyph, r);
+                glyph_btn(&rt, &br, id, a().btns[i].glyph, r);
             }
         }
         br.SetColor(&c2(dark, col(1.0, 1.0, 1.0, 0.92), col(0.0, 0.0, 0.0, 0.88)));
