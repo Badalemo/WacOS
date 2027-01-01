@@ -439,6 +439,7 @@ pub mod rg {
             e.surf_h = 0;
             e.rg_gen = 0;
             e.ws_glass_cache.clear();
+            e.pieces_cache = None;
         }
         if estava {
             r.aquecendo = aquecia; // ainda aquecendo: o poll chama o reload quando os quadros chegarem
@@ -2637,6 +2638,120 @@ pub mod rg {
         }
     }
 
+    fn piece_exact_eq(a: &Piece, b: &Piece) -> bool {
+        let rr = |x: &RectF, y: &RectF| x.left == y.left && x.top == y.top && x.right == y.right && x.bottom == y.bottom;
+        rr(&a.r, &b.r)
+            && a.radius == b.radius
+            && a.goo == b.goo
+            && rr(&a.cap, &b.cap)
+            && a.cap_r == b.cap_r
+            && a.broken == b.broken
+            && a.piso == b.piso
+            && a.camadas == b.camadas
+            && a.circ.len() == b.circ.len()
+            && a.circ.iter().zip(&b.circ).all(|(x, y)| x.point.x == y.point.x && x.point.y == y.point.y && x.radiusX == y.radiusX && x.radiusY == y.radiusY)
+    }
+    fn rect_union(a: RectF, b: RectF) -> RectF {
+        rf(a.left.min(b.left), a.top.min(b.top), a.right.max(b.right), a.bottom.max(b.bottom))
+    }
+    fn rect_clamp(r: RectF, w: f32, h: f32) -> RectF {
+        rf(r.left.clamp(0.0, w), r.top.clamp(0.0, h), r.right.clamp(0.0, w), r.bottom.clamp(0.0, h))
+    }
+    fn rect_intersects(a: RectF, b: RectF) -> bool {
+        a.left < b.right && a.right > b.left && a.top < b.bottom && a.bottom > b.top
+    }
+    fn piece_bounds_px(p: &Piece, px: f32, win: (f32, f32)) -> RectF {
+        let k = px.max(0.01);
+        let area = rf(0.0, 0.0, win.0 / k, win.1 / k);
+        let mut acc: Option<RectF> = if p.r.right > p.r.left && p.r.bottom > p.r.top { Some(p.r) } else { None };
+        for c in &p.camadas {
+            let cb = match c {
+                Camada::Vidro(v, _) => {
+                    let r = v.sombra_que_cabe(area).cobertura();
+                    rf(r.left * k, r.top * k, r.right * k, r.bottom * k)
+                }
+                Camada::Lente(v) => {
+                    let r = v.cobertura();
+                    rf(r.left * k, r.top * k, r.right * k, r.bottom * k)
+                }
+                Camada::Cheio(r, _, _) => rf(r.left * k, r.top * k, r.right * k, r.bottom * k),
+            };
+            acc = Some(match acc {
+                Some(cur) => rect_union(cur, cb),
+                None => cb,
+            });
+        }
+        let b = acc.unwrap_or(p.r);
+        rect_clamp(rf(b.left - 2.0, b.top - 2.0, b.right + 2.0, b.bottom + 2.0), win.0, win.1)
+    }
+    fn pieces_dirty_plan(old: &[Piece], new: &[Piece], px: f32, win: (f32, f32)) -> Option<(Option<RectF>, Vec<usize>)> {
+        if old.len() != new.len() {
+            return None;
+        }
+        let mut dirty: Option<RectF> = None;
+        for (a, b) in old.iter().zip(new) {
+            if !piece_exact_eq(a, b) {
+                let u = rect_union(piece_bounds_px(a, px, win), piece_bounds_px(b, px, win));
+                dirty = Some(match dirty {
+                    Some(cur) => rect_union(cur, u),
+                    None => u,
+                });
+            }
+        }
+        let Some(dirty) = dirty else { return Some((None, Vec::new())) };
+        let indices = new.iter().enumerate().filter_map(|(i, p)| rect_intersects(piece_bounds_px(p, px, win), dirty).then_some(i)).collect();
+        Some((Some(dirty), indices))
+    }
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn draw_one_piece(dc: &ID2D1DeviceContext, f: &ID2D1Factory, p0: &Piece, ox: f32, oy: f32, wx: f32, wy: f32, px: f32, win: (f32, f32), piece_tint: Cor, piece_frost: f32, liquido: bool) {
+        // "Animações líquidas": a peça pelo shader do rust-glass (vidro, trilho e lente); se não der, a de sempre
+        if liquido && !p0.camadas.is_empty() && draw_camadas(dc, p0, ox, oy, wx, wy, px, win) {
+            return;
+        }
+        // a de sempre no lugar do vidro dela (não na janela inteira: a do Dock tem a margem da sombra em volta)
+        let no_lugar;
+        let p = match p0.camadas.first() {
+            Some(Camada::Vidro(v, _)) => {
+                let fr = v.formas[0].rect;
+                no_lugar = Piece { r: rf(fr.left * px, fr.top * px, fr.right * px, fr.bottom * px), ..p0.clone() };
+                &no_lugar
+            }
+            _ => p0,
+        };
+        if p.camadas.is_empty() && !p.goo {
+            if let Some(a) = vidro_automatico(p.r, p.radius, px) {
+                if draw_camadas(dc, &a, ox, oy, wx, wy, px, win) {
+                    return;
+                }
+            }
+        }
+        let (pw, ph) = (p.r.right - p.r.left, p.r.bottom - p.r.top);
+        let g: Option<ID2D1Geometry> = if p.goo {
+            // cápsula + círculos numa peça só de "líquido"
+            let cs: Vec<D2D1_ELLIPSE> = p.circ.iter().map(|c| D2D1_ELLIPSE { point: pt(c.point.x + ox, c.point.y + oy), ..*c }).collect();
+            crate::vidro::gosma(f, rf(ox + p.cap.left, oy + p.cap.top, ox + p.cap.right, oy + p.cap.bottom), p.cap_r, &cs, p.broken)
+        } else {
+            f.CreateRoundedRectangleGeometry(&rr(rf(ox + p.r.left, oy + p.r.top, ox + p.r.right, oy + p.r.bottom), p.radius, p.radius)).ok().and_then(|g| g.cast().ok())
+        };
+        let Some(g) = g else { return };
+        let lp = D2D1_LAYER_PARAMETERS1 {
+            contentBounds: rf(-1e9, -1e9, 1e9, 1e9),
+            geometricMask: std::mem::ManuallyDrop::new(Some(g)),
+            maskAntialiasMode: D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
+            maskTransform: mat::ident(),
+            opacity: 1.0,
+            opacityBrush: std::mem::ManuallyDrop::new(None),
+            layerOptions: D2D1_LAYER_OPTIONS1_NONE,
+        };
+        dc.PushLayer(&lp, None);
+        std::mem::ManuallyDrop::into_inner(lp.geometricMask);
+        draw_piece(dc, ox + p.r.left, oy + p.r.top, wx + p.r.left, wy + p.r.top, pw, ph, p.radius, px, piece_tint, true, piece_frost, p.piso);
+        dc.PopLayer();
+        if liquido && !p.camadas.is_empty() {
+            draw_camadas_resto(dc, p, ox, oy, px);
+        }
+    }
+
     pub(super) fn redraw(e: &mut Entry) {
         ST_REDRAWS.fetch_add(1, Ordering::Relaxed);
         let r = rg();
@@ -2671,6 +2786,7 @@ pub mod rg {
         let (wx, wy) = (wr_mon.left as f32, wr_mon.top as f32);
 
         let can_cache = e.pieces.is_empty() && !comum::liquido::ligado() && e.w >= 1.0 && e.h >= 1.0 && e.w <= 3840.0 && e.h <= 2160.0 && only_wallpaper_behind(r, &wr_mon);
+        let can_cache_pieces = e.pieces.len() > 1 && e.lentes.is_empty() && !e.pieces.iter().any(|p| p.goo) && e.w >= 1.0 && e.h >= 1.0;
         let mut cached_bmp: Option<ID2D1Bitmap1> = None;
         let (cw, ch) = (e.w.ceil().max(1.0) as u32, e.h.ceil().max(1.0) as u32);
         if can_cache {
@@ -2711,6 +2827,107 @@ pub mod rg {
                     }
                 }
             }
+        } else if can_cache_pieces && cw <= 3840 && ch <= 2160 {
+            if let Some(u) = util_dc {
+                if let Ok(f) = unsafe { u.GetFactory() } {
+                    let style_sig = style_sig_for(current(), ui::dark(), cromatico);
+                    let tint_rgba = pack_cor(e.piece_tint);
+                    let frost_q = (e.piece_frost * 100.0).round() as i32;
+                    let liquido = comum::liquido::ligado();
+                    let cur_gen = e.rg_gen;
+                    let win = (e.w, e.h);
+                    let prev = e.pieces_cache.take();
+                    let valid = prev.as_ref().is_some_and(|c| {
+                        c.w == cw && c.h == ch && c.rg_gen == cur_gen && c.rect == wr && c.style_sig == style_sig && c.tint_rgba == tint_rgba && c.frost_q == frost_q && c.liquido == liquido
+                    });
+                    if valid {
+                        let mut c = prev.unwrap();
+                        match pieces_dirty_plan(&c.pieces, &e.pieces, px, win) {
+                            Some((None, _)) => {
+                                cached_bmp = Some(c.bmp.clone());
+                                e.pieces_cache = Some(c);
+                            }
+                            Some((Some(dirty), indices)) if indices.len() < e.pieces.len() => unsafe {
+                                u.SetTarget(&c.bmp);
+                                u.BeginDraw();
+                                u.SetDpi(96.0, 96.0);
+                                u.SetTransform(&mat::ident());
+                                u.PushAxisAlignedClip(&dirty, D2D1_ANTIALIAS_MODE_ALIASED);
+                                u.Clear(Some(&col(0.0, 0.0, 0.0, 0.0)));
+                                for j in indices {
+                                    draw_one_piece(&u, &f, &e.pieces[j], 0.0, 0.0, wx, wy, px, win, e.piece_tint, e.piece_frost, liquido);
+                                }
+                                u.PopAxisAlignedClip();
+                                let ok = u.EndDraw(None, None).is_ok();
+                                u.SetTarget(None);
+                                if ok {
+                                    c.pieces = e.pieces.clone();
+                                    cached_bmp = Some(c.bmp.clone());
+                                    e.pieces_cache = Some(c);
+                                }
+                            },
+                            _ => unsafe {
+                                u.SetTarget(&c.bmp);
+                                u.BeginDraw();
+                                u.SetDpi(96.0, 96.0);
+                                u.SetTransform(&mat::ident());
+                                u.Clear(Some(&col(0.0, 0.0, 0.0, 0.0)));
+                                for p0 in &e.pieces {
+                                    draw_one_piece(&u, &f, p0, 0.0, 0.0, wx, wy, px, win, e.piece_tint, e.piece_frost, liquido);
+                                }
+                                let ok = u.EndDraw(None, None).is_ok();
+                                u.SetTarget(None);
+                                if ok {
+                                    c.pieces = e.pieces.clone();
+                                    cached_bmp = Some(c.bmp.clone());
+                                    e.pieces_cache = Some(c);
+                                }
+                            },
+                        }
+                    } else {
+                        let bp = D2D1_BITMAP_PROPERTIES1 {
+                            pixelFormat: D2D1_PIXEL_FORMAT { format: DXGI_FORMAT_B8G8R8A8_UNORM, alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED },
+                            dpiX: 96.0,
+                            dpiY: 96.0,
+                            bitmapOptions: D2D1_BITMAP_OPTIONS_TARGET,
+                            colorContext: std::mem::ManuallyDrop::new(None),
+                        };
+                        let bmp = match prev {
+                            Some(c) if c.w == cw && c.h == ch => Ok(c.bmp),
+                            _ => unsafe { u.CreateBitmap(D2D_SIZE_U { width: cw, height: ch }, None, 0, &bp) },
+                        };
+                        if let Ok(offscreen) = bmp {
+                            unsafe {
+                                u.SetTarget(&offscreen);
+                                u.BeginDraw();
+                                u.SetDpi(96.0, 96.0);
+                                u.SetTransform(&mat::ident());
+                                u.Clear(Some(&col(0.0, 0.0, 0.0, 0.0)));
+                                for p0 in &e.pieces {
+                                    draw_one_piece(&u, &f, p0, 0.0, 0.0, wx, wy, px, win, e.piece_tint, e.piece_frost, liquido);
+                                }
+                                let ok = u.EndDraw(None, None).is_ok();
+                                u.SetTarget(None);
+                                if ok {
+                                    e.pieces_cache = Some(PiecesCache {
+                                        bmp: offscreen.clone(),
+                                        w: cw,
+                                        h: ch,
+                                        rg_gen: cur_gen,
+                                        rect: wr,
+                                        style_sig,
+                                        tint_rgba,
+                                        frost_q,
+                                        liquido,
+                                        pieces: e.pieces.clone(),
+                                    });
+                                    cached_bmp = Some(offscreen);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
         }
 
         let Ok(si) = e.surf.as_ref().unwrap().cast::<ICompositionDrawingSurfaceInterop>() else { return };
@@ -2733,52 +2950,7 @@ pub mod rg {
             } else if let Ok(f) = dc.GetFactory() {
                 let liquido = comum::liquido::ligado();
                 for p0 in &e.pieces {
-                    // "Animações líquidas": a peça pelo shader do rust-glass (vidro, trilho e lente); se não der, a de sempre
-                    if liquido && !p0.camadas.is_empty() && draw_camadas(&dc, p0, ox, oy, wx, wy, px, (e.w, e.h)) {
-                        continue;
-                    }
-                    // a de sempre no lugar do vidro dela (não na janela inteira: a do Dock tem a margem da sombra em volta)
-                    let no_lugar;
-                    let p = match p0.camadas.first() {
-                        Some(Camada::Vidro(v, _)) => {
-                            let f = v.formas[0].rect;
-                            no_lugar = Piece { r: rf(f.left * px, f.top * px, f.right * px, f.bottom * px), ..p0.clone() };
-                            &no_lugar
-                        }
-                        _ => p0,
-                    };
-                    if p.camadas.is_empty() && !p.goo {
-                        if let Some(a) = vidro_automatico(p.r, p.radius, px) {
-                            if draw_camadas(&dc, &a, ox, oy, wx, wy, px, (e.w, e.h)) {
-                                continue;
-                            }
-                        }
-                    }
-                    let (pw, ph) = (p.r.right - p.r.left, p.r.bottom - p.r.top);
-                    let g: Option<ID2D1Geometry> = if p.goo {
-                        // cápsula + círculos numa peça só de "líquido"
-                        let cs: Vec<D2D1_ELLIPSE> = p.circ.iter().map(|c| D2D1_ELLIPSE { point: pt(c.point.x + ox, c.point.y + oy), ..*c }).collect();
-                        crate::vidro::gosma(&f, rf(ox + p.cap.left, oy + p.cap.top, ox + p.cap.right, oy + p.cap.bottom), p.cap_r, &cs, p.broken)
-                    } else {
-                        f.CreateRoundedRectangleGeometry(&rr(rf(ox + p.r.left, oy + p.r.top, ox + p.r.right, oy + p.r.bottom), p.radius, p.radius)).ok().and_then(|g| g.cast().ok())
-                    };
-                    let Some(g) = g else { continue };
-                    let lp = D2D1_LAYER_PARAMETERS1 {
-                        contentBounds: rf(-1e9, -1e9, 1e9, 1e9),
-                        geometricMask: std::mem::ManuallyDrop::new(Some(g)),
-                        maskAntialiasMode: D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
-                        maskTransform: mat::ident(),
-                        opacity: 1.0,
-                        opacityBrush: std::mem::ManuallyDrop::new(None),
-                        layerOptions: D2D1_LAYER_OPTIONS1_NONE,
-                    };
-                    dc.PushLayer(&lp, None);
-                    std::mem::ManuallyDrop::into_inner(lp.geometricMask);
-                    draw_piece(&dc, ox + p.r.left, oy + p.r.top, wx + p.r.left, wy + p.r.top, pw, ph, p.radius, px, e.piece_tint, true, e.piece_frost, p.piso);
-                    dc.PopLayer();
-                    if liquido && !p.camadas.is_empty() {
-                        draw_camadas_resto(&dc, p, ox, oy, px);
-                    }
+                    draw_one_piece(&dc, &f, p0, ox, oy, wx, wy, px, (e.w, e.h), e.piece_tint, e.piece_frost, liquido);
                 }
                 // os ícones de vidro também por cima das peças (o Dock com as animações líquidas)
                 if !e.lentes.is_empty() {
@@ -2845,6 +3017,7 @@ pub mod rg {
         }
         // saindo do vidro real (Tahoe -> Sequoia com o Shell aberto): volta ao vidro normal
         e.ws_glass_cache.clear();
+        e.pieces_cache = None;
         if e.real {
             let b = if liquid() && e.base_brush.is_some() { e.base_brush.clone() } else { e.host_brush.clone() };
             if let Some(b) = b {
@@ -2905,6 +3078,74 @@ pub mod rg {
 
             let floored = piece_sigma(0.0, 18.0, 1.0, true);
             assert!((floored - 18.0).abs() < 1e-6);
+        }
+    }
+
+    #[cfg(test)]
+    mod pieces_cache_tests {
+        use super::*;
+
+        fn tile(l: f32, t: f32, r: f32, b: f32, rad: f32) -> Piece {
+            Piece { r: rf(l, t, r, b), radius: rad, ..Default::default() }
+        }
+
+        #[test]
+        fn piece_exact_eq_detects_rect_radius_piso_and_camadas_changes() {
+            let base = tile(10.0, 10.0, 110.0, 60.0, 16.0);
+            assert!(piece_exact_eq(&base, &base.clone()));
+            assert!(!piece_exact_eq(&base, &Piece { r: rf(12.0, 10.0, 110.0, 60.0), ..base.clone() }));
+            assert!(!piece_exact_eq(&base, &Piece { radius: 18.0, ..base.clone() }));
+            assert!(!piece_exact_eq(&base, &Piece { piso: 0.4, ..base.clone() }));
+            let mut with_camada = base.clone();
+            with_camada.camadas.push(Camada::Cheio(rf(20.0, 20.0, 80.0, 24.0), 2.0, col(1.0, 1.0, 1.0, 1.0)));
+            assert!(!piece_exact_eq(&base, &with_camada));
+        }
+
+        #[test]
+        fn dirty_plan_only_redraws_changed_non_overlapping_tile() {
+            let win = (360.0, 400.0);
+            let old = vec![
+                tile(10.0, 10.0, 350.0, 80.0, 20.0),
+                tile(10.0, 110.0, 350.0, 180.0, 20.0),
+                tile(10.0, 210.0, 350.0, 280.0, 20.0),
+            ];
+            let mut new = old.clone();
+            new[1].camadas.push(Camada::Cheio(rf(40.0, 140.0, 220.0, 144.0), 2.0, col(1.0, 1.0, 1.0, 1.0)));
+
+            let (dirty, indices) = pieces_dirty_plan(&old, &new, 1.0, win).expect("same len");
+            assert!(dirty.is_some());
+            assert_eq!(indices, vec![1]);
+        }
+
+        #[test]
+        fn dirty_plan_skips_when_identical() {
+            let win = (360.0, 400.0);
+            let old = vec![tile(10.0, 10.0, 150.0, 80.0, 20.0), tile(10.0, 110.0, 150.0, 180.0, 20.0)];
+            assert_eq!(pieces_dirty_plan(&old, &old, 1.0, win), Some((None, Vec::new())));
+        }
+
+        #[test]
+        fn dirty_plan_includes_neighbors_when_tile_expands_into_them() {
+            let win = (360.0, 400.0);
+            let old = vec![
+                tile(10.0, 10.0, 150.0, 80.0, 20.0),
+                tile(10.0, 110.0, 150.0, 180.0, 20.0),
+                tile(10.0, 250.0, 150.0, 320.0, 20.0),
+            ];
+            let mut new = old.clone();
+            new[0].r = rf(10.0, 10.0, 150.0, 130.0);
+
+            let (dirty, indices) = pieces_dirty_plan(&old, &new, 1.0, win).expect("same len");
+            assert!(dirty.is_some());
+            assert_eq!(indices, vec![0, 1]);
+        }
+
+        #[test]
+        fn dirty_plan_returns_none_when_piece_count_changes() {
+            let win = (360.0, 400.0);
+            let old = vec![tile(10.0, 10.0, 150.0, 80.0, 20.0)];
+            let new = vec![tile(10.0, 10.0, 150.0, 80.0, 20.0), tile(10.0, 110.0, 150.0, 180.0, 20.0)];
+            assert!(pieces_dirty_plan(&old, &new, 1.0, win).is_none());
         }
     }
 }

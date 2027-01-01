@@ -232,9 +232,23 @@ struct Entry {
     /// vidro real: a montagem do fundo usada no último desenho (0 = desenhar de novo)
     rg_gen: u64,
     ws_glass_cache: Vec<(GlassCacheKey, ID2D1Bitmap1)>,
+    pieces_cache: Option<PiecesCache>,
 }
 
 const WS_GLASS_CACHE_MAX: usize = 6;
+
+struct PiecesCache {
+    bmp: ID2D1Bitmap1,
+    w: u32,
+    h: u32,
+    rg_gen: u64,
+    rect: RECT,
+    style_sig: u64,
+    tint_rgba: u32,
+    frost_q: i32,
+    liquido: bool,
+    pieces: Vec<Piece>,
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct GlassCacheKey {
@@ -769,6 +783,7 @@ pub fn reload() {
     ctxmenu::set_glass(ctxmenu::Glass { liquid: s.liquid && !s.reduce, golden: s.golden, leopard: s.leopard, system1: s.system1, alpha: Some(menu_alpha) });
     for e in st().entries.values_mut() {
         e.ws_glass_cache.clear();
+        e.pieces_cache = None;
         if let Err(x) = apply(e) {
             log!("vidro: erro ao reaplicar ({:08X} {})", x.code().0 as u32, x.message());
         }
@@ -879,6 +894,7 @@ pub fn attach(h: HWND) -> bool {
             last_rect: RECT::default(),
             rg_gen: 0,
             ws_glass_cache: Vec::new(),
+            pieces_cache: None,
         };
         s.entries.insert(h.0 as isize, e);
         if STYLE.get().real && !rg::active() {
@@ -1068,6 +1084,7 @@ pub fn set(h: HWND, w: f32, hgt: f32, radius: f32, tint: Cor) {
         return;
     }
     e.pieces.clear();
+    e.pieces_cache = None;
     let size_only = e.has_set && same_tint && e.radius == radius;
     e.w = w;
     e.h = hgt;
@@ -1176,6 +1193,20 @@ pub fn set_pieces(h: HWND, w: f32, hgt: f32, pieces: &[Piece], tint: Cor, min_fr
         }
         return;
     }
+    // Same-size Real Glass piece updates (e.g. Control Center slider drags or tile presses) only need a redraw,
+    // not a full apply() rebuild of composition visuals, frost layers, and brushes (#1704).
+    if can_redraw_pieces_in_place(
+        e.has_set,
+        e.real,
+        e.w == w && e.h == hgt,
+        e.piece_tint.r == tint.r && e.piece_tint.a == tint.a,
+        e.piece_frost == min_frost,
+        rg::trocou_monitor(e),
+    ) {
+        e.pieces = pieces.to_vec();
+        rg::redraw(e);
+        return;
+    }
     // só o tamanho da janela mudou (o Dock ampliando com o vidro do rust-glass, a cada quadro): a superfície cresce e
     // o vidro é redesenhado neste quadro, sem refazer o material inteiro (apply ligava e desligava reflexo, contorno,
     // peças foscas e o pincel do fundo a cada quadro)
@@ -1206,6 +1237,9 @@ pub fn set_pieces(h: HWND, w: f32, hgt: f32, pieces: &[Piece], tint: Cor, min_fr
     e.piece_tint = tint;
     e.piece_frost = min_frost;
     let _ = apply(e);
+}
+fn can_redraw_pieces_in_place(has_set: bool, real: bool, same_size: bool, same_tint: bool, same_frost: bool, trocou_monitor: bool) -> bool {
+    has_set && real && same_size && same_tint && same_frost && !trocou_monitor
 }
 /// diagnóstico (o resumo de 10 s do vidro real): material refeito inteiro / só o tamanho trocado
 pub static APLICADOS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -1385,6 +1419,17 @@ mod backdrop_cache_tests {
         assert!(glass_cache_lru_get(&mut lru, k2).is_none());
         assert_eq!(glass_cache_lru_get(&mut lru, k1), Some(10u32));
         assert_eq!(glass_cache_lru_get(&mut lru, k3), Some(30u32));
+    }
+
+    #[test]
+    fn redraw_pieces_in_place_checks_size_tint_frost_and_monitor() {
+        assert!(can_redraw_pieces_in_place(true, true, true, true, true, false));
+        assert!(!can_redraw_pieces_in_place(false, true, true, true, true, false));
+        assert!(!can_redraw_pieces_in_place(true, false, true, true, true, false));
+        assert!(!can_redraw_pieces_in_place(true, true, false, true, true, false));
+        assert!(!can_redraw_pieces_in_place(true, true, true, false, true, false));
+        assert!(!can_redraw_pieces_in_place(true, true, true, true, false, false));
+        assert!(!can_redraw_pieces_in_place(true, true, true, true, true, true));
     }
 }
 
