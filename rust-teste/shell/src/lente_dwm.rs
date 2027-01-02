@@ -99,6 +99,8 @@ pub struct Peca {
     pub w: f32,
     pub h: f32,
     pub raio: f32,
+    /// false = sem o fio de luz na borda (backdrop::sem_aro: a barra de menus)
+    pub aro: bool,
     pub otica: Otica,
 }
 
@@ -585,6 +587,7 @@ fn criar_vidro(s: &mut Estado, p: Peca, px: f32) -> Result<Vidro> {
     }
     let aro = comp.CreateSpriteVisual()?;
     aro.SetBrush(&em_nove(&forma.fio)?)?;
+    aro.SetIsVisible(p.aro)?;
     sprites.push(aro);
     for v in &sprites {
         raiz.Children()?.InsertAtTop(v)?;
@@ -658,7 +661,7 @@ pub fn por(h: HWND, pecas: &[Peca], px: f32) -> bool {
         for p in pecas {
             // o mesmo material e o mesmo canto: o vidro serve, só muda de lugar e de tamanho
             let me = medidas(p, px);
-            let serve = |v: &Vidro| mesmo_px && v.peca.otica == p.otica && v.forma == me.chave;
+            let serve = |v: &Vidro| mesmo_px && v.peca.aro == p.aro && v.peca.otica == p.otica && v.forma == me.chave;
             if let Some(j) = velhos.iter().position(|v| serve(v) && v.peca == *p).or_else(|| velhos.iter().position(serve)) {
                 let mut v = velhos.remove(j);
                 if v.peca != *p {
@@ -1093,7 +1096,7 @@ mod testes {
     #[test]
     fn crescer_nao_refaz_as_mascaras() {
         let otica = Otica::de(&comum::liquido::Material::REGULAR, 0.0, 0.35);
-        let p = Peca { x: 0.0, y: 0.0, w: 700.0, h: 80.0, raio: 26.0, otica };
+        let p = Peca { x: 0.0, y: 0.0, w: 700.0, h: 80.0, raio: 26.0, aro: true, otica };
         let q = Peca { w: 760.0, h: 96.0, x: 5.0, ..p };
         assert_eq!(medidas(&p, 1.25).chave, medidas(&q, 1.25).chave);
         assert_ne!(medidas(&p, 1.25).chave, medidas(&Peca { raio: 20.0, ..p }, 1.25).chave);
