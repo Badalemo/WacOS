@@ -157,6 +157,8 @@ const EXCLUDED_EXE: &[&str] = &[
     "navicat.exe",
     // KakaoTalk (Qt, issue #1622): a janela de Configurações fechava imediatamente com a barra do Mac injetada
     "kakaotalkui.exe",
+    // Laragon (issue #1753): fechava na abertura (WerFault) assim que a barra do Mac entrava (modo 1)
+    "laragon.exe",
     // Foxit PDF Reader/Editor (Discord 06/12/2026): a caixa da busca (Ctrl+F) não fechava mais; fechava com o WacOS parado.
     // A janela principal desenha a própria barra (sem os botões do Mac de qualquer jeito)
     "foxitpdfreader.exe", "foxitreader.exe", "foxitpdfeditor.exe", "foxitphantompdf.exe",
@@ -1382,6 +1384,11 @@ mod zen_tests {
     #[test]
     fn kakaotalk_esta_excluido_da_barra_do_mac() {
         assert!(EXCLUDED_EXE.contains(&"kakaotalkui.exe"));
+    }
+
+    #[test]
+    fn laragon_esta_excluido_da_barra_do_mac() {
+        assert!(EXCLUDED_EXE.contains(&"laragon.exe"));
     }
 
     #[test]
