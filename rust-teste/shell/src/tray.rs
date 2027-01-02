@@ -357,6 +357,9 @@ fn mudanca_adiada() {
         SetTimer(t, 0x7A1, 40, Some(agora));
     }
 }
+fn forward_flags() -> SEND_MESSAGE_TIMEOUT_FLAGS {
+    SMTO_ABORTIFHUNG | SMTO_BLOCK
+}
 /// repassa à barra do Windows (escondida), com limite de tempo: um Explorador travado não segura o Shell
 fn forward(m: u32, w_: WPARAM, l: LPARAM) -> LRESULT {
     let ex = explorer_tray();
@@ -365,7 +368,7 @@ fn forward(m: u32, w_: WPARAM, l: LPARAM) -> LRESULT {
     }
     let mut r = 0usize;
     unsafe {
-        if SendMessageTimeoutW(ex, m, w_, l, SMTO_ABORTIFHUNG | SMTO_NORMAL, 300, Some(&mut r)).0 != 0 {
+        if SendMessageTimeoutW(ex, m, w_, l, forward_flags(), 300, Some(&mut r)).0 != 0 {
             LRESULT(r as isize)
         } else {
             LRESULT(0)
@@ -477,8 +480,29 @@ unsafe fn responde_retangulo(cd: &COPYDATASTRUCT) -> Option<LRESULT> {
     // o Windows pede primeiro o tamanho (2) e, se veio, o canto de cima à esquerda (1)
     Some(if *d.add(1) == 2 { par(22, 22) } else { par(l, t) })
 }
+static IN_TRAY_COPYDATA: AtomicBool = AtomicBool::new(false);
+
+struct ReentryGuard(&'static AtomicBool);
+impl ReentryGuard {
+    fn try_enter(flag: &'static AtomicBool) -> Option<Self> {
+        if flag.swap(true, Ordering::AcqRel) {
+            None
+        } else {
+            Some(Self(flag))
+        }
+    }
+}
+impl Drop for ReentryGuard {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
+}
+
 unsafe extern "system" fn tray_proc(h: HWND, m: u32, w_: WPARAM, l: LPARAM) -> LRESULT {
     if m == WM_COPYDATA && l.0 != 0 {
+        let Some(_reentry_guard) = ReentryGuard::try_enter(&IN_TRAY_COPYDATA) else {
+            return LRESULT(0);
+        };
         let cd = &*(l.0 as *const COPYDATASTRUCT);
         if cd.dwData == 3 {
             if let Some(r) = responde_retangulo(cd) {
@@ -560,6 +584,13 @@ pub fn start(changed: Box<dyn Fn()>) {
     }
     crate::apps::ours().push(s().tray);
     copia_taskband();
+    log!("bandeja: Shell_TrayWnd próprio criado");
+}
+/// Chama os apps a reenviarem seus ícones depois que o Shell terminou de iniciar (issue #1763).
+pub fn anunciar_bandeja() {
+    if s().tray.0.is_null() {
+        return;
+    }
     if outro_shell_com_bandeja() {
         s().aviso_pendente = true;
         s().aviso_desde = unsafe { GetTickCount() };
@@ -567,7 +598,6 @@ pub fn start(changed: Box<dyn Fn()>) {
     } else {
         avisar_apps();
     }
-    log!("bandeja: Shell_TrayWnd próprio criado");
 }
 static SEM_AVISO: AtomicBool = AtomicBool::new(false);
 /// no reinício o "TaskbarCreated" de saída não vai (o Lively lê cada aviso como "o Explorer caiu")
@@ -864,5 +894,27 @@ pub fn click(i: usize, button: u32, p: POINT) {
         if versao >= 3 {
             send_icon(&c, versao, if left { NIN_SELECT } else { WM_CONTEXTMENU }, p);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn forward_flags_block_reentrancy_and_abort_if_hung() {
+        let f = forward_flags();
+        assert_ne!(f.0 & SMTO_BLOCK.0, 0);
+        assert_ne!(f.0 & SMTO_ABORTIFHUNG.0, 0);
+    }
+
+    #[test]
+    fn reentry_guard_blocks_nested_entry_and_releases_on_drop() {
+        static FLAG: AtomicBool = AtomicBool::new(false);
+        let g1 = ReentryGuard::try_enter(&FLAG);
+        assert!(g1.is_some());
+        assert!(ReentryGuard::try_enter(&FLAG).is_none());
+        drop(g1);
+        assert!(ReentryGuard::try_enter(&FLAG).is_some());
     }
 }
