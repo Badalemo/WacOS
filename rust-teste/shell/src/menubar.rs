@@ -3145,13 +3145,7 @@ fn run(id: i32, app: Option<&mut App>) {
                 return;
             }
             203 => {
-                for a in apps::list().iter() {
-                    for w_ in &a.wins {
-                        if w_.minimized {
-                            let _ = ShowWindow(w_.hwnd, SW_SHOWNOACTIVATE);
-                        }
-                    }
-                }
+                apps::show_all();
             }
             204 => {
                 if let Some(a) = app {

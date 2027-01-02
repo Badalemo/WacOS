@@ -3157,6 +3157,82 @@ fn bandeja_tenta_duplo_clique_antes_de_abrir_app_e_acende_ponto() {
     assert!(deve_mostrar_ponto_dock(false, true, false));
     assert!(!deve_mostrar_ponto_dock(false, false, false));
 }
+/// Computes `(hwnd, insert_after)` Z-order calls (`0` = `HWND_TOP`) to lift restored hidden windows
+/// above the WacOS desktop (`SequoiaMesa`). When `front` is visible and ready, chain secondary
+/// windows immediately behind it so they never jump ahead of `front`; otherwise raise them
+/// back-to-front via `HWND_TOP`.
+fn restored_z_order_ops(front_ready: bool, front: isize, others_front_to_back: &[isize]) -> Vec<(isize, isize)> {
+    let filtered = others_front_to_back.iter().copied().filter(|&h| h != 0 && h != front);
+    if front_ready && front != 0 {
+        let mut after = front;
+        let mut ops = Vec::new();
+        for h in filtered {
+            ops.push((h, after));
+            after = h;
+        }
+        ops
+    } else {
+        filtered.rev().map(|h| (h, 0)).collect()
+    }
+}
+
+fn raise_restored_after_unhide(front: HWND, others_front_to_back: Vec<isize>) {
+    if others_front_to_back.is_empty() {
+        return;
+    }
+    let front_raw = front.0 as isize;
+    std::thread::spawn(move || unsafe {
+        for _ in 0..10 {
+            let pending = others_front_to_back.iter().any(|&h| {
+                let hw = HWND(h as _);
+                IsWindow(hw).as_bool() && IsIconic(hw).as_bool()
+            });
+            if !pending {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        let front_hw = HWND(front_raw as _);
+        let front_ready = front_raw != 0
+            && IsWindow(front_hw).as_bool()
+            && !IsIconic(front_hw).as_bool()
+            && IsWindowVisible(front_hw).as_bool();
+        for (h, after) in restored_z_order_ops(front_ready, front_raw, &others_front_to_back) {
+            let hw = HWND(h as _);
+            if IsWindow(hw).as_bool() && !IsIconic(hw).as_bool() && IsWindowVisible(hw).as_bool() {
+                let insert_after = if after == 0 { HWND_TOP } else { HWND(after as _) };
+                let _ = SetWindowPos(hw, insert_after, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS);
+            }
+        }
+    });
+}
+
+/// Restores minimized or hidden windows across all apps ("Mostrar Tudo" / Show All) and raises
+/// them above the WacOS desktop (issue #1825).
+pub fn show_all() {
+    unsafe {
+        let mut restored = Vec::new();
+        for a in &s().list {
+            for w_ in &a.wins {
+                if (w_.minimized || is_hidden(w_.hwnd)) && IsWindow(w_.hwnd).as_bool() {
+                    restored.push(w_.hwnd);
+                }
+            }
+        }
+        if restored.is_empty() {
+            return;
+        }
+        for &h in restored.iter().rev() {
+            s().hidden.remove(&(h.0 as isize));
+            let _ = ShowWindowAsync(h, SW_SHOWNOACTIVATE);
+            let _ = SetWindowPos(h, HWND_TOP, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS);
+        }
+        let others: Vec<isize> = restored.iter().map(|h| h.0 as isize).collect();
+        raise_restored_after_unhide(HWND::default(), others);
+    }
+}
+
 pub fn activate(a: &mut App) {
     crate::memoria::acordar_exe(&a.exe, "clique no Dock");
     if shell::setting("dock_pulo_mac", "0") == "1" {
@@ -3188,16 +3264,20 @@ pub fn activate(a: &mut App) {
             for h in back.iter().skip(1).rev() {
                 s().hidden.remove(&(h.0 as isize));
                 let _ = ShowWindowAsync(*h, SW_SHOWNOACTIVATE);
+                let _ = SetWindowPos(*h, HWND_TOP, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS);
             }
+            let others: Vec<isize> = back.iter().skip(1).map(|h| h.0 as isize).collect();
             s().hidden.remove(&(back[0].0 as isize));
             // a da frente sai do ícone do app pelo gênio, como entrou (issue #29)
             let de = crate::dock::app_icon_target(back[0]);
             if de.right > de.left && genio::restore(back[0], de) {
+                raise_restored_after_unhide(back[0], others);
                 log!("dock: {} volta pelo gênio ({} janelas)", a.name, back.len());
                 return;
             }
             let _ = ShowWindowAsync(back[0], SW_SHOWNOACTIVATE);
             force_foreground(back[0]);
+            raise_restored_after_unhide(back[0], others);
             log!("dock: {} volta ({} janelas)", a.name, back.len());
             return;
         }
@@ -3855,5 +3935,37 @@ mod dock_match_tests {
         assert!(!ICONES_TENTADOS.lock().unwrap_or_else(|e| e.into_inner()).contains(&key));
         assert!(icone_esperando(&key));
         ICONES_FALHAS.lock().unwrap_or_else(|e| e.into_inner()).retain(|x| x.0 != key);
+    }
+
+    #[test]
+    fn restored_z_order_chains_behind_ready_front() {
+        assert_eq!(
+            restored_z_order_ops(true, 10, &[20, 30, 40]),
+            vec![(20, 10), (30, 20), (40, 30)]
+        );
+    }
+
+    #[test]
+    fn restored_z_order_raises_back_to_front_when_front_not_ready() {
+        assert_eq!(
+            restored_z_order_ops(false, 10, &[20, 30, 40]),
+            vec![(40, 0), (30, 0), (20, 0)]
+        );
+        assert_eq!(
+            restored_z_order_ops(true, 0, &[20, 30]),
+            vec![(30, 0), (20, 0)]
+        );
+    }
+
+    #[test]
+    fn restored_z_order_filters_null_and_front() {
+        assert_eq!(
+            restored_z_order_ops(true, 10, &[0, 10, 20, 0, 30, 10]),
+            vec![(20, 10), (30, 20)]
+        );
+        assert_eq!(
+            restored_z_order_ops(false, 10, &[0, 10, 20, 30]),
+            vec![(30, 0), (20, 0)]
+        );
     }
 }
