@@ -538,6 +538,7 @@ struct S {
     has_battery: bool,
     t_run: bool,
     t_paused: bool,
+    t_from_clock: bool,
     t_end: f64,
     t_left: f64,
     t_total: f64,
@@ -651,6 +652,7 @@ fn s() -> &'static mut S {
         has_battery: false,
         t_run: false,
         t_paused: false,
+        t_from_clock: false,
         t_end: 0.0,
         t_left: 0.0,
         t_total: 0.0,
@@ -3331,9 +3333,69 @@ fn timer_start(minutes: f64) {
     st.t_end = anim::now() + st.t_total;
     st.t_run = true;
     st.t_paused = false;
+    st.t_from_clock = false;
     log!("ilha: timer de {minutes:.0} min");
     crate::isla_bridge::push_timer(&tr("Timer"), &clock(st.t_total / 1000.0), 1.0, false);
     update();
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ClockTimerMsg {
+    Run { total_ms: u64, remaining_ms: u64 },
+    Pause { total_ms: u64, remaining_ms: u64 },
+    Stop,
+}
+fn parse_clock_timer_msg(s: &str) -> Option<ClockTimerMsg> {
+    const MAX_MS: u64 = 24 * 60 * 60 * 1000;
+    let s = s.trim();
+    if s == "stop" {
+        return Some(ClockTimerMsg::Stop);
+    }
+    let mut parts = s.split(':');
+    let kind = parts.next()?;
+    let total: u64 = parts.next()?.parse().ok()?;
+    let rem: u64 = parts.next()?.parse().ok()?;
+    if parts.next().is_some() || total == 0 || rem == 0 || total > MAX_MS || rem > total {
+        return None;
+    }
+    match kind {
+        "run" => Some(ClockTimerMsg::Run { total_ms: total, remaining_ms: rem }),
+        "pause" => Some(ClockTimerMsg::Pause { total_ms: total, remaining_ms: rem }),
+        _ => None,
+    }
+}
+/// Espelha o timer ativo do app Relógio (`WacOSClock`) na Ilha Dinâmica (issue #1824).
+pub fn sync_timer_relogio(payload: &str) {
+    let Some(msg) = parse_clock_timer_msg(payload) else { return };
+    match msg {
+        ClockTimerMsg::Run { total_ms, remaining_ms } => {
+            let st = s();
+            st.t_total = total_ms as f64;
+            st.t_left = remaining_ms as f64;
+            st.t_end = anim::now() + remaining_ms as f64;
+            st.t_run = true;
+            st.t_paused = false;
+            st.t_from_clock = true;
+            let prog = (remaining_ms as f32 / total_ms.max(1) as f32).clamp(0.0, 1.0);
+            crate::isla_bridge::push_timer(&tr("Timer"), &clock(remaining_ms as f64 / 1000.0), prog, false);
+            update();
+        }
+        ClockTimerMsg::Pause { total_ms, remaining_ms } => {
+            let st = s();
+            st.t_total = total_ms as f64;
+            st.t_left = remaining_ms as f64;
+            st.t_run = true;
+            st.t_paused = true;
+            st.t_from_clock = true;
+            let prog = (remaining_ms as f32 / total_ms.max(1) as f32).clamp(0.0, 1.0);
+            crate::isla_bridge::push_timer(&tr("Timer"), &clock(remaining_ms as f64 / 1000.0), prog, true);
+            update();
+        }
+        ClockTimerMsg::Stop => {
+            if s().t_from_clock {
+                timer_stop();
+            }
+        }
+    }
 }
 /// o Spotlight ("timer 10 min"): false = Ilha desligada, quem chamou usa o Relógio
 pub fn timer_de_fora(segundos: u32) -> bool {
@@ -3347,6 +3409,7 @@ fn timer_stop() {
     let st = s();
     st.t_run = false;
     st.t_paused = false;
+    st.t_from_clock = false;
     crate::isla_bridge::dismiss_timer();
     update();
 }
@@ -10017,10 +10080,14 @@ unsafe extern "system" fn proc_(h: HWND, m: u32, wp: WPARAM, l: LPARAM) -> LRESU
                 }
                 TM_TICK => {
                     if st.t_run && !st.t_paused && timer_left() <= 0.0 {
+                        let from_clock = st.t_from_clock;
                         st.t_run = false;
+                        st.t_from_clock = false;
                         let _ = KillTimer(h, TM_TICK);
                         crate::isla_bridge::dismiss_timer();
-                        shell::sound(&px_som_timer()); // o som escolhido no Timer do painel
+                        if !from_clock {
+                            shell::sound(&px_som_timer()); // o som escolhido no Timer do painel
+                        }
                         log!("ilha: timer concluído");
                         if st.on {
                             show_peek(Peek { title: tr("Timer concluído"), sub: clock(st.t_total / 1000.0), glyph: 0xE916, color: ORANGE, ..Default::default() }, 6000);
@@ -11310,5 +11377,36 @@ mod escolha_capa_tests {
         assert_eq!(escolhe_capa(&songs, "北方", "月", "").unwrap().collection, "夜晚");
         assert!(escolhe_capa(&songs, "北方", "", "").is_some());
         assert!(escolhe_capa(&songs, "", "", "").is_none());
+    }
+}
+
+#[cfg(test)]
+mod clock_timer_msg_tests {
+    use super::{parse_clock_timer_msg, ClockTimerMsg};
+
+    #[test]
+    fn parse_clock_timer_msg_validates_payloads() {
+        assert_eq!(parse_clock_timer_msg("stop"), Some(ClockTimerMsg::Stop));
+        assert_eq!(parse_clock_timer_msg(" stop "), Some(ClockTimerMsg::Stop));
+        assert_eq!(
+            parse_clock_timer_msg("run:60000:45000"),
+            Some(ClockTimerMsg::Run { total_ms: 60_000, remaining_ms: 45_000 })
+        );
+        assert_eq!(
+            parse_clock_timer_msg("pause:60000:30000"),
+            Some(ClockTimerMsg::Pause { total_ms: 60_000, remaining_ms: 30_000 })
+        );
+        for bad in [
+            "",
+            "unknown:60000:30000",
+            "run:0:0",
+            "run:60000:0",
+            "run:60000:60001",
+            "run:86400001:1000",
+            "run:60000:30000:extra",
+            "pause:abc:1000",
+        ] {
+            assert_eq!(parse_clock_timer_msg(bad), None, "{bad}");
+        }
     }
 }

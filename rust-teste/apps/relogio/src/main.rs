@@ -15,6 +15,7 @@ use comum::windows::Win32::Graphics::DirectWrite::*;
 use comum::windows::Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMWA_USE_IMMERSIVE_DARK_MODE};
 use comum::windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
 use comum::windows::Win32::Media::Audio::*;
+use comum::windows::Win32::System::DataExchange::COPYDATASTRUCT;
 use comum::windows::Win32::System::LibraryLoader::*;
 use comum::windows::Win32::System::SystemInformation::*;
 use comum::windows::Win32::System::Time::*;
@@ -34,6 +35,7 @@ const MAPA_LAT_BAIXO: f64 = -85.957;
 
 const WM_FIELDLOST: u32 = WM_APP + 77;
 const WM_CITYFOUND: u32 = WM_APP + 8;
+const COPYDATA_RELOGIO_TIMER: usize = 0x544C_4552; // 'RELT'
 
 const COORDS: [(f64, f64); 34] = [
     (-23.55, -46.63), (-22.91, -43.17), (-3.12, -60.02), (-3.73, -38.53), (38.72, -9.14), (51.51, -0.13), (48.86, 2.35),
@@ -442,6 +444,36 @@ fn load_recent_timers() {
     }).take(timer::RECENT_LIMIT).collect();
 }
 
+fn send_island_timer(payload: &str) {
+    if app2d::modo_foto() {
+        return;
+    }
+    let Some(sh) = comum::util::find_window("ShellMensagens") else { return };
+    let w: Vec<u16> = payload.encode_utf16().chain(std::iter::once(0)).collect();
+    let cd = COPYDATASTRUCT {
+        dwData: COPYDATA_RELOGIO_TIMER,
+        cbData: (w.len() * 2) as u32,
+        lpData: w.as_ptr() as *mut _,
+    };
+    unsafe {
+        let mut r = 0usize;
+        let _ = SendMessageTimeoutW(
+            sh,
+            WM_COPYDATA,
+            WPARAM(wnd().0 as usize),
+            LPARAM(&cd as *const _ as isize),
+            SMTO_ABORTIFHUNG | SMTO_BLOCK,
+            100,
+            Some(&mut r),
+        );
+    }
+}
+
+fn sync_island_timer() {
+    let payload = timer::format_island_payload(timer::island_snapshot(&a().timers, tick64()));
+    send_island_timer(&payload);
+}
+
 fn start_timer(preset: Preset) {
     let now = tick64();
     let app = a();
@@ -452,6 +484,7 @@ fn start_timer(preset: Preset) {
     timer::remember(&mut app.tm_recent, preset);
     let lines: Vec<String> = app.tm_recent.iter().map(|p| format!("{}\t{}\t{}", p.seconds, p.tone.key(), esc(&p.name))).collect();
     write_lines(&app.file.with_extension("timers.txt"), &lines);
+    sync_island_timer();
 }
 
 /// um timer pedido de fora (0 = nenhum)
@@ -1347,6 +1380,7 @@ fn tick() {
         }
         flash_window();
         play_timer_tone(tone);
+        sync_island_timer();
     }
     if finished || repaint {
         invalidate();
@@ -1781,6 +1815,7 @@ extern "system" fn proc_(h: HWND, m: u32, w_: WPARAM, l: LPARAM) -> LRESULT {
                         H::TmToggle => {
                             if let Some(item) = a.timers.iter_mut().find(|item| item.id == ht.arg) {
                                 item.toggle(tick64());
+                                sync_island_timer();
                             }
                         }
                         H::TmCancel => {
@@ -1790,6 +1825,7 @@ extern "system" fn proc_(h: HWND, m: u32, w_: WPARAM, l: LPARAM) -> LRESULT {
                             } else if a.tm_view == TimerView::Detail(ht.arg) {
                                 show_timer(TimerView::All);
                             }
+                            sync_island_timer();
                         }
                         H::TmRepeat => {
                             if let Some(i) = a.timers.iter().position(|item| item.id == ht.arg && item.state == TimerState::Finished) {
@@ -1820,6 +1856,7 @@ extern "system" fn proc_(h: HWND, m: u32, w_: WPARAM, l: LPARAM) -> LRESULT {
                 return LRESULT(0);
             }
             WM_DESTROY => {
+                send_island_timer("stop");
                 PostQuitMessage(0);
                 return LRESULT(0);
             }

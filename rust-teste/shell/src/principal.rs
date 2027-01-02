@@ -3516,6 +3516,15 @@ unsafe extern "system" fn msg_proc(h: HWND, m: u32, w_: WPARAM, l: LPARAM) -> LR
                 ilha::assistente_texto(&t);
                 return LRESULT(1);
             }
+            0x544C_4552 => {
+                // 'RELT': estado do timer do app Relógio sincronizado com a Ilha Dinâmica (issue #1824)
+                if !remetente_wacos(w_) {
+                    return LRESULT(0);
+                }
+                let Some(t) = copydata_text(cd, 256) else { return LRESULT(0) };
+                ilha::sync_timer_relogio(&t);
+                return LRESULT(1);
+            }
             0x534A_5354 => {
                 // 'SJST': o Ajustes manda "chave=valor" (ele pode estar num contêiner com outro %APPDATA%)
                 if let Some(kv) = copydata_text(cd, 65536) {
@@ -4083,6 +4092,7 @@ pub fn rodar(args: &[String]) -> i32 {
         apps::ours().push(g_msg);
         let _ = WTSRegisterSessionNotification(g_msg, NOTIFY_FOR_THIS_SESSION);
         let _ = ChangeWindowMessageFilterEx(g_msg, RegisterWindowMessageW(w!("WacOSMenuVidro")), MSGFLT_ALLOW, None);
+        let _ = ChangeWindowMessageFilterEx(g_msg, WM_COPYDATA, MSGFLT_ALLOW, None);
         let _ = comum::windows::Win32::System::RemoteDesktop::WTSRegisterSessionNotification(g_msg, comum::windows::Win32::System::RemoteDesktop::NOTIFY_FOR_THIS_SESSION);
         crate::bloqueio_midia::start();
         atualizacao::start(g_msg);

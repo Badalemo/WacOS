@@ -140,6 +140,47 @@ impl Timer {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct IslandTimerSnapshot {
+    pub total_ms: u64,
+    pub remaining_ms: u64,
+    pub paused: bool,
+}
+
+/// Pick the active timer to mirror in Dynamic Island:
+/// prefer the running timer with the least remaining time; otherwise the first paused timer with remaining time.
+pub fn island_snapshot(timers: &[Timer], now: u64) -> Option<IslandTimerSnapshot> {
+    let running = timers
+        .iter()
+        .filter_map(|t| match t.state {
+            State::Running { .. } => {
+                let rem = t.remaining(now);
+                let total = (u64::from(t.preset.seconds) * 1000).max(rem);
+                (rem > 0).then_some(IslandTimerSnapshot { total_ms: total, remaining_ms: rem, paused: false })
+            }
+            _ => None,
+        })
+        .min_by_key(|s| s.remaining_ms);
+    if running.is_some() {
+        return running;
+    }
+    timers.iter().find_map(|t| match t.state {
+        State::Paused { remaining, .. } if remaining > 0 => {
+            let total = (u64::from(t.preset.seconds) * 1000).max(remaining);
+            Some(IslandTimerSnapshot { total_ms: total, remaining_ms: remaining, paused: true })
+        }
+        _ => None,
+    })
+}
+
+pub fn format_island_payload(snap: Option<IslandTimerSnapshot>) -> String {
+    match snap {
+        Some(s) if s.paused => format!("pause:{}:{}", s.total_ms, s.remaining_ms),
+        Some(s) => format!("run:{}:{}", s.total_ms, s.remaining_ms),
+        None => "stop".to_string(),
+    }
+}
+
 pub fn remember(recent: &mut Vec<Preset>, preset: Preset) {
     recent.retain(|item| item != &preset);
     recent.insert(0, preset);
@@ -243,5 +284,49 @@ mod tests {
         }
         remember(&mut recent, Preset { seconds: 4, ..Default::default() });
         assert_eq!(recent.iter().map(|preset| preset.seconds).collect::<Vec<_>>(), [4, 7, 6, 5, 3]);
+    }
+
+    #[test]
+    fn island_snapshot_prefers_soonest_running_then_paused_then_none() {
+        let mut paused = Timer::new(1, Preset { seconds: 10, ..Default::default() }, 1_000);
+        paused.toggle(2_000); // 9_000 remaining
+        let slow = Timer::new(2, Preset { seconds: 30, ..Default::default() }, 1_000);
+        let fast = Timer::new(3, Preset { seconds: 5, ..Default::default() }, 1_000);
+        let mut done = Timer::new(4, Preset { seconds: 1, ..Default::default() }, 1_000);
+        done.finish_if_due(2_000);
+
+        let snap = island_snapshot(&[paused, slow, fast, done], 2_000);
+        assert_eq!(
+            snap,
+            Some(IslandTimerSnapshot { total_ms: 5_000, remaining_ms: 4_000, paused: false })
+        );
+
+        let mut paused_only = Timer::new(5, Preset { seconds: 20, ..Default::default() }, 1_000);
+        paused_only.toggle(6_000); // 15_000 remaining
+        let mut finished_only = Timer::new(6, Preset { seconds: 1, ..Default::default() }, 1_000);
+        finished_only.finish_if_due(3_000);
+
+        assert_eq!(
+            island_snapshot(&[finished_only, paused_only], 10_000),
+            Some(IslandTimerSnapshot { total_ms: 20_000, remaining_ms: 15_000, paused: true })
+        );
+
+        let mut expired = Timer::new(7, Preset { seconds: 5, ..Default::default() }, 1_000);
+        expired.finish_if_due(10_000);
+        assert_eq!(island_snapshot(&[expired], 10_000), None);
+        assert_eq!(island_snapshot(&[], 10_000), None);
+    }
+
+    #[test]
+    fn format_island_payload_formats_run_pause_and_stop() {
+        assert_eq!(
+            format_island_payload(Some(IslandTimerSnapshot { total_ms: 60_000, remaining_ms: 45_000, paused: false })),
+            "run:60000:45000"
+        );
+        assert_eq!(
+            format_island_payload(Some(IslandTimerSnapshot { total_ms: 60_000, remaining_ms: 30_000, paused: true })),
+            "pause:60000:30000"
+        );
+        assert_eq!(format_island_payload(None), "stop");
     }
 }
