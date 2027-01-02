@@ -28,10 +28,14 @@ fn action_of(c: usize) -> String {
     // Nota Rápida abria sem querer); quem escolheu nos Ajustes continua com a escolha
     shell::setting(KEYS[c], "nada")
 }
+fn is_hot_corner_exempt_class(cls: &str) -> bool {
+    mesa::is_desk_class(cls)
+        || matches!(cls, "ShellMissionControl" | "ShellMissionControlFechar" | "ShellLaunchpad")
+}
 fn fullscreen_in_front(m: &RECT) -> bool {
     unsafe {
         let fg = GetForegroundWindow();
-        if fg.0.is_null() || mesa::is_desk_class(&shell::class_name(fg)) {
+        if fg.0.is_null() || is_hot_corner_exempt_class(&shell::class_name(fg)) {
             return false;
         }
         let mut r = RECT::default();
@@ -45,6 +49,10 @@ fn run(c: usize) {
     match a.as_str() {
         "mission" => missioncontrol::toggle(),
         "janelas" => unsafe {
+            if missioncontrol::is_open() {
+                missioncontrol::toggle();
+                return;
+            }
             let fg = GetForegroundWindow();
             let root = if fg.0.is_null() { HWND::default() } else { GetAncestor(fg, GA_ROOTOWNER) };
             if apps::refresh() {
@@ -153,4 +161,23 @@ pub fn pausar(p: bool) {
 }
 pub fn nota_rapida() -> bool {
     action_of(3) == "nota"
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn exempt_classes_allow_desktop_mission_control_and_launchpad() {
+        for cls in ["Progman", "WorkerW", "SequoiaMesa", "ShellMissionControl", "ShellMissionControlFechar", "ShellLaunchpad"] {
+            assert!(is_hot_corner_exempt_class(cls), "{cls} should be exempt");
+        }
+    }
+
+    #[test]
+    fn exempt_classes_keep_lock_screen_and_apps_blocked() {
+        for cls in ["ShellBloqueio", "ShellBloqueioControle", "SDL_app", "UnrealWindow", "Chrome_WidgetWin_1"] {
+            assert!(!is_hot_corner_exempt_class(cls), "{cls} should stay blocked");
+        }
+    }
 }
